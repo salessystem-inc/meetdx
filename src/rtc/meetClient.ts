@@ -1,0 +1,636 @@
+import { loadCoreRuntime, type CoreRuntime, type RoomSessionCore } from "./coreAdapter";
+import { normalizeIceServers } from "./iceConfig";
+import { PeerLink } from "./peerLink";
+import { SignalingClient } from "./signalingClient";
+import type {
+  DataChannelMessage,
+  JoinRoomResponse,
+  LocalMediaFlags,
+  PeerRole,
+  PeerSnapshot,
+  PeerState,
+  PeerTelemetry,
+  PollCadence,
+  StreamKind,
+} from "./types";
+
+const SIGNALING_GRACE_MS = 6000;
+
+export interface MeetClientEvents {
+  onPeersChanged?: (peers: PeerState[]) => void;
+  onCadenceChanged?: (cadence: PollCadence) => void;
+  onRemoteStream?: (peerId: string, stream: MediaStream) => void;
+  onRemoteTrackEnded?: (peerId: string, track: MediaStreamTrack) => void;
+  onStreamMeta?: (msg: Extract<DataChannelMessage, { type: "stream_meta" }>) => void;
+  onChatMessage?: (msg: Extract<DataChannelMessage, { type: "chat" }>) => void;
+  onReaction?: (msg: Extract<DataChannelMessage, { type: "reaction" }>) => void;
+  onTransferMessage?: (peerId: string, data: string | ArrayBuffer) => void;
+  onPeerTelemetry?: (telemetry: PeerTelemetry) => void;
+  onPeerRecovery?: (peerId: string, generation: number, reason: string) => void;
+  onRoomLockedChanged?: (locked: boolean) => void;
+  onError?: (err: Error) => void;
+}
+
+export interface MeetClientOptions {
+  apiBaseUrl: string;
+  events?: MeetClientEvents;
+  coreRuntime?: CoreRuntime;
+  signalingClient?: SignalingClient;
+  pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
+}
+
+export class MeetClient {
+  private readonly signaling: SignalingClient;
+  private readonly events: MeetClientEvents;
+  private readonly pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
+
+  private coreRuntime: CoreRuntime | null;
+  private sessionCore: RoomSessionCore | null = null;
+  private peerLinks = new Map<string, PeerLink>();
+  private localStreams = new Map<string, MediaStream>();
+
+  private roomId = "";
+  private localPeerId = "";
+  private localRole: PeerRole = "participant";
+  private token = "";
+  private iceServers: RTCIceServer[] = [];
+  private pollIntervalMs = 400;
+  private heartbeatIntervalMs = 5000;
+  private locked = false;
+
+  private afterId = 0;
+  private pendingAckId = 0;
+  private lastAckedId = 0;
+  private signalingGraceUntil = 0;
+  private currentCadence: PollCadence = "fast_signaling";
+  private localMediaFlags: LocalMediaFlags = {
+    audioMuted: false,
+    videoMuted: false,
+    screenSharing: false,
+  };
+
+  private loopTimer: ReturnType<typeof setTimeout> | null = null;
+  private inFlightAbort: AbortController | null = null;
+  private running = false;
+
+  constructor(options: MeetClientOptions) {
+    this.signaling =
+      options.signalingClient ??
+      new SignalingClient({ apiBaseUrl: options.apiBaseUrl });
+    this.events = options.events ?? {};
+    this.coreRuntime = options.coreRuntime ?? null;
+    this.pcFactory = options.pcFactory;
+  }
+
+  public get peerId(): string {
+    return this.localPeerId;
+  }
+
+  public get role(): PeerRole {
+    return this.localRole;
+  }
+
+  public get isRoomLocked(): boolean {
+    return this.locked;
+  }
+
+  public get cadence(): PollCadence {
+    return this.currentCadence;
+  }
+
+  public getTransferChannels(): Map<string, RTCDataChannel> {
+    const result = new Map<string, RTCDataChannel>();
+    for (const [peerId, link] of this.peerLinks.entries()) {
+      const ch = link.getTransferChannel();
+      if (ch) result.set(peerId, ch);
+    }
+    return result;
+  }
+
+  public async join(params: {
+    roomId: string;
+    displayName: string;
+    passcode?: string;
+    hostSecret?: string;
+    /** Pre-registered streams attached before PeerLink creation to avoid empty initial offers */
+    initialStreams?: Record<string, MediaStream | null | undefined>;
+    initialMediaFlags?: Partial<LocalMediaFlags>;
+  }): Promise<JoinRoomResponse> {
+    if (this.running) {
+      await this.leave();
+    }
+
+    const core = this.coreRuntime ?? (await loadCoreRuntime());
+    this.coreRuntime = core;
+    const validRoomId = core.validateRoomId(params.roomId);
+
+    const joined = await this.signaling.joinRoom({
+      roomId: validRoomId,
+      displayName: params.displayName,
+      passcode: params.passcode,
+      hostSecret: params.hostSecret,
+    });
+
+    this.roomId = joined.room_id;
+    this.localPeerId = joined.peer_id;
+    this.localRole = joined.role;
+    this.token = joined.token;
+    this.iceServers = normalizeIceServers(joined.ice_servers);
+    this.pollIntervalMs = Math.max(200, joined.poll_interval_ms || 400);
+    this.heartbeatIntervalMs = Math.max(2000, joined.heartbeat_interval_ms || 5000);
+    this.locked = joined.locked;
+    this.afterId = 0;
+    this.pendingAckId = 0;
+    this.lastAckedId = 0;
+    this.signalingGraceUntil = Date.now() + SIGNALING_GRACE_MS;
+
+    if (params.initialMediaFlags) {
+      this.localMediaFlags = { ...this.localMediaFlags, ...params.initialMediaFlags };
+    }
+
+    this.localStreams.clear();
+    if (params.initialStreams) {
+      for (const [tag, stream] of Object.entries(params.initialStreams)) {
+        if (stream) {
+          this.localStreams.set(tag, stream);
+        }
+      }
+    }
+
+    this.sessionCore = core.createRoomSession(this.roomId, this.localPeerId);
+    this.running = true;
+
+    this.reconcileRoomPeers(joined.peers);
+    this.scheduleNextTick(0);
+
+    return joined;
+  }
+
+  public attachLocalStream(tag: StreamKind | string, stream: MediaStream): void {
+    this.localStreams.set(tag, stream);
+    this.wakeFastSignaling();
+    for (const link of this.peerLinks.values()) {
+      link.attachStream(tag, stream);
+    }
+    if (tag === "camera" || tag === "screen") {
+      this.broadcastDcMessage({
+        type: "stream_meta",
+        peer_id: this.localPeerId,
+        stream_id: stream.id,
+        kind: tag,
+        active: true,
+      });
+    }
+    if (tag === "screen") {
+      this.updateLocalMediaState({ screenSharing: true });
+    }
+  }
+
+  public detachLocalStream(tag: StreamKind | string): void {
+    const existing = this.localStreams.get(tag);
+    this.localStreams.delete(tag);
+    this.wakeFastSignaling();
+    for (const link of this.peerLinks.values()) {
+      link.detachStream(tag);
+    }
+    if (existing && (tag === "camera" || tag === "screen")) {
+      this.broadcastDcMessage({
+        type: "stream_meta",
+        peer_id: this.localPeerId,
+        stream_id: existing.id,
+        kind: tag,
+        active: false,
+      });
+    }
+    if (tag === "screen") {
+      this.updateLocalMediaState({ screenSharing: false });
+    }
+  }
+
+  public async replaceLocalStreamTracks(
+    tag: StreamKind | string,
+    newStream: MediaStream
+  ): Promise<void> {
+    this.localStreams.set(tag, newStream);
+    const audioTrack = newStream.getAudioTracks()[0] ?? null;
+    const videoTrack = newStream.getVideoTracks()[0] ?? null;
+
+    for (const link of this.peerLinks.values()) {
+      const replacedAudio = audioTrack
+        ? await link.replaceTrackForTag(tag, "audio", audioTrack)
+        : false;
+      const replacedVideo = videoTrack
+        ? await link.replaceTrackForTag(tag, "video", videoTrack)
+        : false;
+      if ((audioTrack && !replacedAudio) || (videoTrack && !replacedVideo)) {
+        this.wakeFastSignaling();
+        link.attachStream(tag, newStream);
+      }
+    }
+  }
+
+  public async setRoomLocked(locked: boolean): Promise<void> {
+    if (!this.running) return;
+    const res = await this.signaling.roomControl({
+      roomId: this.roomId,
+      peerId: this.localPeerId,
+      token: this.token,
+      command: locked ? "lock" : "unlock",
+    });
+    if (typeof res.locked === "boolean") {
+      this.syncRoomLock(res.locked);
+    }
+  }
+
+  public async kickPeer(targetPeerId: string): Promise<void> {
+    if (!this.running) return;
+    await this.signaling.roomControl({
+      roomId: this.roomId,
+      peerId: this.localPeerId,
+      token: this.token,
+      command: "kick",
+      targetPeerId,
+    });
+    const link = this.peerLinks.get(targetPeerId);
+    if (link) {
+      link.dispose();
+      this.peerLinks.delete(targetPeerId);
+    }
+    this.wakeFastSignaling();
+  }
+
+  public updateLocalMediaState(partial: Partial<LocalMediaFlags>): void {
+    this.localMediaFlags = { ...this.localMediaFlags, ...partial };
+    if (!this.running) return;
+    this.broadcastDcMessage({
+      type: "media_state",
+      peer_id: this.localPeerId,
+      audio_muted: this.localMediaFlags.audioMuted,
+      video_muted: this.localMediaFlags.videoMuted,
+      screen_sharing: this.localMediaFlags.screenSharing,
+    });
+  }
+
+  public sendChat(text: string): Extract<DataChannelMessage, { type: "chat" }> {
+    const msg: Extract<DataChannelMessage, { type: "chat" }> = {
+      type: "chat",
+      id: `${this.localPeerId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      sender_id: this.localPeerId,
+      text,
+      sent_at_ms: Date.now(),
+    };
+    this.broadcastDcMessage(msg);
+    this.events.onChatMessage?.(msg);
+    return msg;
+  }
+
+  public setHandRaised(raised: boolean): void {
+    this.broadcastDcMessage({
+      type: "hand_raise",
+      peer_id: this.localPeerId,
+      raised,
+    });
+  }
+
+  public sendReaction(emoji: string): void {
+    const msg: Extract<DataChannelMessage, { type: "reaction" }> = {
+      type: "reaction",
+      peer_id: this.localPeerId,
+      emoji,
+      sent_at_ms: Date.now(),
+    };
+    this.broadcastDcMessage(msg);
+    this.events.onReaction?.(msg);
+  }
+
+  public getPeersSnapshot(): PeerState[] {
+    return this.sessionCore?.peersSnapshot() ?? [];
+  }
+
+  public async leave(): Promise<void> {
+    if (!this.running) return;
+    const roomId = this.roomId;
+    const peerId = this.localPeerId;
+    const token = this.token;
+
+    this.shutdownLocalState();
+
+    try {
+      await this.signaling.leaveRoom(roomId, peerId, token, false);
+    } catch {
+      // server timeout cleanup handles unreachable server
+    }
+  }
+
+  public leaveOnUnload(): void {
+    if (!this.running) return;
+    const roomId = this.roomId;
+    const peerId = this.localPeerId;
+    const token = this.token;
+
+    this.shutdownLocalState();
+    void this.signaling.leaveRoom(roomId, peerId, token, true).catch(() => {});
+  }
+
+  private shutdownLocalState(): void {
+    this.running = false;
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
+    }
+    this.inFlightAbort?.abort();
+    this.inFlightAbort = null;
+
+    for (const link of this.peerLinks.values()) {
+      link.dispose();
+    }
+    this.peerLinks.clear();
+    this.localStreams.clear();
+    this.sessionCore?.dispose();
+    this.sessionCore = null;
+  }
+
+  private computeEffectiveCadence(): PollCadence {
+    if (!this.sessionCore) return "idle_heartbeat";
+
+    if (Date.now() < this.signalingGraceUntil) {
+      return "fast_signaling";
+    }
+
+    if (this.pendingAckId > this.lastAckedId) {
+      return "fast_signaling";
+    }
+
+    const coreCadence = this.sessionCore.recommendedCadence();
+    if (coreCadence === "fast_signaling") {
+      return "fast_signaling";
+    }
+
+    for (const link of this.peerLinks.values()) {
+      if (link.isRecovering) {
+        return "fast_signaling";
+      }
+    }
+
+    return "idle_heartbeat";
+  }
+
+  private updateCadenceNotice(next: PollCadence): void {
+    if (next !== this.currentCadence) {
+      this.currentCadence = next;
+      this.events.onCadenceChanged?.(next);
+    }
+  }
+
+  private wakeFastSignaling(graceMs = SIGNALING_GRACE_MS): void {
+    if (!this.running) return;
+    this.signalingGraceUntil = Math.max(this.signalingGraceUntil, Date.now() + graceMs);
+    this.updateCadenceNotice("fast_signaling");
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
+      this.scheduleNextTick(0);
+    }
+  }
+
+  private scheduleNextTick(delayMs?: number): void {
+    if (!this.running) return;
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+    }
+    const cadence = this.computeEffectiveCadence();
+    this.updateCadenceNotice(cadence);
+
+    const wait =
+      delayMs ??
+      (cadence === "fast_signaling"
+        ? this.pollIntervalMs
+        : this.heartbeatIntervalMs);
+
+    this.loopTimer = setTimeout(() => {
+      this.loopTimer = null;
+      void this.runTick();
+    }, wait);
+  }
+
+  private async runTick(): Promise<void> {
+    if (!this.running) return;
+    const cadence = this.computeEffectiveCadence();
+    this.updateCadenceNotice(cadence);
+
+    const abort = new AbortController();
+    this.inFlightAbort = abort;
+
+    try {
+      if (cadence === "fast_signaling") {
+        const ackToSend = this.pendingAckId;
+        const res = await this.signaling.pollSignals({
+          roomId: this.roomId,
+          peerId: this.localPeerId,
+          token: this.token,
+          afterId: this.afterId,
+          ackId: ackToSend,
+          signal: abort.signal,
+        });
+        if (!this.running) return;
+
+        this.lastAckedId = Math.max(this.lastAckedId, ackToSend);
+        this.afterId = Math.max(this.afterId, res.last_id);
+        this.syncRoomLock(res.locked);
+        this.reconcileRoomPeers(res.peers);
+
+        if (res.signals.length > 0) {
+          this.signalingGraceUntil = Math.max(
+            this.signalingGraceUntil,
+            Date.now() + 3000
+          );
+        }
+
+        for (const sig of res.signals) {
+          const link = this.peerLinks.get(sig.from_peer_id);
+          if (link) {
+            await link.handleSignal(sig);
+          }
+        }
+
+        if (res.last_id > this.pendingAckId) {
+          this.pendingAckId = res.last_id;
+        }
+      } else {
+        const res = await this.signaling.heartbeat({
+          roomId: this.roomId,
+          peerId: this.localPeerId,
+          token: this.token,
+          afterId: this.afterId,
+          signal: abort.signal,
+        });
+        if (!this.running) return;
+
+        this.syncRoomLock(res.locked);
+        const added = this.reconcileRoomPeers(res.peers);
+        if (added.length > 0 || (res.pending_signals ?? 0) > 0) {
+          // Immediately switch to FastSignaling when new peer or pending renegotiation signal exists
+          this.signalingGraceUntil = Math.max(
+            this.signalingGraceUntil,
+            Date.now() + SIGNALING_GRACE_MS
+          );
+          this.scheduleNextTick(0);
+          return;
+        }
+      }
+    } catch (err) {
+      if (this.running && !(err instanceof DOMException && err.name === "AbortError")) {
+        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    } finally {
+      if (this.inFlightAbort === abort) {
+        this.inFlightAbort = null;
+      }
+      if (this.running) {
+        this.scheduleNextTick();
+      }
+    }
+  }
+
+  private reconcileRoomPeers(snapshots: PeerSnapshot[]): string[] {
+    if (!this.sessionCore || !this.coreRuntime) return [];
+    const diff = this.sessionCore.reconcilePeers(snapshots);
+
+    for (const removedId of diff.removed_peer_ids) {
+      const link = this.peerLinks.get(removedId);
+      if (link) {
+        link.dispose();
+        this.peerLinks.delete(removedId);
+      }
+    }
+
+    for (const addedId of diff.added_peer_ids) {
+      if (addedId === this.localPeerId || this.peerLinks.has(addedId)) continue;
+      const role = this.coreRuntime.negotiationRole(this.localPeerId, addedId);
+      const link = new PeerLink({
+        remotePeerId: addedId,
+        role,
+        iceServers: this.iceServers,
+        pcFactory: this.pcFactory,
+        callbacks: {
+          sendSignal: async (toPeerId, type, payload) => {
+            if (!this.running) return;
+            // Ensure sender stays in FastSignaling to receive Answer/ICE
+            this.wakeFastSignaling();
+            await this.signaling.sendSignal({
+              roomId: this.roomId,
+              fromPeerId: this.localPeerId,
+              token: this.token,
+              toPeerId,
+              type,
+              payload,
+            });
+            // Instantly wake the remote peer over open DataChannel if it is in IdleHeartbeat
+            const gen = Number((payload as Record<string, unknown>).generation ?? 0);
+            this.sendDcMessageTo(toPeerId, {
+              type: "signal_wake",
+              peer_id: this.localPeerId,
+              generation: Number.isFinite(gen) ? Math.max(0, Math.floor(gen)) : 0,
+            });
+          },
+          onRemoteStream: (peerId, stream) =>
+            this.events.onRemoteStream?.(peerId, stream),
+          onRemoteTrackEnded: (peerId, track) =>
+            this.events.onRemoteTrackEnded?.(peerId, track),
+          onDataChannelState: (peerId, connected) => {
+            this.sessionCore?.setDcConnected(peerId, connected);
+            this.events.onPeersChanged?.(this.getPeersSnapshot());
+            if (connected) {
+              this.syncLocalMetadataToPeer(peerId);
+            } else {
+              this.wakeFastSignaling();
+            }
+          },
+          onDataChannelMessage: (peerId, raw) =>
+            this.handleIncomingDcRaw(peerId, raw),
+          onTransferMessage: (peerId, data) =>
+            this.events.onTransferMessage?.(peerId, data),
+          onRecoveryStarted: (peerId, gen, reason) => {
+            this.sessionCore?.setDcConnected(peerId, false);
+            this.events.onPeerRecovery?.(peerId, gen, reason);
+            this.wakeFastSignaling();
+          },
+          onTelemetryChange: (telemetry) =>
+            this.events.onPeerTelemetry?.(telemetry),
+          getLocalStreams: () => this.localStreams,
+        },
+      });
+      this.peerLinks.set(addedId, link);
+    }
+
+    this.events.onPeersChanged?.(this.getPeersSnapshot());
+    return diff.added_peer_ids;
+  }
+
+  private syncLocalMetadataToPeer(peerId: string): void {
+    this.sendDcMessageTo(peerId, {
+      type: "media_state",
+      peer_id: this.localPeerId,
+      audio_muted: this.localMediaFlags.audioMuted,
+      video_muted: this.localMediaFlags.videoMuted,
+      screen_sharing: this.localMediaFlags.screenSharing,
+    });
+    for (const [tag, stream] of this.localStreams.entries()) {
+      if (tag === "camera" || tag === "screen") {
+        this.sendDcMessageTo(peerId, {
+          type: "stream_meta",
+          peer_id: this.localPeerId,
+          stream_id: stream.id,
+          kind: tag,
+          active: true,
+        });
+      }
+    }
+  }
+
+  private handleIncomingDcRaw(fromPeerId: string, raw: string): void {
+    if (!this.sessionCore) return;
+    try {
+      const msg = this.sessionCore.applyDcMessage(raw);
+      if (msg.type === "chat") {
+        this.events.onChatMessage?.(msg);
+      } else if (msg.type === "reaction") {
+        this.events.onReaction?.(msg);
+      } else if (msg.type === "stream_meta") {
+        this.events.onStreamMeta?.(msg);
+        this.events.onPeersChanged?.(this.getPeersSnapshot());
+      } else if (msg.type === "signal_wake") {
+        this.wakeFastSignaling();
+      } else if (msg.type === "sync_request") {
+        this.syncLocalMetadataToPeer(fromPeerId);
+      } else {
+        this.events.onPeersChanged?.(this.getPeersSnapshot());
+      }
+    } catch {
+      // ignore malformed messages
+    }
+  }
+
+  private broadcastDcMessage(msg: DataChannelMessage): void {
+    if (!this.coreRuntime) return;
+    const raw = this.coreRuntime.serializeDcMessage(msg);
+    for (const link of this.peerLinks.values()) {
+      link.sendControlRaw(raw);
+    }
+  }
+
+  private sendDcMessageTo(peerId: string, msg: DataChannelMessage): void {
+    if (!this.coreRuntime) return;
+    const link = this.peerLinks.get(peerId);
+    if (!link) return;
+    const raw = this.coreRuntime.serializeDcMessage(msg);
+    link.sendControlRaw(raw);
+  }
+
+  private syncRoomLock(locked: boolean): void {
+    if (this.locked !== locked) {
+      this.locked = locked;
+      this.events.onRoomLockedChanged?.(locked);
+    }
+  }
+}

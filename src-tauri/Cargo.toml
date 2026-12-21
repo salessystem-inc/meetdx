@@ -1,0 +1,44 @@
+[package]
+name = "meetdx"
+version = "0.2.1"
+description = "MeetDX - Lightweight OSS Video Conferencing"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "meetdx_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "meetdx"
+path = "src/main.rs"
+
+[features]
+default = []
+native-capture-windows = ["dep:windows-capture", "dep:wasapi"]
+native-capture-macos = ["dep:screencapturekit", "dep:core-graphics"]
+native-capture-linux = ["dep:ashpd", "dep:tokio", "dep:xcap", "dep:libc"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+meetdx-core = { path = "../crates/meetdx-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = { version = "2.0.1", optional = true }
+wasapi = { version = "0.23", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "0.3", optional = true }
+core-graphics = { version = "0.24", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.10", default-features = false, features = ["tokio"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"], optional = true }
+xcap = { version = "0.2", optional = true }
+libc = { version = "0.2", optional = true }

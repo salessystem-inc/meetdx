@@ -1,0 +1,31 @@
+# Changelog
+
+## v0.2.1 (2026-12-21)
+- **TypeScript strict ビルド修正 (`TS6133`)**: `src/media/nativeAudioBridge.ts` の未使用フィールド `destination` を削除し、`npm run typecheck` (`tsc --noEmit`) をエラー 0 件化。
+- **Rust コンパイラ警告ゼロ化**: 既定フィーチャービルド時に出ていた `src-tauri/src/media/{mod,capture,audio}.rs` の 5 件の未使用警告（`Ordering` / `pack_binary_frame` / 設定構造体フィールド）を解消。
+
+## v0.2.0 (2026-12-21)
+オンライン会議の実戦疎通・3OS ビルド安定性・画面共有の確実な反映を徹底修正したリリースです。
+
+### 致命的バグ修正 (P0)
+- **入室時の初回 Offer 衝突・カメラ映像欠落を修正**: `MeetClient.join()` に `initialStreams` を導入し、`PeerLink` 生成前にカメラ/マイクを登録。さらに `PeerLink` へ `pendingNegotiation` 機構を追加し、`makingOffer` 中の再ネゴシエーション要求の取りこぼしを根絶。
+- **`idle_heartbeat` 移行後の画面共有・途中カメラONが相手に届かない問題を修正**:
+  - `server-php/api/signal.php` (`action=heartbeat`) に `after_id` と `pending_signals` 応答を追加。
+  - シグナル送信側も 6 秒間の `signalingGraceUntil` で即座に `fast_signaling` へ復帰し、開いている `control` DataChannel 経由で相手へ `signal_wake` を即時送信して 0.1 秒以内に再ネゴシエーションを成立させる3重保証を実装。
+- **WebKitGTK / Safari 互換の明示的 SDP ネゴシエーション**: 引数なし `setLocalDescription()` を廃し、`createOffer()` / `createAnswer()` + 明示的 `setLocalDescription(desc)` および衝突時の明示的 `rollback` へ統一。
+- **画面共有停止時のリモート静止画残留 & カメラOFF未反映を修正**: `meetdx-core` の DataChannel プロトコルに `StreamMeta` を追加。画面共有の開始・停止とカメラ/画面共有の種別を確実に同期し、`track.onmute` / `stream.onremovetrack` も監視。
+- **Tauri デスクトップ版の設定永続化と招待URL修正**: `load_settings` / `save_settings` をフロントエンドへ接続（Web版は `localStorage`）。デスクトップ版で招待URLコピー時に `tauri.localhost` ではなく `apiBaseUrl` 由来の Web 参加URL（`https://.../?room=xxx`）を出力するよう修正。
+- **3OS ビルド安定化と macOS カメラ権限クラッシュ防止**:
+  - `src-tauri/Cargo.toml` のデフォルトビルドを枯れたコア依存に統一し、画面共有は WebView 標準 `getDisplayMedia` へエラーなしでスムーズに接続。実験的 OS ネイティブキャプチャは Cargo feature へ分離。
+  - macOS 用 `src-tauri/Info.plist`（カメラ・マイク・画面収録の使用目的記述）を追加。
+- **GitHub Actions CI/Release の初回失敗を修正**: `package-lock.json` 不在時にエラーとなる `cache: npm` 指定を除去。
+- **`nativeVideoBridge.ts` の TypeScript strict 型エラー修正**: `window.VideoFrame` 参照を `globalThis` ベースの安全なチェックへ変更。
+
+### 機能追加・UX改善 (P1)
+- ホスト専用コントロール（ルームロック切替・参加者キック）を UI へ接続。
+- 絵文字リアクション（👍 👏 🎉）の P2P 送受信・トースト表示を追加。
+- ブラウザ Autoplay 制限時の「音声を有効化」ワンクリック復旧バナーを追加。
+- 自動テスト拡充（Rust コア・PHP SQLite 10項目・Vitest）。
+
+## v0.1.0 (2026-12-21)
+- 初回アーキテクチャ・全レイヤー構築。

@@ -1,0 +1,1219 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  detectInitialLocale,
+  saveLocale,
+  translate,
+  type Locale,
+  type MessageKey,
+} from "./i18n/messages";
+import {
+  applySpeakerDevice,
+  createMicLevelMonitor,
+  enumerateAvDevices,
+  openCameraMicStream,
+  type MediaDeviceList,
+} from "./media/deviceManager";
+import {
+  fetchRuntimeInfo,
+  getScreenShareSources,
+  recoverIncompleteRecordings,
+  startPlatformRecording,
+  startPlatformScreenShare,
+  type ActiveLocalRecording,
+  type ActiveScreenShare,
+  type RuntimeInfo,
+} from "./media/platformMedia";
+import {
+  buildInviteUrl,
+  loadPersistedSettings,
+  savePersistedSettings,
+} from "./media/settingsStore";
+import type { CaptureSourceInfo } from "./media/tauriNativeShare";
+import {
+  FileTransferController,
+  type FileTransferItem,
+} from "./rtc/fileTransfer";
+import { MeetClient } from "./rtc/meetClient";
+import { SignalingClient } from "./rtc/signalingClient";
+import type {
+  DataChannelMessage,
+  PeerState,
+  PeerTelemetry,
+  PollCadence,
+  StreamKind,
+} from "./rtc/types";
+
+type ChatItem = Extract<DataChannelMessage, { type: "chat" }>;
+
+interface ReactionToast {
+  id: string;
+  senderName: string;
+  emoji: string;
+}
+
+const VideoTile: React.FC<{
+  stream: MediaStream | null;
+  label: string;
+  placeholderText: string;
+  muted?: boolean;
+  forceVideoOff?: boolean;
+  speakerId?: string;
+  badges?: string[];
+  actionLabel?: string;
+  onAction?: () => void;
+  onAutoplayBlocked?: () => void;
+}> = ({
+  stream,
+  label,
+  placeholderText,
+  muted = false,
+  forceVideoOff = false,
+  speakerId = "",
+  badges = [],
+  actionLabel,
+  onAction,
+  onAutoplayBlocked,
+}) => {
+  const ref = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    if (stream) {
+      void el.play().catch(() => {
+        if (!muted) onAutoplayBlocked?.();
+      });
+    }
+  }, [stream, muted, onAutoplayBlocked]);
+
+  useEffect(() => {
+    if (!muted && speakerId) {
+      void applySpeakerDevice(ref.current, speakerId);
+    }
+  }, [muted, speakerId, stream]);
+
+  const hasVideo =
+    !forceVideoOff &&
+    Boolean(
+      stream && stream.getVideoTracks().some((tr) => tr.readyState === "live" && tr.enabled)
+    );
+
+  return (
+    <div className="video-tile">
+      {stream ? (
+        <video
+          ref={ref}
+          autoPlay
+          playsInline
+          muted={muted}
+          className={hasVideo ? "" : "video-audio-only"}
+        />
+      ) : null}
+      {!hasVideo && <div className="video-placeholder">{placeholderText}</div>}
+      <div className="tile-footer">
+        <span className="tile-label">{label}</span>
+        <div className="tile-badges">
+          {badges.map((b) => (
+            <span key={b} className="badge">
+              {b}
+            </span>
+          ))}
+          {actionLabel && onAction && (
+            <button type="button" className="tile-action-btn" onClick={onAction}>
+              {actionLabel}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const App: React.FC = () => {
+  const initialRoomFromUrl = useMemo(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("room") ?? "";
+  }, []);
+
+  const [locale, setLocale] = useState<Locale>(() => detectInitialLocale());
+  const t = useCallback(
+    (key: MessageKey, params?: Record<string, string | number>) =>
+      translate(locale, key, params),
+    [locale]
+  );
+
+  const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
+  const [apiBaseUrl, setApiBaseUrl] = useState("./api");
+  const [displayName, setDisplayName] = useState("Guest");
+  const [roomId, setRoomId] = useState(initialRoomFromUrl);
+  const [passcode, setPasscode] = useState("");
+  const [hostSecret, setHostSecret] = useState("");
+
+  const [devices, setDevices] = useState<MediaDeviceList>({
+    cameras: [],
+    microphones: [],
+    speakers: [],
+  });
+  const [selectedCameraId, setSelectedCameraId] = useState("");
+  const [selectedMicId, setSelectedMicId] = useState("");
+  const [selectedSpeakerId, setSelectedSpeakerId] = useState("");
+  const [joinMutedAudio, setJoinMutedAudio] = useState(false);
+  const [joinMutedVideo, setJoinMutedVideo] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+
+  const [inCall, setInCall] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [audioBlocked, setAudioBlocked] = useState(false);
+
+  const [peers, setPeers] = useState<PeerState[]>([]);
+  const [roomLocked, setRoomLocked] = useState(false);
+  const [isHost, setIsHost] = useState(false);
+  const [cadence, setCadence] = useState<PollCadence>("fast_signaling");
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream[]>>({});
+  const [streamKinds, setStreamKinds] = useState<Record<string, StreamKind>>({});
+  const [telemetry, setTelemetry] = useState<Record<string, PeerTelemetry>>({});
+  const [chatLog, setChatLog] = useState<ChatItem[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
+  const [reactions, setReactions] = useState<ReactionToast[]>([]);
+
+  const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [videoMuted, setVideoMuted] = useState(false);
+  const [handRaised, setHandRaised] = useState(false);
+
+  const [activeShare, setActiveShare] = useState<ActiveScreenShare | null>(null);
+  const [sharePickerOpen, setSharePickerOpen] = useState(false);
+  const [devicesModalOpen, setDevicesModalOpen] = useState(false);
+  const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
+  const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
+  const [activeRec, setActiveRec] = useState<ActiveLocalRecording | null>(null);
+
+  const clientRef = useRef<MeetClient | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const peerNameRef = useRef<Record<string, string>>({});
+
+  const fileTransferRef = useRef<FileTransferController | null>(null);
+  if (!fileTransferRef.current) {
+    fileTransferRef.current = new FileTransferController((updated) => {
+      setTransfers((prev) => {
+        const idx = prev.findIndex((item) => item.id === updated.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = updated;
+          return copy;
+        }
+        return [...prev, updated];
+      });
+    });
+  }
+
+  useEffect(() => {
+    localStreamRef.current = localCameraStream;
+  }, [localCameraStream]);
+
+  const peerNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const p of peers) map[p.peer_id] = p.display_name;
+    return map;
+  }, [peers]);
+
+  useEffect(() => {
+    peerNameRef.current = peerNameMap;
+  }, [peerNameMap]);
+
+  const persistCurrentSettings = useCallback(
+    (overrides?: { locale?: Locale; serverUrl?: string; displayName?: string }) => {
+      void savePersistedSettings({
+        display_name: overrides?.displayName ?? displayName,
+        server_url: overrides?.serverUrl ?? apiBaseUrl,
+        theme: "light",
+        locale: overrides?.locale ?? locale,
+        default_audio_muted: joinMutedAudio,
+        default_video_muted: joinMutedVideo,
+        preferred_audio_device_id: selectedMicId || null,
+        preferred_video_device_id: selectedCameraId || null,
+        preferred_speaker_device_id: selectedSpeakerId || null,
+      });
+    },
+    [
+      apiBaseUrl,
+      displayName,
+      joinMutedAudio,
+      joinMutedVideo,
+      locale,
+      selectedCameraId,
+      selectedMicId,
+      selectedSpeakerId,
+    ]
+  );
+
+  const toggleLocale = () => {
+    const next: Locale = locale === "ja" ? "en" : "ja";
+    setLocale(next);
+    saveLocale(next);
+    persistCurrentSettings({ locale: next });
+  };
+
+  // Initial runtime, persisted settings & crash-recovery load
+  useEffect(() => {
+    void fetchRuntimeInfo().then(setRuntime);
+    void loadPersistedSettings().then((saved) => {
+      if (saved.server_url) setApiBaseUrl(saved.server_url);
+      else if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        setApiBaseUrl("");
+      }
+      if (saved.display_name) setDisplayName(saved.display_name);
+      if (saved.locale === "ja" || saved.locale === "en") setLocale(saved.locale);
+      setJoinMutedAudio(saved.default_audio_muted);
+      setJoinMutedVideo(saved.default_video_muted);
+      if (saved.preferred_video_device_id) setSelectedCameraId(saved.preferred_video_device_id);
+      if (saved.preferred_audio_device_id) setSelectedMicId(saved.preferred_audio_device_id);
+      if (saved.preferred_speaker_device_id) setSelectedSpeakerId(saved.preferred_speaker_device_id);
+    });
+
+    void recoverIncompleteRecordings().then((list) => {
+      if (list.length > 0) {
+        setNotice(
+          `前回中断された録画 ${list.length} 件を自動復旧しました (${list[0].recovered_path})`
+        );
+      }
+    });
+
+    const onBeforeUnload = () => {
+      clientRef.current?.leaveOnUnload();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      localStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+    };
+  }, []);
+
+  // Lobby live camera/mic preview
+  useEffect(() => {
+    if (inCall) return;
+    let cancelled = false;
+    let stopMeter: (() => void) | null = null;
+
+    void openCameraMicStream({
+      cameraId: selectedCameraId || undefined,
+      microphoneId: selectedMicId || undefined,
+      audioEnabled: !joinMutedAudio,
+      videoEnabled: !joinMutedVideo,
+    }).then(async (stream) => {
+      if (cancelled) {
+        stream?.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
+      localStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      setLocalCameraStream(stream);
+      const list = await enumerateAvDevices();
+      if (!cancelled) {
+        setDevices(list);
+      }
+      if (stream) {
+        stopMeter = createMicLevelMonitor(stream, (lvl) => {
+          if (!cancelled) setMicLevel(lvl);
+        });
+      } else {
+        setMicLevel(0);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      stopMeter?.();
+    };
+  }, [inCall, selectedCameraId, selectedMicId, joinMutedAudio, joinMutedVideo]);
+
+  const handlePreflightCheck = async () => {
+    if (!apiBaseUrl.trim()) {
+      setError(t("missingFieldsError"));
+      return;
+    }
+    setError("");
+    setBusy(true);
+    try {
+      const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
+      const res = await api.preflight();
+      if (res.ready) {
+        setNotice(t("serverReady", { php: res.checks.php_version.value }));
+        persistCurrentSettings();
+      } else {
+        setError(
+          t("serverNotReady", {
+            detail: res.checks.sqlite_wal.error || "Check HTTPS / PHP 8.2 / SQLite",
+          })
+        );
+      }
+    } catch (e) {
+      setError(
+        t("serverNotReady", { detail: e instanceof Error ? e.message : String(e) })
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateRoom = async () => {
+    if (!apiBaseUrl.trim()) {
+      setError(t("missingFieldsError"));
+      return;
+    }
+    setError("");
+    setBusy(true);
+    try {
+      const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
+      const created = await api.createRoom({
+        title: `${displayName || "Host"} Meeting`,
+        passcode: passcode.trim() || undefined,
+      });
+      setRoomId(created.room_id);
+      setHostSecret(created.host_secret);
+      setNotice(t("roomCreatedNotice", { roomId: created.room_id }));
+      persistCurrentSettings();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyInvite = async () => {
+    if (!roomId.trim()) return;
+    const invite = buildInviteUrl(apiBaseUrl, roomId);
+    try {
+      await navigator.clipboard.writeText(invite);
+      setNotice(`${t("inviteCopied")}: ${invite}`);
+    } catch {
+      setNotice(invite);
+    }
+  };
+
+  const handleUnlockAudio = () => {
+    document.querySelectorAll("video").forEach((el) => {
+      if (!el.muted) {
+        void el.play().catch(() => {});
+      }
+    });
+    setAudioBlocked(false);
+  };
+
+  const handleJoin = async () => {
+    if (!apiBaseUrl.trim() || !roomId.trim() || !displayName.trim()) {
+      setError(t("missingFieldsError"));
+      return;
+    }
+    setError("");
+    setBusy(true);
+
+    try {
+      let camStream = localCameraStream;
+      if (!camStream) {
+        camStream = await openCameraMicStream({
+          cameraId: selectedCameraId || undefined,
+          microphoneId: selectedMicId || undefined,
+          audioEnabled: !joinMutedAudio,
+          videoEnabled: !joinMutedVideo,
+        });
+      } else {
+        camStream.getAudioTracks().forEach((tr) => {
+          tr.enabled = !joinMutedAudio;
+        });
+        camStream.getVideoTracks().forEach((tr) => {
+          tr.enabled = !joinMutedVideo;
+        });
+      }
+
+      const client = new MeetClient({
+        apiBaseUrl: apiBaseUrl.trim(),
+        events: {
+          onPeersChanged: setPeers,
+          onCadenceChanged: setCadence,
+          onRoomLockedChanged: setRoomLocked,
+          onRemoteStream: (peerId, stream) => {
+            setRemoteStreams((prev) => {
+              const list = prev[peerId] ?? [];
+              if (list.some((s) => s.id === stream.id)) {
+                return prev;
+              }
+              return { ...prev, [peerId]: [...list, stream] };
+            });
+          },
+          onRemoteTrackEnded: (peerId) => {
+            setRemoteStreams((prev) => {
+              const list = prev[peerId];
+              if (!list) return prev;
+              const alive = list.filter((s) =>
+                s.getTracks().some((tr) => tr.readyState === "live")
+              );
+              return { ...prev, [peerId]: alive };
+            });
+          },
+          onStreamMeta: (meta) => {
+            setStreamKinds((prev) => ({ ...prev, [meta.stream_id]: meta.kind }));
+            if (!meta.active && meta.kind === "screen") {
+              setRemoteStreams((prev) => {
+                const list = prev[meta.peer_id];
+                if (!list) return prev;
+                return {
+                  ...prev,
+                  [meta.peer_id]: list.filter((s) => s.id !== meta.stream_id),
+                };
+              });
+            }
+          },
+          onChatMessage: (msg) => setChatLog((prev) => [...prev, msg]),
+          onReaction: (msg) => {
+            const toastId = `${msg.peer_id}-${msg.sent_at_ms}-${Math.random()}`;
+            const senderName =
+              peerNameRef.current[msg.peer_id] ?? msg.peer_id.slice(0, 6);
+            setReactions((prev) => [
+              ...prev.slice(-4),
+              { id: toastId, senderName, emoji: msg.emoji },
+            ]);
+            setTimeout(() => {
+              setReactions((prev) => prev.filter((r) => r.id !== toastId));
+            }, 3500);
+          },
+          onTransferMessage: (peerId, data) => {
+            fileTransferRef.current?.handleIncoming(peerId, data);
+          },
+          onPeerTelemetry: (tm) =>
+            setTelemetry((prev) => ({ ...prev, [tm.peerId]: tm })),
+          onPeerRecovery: (peerId, gen, reason) =>
+            setNotice(`Peer ${peerId.slice(0, 6)} recovery #${gen} (${reason})`),
+          onError: (err) => setError(err.message),
+        },
+      });
+
+      // Pass initial camera stream BEFORE PeerLink creation so initial Offer always carries camera/mic
+      const joined = await client.join({
+        roomId: roomId.trim(),
+        displayName: displayName.trim(),
+        passcode: passcode.trim() || undefined,
+        hostSecret: hostSecret.trim() || undefined,
+        initialStreams: camStream ? { camera: camStream } : undefined,
+        initialMediaFlags: {
+          audioMuted: joinMutedAudio,
+          videoMuted: joinMutedVideo,
+          screenSharing: false,
+        },
+      });
+
+      clientRef.current = client;
+      setLocalCameraStream(camStream);
+      setAudioMuted(joinMutedAudio);
+      setVideoMuted(joinMutedVideo);
+      setRoomLocked(joined.locked);
+      setIsHost(joined.role === "host");
+      setInCall(true);
+      setNotice("");
+      persistCurrentSettings();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLeave = async () => {
+    if (activeRec) {
+      await activeRec.stop().catch(() => {});
+      setActiveRec(null);
+    }
+    if (activeShare) {
+      await activeShare.stop().catch(() => {});
+      setActiveShare(null);
+    }
+    localCameraStream?.getTracks().forEach((tr) => tr.stop());
+    setLocalCameraStream(null);
+
+    await clientRef.current?.leave();
+    clientRef.current = null;
+    setInCall(false);
+    setIsHost(false);
+    setRoomLocked(false);
+    setAudioBlocked(false);
+    setPeers([]);
+    setRemoteStreams({});
+    setStreamKinds({});
+    setTelemetry({});
+    setChatLog([]);
+    setTransfers([]);
+    setReactions([]);
+  };
+
+  const handleSwitchInCallDevices = async (nextCamId: string, nextMicId: string) => {
+    setSelectedCameraId(nextCamId);
+    setSelectedMicId(nextMicId);
+    if (!inCall || !clientRef.current) return;
+
+    const newStream = await openCameraMicStream({
+      cameraId: nextCamId || undefined,
+      microphoneId: nextMicId || undefined,
+      audioEnabled: !audioMuted,
+      videoEnabled: !videoMuted,
+    });
+    if (!newStream) return;
+
+    await clientRef.current.replaceLocalStreamTracks("camera", newStream);
+    localCameraStream?.getTracks().forEach((tr) => tr.stop());
+    setLocalCameraStream(newStream);
+  };
+
+  const toggleAudio = () => {
+    const next = !audioMuted;
+    localCameraStream?.getAudioTracks().forEach((tr) => {
+      tr.enabled = !next;
+    });
+    setAudioMuted(next);
+    clientRef.current?.updateLocalMediaState({ audioMuted: next });
+  };
+
+  const toggleVideo = () => {
+    const next = !videoMuted;
+    localCameraStream?.getVideoTracks().forEach((tr) => {
+      tr.enabled = !next;
+    });
+    setVideoMuted(next);
+    clientRef.current?.updateLocalMediaState({ videoMuted: next });
+  };
+
+  const toggleHand = () => {
+    const next = !handRaised;
+    setHandRaised(next);
+    clientRef.current?.setHandRaised(next);
+  };
+
+  const toggleRoomLock = async () => {
+    try {
+      await clientRef.current?.setRoomLocked(!roomLocked);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleKickPeer = async (targetPeerId: string) => {
+    try {
+      await clientRef.current?.kickPeer(targetPeerId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const openOrStopScreenShare = async () => {
+    if (activeShare) {
+      clientRef.current?.detachLocalStream("screen");
+      await activeShare.stop();
+      setActiveShare(null);
+      return;
+    }
+
+    // Use native source picker only when an OS native capture backend is compiled in
+    if (runtime?.isTauri && runtime.captureBackend !== "webview_standard") {
+      try {
+        const sources = await getScreenShareSources();
+        if (sources.length > 0) {
+          setCaptureSources(sources);
+          setSharePickerOpen(true);
+          return;
+        }
+      } catch {
+        // seamlessly fall through to standard getDisplayMedia
+      }
+    }
+
+    try {
+      const share = await startPlatformScreenShare({ includeSystemAudio });
+      share.stream.getVideoTracks()[0]?.addEventListener("ended", () => {
+        clientRef.current?.detachLocalStream("screen");
+        setActiveShare(null);
+      });
+      clientRef.current?.attachLocalStream("screen", share.stream);
+      setActiveShare(share);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const startNativeSource = async (sourceId: string) => {
+    setSharePickerOpen(false);
+    setError("");
+    try {
+      const share = await startPlatformScreenShare({
+        sourceId,
+        includeSystemAudio,
+        isolateWindowAudio: sourceId.startsWith("window:"),
+      });
+      clientRef.current?.attachLocalStream("screen", share.stream);
+      setActiveShare(share);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const toggleRecording = async () => {
+    if (activeRec) {
+      const res = await activeRec.stop();
+      setActiveRec(null);
+      setNotice(
+        `${res.location} (${(res.totalBytes / 1024 / 1024).toFixed(2)} MB)`
+      );
+      return;
+    }
+
+    const targetStream = activeShare?.stream ?? localCameraStream;
+    if (!targetStream) {
+      setError("No active video or screen stream to record.");
+      return;
+    }
+    try {
+      const rec = await startPlatformRecording(roomId || "room", targetStream);
+      setActiveRec(rec);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSendChat = (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const text = chatInput.trim();
+    if (!text || !clientRef.current) return;
+    clientRef.current.sendChat(text);
+    setChatInput("");
+  };
+
+  const handleFileSelected = async (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!file || !clientRef.current || !fileTransferRef.current) return;
+    const channels = clientRef.current.getTransferChannels();
+    if (channels.size === 0) {
+      setError(t("noConnectedPeersForFile"));
+      return;
+    }
+    try {
+      await fileTransferRef.current.sendFileToPeers(file, channels);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const editionText = runtime?.isTauri
+    ? `${t("editionDesktop", { version: runtime.version })}${
+        runtime.isPortable ? ` (${t("portableTag")})` : ""
+      }`
+    : t("editionWeb");
+
+  if (!inCall) {
+    return (
+      <div className="lobby-shell">
+        <div className="lobby-layout">
+          <div className="lobby-preview-panel">
+            <VideoTile
+              stream={localCameraStream}
+              label={`${displayName || "Guest"} ${t("youSuffix")}`}
+              placeholderText={t("videoOff")}
+              muted
+              forceVideoOff={joinMutedVideo}
+              badges={[
+                ...(joinMutedAudio ? [t("mutedBadge")] : []),
+                ...(joinMutedVideo ? [t("videoOff")] : []),
+              ]}
+            />
+            <div className="mic-meter-row">
+              <span>{t("micLevelLabel")}</span>
+              <div className="mic-meter-track">
+                <div
+                  className="mic-meter-fill"
+                  style={{ width: `${Math.round(micLevel * 100)}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="device-grid">
+              <label className="field">
+                <span>{t("cameraLabel")}</span>
+                <select
+                  value={selectedCameraId}
+                  onChange={(e) => setSelectedCameraId(e.target.value)}
+                >
+                  <option value="">{t("defaultDevice")}</option>
+                  {devices.cameras.map((d, i) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Camera ${i + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field">
+                <span>{t("micLabel")}</span>
+                <select
+                  value={selectedMicId}
+                  onChange={(e) => setSelectedMicId(e.target.value)}
+                >
+                  <option value="">{t("defaultDevice")}</option>
+                  {devices.microphones.map((d, i) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Mic ${i + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field">
+                <span>{t("speakerLabel")}</span>
+                <select
+                  value={selectedSpeakerId}
+                  onChange={(e) => setSelectedSpeakerId(e.target.value)}
+                >
+                  <option value="">{t("defaultDevice")}</option>
+                  {devices.speakers.map((d, i) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Speaker ${i + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="toggle-row">
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={joinMutedAudio}
+                  onChange={(e) => setJoinMutedAudio(e.target.checked)}
+                />
+                <span>{t("joinMutedAudio")}</span>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={joinMutedVideo}
+                  onChange={(e) => setJoinMutedVideo(e.target.checked)}
+                />
+                <span>{t("joinMutedVideo")}</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="lobby-card">
+            <div className="lobby-header">
+              <h1>{t("appTitle")}</h1>
+              <div className="lobby-header-right">
+                <span className="runtime-pill">{editionText}</span>
+                <button type="button" className="lang-btn" onClick={toggleLocale}>
+                  {locale === "ja" ? "EN" : "JA"}
+                </button>
+              </div>
+            </div>
+
+            {runtime?.isTauri && !apiBaseUrl.trim() && (
+              <div className="banner info">{t("desktopServerHint")}</div>
+            )}
+            {notice && <div className="banner info">{notice}</div>}
+            {error && <div className="banner error">{error}</div>}
+
+            <label className="field">
+              <span>{t("apiUrlLabel")}</span>
+              <div className="inline-input">
+                <input
+                  value={apiBaseUrl}
+                  onChange={(e) => setApiBaseUrl(e.target.value)}
+                  placeholder={
+                    runtime?.isTauri
+                      ? "https://example.com/meet/api"
+                      : "./api"
+                  }
+                />
+                <button type="button" onClick={handlePreflightCheck} disabled={busy}>
+                  {t("checkServer")}
+                </button>
+              </div>
+            </label>
+
+            <label className="field">
+              <span>{t("displayNameLabel")}</span>
+              <input
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                maxLength={40}
+              />
+            </label>
+
+            <label className="field">
+              <span>{t("roomIdLabel")}</span>
+              <div className="inline-input">
+                <input
+                  value={roomId}
+                  onChange={(e) => setRoomId(e.target.value)}
+                  placeholder="abc-1234-xyz"
+                />
+                {roomId.trim() && (
+                  <button type="button" onClick={handleCopyInvite}>
+                    {t("copyInvite")}
+                  </button>
+                )}
+              </div>
+            </label>
+
+            <label className="field">
+              <span>{t("passcodeLabel")}</span>
+              <input
+                type="password"
+                value={passcode}
+                onChange={(e) => setPasscode(e.target.value)}
+              />
+            </label>
+
+            <div className="lobby-actions">
+              <button type="button" onClick={handleCreateRoom} disabled={busy}>
+                {t("createRoom")}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={handleJoin}
+                disabled={busy}
+              >
+                {t("joinRoom")}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="call-shell">
+      <header className="call-header">
+        <div className="call-header-left">
+          <strong>{t("appTitle")}</strong>
+          <span className="room-code">Room: {roomId}</span>
+          <button type="button" className="small-btn" onClick={handleCopyInvite}>
+            {t("copyInvite")}
+          </button>
+          {isHost && (
+            <button type="button" className="small-btn" onClick={() => void toggleRoomLock()}>
+              {roomLocked ? t("unlockRoom") : t("lockRoom")}
+            </button>
+          )}
+        </div>
+        <div className="header-status">
+          {roomLocked && <span className="status-chip">{t("roomLockedBadge")}</span>}
+          <span className="status-chip">
+            {cadence === "idle_heartbeat" ? t("statusStable") : t("statusConnecting")}
+          </span>
+          <span className="status-chip">
+            {t("participantsCount", { count: peers.length })}
+          </span>
+          {activeRec && <span className="status-chip rec">● REC</span>}
+          <button type="button" className="lang-btn" onClick={toggleLocale}>
+            {locale === "ja" ? "EN" : "JA"}
+          </button>
+        </div>
+      </header>
+
+      {audioBlocked && (
+        <button type="button" className="banner audio-unlock" onClick={handleUnlockAudio}>
+          {t("enableAudioPrompt")}
+        </button>
+      )}
+      {notice && <div className="banner info">{notice}</div>}
+      {error && <div className="banner error">{error}</div>}
+
+      <div className="call-body">
+        <main className="stage-grid">
+          <VideoTile
+            stream={localCameraStream}
+            label={`${displayName} ${t("youSuffix")}`}
+            placeholderText={t("videoOff")}
+            muted
+            forceVideoOff={videoMuted}
+            badges={[
+              ...(audioMuted ? [t("mutedBadge")] : []),
+              ...(handRaised ? [t("handBadge")] : []),
+            ]}
+          />
+          {activeShare && (
+            <VideoTile
+              stream={activeShare.stream}
+              label={t("screenShareLabel", {
+                mode: activeShare.isNative ? "Native" : "Web",
+              })}
+              placeholderText={t("videoOff")}
+              muted
+            />
+          )}
+          {peers
+            .filter((p) => p.peer_id !== clientRef.current?.peerId)
+            .flatMap((peer) => {
+              const streams = remoteStreams[peer.peer_id] ?? [];
+              const tm = telemetry[peer.peer_id];
+              const badges: string[] = [];
+              if (peer.audio_muted) badges.push(t("mutedBadge"));
+              if (peer.hand_raised) badges.push(t("handBadge"));
+              if (tm && tm.routeClass !== "unknown") {
+                badges.push(
+                  tm.currentRoundTripTimeMs !== null
+                    ? `${tm.routeClass} ${tm.currentRoundTripTimeMs}ms`
+                    : tm.routeClass
+                );
+              }
+              if (streams.length === 0) {
+                return [
+                  <VideoTile
+                    key={peer.peer_id}
+                    stream={null}
+                    label={peer.display_name}
+                    placeholderText={t("videoOff")}
+                    speakerId={selectedSpeakerId}
+                    badges={badges}
+                    actionLabel={isHost ? t("kickPeer") : undefined}
+                    onAction={isHost ? () => void handleKickPeer(peer.peer_id) : undefined}
+                  />,
+                ];
+              }
+              return streams.map((st, idx) => {
+                const kind: StreamKind =
+                  streamKinds[st.id] ?? (idx === 0 ? "camera" : "screen");
+                const isScreen = kind === "screen";
+                return (
+                  <VideoTile
+                    key={`${peer.peer_id}_${st.id}`}
+                    stream={st}
+                    label={
+                      isScreen
+                        ? `${peer.display_name} (${t("shareStart")})`
+                        : peer.display_name
+                    }
+                    placeholderText={t("videoOff")}
+                    forceVideoOff={!isScreen && peer.video_muted}
+                    speakerId={selectedSpeakerId}
+                    badges={!isScreen ? badges : []}
+                    actionLabel={!isScreen && isHost ? t("kickPeer") : undefined}
+                    onAction={
+                      !isScreen && isHost
+                        ? () => void handleKickPeer(peer.peer_id)
+                        : undefined
+                    }
+                    onAutoplayBlocked={() => setAudioBlocked(true)}
+                  />
+                );
+              });
+            })}
+
+          {reactions.length > 0 && (
+            <div className="reaction-overlay">
+              {reactions.map((r) => (
+                <div key={r.id} className="reaction-toast">
+                  <span>{r.emoji}</span>
+                  <span>{r.senderName}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </main>
+
+        <aside className="chat-panel">
+          <div className="chat-header">{t("chatHeader")}</div>
+          <div className="chat-messages">
+            {chatLog.map((m) => (
+              <div key={m.id} className="chat-item">
+                <div className="chat-sender">
+                  {peerNameMap[m.sender_id] ?? m.sender_id.slice(0, 6)}
+                </div>
+                <div className="chat-text">{m.text}</div>
+              </div>
+            ))}
+            {transfers.map((ft) => {
+              const pct = ft.size > 0 ? Math.round((ft.transferred / ft.size) * 100) : 100;
+              return (
+                <div key={ft.id} className="transfer-card">
+                  <div className="transfer-title">
+                    <strong>{ft.name}</strong>
+                    <span>
+                      {ft.direction === "send" ? t("fileSending") : t("fileReceiving")} ({pct}%)
+                    </span>
+                  </div>
+                  <div className="transfer-meta">
+                    {ft.status === "verified" && (
+                      <span className="ok-text">{t("fileVerified")}</span>
+                    )}
+                    {ft.status === "failed" && (
+                      <span className="err-text">
+                        {t("fileFailed", { error: ft.error ?? "error" })}
+                      </span>
+                    )}
+                    {ft.savedPath && <div className="saved-path">{ft.savedPath}</div>}
+                    {ft.downloadUrl && (
+                      <a href={ft.downloadUrl} download={ft.name} className="download-link">
+                        {t("fileDownload")}
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <form className="chat-form" onSubmit={handleSendChat}>
+            <input
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder={t("chatPlaceholder")}
+            />
+            <button type="submit">{t("send")}</button>
+          </form>
+        </aside>
+      </div>
+
+      <footer className="control-bar">
+        <button type="button" onClick={toggleAudio}>
+          {audioMuted ? t("micOn") : t("micOff")}
+        </button>
+        <button type="button" onClick={toggleVideo}>
+          {videoMuted ? t("camOn") : t("camOff")}
+        </button>
+        <button type="button" onClick={openOrStopScreenShare}>
+          {activeShare ? t("shareStop") : t("shareStart")}
+        </button>
+        <button type="button" onClick={toggleRecording}>
+          {activeRec ? t("recStop") : t("recStart")}
+        </button>
+        <button type="button" onClick={() => fileInputRef.current?.click()}>
+          {t("sendFile")}
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          style={{ display: "none" }}
+          onChange={handleFileSelected}
+        />
+        <button type="button" onClick={toggleHand}>
+          {handRaised ? t("handLower") : t("handRaise")}
+        </button>
+        <div className="reaction-bar">
+          {["👍", "👏", "🎉"].map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              className="small-btn"
+              onClick={() => clientRef.current?.sendReaction(emoji)}
+            >
+              {emoji}
+            </button>
+          ))}
+        </div>
+        <button type="button" onClick={() => setDevicesModalOpen(true)}>
+          {t("devicesBtn")}
+        </button>
+        <button type="button" className="danger" onClick={handleLeave}>
+          {t("leave")}
+        </button>
+      </footer>
+
+      {sharePickerOpen && (
+        <div className="modal-backdrop" onClick={() => setSharePickerOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h2>{t("pickerTitle")}</h2>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={includeSystemAudio}
+                onChange={(e) => setIncludeSystemAudio(e.target.checked)}
+              />
+              <span>{t("pickerAudioOpt")}</span>
+            </label>
+            <div className="source-list">
+              {captureSources.map((src) => (
+                <button
+                  key={src.id}
+                  type="button"
+                  className="source-item"
+                  onClick={() => void startNativeSource(src.id)}
+                >
+                  <strong>{src.title}</strong>
+                  <span>
+                    {src.kind} / {src.width}×{src.height}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="modal-footer">
+              <button type="button" onClick={() => setSharePickerOpen(false)}>
+                {t("cancel")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {devicesModalOpen && (
+        <div className="modal-backdrop" onClick={() => setDevicesModalOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h2>{t("devicesModalTitle")}</h2>
+            <label className="field">
+              <span>{t("cameraLabel")}</span>
+              <select
+                value={selectedCameraId}
+                onChange={(e) =>
+                  void handleSwitchInCallDevices(e.target.value, selectedMicId)
+                }
+              >
+                <option value="">{t("defaultDevice")}</option>
+                {devices.cameras.map((d, i) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `Camera ${i + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>{t("micLabel")}</span>
+              <select
+                value={selectedMicId}
+                onChange={(e) =>
+                  void handleSwitchInCallDevices(selectedCameraId, e.target.value)
+                }
+              >
+                <option value="">{t("defaultDevice")}</option>
+                {devices.microphones.map((d, i) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `Mic ${i + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>{t("speakerLabel")}</span>
+              <select
+                value={selectedSpeakerId}
+                onChange={(e) => setSelectedSpeakerId(e.target.value)}
+              >
+                <option value="">{t("defaultDevice")}</option>
+                {devices.speakers.map((d, i) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `Speaker ${i + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="modal-footer">
+              <button type="button" onClick={() => setDevicesModalOpen(false)}>
+                {t("close")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    name: Verify Version & Prepare Draft Release
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify version consistency across 3 manifests
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            echo "Manual dispatch requires running on a vX.Y.Z tag."
+            exit 1
+          fi
+          VER="${TAG#v}"
+
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/version\s*=\s*"([^"]+)"/\1/')
+
+          echo "Tag: $VER | package.json: $PKG_VER | tauri.conf.json: $TAURI_VER | Cargo.toml: $CARGO_VER"
+          if [ "$VER" != "$PKG_VER" ] || [ "$VER" != "$TAURI_VER" ] || [ "$VER" != "$CARGO_VER" ]; then
+            echo "::error::Version mismatch detected across manifest files."
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Create draft release if not exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --draft \
+              --title "MeetDX $TAG" \
+              --notes "MeetDX $TAG リリース成果物（Windows インストーラ / Windows ポータブルZIP / macOS / Linux / Web FTP配布ZIP）"
+          fi
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.platform }})
+    needs: prepare-release
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ""
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+          - platform: ubuntu-22.04
+            args: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin,wasm32-unknown-unknown' || 'wasm32-unknown-unknown' }}
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install wasm-pack (Unix)
+        if: runner.os != 'Windows'
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Install wasm-pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo install wasm-pack --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Node dependencies & Build WASM + UI
+        run: |
+          npm install
+          npm run build:wasm:release
+          npm run build
+
+      - name: Build & Upload Tauri Installers
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.prepare-release.outputs.tag }}
+          releaseName: "MeetDX ${{ needs.prepare-release.outputs.tag }}"
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
+
+      - name: Package & Upload Windows Portable ZIP
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $stage = "portable_staging/MeetDX-Portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "src-tauri/target/release/meetdx.exe" "$stage/meetdx.exe"
+          if (Test-Path "README.txt") { Copy-Item "README.txt" "$stage/README.txt" }
+          if (Test-Path "LICENSE")    { Copy-Item "LICENSE" "$stage/LICENSE" }
+
+          Set-Content -Path "$stage/portable.flag" -Value "portable=true" -Encoding UTF8
+
+          $zipName = "MeetDX-Windows-Portable-$env:TAG.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
+          gh release upload $env:TAG $zipName --clobber
+
+  build-web-ftp:
+    name: Build Web FTP Package
+    needs: prepare-release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: swatinem/rust-cache@v2
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Web static assets + WASM
+        run: |
+          npm install
+          npm run build:wasm:release
+          npm run build
+
+      - name: Assemble FTP deployment ZIP
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          STAGE="web_staging/meetdx-web"
+          mkdir -p "$STAGE/data"
+
+          cp -r dist/* "$STAGE/"
+          cp -r server-php/api "$STAGE/api"
+          cp server-php/config.example.php "$STAGE/"
+          cp server-php/.htaccess "$STAGE/"
+          cp server-php/data/.htaccess "$STAGE/data/.htaccess"
+
+          ZIP_NAME="MeetDX-Web-FTP-${TAG}.zip"
+          (cd web_staging && zip -r "../${ZIP_NAME}" meetdx-web)
+          sha256sum "${ZIP_NAME}" > "SHA256SUMS-web-${TAG}.txt"
+
+      - name: Upload Web FTP ZIP to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" "MeetDX-Web-FTP-${TAG}.zip" "SHA256SUMS-web-${TAG}.txt" --clobber

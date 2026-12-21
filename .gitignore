@@ -1,0 +1,32 @@
+# Node / Vite / WASM
+node_modules/
+dist/
+src/wasm/
+*.tsbuildinfo
+
+# Rust / Tauri
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Local build & release outputs
+dist_local/
+dist_releases/
+release_out/
+portable_staging/
+web_staging/
+
+# PHP server runtime secrets & DB
+server-php/config.php
+server-php/data/*.sqlite
+server-php/data/*.sqlite-wal
+server-php/data/*.sqlite-shm
+server-php/data/*.log
+
+# OS / IDE temporary files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.tmp
+*.part

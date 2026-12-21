@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-core-test:
+    name: Rust Core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: swatinem/rust-cache@v2
+      - name: Format check (advisory)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: Clippy check (meetdx-core)
+        run: cargo clippy -p meetdx-core --all-targets -- -D warnings
+      - name: Run unit & integration tests (meetdx-core)
+        run: cargo test -p meetdx-core --all-features
+
+  wasm-and-frontend:
+    name: WASM & TypeScript UI
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: swatinem/rust-cache@v2
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Node dependencies
+        run: npm install
+      - name: Build WASM core
+        run: npm run build:wasm
+      - name: TypeScript typecheck
+        run: npm run typecheck
+      - name: Run frontend tests
+        run: npm test
+      - name: Verify production Web build
+        run: npm run build
+
+  php-api-test:
+    name: PHP 8.2 & SQLite API
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: pdo_sqlite, sqlite3, mbstring
+      - name: PHP syntax lint
+        run: |
+          find server-php -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Run PHP SQLite integration tests
+        run: php server-php/tests/run_tests.php
+
+  tauri-compile-check:
+    name: Tauri Check & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [rust-core-test, wasm-and-frontend]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Ensure dist directory exists for Tauri macro
+        shell: bash
+        run: mkdir -p dist
+      - name: Cargo test (src-tauri unit tests)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib

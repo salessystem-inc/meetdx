@@ -1,0 +1,52 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/bootstrap.php';
+
+try {
+    $config = meetdx_load_config();
+    meetdx_apply_http_headers($config);
+
+    $phpOk     = version_compare(PHP_VERSION, '8.2.0', '>=');
+    $pdoSqlite = extension_loaded('pdo_sqlite');
+    $mbstring  = extension_loaded('mbstring');
+    $https     = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || strtolower((string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https'
+        || in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1'], true);
+
+    $dbPath     = (string) $config['db_path'];
+    $dataDir    = dirname($dbPath);
+    $dbWritable = false;
+    $walMode    = '';
+    $dbError    = '';
+
+    if ($pdoSqlite) {
+        try {
+            $pdo = meetdx_open_db($dbPath);
+            $service = new SignalingService($pdo, $config);
+            $health = $service->health();
+            $walMode = (string) ($health['journal_mode'] ?? '');
+            $dbWritable = is_writable($dataDir) && is_file($dbPath);
+        } catch (Throwable $e) {
+            $dbError = $e->getMessage();
+        }
+    }
+
+    $ready = $phpOk && $pdoSqlite && $dbWritable && $https;
+
+    meetdx_json_response([
+        'ok'     => $ready,
+        'ready'  => $ready,
+        'checks' => [
+            'php_version'   => ['ok' => $phpOk, 'value' => PHP_VERSION, 'required' => '>= 8.2.0'],
+            'pdo_sqlite'    => ['ok' => $pdoSqlite],
+            'mbstring'      => ['ok' => $mbstring, 'recommended' => true],
+            'https'         => ['ok' => $https, 'note' => 'WebRTC camera/mic requires HTTPS'],
+            'sqlite_wal'    => ['ok' => $dbWritable && $walMode === 'wal', 'mode' => $walMode, 'error' => $dbError],
+            'data_htaccess' => ['ok' => is_file($dataDir . '/.htaccess')],
+        ],
+        'server_time' => time(),
+    ], $ready ? 200 : 503);
+} catch (Throwable $e) {
+    meetdx_handle_exception($e);
+}

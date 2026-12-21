@@ -1,0 +1,87 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/bootstrap.php';
+
+try {
+    $config = meetdx_load_config();
+    meetdx_apply_http_headers($config);
+
+    $pdo     = meetdx_open_db((string) $config['db_path']);
+    $service = new SignalingService($pdo, $config);
+    $limiter = new RateLimiter($pdo);
+
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    $action = (string) ($_GET['action'] ?? 'health');
+
+    switch ($action) {
+        case 'health':
+            meetdx_json_response($service->health());
+
+        case 'room_info':
+            if ($method !== 'GET') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $roomId = (string) ($_GET['room_id'] ?? '');
+            meetdx_json_response($service->getRoomInfo($roomId));
+
+        case 'create_room':
+            if ($method !== 'POST') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $limiter->enforce('create_room', 20, 600);
+            $body = meetdx_read_json_body();
+            $res = $service->createRoom(
+                title: (string) ($body['title'] ?? ''),
+                passcode: isset($body['passcode']) ? (string) $body['passcode'] : null,
+                maxPeers: isset($body['max_peers']) ? (int) $body['max_peers'] : null,
+                customRoomId: isset($body['room_id']) ? (string) $body['room_id'] : null
+            );
+            meetdx_json_response($res, 201);
+
+        case 'join_room':
+            if ($method !== 'POST') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $limiter->enforce('join_room', 40, 300);
+            $body = meetdx_read_json_body();
+            $res = $service->joinRoom(
+                roomId: (string) ($body['room_id'] ?? ''),
+                displayName: (string) ($body['display_name'] ?? ''),
+                passcode: isset($body['passcode']) ? (string) $body['passcode'] : null,
+                hostSecret: isset($body['host_secret']) ? (string) $body['host_secret'] : null
+            );
+            meetdx_json_response($res);
+
+        case 'leave_room':
+            if ($method !== 'POST') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $body = meetdx_read_json_body();
+            $res = $service->leaveRoom(
+                roomId: (string) ($body['room_id'] ?? ''),
+                peerId: (string) ($body['peer_id'] ?? ''),
+                token: meetdx_extract_bearer_token()
+            );
+            meetdx_json_response($res);
+
+        case 'room_control':
+            if ($method !== 'POST') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $body = meetdx_read_json_body();
+            $res = $service->roomControl(
+                roomId: (string) ($body['room_id'] ?? ''),
+                peerId: (string) ($body['peer_id'] ?? ''),
+                token: meetdx_extract_bearer_token(),
+                command: (string) ($body['command'] ?? ''),
+                targetPeerId: isset($body['target_peer_id']) ? (string) $body['target_peer_id'] : null
+            );
+            meetdx_json_response($res);
+
+        default:
+            throw new ApiException('Unknown action', 404, 'UNKNOWN_ACTION');
+    }
+} catch (Throwable $e) {
+    meetdx_handle_exception($e);
+}
