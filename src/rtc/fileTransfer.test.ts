@@ -403,38 +403,47 @@ describe("FileTransferController (v0.2.9 full hardening suite)", () => {
   });
 
   it("times out stalled send buffer after accept so peer send queue never deadlocks", async () => {
-    vi.useFakeTimers();
+    let urlSeq = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:recover-${++urlSeq}`);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
     const pair = new LinkedChannelPair();
     pair.a.bufferedAmount = 1024 * 1024; // Stalled above HIGH_WATER_MARK
 
-    pair.b.onDeliver = (data) => {
-      if (typeof data === "string") {
-        const parsed = JSON.parse(data) as { type: string; id: string };
-        if (parsed.type === "transfer_begin") {
-          pair.b.send(JSON.stringify({ type: "transfer_accept", id: parsed.id, accepted: true }));
-        }
-      }
-    };
-
     const items = new Map<string, FileTransferItem>();
+    const receiverItems = new Map<string, FileTransferItem>();
+    // Use real timers with a short 50ms drain timeout to avoid fake-timer vs Node WebCrypto threadpool races
     const sender = new FileTransferController((item) => items.set(item.id, item), {
-      acceptTimeoutMs: 5000,
-      sendDrainTimeoutMs: 500,
+      acceptTimeoutMs: 2000,
+      ackTimeoutMs: 2000,
+      sendDrainTimeoutMs: 50,
     });
+    const receiver = new FileTransferController(
+      (item) => receiverItems.set(item.id, item),
+      { getChannelForPeer: () => pair.b as unknown as RTCDataChannel }
+    );
+
     pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
 
     const channels = new Map<string, RTCDataChannel>([
       ["peer_b", pair.a as unknown as RTCDataChannel],
     ]);
-    const sendPromise = sender.sendFileToPeers(makeFakeFile("stall.bin", "hello"), channels);
 
-    await vi.advanceTimersByTimeAsync(600);
-    await sendPromise;
+    // 1. First transfer stalls after accept and times out cleanly (~50ms)
+    await sender.sendFileToPeers(makeFakeFile("stall.bin", "hello"), channels);
+    const stalled = Array.from(items.values()).find((i) => i.name === "stall.bin")!;
+    expect(stalled.status).toBe("failed");
+    expect(stalled.error).toContain("stalled");
 
-    const result = Array.from(items.values())[0];
-    expect(result.status).toBe("failed");
-    expect(result.error).toContain("stalled");
+    // 2. Once buffer drains, a subsequent file to the same peer succeeds (queue is NOT deadlocked)
+    pair.a.bufferedAmount = 0;
+    await sender.sendFileToPeers(makeFakeFile("after_stall.bin", "recovered"), channels);
+    const recovered = Array.from(items.values()).find((i) => i.name === "after_stall.bin")!;
+    expect(recovered.status).toBe("verified");
 
     sender.dispose();
+    receiver.dispose();
   });
 });

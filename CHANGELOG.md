@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.10 (2026-12-22)
+- **Vitest タイムアウト修正 (`src/rtc/fileTransfer.test.ts`)**: `times out stalled send buffer after accept so peer send queue never deadlocks` テストで `vi.useFakeTimers()` と Node.js WebCrypto (`crypto.subtle.digest`) スレッドプールの競合により仮想タイマーが登録前に進み 5000ms タイムアウトしていた問題を解消。実タイマー（`sendDrainTimeoutMs: 50`）で確実にタイムアウトを検証し、さらにバッファ回復後の次ファイル送信成功（キュー非デッドロック）まで検証するよう強化。
+- **テスト・CI の安定性微調整**: `server-php/tests/run_tests.php` Test 16 がテスト用サンドボックス外へディレクトリを作成しないよう整理し、`ci.yml` の実 HTTP fail-closed 確認に起動待機リトライを追加。
+
 ## v0.2.9 (2026-12-22)
 v0.2.8 徹底レビューの全 11 項目（P1 3件・P2 5件・CI 3件）をすべて修正・検証したリリースです。
 

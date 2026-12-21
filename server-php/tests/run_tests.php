@@ -480,7 +480,7 @@ run_test('P1-02: Multiple installs under same DOCUMENT_ROOT get isolated SQLite 
         // Seed a legacy v0.2.7 DB inside prod/data/meetdx.sqlite with an existing room
         $legacyDbA = $dirA . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
         $legacyPdo = meetdx_open_db($legacyDbA);
-        $legacyCfg = meetdx_load_config(dirname(__DIR__));
+        $legacyCfg = require dirname(__DIR__) . '/config.example.php';
         $legacySvc = new SignalingService($legacyPdo, $legacyCfg);
         $legacySvc->createRoom('Preserved Prod Room', null, 8, 'prod-legacy-01', 1_700_000_000);
         $legacySvc = null;
