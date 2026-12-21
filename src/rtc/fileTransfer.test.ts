@@ -1,9 +1,9 @@
-const mockTauriInvoke = vi.fn();
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const mockTauriInvoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockTauriInvoke(...args),
 }));
-
-import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FileTransferController,
   encodeTransferChunk,
@@ -85,7 +85,7 @@ afterEach(() => {
   }
 });
 
-describe("FileTransferController (v0.2.14 full hardening suite)", () => {
+describe("FileTransferController (v0.2.15 full hardening suite)", () => {
   it("completes transfer_accept -> chunks -> SHA-256 ACK and serializes multiple files without mixing", async () => {
     let urlSeq = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:mock-${++urlSeq}`);
@@ -692,7 +692,15 @@ describe("FileTransferController (v0.2.14 full hardening suite)", () => {
 
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
-    process.on("unhandledRejection", onUnhandled);
+    const nodeProc = (
+      globalThis as unknown as {
+        process?: {
+          on?: (event: string, listener: (reason: unknown) => void) => void;
+          off?: (event: string, listener: (reason: unknown) => void) => void;
+        };
+      }
+    ).process;
+    nodeProc?.on?.("unhandledRejection", onUnhandled);
 
     try {
       const pair = new LinkedChannelPair();
@@ -760,7 +768,7 @@ describe("FileTransferController (v0.2.14 full hardening suite)", () => {
       receiver.dispose();
       slowReceiver.dispose();
     } finally {
-      process.off("unhandledRejection", onUnhandled);
+      nodeProc?.off?.("unhandledRejection", onUnhandled);
     }
   });
 

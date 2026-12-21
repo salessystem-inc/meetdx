@@ -76,7 +76,14 @@ interface TransferAcceptWire {
   type: "transfer_accept";
   id: string;
   accepted: boolean;
+  windowBytes?: number;
   error?: string;
+}
+
+interface TransferCreditWire {
+  type: "transfer_credit";
+  id: string;
+  bytes: number;
 }
 
 interface TransferEndWire {
@@ -95,6 +102,7 @@ interface TransferAckWire {
 type TransferControlWire =
   | TransferBeginWire
   | TransferAcceptWire
+  | TransferCreditWire
   | TransferEndWire
   | TransferAckWire;
 
@@ -173,16 +181,40 @@ export function parseTransferControlWire(raw: string): TransferControlWire | nul
   }
 
   if (kind === "transfer_accept") {
-    const { id, accepted, error } = obj;
+    const { id, accepted, windowBytes, error } = obj;
     if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
     if (typeof accepted !== "boolean") return null;
+    if (
+      windowBytes !== undefined &&
+      (typeof windowBytes !== "number" ||
+        !Number.isInteger(windowBytes) ||
+        windowBytes < TRANSFER_CHUNK_BYTES ||
+        windowBytes > MAX_TRANSFER_FILE_BYTES)
+    ) {
+      return null;
+    }
     if (error !== undefined && typeof error !== "string") return null;
     return {
       type: "transfer_accept",
       id,
       accepted,
+      ...(windowBytes !== undefined ? { windowBytes } : {}),
       ...(error !== undefined ? { error } : {}),
     };
+  }
+
+  if (kind === "transfer_credit") {
+    const { id, bytes } = obj;
+    if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
+    if (
+      typeof bytes !== "number" ||
+      !Number.isInteger(bytes) ||
+      bytes <= 0 ||
+      bytes > MAX_TRANSFER_FILE_BYTES
+    ) {
+      return null;
+    }
+    return { type: "transfer_credit", id, bytes };
   }
 
   if (kind === "transfer_end") {
@@ -323,6 +355,8 @@ interface IncomingSession {
   writeChain: Promise<void>;
   pendingDiskBytes: number;
   pendingDiskChunks: number;
+  windowBytes: number;
+  unreportedDiskBytes: number;
   replyChannel: RTCDataChannel | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   finalizing: boolean;
@@ -348,6 +382,9 @@ interface ActiveOutboundControl {
   peerId: string;
   abortController: AbortController;
   remoteFailureError: string | null;
+  windowBytes: number;
+  inFlightBytes: number;
+  notifyCredit: (() => void) | null;
 }
 
 interface RetainedWebBlob {
@@ -648,6 +685,9 @@ export class FileTransferController {
       peerId,
       abortController: txAbort,
       remoteFailureError: null,
+      windowBytes: 0,
+      inFlightBytes: 0,
+      notifyCredit: null,
     };
     this.activeOutboundByKey.set(key, outboundCtrl);
 
@@ -672,6 +712,9 @@ export class FileTransferController {
       if (!acceptRes.accepted) {
         throw new Error(acceptRes.error || "Receiver rejected file transfer");
       }
+      if (typeof acceptRes.windowBytes === "number" && acceptRes.windowBytes >= TRANSFER_CHUNK_BYTES) {
+        outboundCtrl.windowBytes = acceptRes.windowBytes;
+      }
 
       let seq = 0;
       const totalSize = file.size;
@@ -683,6 +726,12 @@ export class FileTransferController {
           throw new Error("Transfer channel closed during send");
         }
         await waitForBufferDrain(dc, this.sendDrainTimeoutMs, txAbort.signal);
+        if (
+          outboundCtrl.windowBytes > 0 &&
+          outboundCtrl.inFlightBytes >= outboundCtrl.windowBytes
+        ) {
+          await this.waitForReceiverCredit(outboundCtrl, dc, txAbort.signal);
+        }
         if (outboundCtrl.remoteFailureError) {
           throw new Error(outboundCtrl.remoteFailureError);
         }
@@ -702,6 +751,7 @@ export class FileTransferController {
 
         const frame = encodeTransferChunk(transferId, seq, sliceBuf);
         dc.send(frame);
+        outboundCtrl.inFlightBytes += sliceBuf.byteLength;
         seq += 1;
         item.transferred = end;
         this.emitUpdate({ ...item });
@@ -748,6 +798,60 @@ export class FileTransferController {
       peerAbort.signal.removeEventListener("abort", onPeerAbort);
       this.activeOutboundByKey.delete(key);
     }
+  }
+
+  private waitForReceiverCredit(
+    outboundCtrl: ActiveOutboundControl,
+    dc: RTCDataChannel,
+    abortSignal: AbortSignal
+  ): Promise<void> {
+    if (
+      outboundCtrl.windowBytes <= 0 ||
+      outboundCtrl.inFlightBytes < outboundCtrl.windowBytes
+    ) {
+      return Promise.resolve();
+    }
+    if (abortSignal.aborted || outboundCtrl.remoteFailureError) {
+      return Promise.reject(new Error(outboundCtrl.remoteFailureError || "Transfer cancelled"));
+    }
+    if (dc.readyState !== "open") {
+      return Promise.reject(new Error("Transfer channel closed while awaiting credit"));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("Receiver disk backpressure credit timed out"));
+      }, this.sendDrainTimeoutMs);
+
+      const onCredit = () => {
+        if (outboundCtrl.inFlightBytes < outboundCtrl.windowBytes) {
+          cleanup();
+          resolve();
+        }
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error("Transfer channel closed while awaiting credit"));
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new Error(outboundCtrl.remoteFailureError || "Transfer cancelled"));
+      };
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (outboundCtrl.notifyCredit === onCredit) {
+          outboundCtrl.notifyCredit = null;
+        }
+        dc.removeEventListener("close", onClose);
+        abortSignal.removeEventListener("abort", onAbort);
+      };
+
+      outboundCtrl.notifyCredit = onCredit;
+      dc.addEventListener("close", onClose);
+      abortSignal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   private registerAcceptWaiter(key: string, peerId: string): Promise<TransferAcceptWire> {
@@ -830,6 +934,8 @@ export class FileTransferController {
         this.startIncoming(peerId, parsed, dc);
       } else if (parsed.type === "transfer_accept") {
         this.handleIncomingAccept(peerId, parsed);
+      } else if (parsed.type === "transfer_credit") {
+        this.handleIncomingCredit(peerId, parsed);
       } else if (parsed.type === "transfer_end") {
         this.finishIncoming(peerId, parsed.id, dc);
       } else if (parsed.type === "transfer_ack") {
@@ -910,6 +1016,17 @@ export class FileTransferController {
           await invoke("transfer_receive_chunk", chunkBuf, {
             headers: { "x-transfer-id": session.key },
           });
+          if (session.aborted || this.disposed || session.windowBytes <= 0) return;
+          session.unreportedDiskBytes += chunkLen;
+          const creditStep = Math.max(
+            TRANSFER_CHUNK_BYTES,
+            Math.floor(session.windowBytes / 4)
+          );
+          if (session.unreportedDiskBytes >= creditStep) {
+            const grant = session.unreportedDiskBytes;
+            session.unreportedDiskBytes = 0;
+            this.sendCredit(dc, session.id, grant);
+          }
         })
         .catch((err) => {
           const reason = err instanceof Error ? err.message : String(err);
@@ -948,6 +1065,14 @@ export class FileTransferController {
     waiter.resolve(msg);
   }
 
+  private handleIncomingCredit(peerId: string, msg: TransferCreditWire): void {
+    const key = `${peerId}:${msg.id}`;
+    const outbound = this.activeOutboundByKey.get(key);
+    if (!outbound || outbound.peerId !== peerId) return;
+    outbound.inFlightBytes = Math.max(0, outbound.inFlightBytes - msg.bytes);
+    outbound.notifyCredit?.();
+  }
+
   private handleIncomingAck(peerId: string, ack: TransferAckWire): void {
     const ackKey = `${peerId}:${ack.id}`;
 
@@ -983,14 +1108,34 @@ export class FileTransferController {
     dc: RTCDataChannel | null,
     transferId: string,
     accepted: boolean,
-    error?: string
+    error?: string,
+    windowBytes?: number
   ): void {
     if (!dc || dc.readyState !== "open") return;
     const msg: TransferAcceptWire = {
       type: "transfer_accept",
       id: transferId,
       accepted,
+      ...(windowBytes !== undefined ? { windowBytes } : {}),
       ...(error ? { error } : {}),
+    };
+    try {
+      dc.send(JSON.stringify(msg));
+    } catch {
+      // ignore if channel closed simultaneously
+    }
+  }
+
+  private sendCredit(
+    dc: RTCDataChannel | null,
+    transferId: string,
+    bytes: number
+  ): void {
+    if (!dc || dc.readyState !== "open" || bytes <= 0) return;
+    const msg: TransferCreditWire = {
+      type: "transfer_credit",
+      id: transferId,
+      bytes,
     };
     try {
       dc.send(JSON.stringify(msg));
@@ -1218,6 +1363,17 @@ export class FileTransferController {
       writeChain: Promise.resolve(),
       pendingDiskBytes: 0,
       pendingDiskChunks: 0,
+      windowBytes: useTauriDisk
+        ? Math.max(
+            TRANSFER_CHUNK_BYTES,
+            Math.min(
+              4 * 1024 * 1024,
+              Math.floor(this.maxPendingDiskBytes / 2),
+              Math.floor(this.maxPendingDiskChunks / 2) * TRANSFER_CHUNK_BYTES
+            )
+          )
+        : 0,
+      unreportedDiskBytes: 0,
       replyChannel,
       idleTimer: null,
       finalizing: false,
@@ -1238,7 +1394,7 @@ export class FileTransferController {
       })
         .then(() => {
           if (!session.aborted && !this.disposed) {
-            this.sendAccept(replyChannel, begin.id, true);
+            this.sendAccept(replyChannel, begin.id, true, undefined, session.windowBytes);
           }
         })
         .catch((err) => {

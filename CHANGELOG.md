@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.15 (2026-12-22)
+- **TypeScript strict 型チェック修正 (`TS2580`)**: `src/rtc/fileTransfer.test.ts` の `process.on` / `process.off` 直接参照を `@types/node` 不要な型付き `globalThis` 参照へ変更し、合わせて `vi.hoisted()` で `@tauri-apps/api/core` モック初期化順を整理。
+- **ネイティブ受信側ペース制御 (`transfer_credit` フロー制御)**: `src/rtc/fileTransfer.ts` で Tauri ディスク受信時に `transfer_accept.windowBytes` と `transfer_credit` による受信側駆動のスライドウィンドウ制御を追加。高速回線や 512 MiB 連続送信でも受信側の書き込み速度に合わせて自動ペーシングし、低速ディスクでの書き込みキュー溢れを防止。
+
 ## v0.2.14 (2026-12-22)
 v0.2.13 徹底レビューの全 8 項目（P1 2件・P2 4件・CI 2件）と Web 受信側のストリーミング SHA-256 化をすべて実装したリリースです。
 
