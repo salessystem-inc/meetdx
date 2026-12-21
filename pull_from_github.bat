@@ -1,6 +1,5 @@
 @echo off
-chcp 65001 >nul
-setlocal enabledelayedexpansion
+setlocal
 
 set "REPO_SLUG=salessystem-inc/meetdx"
 set "REPO_URL=https://github.com/%REPO_SLUG%.git"
@@ -11,67 +10,80 @@ echo  MeetDX - Pull from GitHub
 echo  Source: %REPO_URL%
 echo ====================================================================
 
-where git >nul 2>&1 || (
-    echo [ERROR] git が見つかりません。導入: winget install Git.Git
-    pause
-    exit /b 1
+where git >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] git not found. Install with: winget install Git.Git
+    goto :fail
 )
 
-if not exist ".git" (
-    echo [INFO] .git が無いため %REPO_URL% から同期を初期化します...
-    git init || goto :fail
-    git remote add origin "%REPO_URL%" || goto :fail
-    git fetch origin || goto :fail
-    git checkout -f -B %BRANCH% origin/%BRANCH% || goto :fail
-) else (
-    for /f "delims=" %%u in ('git remote get-url origin 2^>nul') do set "CUR_URL=%%u"
-    if not defined CUR_URL (
-        git remote add origin "%REPO_URL%" || goto :fail
-    ) else if /i not "!CUR_URL!"=="%REPO_URL%" (
-        git remote set-url origin "%REPO_URL%" || goto :fail
-    )
+if exist ".git" goto :existing_repo
+echo [INFO] .git not found. Initializing sync from %REPO_URL%...
+git init || goto :fail
+git remote add origin "%REPO_URL%" || goto :fail
+git fetch origin || goto :fail
+git checkout -f -B %BRANCH% origin/%BRANCH% || goto :fail
+goto :check_gh
 
-    set "HAS_CHANGES="
-    for /f "delims=" %%i in ('git status --porcelain') do set "HAS_CHANGES=1"
+:existing_repo
+set "CUR_URL="
+for /f "delims=" %%u in ('git remote get-url origin 2^>nul') do set "CUR_URL=%%u"
+if not defined CUR_URL goto :add_remote
+if /i "%CUR_URL%"=="%REPO_URL%" goto :do_fetch
+git remote set-url origin "%REPO_URL%" || goto :fail
+goto :do_fetch
 
-    git fetch --all --tags || goto :fail
-    if defined HAS_CHANGES (
-        echo [WARN] 未コミットの変更があります:
-        git status -s
-        echo.
-        set /p CONT="git pull --rebase --autostash origin %BRANCH% を実行しますか? [Y/N]: "
-        if /i not "!CONT!"=="Y" goto :fail
-        git pull --rebase --autostash origin %BRANCH% || goto :fail
-    ) else (
-        git pull --rebase origin %BRANCH% || goto :fail
-    )
-)
+:add_remote
+git remote add origin "%REPO_URL%" || goto :fail
 
+:do_fetch
+set "HAS_CHANGES="
+for /f "delims=" %%i in ('git status --porcelain') do set "HAS_CHANGES=1"
+
+git fetch --all --tags || goto :fail
+if defined HAS_CHANGES goto :pull_dirty
+git pull --rebase origin %BRANCH% || goto :fail
+goto :check_gh
+
+:pull_dirty
+echo [WARN] Uncommitted local changes detected:
+git status -s
+echo.
+set "CONT="
+set /p "CONT=Run git pull --rebase --autostash origin %BRANCH%? [Y/N]: "
+if /i not "%CONT%"=="Y" goto :fail
+git pull --rebase --autostash origin %BRANCH% || goto :fail
+
+:check_gh
 echo.
 where gh >nul 2>&1
 if errorlevel 1 (
-    echo [INFO] GitHub CLI (gh) が未導入のためソース同期のみで完了します。
-    echo        ビルド済みEXE/ZIPも一括取得する場合: winget install GitHub.cli
+    echo [INFO] GitHub CLI (gh) not found. Source sync complete.
+    echo        To also download release assets: winget install GitHub.cli
     goto :done
 )
 
-set /p DL="GitHub Releases (%REPO_SLUG%) からビルド済み成果物を取得しますか? [Y/N]: "
+set "DL="
+set /p "DL=Download release assets from GitHub Releases (%REPO_SLUG%)? [Y/N]: "
 if /i not "%DL%"=="Y" goto :done
 
-set /p TAG="取得するタグ名（空欄なら最新の公開リリース）: "
+set "TAG="
+set /p "TAG=Release tag to download (blank for latest release): "
 if not exist "dist_releases" mkdir dist_releases
 
-if "%TAG%"=="" (
-    gh release download --repo "%REPO_SLUG%" --dir dist_releases --clobber || goto :fail
-) else (
-    gh release download "%TAG%" --repo "%REPO_SLUG%" --dir dist_releases --clobber || goto :fail
-)
-echo [OK] dist_releases フォルダへ成果物をダウンロードしました。
+if "%TAG%"=="" goto :dl_latest
+gh release download "%TAG%" --repo "%REPO_SLUG%" --dir dist_releases --clobber || goto :fail
+goto :dl_ok
+
+:dl_latest
+gh release download --repo "%REPO_SLUG%" --dir dist_releases --clobber || goto :fail
+
+:dl_ok
+echo [OK] Downloaded release assets to dist_releases folder.
 
 :done
 echo.
 echo ====================================================================
-echo  [SUCCESS] 同期完了しました。
+echo  [SUCCESS] Sync completed.
 echo ====================================================================
 pause
 exit /b 0
@@ -79,7 +91,7 @@ exit /b 0
 :fail
 echo.
 echo ====================================================================
-echo  [FAIL] 同期に失敗しました。ログを確認してください。
+echo  [FAIL] Sync failed. Check the log above.
 echo ====================================================================
 pause
 exit /b 1

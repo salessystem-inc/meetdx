@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.3 (2026-12-21)
+- **Windows `.bat` 全 5 本の完全 ASCII 化・堅牢化**: `push_to_github.bat`・`pull_from_github.bat`・`test_all.bat`・`build_local.bat`・`BUILD_MEETDX_RELEASE.bat` から `chcp 65001` と非 ASCII 文字列、および括弧ブロック内の遅延展開依存を全廃し、`cmd.exe` の UTF-8 読み取り位置ズレ（`'ll' is not recognized...` 等）を根本解消。
+- **別履歴リポジトリからの安全なプッシュ復旧 (`push_to_github.bat`)**: リモートに既存コミットがある状態で通常プッシュが拒否された際、`git fetch` ＋ `git merge-base` で共通履歴の有無を判定し、`--force` を使わずコンフリクトなしで反映できる `[S]` (`git reset --soft origin/main` → コミット → プッシュ) モードを追加。
+- **`build_local.bat` の PowerShell 引用符バグ修正**: ポータブル ZIP 生成時のネストしたダブルクォートを `Join-Path`＋シングルクォートへ修正。
+
+## v0.2.2 (2026-12-21)
+- **WASM ビルド修正 (`wasm-opt` / `target_features`)**: ルート `Cargo.toml` の `[profile.release]` から `strip = true` を削除し、`wasm32-unknown-unknown` 出力の `target_features` カスタムセクションを保持することで、`wasm-bindgen` の警告および `wasm-opt` の `Bulk memory operations require bulk memory [--enable-bulk-memory]` 検証エラーを解消。
+- **Cargo 警告修正**: ルート `Cargo.toml` の `[workspace.package]` から未使用の `rust-version = "1.80"` を削除し、`cargo::unused_workspace_package_fields` 警告を解消。
+
 ## v0.2.1 (2026-12-21)
 - **TypeScript strict ビルド修正 (`TS6133`)**: `src/media/nativeAudioBridge.ts` の未使用フィールド `destination` を削除し、`npm run typecheck` (`tsc --noEmit`) をエラー 0 件化。
 - **Rust コンパイラ警告ゼロ化**: 既定フィーチャービルド時に出ていた `src-tauri/src/media/{mod,capture,audio}.rs` の 5 件の未使用警告（`Ordering` / `pack_binary_frame` / 設定構造体フィールド）を解消。

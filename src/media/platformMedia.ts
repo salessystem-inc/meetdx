@@ -44,7 +44,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.1",
+      version: "0.2.3",
       isPortable: false,
       dataDir: "browser",
       os: "web",
