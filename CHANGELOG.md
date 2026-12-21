@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.13 (2026-12-22)
+- **ストリーミング SHA-256 の高速化 (`src/rtc/sha256.ts`)**: `StreamingSha256` を `Int32Array` 化・`compressBlocks()` バッチ処理化（1 MiB チャンク単位で `h0..h7` をローカル変数保持し `| 0` の 32-bit 整数演算を使用）することで、300〜512 MiB 大容量ファイル送信前のハッシュ計算速度を大幅に改善。
+- **300 MiB ストリーミングテストのタイムアウト設定 (`src/rtc/fileTransfer.test.ts`)**: 実 300 MiB 分のストリーミング SHA-256 を走らせるテストへ明示的な `30_000` ms タイムアウトを設定し、高負荷な CI ランナー上での Vitest 既定 5000ms タイムアウト超過を防止。
+
 ## v0.2.12 (2026-12-22)
 - **Vitest アサーション文言修正 (`src/rtc/fileTransfer.test.ts`)**: v0.2.11 でストリーミング送信化に伴い `fileTransfer.ts` の送信キュー上限エラー文言を `"Outbound file transfer queue volume limit ..."` へ変更した際、既存テスト側の期待文字列（`"Outbound file transfer queue memory limit"`）が旧文言のまま残っていた箇所を一致させた。
 
