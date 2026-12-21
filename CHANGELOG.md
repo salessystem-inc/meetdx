@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.2.12 (2026-12-22)
+- **Vitest アサーション文言修正 (`src/rtc/fileTransfer.test.ts`)**: v0.2.11 でストリーミング送信化に伴い `fileTransfer.ts` の送信キュー上限エラー文言を `"Outbound file transfer queue volume limit ..."` へ変更した際、既存テスト側の期待文字列（`"Outbound file transfer queue memory limit"`）が旧文言のまま残っていた箇所を一致させた。
+
 ## v0.2.11 (2026-12-22)
 v0.2.10 徹底レビューの全 10 項目（P1 3件・P2 5件・CI 2件）をすべて解消し、DB 移行安全性・SSRF 対策・ファイル転送境界条件を完成させたリリースです。
 

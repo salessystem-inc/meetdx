@@ -76,7 +76,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("FileTransferController (v0.2.9 full hardening suite)", () => {
+describe("FileTransferController (v0.2.12 full hardening suite)", () => {
   it("completes transfer_accept -> chunks -> SHA-256 ACK and serializes multiple files without mixing", async () => {
     let urlSeq = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:mock-${++urlSeq}`);
@@ -358,7 +358,7 @@ describe("FileTransferController (v0.2.9 full hardening suite)", () => {
     ]);
     await expect(
       sender.sendFileToPeers(makeFakeFile("over_queue.bin", "12345678901"), channels)
-    ).rejects.toThrow("Outbound file transfer queue memory limit");
+    ).rejects.toThrow("Outbound file transfer queue volume limit");
     sender.dispose();
   });
 
