@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -61,9 +62,17 @@ struct ActiveTransfer {
     hasher: Sha256,
 }
 
+/// P2-03: Tracks transfer across both Receiving and Finalizing phases so abort() can cancel
+/// pre-commit work without ever deleting an already-committed final file.
+enum TransferEntry {
+    Receiving(ActiveTransfer),
+    Finalizing { cancelled: Arc<AtomicBool> },
+}
+
 #[derive(Default)]
 pub struct TransferManager {
-    active: Mutex<HashMap<String, ActiveTransfer>>,
+    active: Mutex<HashMap<String, TransferEntry>>,
+    /// Lock ordering invariant: ALWAYS acquire `commit_lock` before `active` (if both needed).
     commit_lock: Mutex<()>,
 }
 
@@ -131,8 +140,6 @@ fn exists_case_insensitive(dir: &Path, name: &str) -> bool {
     false
 }
 
-/// Checks whether a process ID is currently alive on the host OS without external crates.
-/// Conservative default: returns true if uncertain so live transfers are never deleted.
 #[cfg(unix)]
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -148,7 +155,6 @@ fn is_process_alive(pid: u32) -> bool {
     if rc == 0 {
         return true;
     }
-    // ESRCH (3 on Linux/macOS) means no such process; EPERM (1) means alive but owned by another user
     match io::Error::last_os_error().raw_os_error() {
         Some(3) => false,
         _ => true,
@@ -180,7 +186,6 @@ fn is_process_alive(pid: u32) -> bool {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            // ERROR_ACCESS_DENIED (5) means process exists; ERROR_INVALID_PARAMETER (87) means gone
             return matches!(io::Error::last_os_error().raw_os_error(), Some(5));
         }
         let mut exit_code: u32 = 0;
@@ -258,9 +263,6 @@ fn commit_part_without_overwrite(
     Ok(candidate)
 }
 
-/// P2-07: Strict startup cleanup restricted exclusively to `downloads_dir/.meetdx_tmp/`.
-/// Only removes files that carry valid MeetDX sidecar metadata, belong to a confirmed dead PID,
-/// and have exceeded `min_age_sec`. Never touches unrelated `.part` files or active instances.
 pub fn cleanup_stale_parts(downloads_dir: &Path) -> usize {
     cleanup_stale_parts_with_policy(downloads_dir, DEFAULT_STALE_PART_MIN_AGE_SEC, unix_now_sec())
 }
@@ -294,21 +296,15 @@ pub fn cleanup_stale_parts_with_policy(
             continue;
         };
 
-        // Must explicitly belong to MeetDX
         if meta.app != META_APP_TAG || !meta.part_filename.ends_with(".part") {
             continue;
         }
-        // Reject path separators in sidecar filename
         if meta.part_filename.contains('/') || meta.part_filename.contains('\\') {
             continue;
         }
-
-        // Never delete a transfer owned by the current or another still-running MeetDX process
         if meta.pid == current_pid || is_process_alive(meta.pid) {
             continue;
         }
-
-        // Respect minimum elapsed age before reclaiming orphaned temp files
         let age_sec = now_sec.saturating_sub(meta.created_at_sec);
         if age_sec < min_age_sec {
             continue;
@@ -396,7 +392,7 @@ impl TransferManager {
 
         guard.insert(
             req.transfer_id.clone(),
-            ActiveTransfer {
+            TransferEntry::Receiving(ActiveTransfer {
                 file,
                 downloads_dir: downloads_dir.to_path_buf(),
                 sanitized_name: sanitized_name.clone(),
@@ -406,7 +402,7 @@ impl TransferManager {
                 expected_sha256: expected_sha,
                 bytes_written: 0,
                 hasher: Sha256::new(),
-            },
+            }),
         );
 
         Ok(TransferBeginResponse {
@@ -421,9 +417,12 @@ impl TransferManager {
             .active
             .lock()
             .map_err(|_| "TransferManager lock poisoned".to_string())?;
-        let tx = guard
-            .get_mut(transfer_id)
-            .ok_or_else(|| format!("Unknown transfer_id: {transfer_id}"))?;
+        let Some(entry) = guard.get_mut(transfer_id) else {
+            return Err(format!("Unknown transfer_id: {transfer_id}"));
+        };
+        let TransferEntry::Receiving(tx) = entry else {
+            return Err(format!("Transfer already finalizing: {transfer_id}"));
+        };
 
         let next_total = tx.bytes_written.saturating_add(bytes.len() as u64);
         if next_total > tx.expected_size || next_total > MAX_TRANSFER_FILE_BYTES {
@@ -445,53 +444,108 @@ impl TransferManager {
     }
 
     pub fn finish(&self, transfer_id: &str) -> Result<TransferFinishResponse, String> {
+        self.finish_internal(transfer_id, || {})
+    }
+
+    /// Internal finish implementation supporting a deterministic pre-commit test hook.
+    fn finish_internal<F>(
+        &self,
+        transfer_id: &str,
+        before_commit_hook: F,
+    ) -> Result<TransferFinishResponse, String>
+    where
+        F: FnOnce(),
+    {
+        // Step 1: Transition Receiving -> Finalizing atomically under `active` lock
+        let cancelled = Arc::new(AtomicBool::new(false));
         let mut tx = {
             let mut guard = self
                 .active
                 .lock()
                 .map_err(|_| "TransferManager lock poisoned".to_string())?;
-            guard
-                .remove(transfer_id)
-                .ok_or_else(|| format!("Unknown transfer_id: {transfer_id}"))?
+            let Some(prev) = guard.remove(transfer_id) else {
+                return Err(format!("Unknown transfer_id: {transfer_id}"));
+            };
+            match prev {
+                TransferEntry::Receiving(active_tx) => {
+                    guard.insert(
+                        transfer_id.to_string(),
+                        TransferEntry::Finalizing {
+                            cancelled: cancelled.clone(),
+                        },
+                    );
+                    active_tx
+                }
+                other @ TransferEntry::Finalizing { .. } => {
+                    guard.insert(transfer_id.to_string(), other);
+                    return Err(format!("Transfer already finalizing: {transfer_id}"));
+                }
+            }
         };
 
-        tx.file
-            .flush()
-            .and_then(|_| tx.file.sync_all())
-            .map_err(|e| {
-                let _ = fs::remove_file(&tx.part_path);
-                let _ = fs::remove_file(&tx.meta_path);
-                format!("Failed to flush transfer file: {e}")
-            })?;
+        let cleanup_entry = |part: &Path, meta: &Path| {
+            let _ = fs::remove_file(part);
+            let _ = fs::remove_file(meta);
+            if let Ok(mut guard) = self.active.lock() {
+                guard.remove(transfer_id);
+            }
+        };
+
+        // Step 2: Flush, sync, and verify size + SHA-256 while still cancellable
+        if let Err(e) = tx.file.flush().and_then(|_| tx.file.sync_all()) {
+            drop(tx.file);
+            cleanup_entry(&tx.part_path, &tx.meta_path);
+            return Err(format!("Failed to flush transfer file: {e}"));
+        }
         drop(tx.file);
+
+        if cancelled.load(Ordering::SeqCst) {
+            cleanup_entry(&tx.part_path, &tx.meta_path);
+            return Err("Transfer aborted during finalization".to_string());
+        }
 
         let actual_sha = format!("{:x}", tx.hasher.finalize());
         if tx.bytes_written != tx.expected_size || actual_sha != tx.expected_sha256 {
-            let _ = fs::remove_file(&tx.part_path);
-            let _ = fs::remove_file(&tx.meta_path);
+            cleanup_entry(&tx.part_path, &tx.meta_path);
             return Err(format!(
                 "Transfer verification failed (size={}/{}, sha256 mismatch); .part discarded",
                 tx.bytes_written, tx.expected_size
             ));
         }
 
+        // Hook for unit testing cancellation right before atomic commit boundary
+        before_commit_hook();
+
+        // Step 3: Commit boundary — check `cancelled` one final time under `commit_lock`
         let _commit_guard = self
             .commit_lock
             .lock()
             .map_err(|_| "TransferManager commit lock poisoned".to_string())?;
 
-        let final_path = commit_part_without_overwrite(
+        if cancelled.load(Ordering::SeqCst) {
+            drop(_commit_guard);
+            cleanup_entry(&tx.part_path, &tx.meta_path);
+            return Err("Transfer aborted before commit".to_string());
+        }
+
+        let final_path = match commit_part_without_overwrite(
             &tx.part_path,
             &tx.downloads_dir,
             &tx.sanitized_name,
-        )
-        .map_err(|err| {
-            let _ = fs::remove_file(&tx.part_path);
-            let _ = fs::remove_file(&tx.meta_path);
-            err
-        })?;
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                drop(_commit_guard);
+                cleanup_entry(&tx.part_path, &tx.meta_path);
+                return Err(err);
+            }
+        };
 
+        // Committed successfully (point of no return): clean sidecar & remove from active map
         let _ = fs::remove_file(&tx.meta_path);
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(transfer_id);
+        }
 
         Ok(TransferFinishResponse {
             transfer_id: transfer_id.to_string(),
@@ -503,20 +557,42 @@ impl TransferManager {
 
     pub fn abort(&self, transfer_id: &str) {
         if let Ok(mut guard) = self.active.lock() {
-            if let Some(tx) = guard.remove(transfer_id) {
-                drop(tx.file);
-                let _ = fs::remove_file(&tx.part_path);
-                let _ = fs::remove_file(&tx.meta_path);
+            match guard.get(transfer_id) {
+                Some(TransferEntry::Finalizing { cancelled }) => {
+                    // Signal in-flight finish() to abort before commit; never touch committed files
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+                Some(TransferEntry::Receiving(_)) => {
+                    if let Some(TransferEntry::Receiving(tx)) = guard.remove(transfer_id) {
+                        drop(tx.file);
+                        let _ = fs::remove_file(&tx.part_path);
+                        let _ = fs::remove_file(&tx.meta_path);
+                    }
+                }
+                None => {}
             }
         }
     }
 
     pub fn abort_all(&self) {
         if let Ok(mut guard) = self.active.lock() {
-            for (_, tx) in guard.drain() {
-                drop(tx.file);
-                let _ = fs::remove_file(&tx.part_path);
-                let _ = fs::remove_file(&tx.meta_path);
+            let mut to_remove = Vec::new();
+            for (id, entry) in guard.iter() {
+                match entry {
+                    TransferEntry::Finalizing { cancelled } => {
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                    TransferEntry::Receiving(_) => {
+                        to_remove.push(id.clone());
+                    }
+                }
+            }
+            for id in to_remove {
+                if let Some(TransferEntry::Receiving(tx)) = guard.remove(&id) {
+                    drop(tx.file);
+                    let _ = fs::remove_file(&tx.part_path);
+                    let _ = fs::remove_file(&tx.meta_path);
+                }
             }
         }
     }
@@ -686,21 +762,69 @@ mod tests {
     }
 
     #[test]
+    fn p2_03_abort_during_finalizing_cancels_before_commit_and_post_commit_abort_keeps_file() {
+        let dir = make_temp_dir("finalizing_cancel");
+        let mgr = TransferManager::default();
+        let payload = b"Cancel me during finalizing";
+        let sha = format!("{:x}", Sha256::digest(payload));
+
+        // 1. Abort triggered while in Finalizing phase before commit boundary
+        let b1 = mgr
+            .begin(
+                &dir,
+                TransferBeginRequest {
+                    transfer_id: "tx_fin_abort".into(),
+                    file_name: "cancelled.txt".into(),
+                    expected_size: payload.len() as u64,
+                    expected_sha256: sha.clone(),
+                },
+            )
+            .unwrap();
+        mgr.append_chunk("tx_fin_abort", payload).unwrap();
+
+        let err = mgr
+            .finish_internal("tx_fin_abort", || {
+                // Simulates TS calling transfer_receive_abort() while Rust is flushing/hashing
+                mgr.abort("tx_fin_abort");
+            })
+            .unwrap_err();
+        assert!(err.contains("aborted"));
+        assert!(!Path::new(&b1.part_path).exists());
+        assert!(!dir.join("cancelled.txt").exists());
+
+        // 2. Late abort after successful commit MUST NOT delete the saved file
+        mgr.begin(
+            &dir,
+            TransferBeginRequest {
+                transfer_id: "tx_fin_ok".into(),
+                file_name: "committed.txt".into(),
+                expected_size: payload.len() as u64,
+                expected_sha256: sha,
+            },
+        )
+        .unwrap();
+        mgr.append_chunk("tx_fin_ok", payload).unwrap();
+        let done = mgr.finish("tx_fin_ok").unwrap();
+        mgr.abort("tx_fin_ok");
+        assert!(Path::new(&done.saved_path).is_file());
+        assert_eq!(fs::read(&done.saved_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn p2_07_strict_cleanup_preserves_unrelated_active_and_recent_parts() {
         let dir = make_temp_dir("strict_cleanup");
         let tmp_dir = dir.join(TEMP_SUBDIR_NAME);
         fs::create_dir_all(&tmp_dir).unwrap();
         let now = 2_000_000_000u64;
 
-        // 1. Unrelated .part in downloads/ root must NEVER be touched
         let foreign_root = dir.join(".browser_download.part");
         fs::write(&foreign_root, b"foreign").unwrap();
 
-        // 2. Unowned .part inside .meetdx_tmp without MeetDX metadata must NOT be touched
         let foreign_tmp = tmp_dir.join("unknown.part");
         fs::write(&foreign_tmp, b"unowned").unwrap();
 
-        // 3. Active (current PID) MeetDX transfer must NOT be touched even if old
         let active_part = tmp_dir.join("mdx_active.part");
         let active_meta = tmp_dir.join("mdx_active.part.meta.json");
         fs::write(&active_part, b"alive").unwrap();
@@ -717,7 +841,6 @@ mod tests {
         )
         .unwrap();
 
-        // 4. Dead-PID transfer that is TOO RECENT (< min_age_sec) must NOT be deleted yet
         let recent_part = tmp_dir.join("mdx_recent.part");
         let recent_meta = tmp_dir.join("mdx_recent.part.meta.json");
         fs::write(&recent_part, b"recent").unwrap();
@@ -726,7 +849,7 @@ mod tests {
             serde_json::to_string(&PartSidecarMeta {
                 app: META_APP_TAG.to_string(),
                 transfer_id: "recent".into(),
-                pid: 0, // guaranteed dead PID
+                pid: 0,
                 created_at_sec: now - 30,
                 part_filename: "mdx_recent.part".into(),
             })
@@ -734,7 +857,6 @@ mod tests {
         )
         .unwrap();
 
-        // 5. Dead-PID MeetDX transfer older than min_age_sec MUST be cleaned up
         let stale_part = tmp_dir.join("mdx_stale.part");
         let stale_meta = tmp_dir.join("mdx_stale.part.meta.json");
         fs::write(&stale_part, b"stale").unwrap();

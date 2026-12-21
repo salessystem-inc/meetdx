@@ -120,6 +120,36 @@ jobs:
           find server-php -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: Run PHP SQLite integration tests
         run: php server-php/tests/run_tests.php
+      - name: Verify live HTTP fail-closed when DB is inside public data/ (P1-03 / CI)
+        run: |
+          TMP_SITE="$(mktemp -d)"
+          cp -r server-php/* "$TMP_SITE/"
+          cp server-php/.htaccess "$TMP_SITE/.htaccess"
+          cp server-php/data/.htaccess "$TMP_SITE/data/.htaccess"
+          cat > "$TMP_SITE/config.php" <<'EOF'
+          <?php
+          return [
+              'db_path' => __DIR__ . '/data/meetdx.sqlite',
+              'allow_public_data_dir' => true,
+          ];
+          EOF
+          php -S 127.0.0.1:8089 -t "$TMP_SITE" > php_fc.log 2>&1 &
+          PID=$!
+          trap "kill $PID 2>/dev/null || true; rm -rf $TMP_SITE" EXIT
+          sleep 1
+          STATUS=$(curl -s -o /tmp/fc_body.json -w '%{http_code}' http://127.0.0.1:8089/api/index.php?action=health)
+          cat /tmp/fc_body.json
+          echo ""
+          if [ "$STATUS" != "503" ]; then
+            echo "::error::Expected HTTP 503 STORAGE_UNSAFE for public data/ DB on PHP built-in server, got $STATUS"
+            exit 1
+          fi
+          grep -q 'STORAGE_UNSAFE' /tmp/fc_body.json
+          if [ -f "$TMP_SITE/data/meetdx.sqlite" ]; then
+            echo "::error::SQLite file was created despite STORAGE_UNSAFE fail-closed check!"
+            exit 1
+          fi
+          echo "Live HTTP fail-closed verification passed."
 
   tauri-compile-check:
     name: Tauri Unit Tests (${{ matrix.os }})

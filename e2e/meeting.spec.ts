@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.8)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.9)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.8)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.8 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.9 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -176,6 +176,92 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.8)", () => {
     } finally {
       await hostCtx.close();
       await guestCtx.close();
+    }
+  });
+  test("P1-01 / CI: 3-browser meeting stays alive for Host and PeerC when PeerB leaves", async ({
+    browser,
+  }) => {
+    const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const peerBCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const peerCCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
+
+    const hostPage = await hostCtx.newPage();
+    const peerBPage = await peerBCtx.newPage();
+    const peerCPage = await peerCCtx.newPage();
+
+    try {
+      await Promise.all([hostPage.goto("/"), peerBPage.goto("/"), peerCPage.goto("/")]);
+
+      await hostPage.getByTestId("display-name-input").fill("Host3");
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("");
+      const roomId = await roomIdInput.inputValue();
+
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible();
+
+      await peerBPage.getByTestId("display-name-input").fill("PeerB");
+      await peerBPage.getByTestId("room-id-input").fill(roomId);
+      await peerBPage.getByTestId("join-room-btn").click();
+      await expect(peerBPage.getByTestId("call-screen")).toBeVisible();
+
+      await peerCPage.getByTestId("display-name-input").fill("PeerC");
+      await peerCPage.getByTestId("room-id-input").fill(roomId);
+      await peerCPage.getByTestId("join-room-btn").click();
+      await expect(peerCPage.getByTestId("call-screen")).toBeVisible();
+
+      // All 3 peers join and reach stable P2P mesh
+      for (const p of [hostPage, peerBPage, peerCPage]) {
+        await expect(p.getByTestId("participants-chip")).toContainText("3", {
+          timeout: 25_000,
+        });
+        await expect(p.getByTestId("cadence-chip")).toHaveAttribute(
+          "data-cadence",
+          "idle_heartbeat",
+          { timeout: 30_000 }
+        );
+      }
+
+      // PeerB leaves the room
+      await peerBPage.getByTestId("leave-btn").click();
+      await expect(peerBPage.getByTestId("lobby-screen")).toBeVisible();
+
+      // Host and PeerC MUST remain inside the call (NOT falsely disconnected!)
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible();
+      await expect(peerCPage.getByTestId("call-screen")).toBeVisible();
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", {
+        timeout: 15_000,
+      });
+      await expect(peerCPage.getByTestId("participants-chip")).toContainText("2", {
+        timeout: 15_000,
+      });
+
+      // Verify Host <-> PeerC P2P chat and live remote video continue uninterrupted
+      await hostPage.getByTestId("chat-input").fill("Still talking after PeerB left!");
+      await hostPage.getByTestId("chat-send-btn").click();
+      await expect(peerCPage.getByTestId("chat-messages")).toContainText(
+        "Still talking after PeerB left!"
+      );
+
+      await expect(async () => {
+        const dims = await peerCPage
+          .locator('[data-testid="remote-video-tile"] video')
+          .first()
+          .evaluate((v: HTMLVideoElement) => ({
+            readyState: v.readyState,
+            width: v.videoWidth,
+          }));
+        expect(dims.readyState).toBeGreaterThanOrEqual(2);
+        expect(dims.width).toBeGreaterThan(0);
+      }).toPass({ timeout: 15_000 });
+
+      await hostPage.getByTestId("leave-btn").click();
+      await peerCPage.getByTestId("leave-btn").click();
+    } finally {
+      await hostCtx.close();
+      await peerBCtx.close();
+      await peerCCtx.close();
     }
   });
 });

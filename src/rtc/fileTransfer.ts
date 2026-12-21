@@ -7,13 +7,18 @@ export const DEFAULT_MAX_CONCURRENT_INCOMING = 4;
 export const DEFAULT_MAX_CONCURRENT_INCOMING_PER_PEER = 2;
 export const DEFAULT_MAX_TOTAL_BYTES_PER_PEER = 1024 * 1024 * 1024; // 1 GiB
 export const DEFAULT_MAX_TOTAL_SESSION_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
-export const DEFAULT_MAX_WEB_RETAINED_BLOB_BYTES = 512 * 1024 * 1024; // 512 MiB
+export const DEFAULT_MAX_OUTBOUND_QUEUE_BYTES = 256 * 1024 * 1024; // 256 MiB
+export const DEFAULT_MAX_CHUNKS_PER_FILE =
+  Math.ceil(MAX_TRANSFER_FILE_BYTES / TRANSFER_CHUNK_BYTES) + 16;
+export const DEFAULT_MAX_HISTORY_ITEMS = 50;
+export const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
 export const DEFAULT_ACK_TIMEOUT_MS = 30_000;
 export const DEFAULT_INCOMING_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_SEND_DRAIN_TIMEOUT_MS = 15_000;
 
 const HIGH_WATER_MARK = 512 * 1024;
 const MAX_CONTROL_JSON_BYTES = 64 * 1024;
+const MAX_SINGLE_CHUNK_PAYLOAD_BYTES = TRANSFER_CHUNK_BYTES * 2;
 const CHUNK_MAGIC = 0x5458444d; // "MDXT" (LE)
 const CHUNK_FIXED_HEADER_BYTES = 10; // 4B magic + 4B seq + 2B idLen
 const TRANSFER_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -24,10 +29,11 @@ export type FileTransferStatus =
   | "transferring"
   | "awaiting_ack"
   | "verified"
+  | "saved"
+  | "released"
   | "failed";
 
 export interface FileTransferItem {
-  /** Globally unique UI ID: `${direction}:${peerId}:${transferId}` (P2-03) */
   id: string;
   transferId: string;
   direction: "send" | "receive";
@@ -51,6 +57,13 @@ interface TransferBeginWire {
   mime: string;
 }
 
+interface TransferAcceptWire {
+  type: "transfer_accept";
+  id: string;
+  accepted: boolean;
+  error?: string;
+}
+
 interface TransferEndWire {
   type: "transfer_end";
   id: string;
@@ -64,10 +77,28 @@ interface TransferAckWire {
   error?: string;
 }
 
-type TransferControlWire = TransferBeginWire | TransferEndWire | TransferAckWire;
+type TransferControlWire =
+  | TransferBeginWire
+  | TransferAcceptWire
+  | TransferEndWire
+  | TransferAckWire;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+/**
+ * Adaptive Web memory cap based on navigator.deviceMemory when available.
+ */
+export function computeDefaultWebMemoryCapBytes(): number {
+  const nav =
+    typeof navigator !== "undefined"
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : undefined;
+  const gb = typeof nav?.deviceMemory === "number" ? nav.deviceMemory : 8;
+  if (gb <= 2) return 128 * 1024 * 1024;
+  if (gb <= 4) return 256 * 1024 * 1024;
+  return 512 * 1024 * 1024;
+}
 
 export function makeUiTransferId(
   direction: "send" | "receive",
@@ -77,10 +108,6 @@ export function makeUiTransferId(
   return `${direction}:${peerId}:${transferId}`;
 }
 
-/**
- * P2-04: Strict runtime validation of incoming DataChannel JSON control messages.
- * Returns null on any malformed JSON, primitive/null payload, or schema mismatch.
- */
 export function parseTransferControlWire(raw: string): TransferControlWire | null {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_CONTROL_JSON_BYTES) {
     return null;
@@ -102,12 +129,7 @@ export function parseTransferControlWire(raw: string): TransferControlWire | nul
   }
 
   if (kind === "transfer_begin") {
-    const id = obj.id;
-    const name = obj.name;
-    const size = obj.size;
-    const sha256 = obj.sha256;
-    const mime = obj.mime;
-
+    const { id, name, size, sha256, mime } = obj;
     if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
     if (typeof name !== "string" || name.trim().length === 0 || name.length > 255) {
       return null;
@@ -131,21 +153,34 @@ export function parseTransferControlWire(raw: string): TransferControlWire | nul
       name,
       size,
       sha256: sha256.toLowerCase(),
-      mime: typeof mime === "string" && mime.trim().length > 0 ? mime : "application/octet-stream",
+      mime:
+        typeof mime === "string" && mime.trim().length > 0
+          ? mime
+          : "application/octet-stream",
+    };
+  }
+
+  if (kind === "transfer_accept") {
+    const { id, accepted, error } = obj;
+    if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
+    if (typeof accepted !== "boolean") return null;
+    if (error !== undefined && typeof error !== "string") return null;
+    return {
+      type: "transfer_accept",
+      id,
+      accepted,
+      ...(error !== undefined ? { error } : {}),
     };
   }
 
   if (kind === "transfer_end") {
-    const id = obj.id;
+    const { id } = obj;
     if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
     return { type: "transfer_end", id };
   }
 
   if (kind === "transfer_ack") {
-    const id = obj.id;
-    const status = obj.status;
-    const sha256 = obj.sha256;
-    const error = obj.error;
+    const { id, status, sha256, error } = obj;
     if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
     if (status !== "verified" && status !== "failed") return null;
     if (sha256 !== undefined && typeof sha256 !== "string") return null;
@@ -217,10 +252,6 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
     .join("");
 }
 
-/**
- * P2-05: Timeout-bounded & cancellable buffer drain waiter.
- * Prevents stalled DataChannels from deadlocking a peer's send queue.
- */
 function waitForBufferDrain(
   dc: RTCDataChannel,
   timeoutMs: number,
@@ -279,14 +310,21 @@ interface IncomingSession {
   mime: string;
   receivedBytes: number;
   expectedSeq: number;
+  chunkCount: number;
   useTauriDisk: boolean;
   chunks: ArrayBuffer[];
   writeChain: Promise<void>;
   replyChannel: RTCDataChannel | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
-  /** P2-02: Remains true during async SHA-256 + disk/Blob save so dispose() can cancel cleanly */
   finalizing: boolean;
   aborted: boolean;
+}
+
+interface PendingAcceptWaiter {
+  peerId: string;
+  resolve: (msg: TransferAcceptWire) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface PendingAckWaiter {
@@ -297,50 +335,64 @@ interface PendingAckWaiter {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface ActiveOutboundControl {
+  peerId: string;
+  abortController: AbortController;
+  remoteFailureError: string | null;
+}
+
 interface RetainedWebBlob {
   uiId: string;
   url: string;
   size: number;
+  savedByUser: boolean;
   item: FileTransferItem;
 }
 
 export interface FileTransferControllerOptions {
+  acceptTimeoutMs?: number;
   ackTimeoutMs?: number;
   incomingIdleTimeoutMs?: number;
   sendDrainTimeoutMs?: number;
   maxFileBytes?: number;
+  maxChunksPerFile?: number;
   maxConcurrentIncoming?: number;
   maxConcurrentIncomingPerPeer?: number;
   maxTotalBytesPerPeer?: number;
   maxTotalSessionBytes?: number;
   maxWebRetainedBlobBytes?: number;
+  maxOutboundQueueBytes?: number;
   getChannelForPeer?: (peerId: string) => RTCDataChannel | null;
 }
 
 export class FileTransferController {
   private readonly onUpdate: (item: FileTransferItem) => void;
+  private readonly acceptTimeoutMs: number;
   private readonly ackTimeoutMs: number;
   private readonly incomingIdleTimeoutMs: number;
   private readonly sendDrainTimeoutMs: number;
   private readonly maxFileBytes: number;
+  private readonly maxChunksPerFile: number;
   private readonly maxConcurrentIncoming: number;
   private readonly maxConcurrentIncomingPerPeer: number;
   private readonly maxTotalBytesPerPeer: number;
   private readonly maxTotalSessionBytes: number;
   private readonly maxWebRetainedBlobBytes: number;
+  private readonly maxOutboundQueueBytes: number;
   private readonly getChannelForPeer?: (peerId: string) => RTCDataChannel | null;
 
   private incomingByKey = new Map<string, IncomingSession>();
   private sendQueuesByPeer = new Map<string, Promise<void>>();
   private sendAbortsByPeer = new Map<string, AbortController>();
+  private activeOutboundByKey = new Map<string, ActiveOutboundControl>();
+  private pendingAccepts = new Map<string, PendingAcceptWaiter>();
   private pendingAcks = new Map<string, PendingAckWaiter>();
 
-  // P1-03: Cumulative byte accounting across active & completed incoming transfers
   private receivedBytesByPeer = new Map<string, number>();
   private totalReceivedSessionBytes = 0;
+  private queuedOutboundBytes = 0;
 
-  // P1-03: Bounded LRU retention of Web downloadable Blob ObjectURLs
-  private retainedWebBlobs: RetainedWebBlob[] = [];
+  private retainedWebBlobs = new Map<string, RetainedWebBlob>();
   private retainedWebBlobBytes = 0;
   private disposed = false;
 
@@ -349,12 +401,14 @@ export class FileTransferController {
     options: FileTransferControllerOptions = {}
   ) {
     this.onUpdate = onUpdate;
+    this.acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS;
     this.ackTimeoutMs = options.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
     this.incomingIdleTimeoutMs =
       options.incomingIdleTimeoutMs ?? DEFAULT_INCOMING_IDLE_TIMEOUT_MS;
     this.sendDrainTimeoutMs =
       options.sendDrainTimeoutMs ?? DEFAULT_SEND_DRAIN_TIMEOUT_MS;
     this.maxFileBytes = options.maxFileBytes ?? MAX_TRANSFER_FILE_BYTES;
+    this.maxChunksPerFile = options.maxChunksPerFile ?? DEFAULT_MAX_CHUNKS_PER_FILE;
     this.maxConcurrentIncoming =
       options.maxConcurrentIncoming ?? DEFAULT_MAX_CONCURRENT_INCOMING;
     this.maxConcurrentIncomingPerPeer =
@@ -364,7 +418,9 @@ export class FileTransferController {
     this.maxTotalSessionBytes =
       options.maxTotalSessionBytes ?? DEFAULT_MAX_TOTAL_SESSION_BYTES;
     this.maxWebRetainedBlobBytes =
-      options.maxWebRetainedBlobBytes ?? DEFAULT_MAX_WEB_RETAINED_BLOB_BYTES;
+      options.maxWebRetainedBlobBytes ?? computeDefaultWebMemoryCapBytes();
+    this.maxOutboundQueueBytes =
+      options.maxOutboundQueueBytes ?? DEFAULT_MAX_OUTBOUND_QUEUE_BYTES;
     this.getChannelForPeer = options.getChannelForPeer;
   }
 
@@ -376,6 +432,10 @@ export class FileTransferController {
     return this.retainedWebBlobBytes;
   }
 
+  public get outboundQueuedTotalBytes(): number {
+    return this.queuedOutboundBytes;
+  }
+
   public async sendFileToPeers(
     file: File,
     channelsByPeer: Map<string, RTCDataChannel>
@@ -384,42 +444,62 @@ export class FileTransferController {
       throw new Error("FileTransferController is disposed");
     }
     if (file.size > this.maxFileBytes) {
-      throw new Error(`File size exceeds ${Math.round(this.maxFileBytes / (1024 * 1024))} MiB limit`);
+      throw new Error(
+        `File size exceeds ${Math.round(this.maxFileBytes / (1024 * 1024))} MiB limit`
+      );
     }
 
-    const rawBuffer = await file.arrayBuffer();
-    const digest = await sha256Hex(rawBuffer);
-    const transferId = `ft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const openPeers = Array.from(channelsByPeer.entries()).filter(
+      ([, dc]) => dc.readyState === "open"
+    );
+    if (openPeers.length === 0) return;
 
-    const tasks: Promise<void>[] = [];
-    for (const [peerId, dc] of channelsByPeer.entries()) {
-      if (dc.readyState !== "open") continue;
-
-      const uiId = makeUiTransferId("send", peerId, transferId);
-      const item: FileTransferItem = {
-        id: uiId,
-        transferId,
-        direction: "send",
-        peerId,
-        name: file.name,
-        size: file.size,
-        transferred: 0,
-        sha256: digest,
-        status: "queued",
-      };
-      this.onUpdate({ ...item });
-
-      const prevQueue = this.sendQueuesByPeer.get(peerId) ?? Promise.resolve();
-      const nextTask = prevQueue
-        .catch(() => {})
-        .then(() =>
-          this.sendToSinglePeer(peerId, dc, transferId, file, rawBuffer, digest, item)
-        );
-      this.sendQueuesByPeer.set(peerId, nextTask);
-      tasks.push(nextTask);
+    // P2-05: Enforce total outbound queued memory cap (one shared rawBuffer held until all peer tasks finish)
+    if (this.queuedOutboundBytes + file.size > this.maxOutboundQueueBytes) {
+      throw new Error(
+        "Outbound file transfer queue memory limit reached; wait for current transfers to complete"
+      );
     }
 
-    await Promise.all(tasks);
+    this.queuedOutboundBytes += file.size;
+    let rawBuffer: ArrayBuffer | null = null;
+    try {
+      rawBuffer = await file.arrayBuffer();
+      const digest = await sha256Hex(rawBuffer);
+      const transferId = `ft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const bufRef = rawBuffer;
+
+      const tasks: Promise<void>[] = [];
+      for (const [peerId, dc] of openPeers) {
+        const uiId = makeUiTransferId("send", peerId, transferId);
+        const item: FileTransferItem = {
+          id: uiId,
+          transferId,
+          direction: "send",
+          peerId,
+          name: file.name,
+          size: file.size,
+          transferred: 0,
+          sha256: digest,
+          status: "queued",
+        };
+        this.onUpdate({ ...item });
+
+        const prevQueue = this.sendQueuesByPeer.get(peerId) ?? Promise.resolve();
+        const nextTask = prevQueue
+          .catch(() => {})
+          .then(() =>
+            this.sendToSinglePeer(peerId, dc, transferId, file, bufRef, digest, item)
+          );
+        this.sendQueuesByPeer.set(peerId, nextTask);
+        tasks.push(nextTask);
+      }
+
+      await Promise.all(tasks);
+    } finally {
+      rawBuffer = null;
+      this.queuedOutboundBytes = Math.max(0, this.queuedOutboundBytes - file.size);
+    }
   }
 
   private getPeerSendAbort(peerId: string): AbortController {
@@ -447,12 +527,26 @@ export class FileTransferController {
       return;
     }
 
-    const abortCtrl = this.getPeerSendAbort(peerId);
+    const peerAbort = this.getPeerSendAbort(peerId);
+    const txAbort = new AbortController();
+    const onPeerAbort = () => txAbort.abort();
+    peerAbort.signal.addEventListener("abort", onPeerAbort, { once: true });
+
+    const key = `${peerId}:${transferId}`;
+    const outboundCtrl: ActiveOutboundControl = {
+      peerId,
+      abortController: txAbort,
+      remoteFailureError: null,
+    };
+    this.activeOutboundByKey.set(key, outboundCtrl);
+
     item.status = "transferring";
     this.onUpdate({ ...item });
 
-    const ackKey = `${peerId}:${transferId}`;
     try {
+      // P2-01: Register accept waiter BEFORE sending transfer_begin so immediate rejection is never missed
+      const acceptPromise = this.registerAcceptWaiter(key, peerId);
+
       const begin: TransferBeginWire = {
         type: "transfer_begin",
         id: transferId,
@@ -463,12 +557,24 @@ export class FileTransferController {
       };
       dc.send(JSON.stringify(begin));
 
+      const acceptRes = await acceptPromise;
+      if (!acceptRes.accepted) {
+        throw new Error(acceptRes.error || "Receiver rejected file transfer");
+      }
+
+      // Stream binary chunks ONLY after receiver accepted; abort immediately on mid-transfer failure
       let seq = 0;
       for (let offset = 0; offset < rawBuffer.byteLength; offset += TRANSFER_CHUNK_BYTES) {
-        if (this.disposed || abortCtrl.signal.aborted || dc.readyState !== "open") {
+        if (outboundCtrl.remoteFailureError) {
+          throw new Error(outboundCtrl.remoteFailureError);
+        }
+        if (this.disposed || txAbort.signal.aborted || dc.readyState !== "open") {
           throw new Error("Transfer channel closed during send");
         }
-        await waitForBufferDrain(dc, this.sendDrainTimeoutMs, abortCtrl.signal);
+        await waitForBufferDrain(dc, this.sendDrainTimeoutMs, txAbort.signal);
+        if (outboundCtrl.remoteFailureError) {
+          throw new Error(outboundCtrl.remoteFailureError);
+        }
         const end = Math.min(offset + TRANSFER_CHUNK_BYTES, rawBuffer.byteLength);
         const frame = encodeTransferChunk(
           transferId,
@@ -481,8 +587,12 @@ export class FileTransferController {
         this.onUpdate({ ...item });
       }
 
-      await waitForBufferDrain(dc, this.sendDrainTimeoutMs, abortCtrl.signal);
-      const ackPromise = this.registerAckWaiter(ackKey, peerId, item);
+      if (outboundCtrl.remoteFailureError) {
+        throw new Error(outboundCtrl.remoteFailureError);
+      }
+
+      await waitForBufferDrain(dc, this.sendDrainTimeoutMs, txAbort.signal);
+      const ackPromise = this.registerAckWaiter(key, peerId, item);
 
       const finish: TransferEndWire = { type: "transfer_end", id: transferId };
       dc.send(JSON.stringify(finish));
@@ -491,7 +601,6 @@ export class FileTransferController {
       this.onUpdate({ ...item });
 
       const ack = await ackPromise;
-      // P2-01: Require verified status AND exact SHA-256 match with the sent file digest
       if (
         ack.status === "verified" &&
         typeof ack.sha256 === "string" &&
@@ -507,11 +616,34 @@ export class FileTransferController {
       }
       this.onUpdate({ ...item });
     } catch (err) {
-      this.clearAckWaiter(ackKey);
+      this.clearAcceptWaiter(key);
+      this.clearAckWaiter(key);
       item.status = "failed";
-      item.error = err instanceof Error ? err.message : String(err);
+      item.error =
+        outboundCtrl.remoteFailureError ||
+        (err instanceof Error ? err.message : String(err));
       this.onUpdate({ ...item });
+    } finally {
+      peerAbort.signal.removeEventListener("abort", onPeerAbort);
+      this.activeOutboundByKey.delete(key);
     }
+  }
+
+  private registerAcceptWaiter(key: string, peerId: string): Promise<TransferAcceptWire> {
+    return new Promise<TransferAcceptWire>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingAccepts.delete(key);
+        reject(new Error("Receiver accept handshake timed out"));
+      }, this.acceptTimeoutMs);
+      this.pendingAccepts.set(key, { peerId, resolve, reject, timer });
+    });
+  }
+
+  private clearAcceptWaiter(key: string): void {
+    const waiter = this.pendingAccepts.get(key);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    this.pendingAccepts.delete(key);
   }
 
   private registerAckWaiter(
@@ -536,40 +668,30 @@ export class FileTransferController {
   }
 
   /**
-   * Releases a Web Blob ObjectURL explicitly (e.g. after user downloads or dismisses it).
+   * P2-02: Marks a received Web Blob as downloaded/saved by the user.
+   */
+  public markDownloaded(uiId: string): void {
+    const entry = this.retainedWebBlobs.get(uiId);
+    if (!entry) return;
+    entry.savedByUser = true;
+    entry.item = { ...entry.item, status: "saved" };
+    this.onUpdate({ ...entry.item });
+  }
+
+  /**
+   * P2-02: Explicitly releases a retained Web Blob ObjectURL (user-triggered) to reclaim quota.
    */
   public releaseDownloadUrl(uiId: string): void {
-    const idx = this.retainedWebBlobs.findIndex((b) => b.uiId === uiId);
-    if (idx < 0) return;
-    const [entry] = this.retainedWebBlobs.splice(idx, 1);
+    const entry = this.retainedWebBlobs.get(uiId);
+    if (!entry) return;
+    this.retainedWebBlobs.delete(uiId);
     this.retainedWebBlobBytes = Math.max(0, this.retainedWebBlobBytes - entry.size);
     try {
       URL.revokeObjectURL(entry.url);
     } catch {
       // ignore
     }
-    this.onUpdate({ ...entry.item, downloadUrl: undefined });
-  }
-
-  private trackRetainedWebBlob(item: FileTransferItem, url: string, size: number): void {
-    this.retainedWebBlobs.push({ uiId: item.id, url, size, item: { ...item, downloadUrl: url } });
-    this.retainedWebBlobBytes += size;
-
-    // Evict oldest retained ObjectURLs if Web browser memory budget is exceeded
-    while (
-      this.retainedWebBlobs.length > 1 &&
-      this.retainedWebBlobBytes > this.maxWebRetainedBlobBytes
-    ) {
-      const oldest = this.retainedWebBlobs.shift();
-      if (!oldest) break;
-      this.retainedWebBlobBytes = Math.max(0, this.retainedWebBlobBytes - oldest.size);
-      try {
-        URL.revokeObjectURL(oldest.url);
-      } catch {
-        // ignore
-      }
-      this.onUpdate({ ...oldest.item, downloadUrl: undefined });
-    }
+    this.onUpdate({ ...entry.item, status: "released", downloadUrl: undefined });
   }
 
   public handleIncoming(
@@ -582,12 +704,13 @@ export class FileTransferController {
     const dc = replyChannel ?? this.getChannelForPeer?.(peerId) ?? null;
 
     if (typeof data === "string") {
-      // P2-04: Strict runtime validation (never throws on null/primitive/malformed JSON)
       const parsed = parseTransferControlWire(data);
       if (!parsed) return;
 
       if (parsed.type === "transfer_begin") {
         this.startIncoming(peerId, parsed, dc);
+      } else if (parsed.type === "transfer_accept") {
+        this.handleIncomingAccept(peerId, parsed);
       } else if (parsed.type === "transfer_end") {
         this.finishIncoming(peerId, parsed.id, dc);
       } else if (parsed.type === "transfer_ack") {
@@ -608,6 +731,20 @@ export class FileTransferController {
     if (!session || session.aborted || session.finalizing) return;
 
     this.resetIncomingIdleTimer(session);
+
+    // P2-05: Enforce per-chunk payload bounds & max chunk count per file
+    if (
+      decoded.payload.byteLength === 0 ||
+      decoded.payload.byteLength > MAX_SINGLE_CHUNK_PAYLOAD_BYTES
+    ) {
+      this.abortSession(session, "Invalid chunk payload size", dc);
+      return;
+    }
+    session.chunkCount += 1;
+    if (session.chunkCount > this.maxChunksPerFile) {
+      this.abortSession(session, "Maximum chunk count exceeded", dc);
+      return;
+    }
 
     if (decoded.seq !== session.expectedSeq) {
       this.abortSession(
@@ -653,13 +790,65 @@ export class FileTransferController {
     });
   }
 
+  private handleIncomingAccept(peerId: string, msg: TransferAcceptWire): void {
+    const key = `${peerId}:${msg.id}`;
+    const waiter = this.pendingAccepts.get(key);
+    if (!waiter || waiter.peerId !== peerId) return;
+    clearTimeout(waiter.timer);
+    this.pendingAccepts.delete(key);
+    waiter.resolve(msg);
+  }
+
   private handleIncomingAck(peerId: string, ack: TransferAckWire): void {
     const ackKey = `${peerId}:${ack.id}`;
+
+    // If receiver sent an early failure ACK while sender is still waiting for accept or streaming chunks, abort immediately!
+    if (ack.status === "failed") {
+      const acceptWaiter = this.pendingAccepts.get(ackKey);
+      if (acceptWaiter && acceptWaiter.peerId === peerId) {
+        clearTimeout(acceptWaiter.timer);
+        this.pendingAccepts.delete(ackKey);
+        acceptWaiter.resolve({
+          type: "transfer_accept",
+          id: ack.id,
+          accepted: false,
+          error: ack.error || "Receiver rejected file transfer",
+        });
+        return;
+      }
+
+      const outbound = this.activeOutboundByKey.get(ackKey);
+      if (outbound && outbound.peerId === peerId) {
+        outbound.remoteFailureError = ack.error || "Receiver aborted file transfer";
+        outbound.abortController.abort();
+      }
+    }
+
     const waiter = this.pendingAcks.get(ackKey);
     if (!waiter || waiter.peerId !== peerId) return;
     clearTimeout(waiter.timer);
     this.pendingAcks.delete(ackKey);
     waiter.resolve(ack);
+  }
+
+  private sendAccept(
+    dc: RTCDataChannel | null,
+    transferId: string,
+    accepted: boolean,
+    error?: string
+  ): void {
+    if (!dc || dc.readyState !== "open") return;
+    const msg: TransferAcceptWire = {
+      type: "transfer_accept",
+      id: transferId,
+      accepted,
+      ...(error ? { error } : {}),
+    };
+    try {
+      dc.send(JSON.stringify(msg));
+    } catch {
+      // ignore if channel closed simultaneously
+    }
   }
 
   private sendAck(
@@ -712,7 +901,8 @@ export class FileTransferController {
   ): void {
     const uiId = makeUiTransferId("receive", peerId, begin.id);
     const rejectBegin = (reason: string) => {
-      this.sendAck(replyChannel, begin.id, "failed", { error: reason });
+      // P2-01: Send immediate transfer_accept(accepted=false) so sender stops BEFORE streaming chunks
+      this.sendAccept(replyChannel, begin.id, false, reason);
       this.onUpdate({
         id: uiId,
         transferId: begin.id,
@@ -734,33 +924,35 @@ export class FileTransferController {
 
     const key = `${peerId}:${begin.id}`;
     if (this.incomingByKey.has(key)) {
-      this.sendAck(replyChannel, begin.id, "failed", {
-        error: "Duplicate active transfer ID",
-      });
+      this.sendAccept(replyChannel, begin.id, false, "Duplicate active transfer ID");
       return;
     }
 
-    // P1-03: Enforce concurrent session limits (total & per-peer)
     if (this.incomingByKey.size >= this.maxConcurrentIncoming) {
       rejectBegin("Too many concurrent incoming file transfers");
       return;
     }
+
     let peerActive = 0;
     let peerInFlightBytes = 0;
     let totalInFlightBytes = 0;
+    let webInFlightBytes = 0;
     for (const active of this.incomingByKey.values()) {
       totalInFlightBytes += active.size;
+      if (!active.useTauriDisk) {
+        webInFlightBytes += active.size;
+      }
       if (active.peerId === peerId) {
         peerActive += 1;
         peerInFlightBytes += active.size;
       }
     }
+
     if (peerActive >= this.maxConcurrentIncomingPerPeer) {
       rejectBegin("Too many concurrent incoming transfers from this peer");
       return;
     }
 
-    // P1-03: Enforce cumulative byte quotas (per-peer & whole session)
     const peerCommitted = this.receivedBytesByPeer.get(peerId) ?? 0;
     if (peerCommitted + peerInFlightBytes + begin.size > this.maxTotalBytesPerPeer) {
       rejectBegin("Per-peer total received file quota exceeded");
@@ -775,6 +967,25 @@ export class FileTransferController {
     }
 
     const useTauriDisk = isTauriRuntime();
+
+    // P2-02 & P2-05: On Web, enforce strict total memory cap (retained Blobs + in-flight incoming)
+    // WITHOUT silently evicting unsaved received files, and enforce single-file <= cap too!
+    if (!useTauriDisk) {
+      if (begin.size > this.maxWebRetainedBlobBytes) {
+        rejectBegin("File exceeds receiver browser memory retention limit");
+        return;
+      }
+      if (
+        this.retainedWebBlobBytes + webInFlightBytes + begin.size >
+        this.maxWebRetainedBlobBytes
+      ) {
+        rejectBegin(
+          "Receiver browser memory budget full; release saved files before sending more"
+        );
+        return;
+      }
+    }
+
     const session: IncomingSession = {
       key,
       uiId,
@@ -786,6 +997,7 @@ export class FileTransferController {
       mime: begin.mime,
       receivedBytes: 0,
       expectedSeq: 0,
+      chunkCount: 0,
       useTauriDisk,
       chunks: [],
       writeChain: Promise.resolve(),
@@ -795,6 +1007,9 @@ export class FileTransferController {
       aborted: false,
     };
 
+    this.incomingByKey.set(key, session);
+    this.resetIncomingIdleTimer(session);
+
     if (useTauriDisk) {
       session.writeChain = invoke("transfer_receive_begin", {
         req: {
@@ -803,11 +1018,20 @@ export class FileTransferController {
           expected_size: begin.size,
           expected_sha256: begin.sha256,
         },
-      }).then(() => {});
+      })
+        .then(() => {
+          if (!session.aborted && !this.disposed) {
+            this.sendAccept(replyChannel, begin.id, true);
+          }
+        })
+        .catch((err) => {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.sendAccept(replyChannel, begin.id, false, reason);
+          this.abortSession(session, reason, null);
+        });
+    } else {
+      this.sendAccept(replyChannel, begin.id, true);
     }
-
-    this.incomingByKey.set(key, session);
-    this.resetIncomingIdleTimer(session);
 
     this.onUpdate({
       id: session.uiId,
@@ -831,7 +1055,6 @@ export class FileTransferController {
     const session = this.incomingByKey.get(key);
     if (!session || session.aborted || session.finalizing) return;
 
-    // P2-02: Keep session registered under `finalizing = true` until async verification completes!
     session.finalizing = true;
     this.clearIncomingIdleTimer(session);
 
@@ -872,11 +1095,15 @@ export class FileTransferController {
         session.chunks = [];
         const actualSha = await sha256Hex(await blob.arrayBuffer());
 
-        // Re-check cancellation right after async hashing BEFORE creating any ObjectURL
         if (session.aborted || this.disposed) return;
 
         if (blob.size !== session.size || actualSha !== session.expectedSha256) {
           throw new Error("SHA-256 verification failed");
+        }
+
+        // Strict re-check before retaining ObjectURL (never evict unsaved files silently)
+        if (this.retainedWebBlobBytes + blob.size > this.maxWebRetainedBlobBytes) {
+          throw new Error("Receiver browser memory retention limit exceeded");
         }
 
         const downloadUrl = URL.createObjectURL(blob);
@@ -894,7 +1121,15 @@ export class FileTransferController {
           status: "verified",
           downloadUrl,
         };
-        this.trackRetainedWebBlob(verifiedItem, downloadUrl, blob.size);
+        this.retainedWebBlobs.set(verifiedItem.id, {
+          uiId: verifiedItem.id,
+          url: downloadUrl,
+          size: blob.size,
+          savedByUser: false,
+          item: verifiedItem,
+        });
+        this.retainedWebBlobBytes += blob.size;
+
         this.sendAck(dc, session.id, "verified", { sha256: actualSha });
         this.onUpdate(verifiedItem);
       })
@@ -969,17 +1204,23 @@ export class FileTransferController {
   }
 
   public handlePeerDisconnected(peerId: string, reason = "Peer disconnected"): void {
-    // Cancel any in-progress send buffer waits for this peer (P2-05)
     const sendAbort = this.sendAbortsByPeer.get(peerId);
     if (sendAbort) {
       sendAbort.abort();
       this.sendAbortsByPeer.delete(peerId);
     }
 
-    // Abort all active AND finalizing incoming sessions from this peer (P2-02)
     for (const session of Array.from(this.incomingByKey.values())) {
       if (session.peerId === peerId) {
         this.abortSession(session, reason, null);
+      }
+    }
+
+    for (const [key, waiter] of Array.from(this.pendingAccepts.entries())) {
+      if (waiter.peerId === peerId) {
+        clearTimeout(waiter.timer);
+        this.pendingAccepts.delete(key);
+        waiter.reject(new Error(reason));
       }
     }
 
@@ -1003,10 +1244,21 @@ export class FileTransferController {
     }
     this.sendAbortsByPeer.clear();
 
+    for (const ctrl of this.activeOutboundByKey.values()) {
+      ctrl.abortController.abort();
+    }
+    this.activeOutboundByKey.clear();
+
     for (const session of Array.from(this.incomingByKey.values())) {
       this.abortSession(session, "Session ended", null);
     }
     this.incomingByKey.clear();
+
+    for (const [key, waiter] of Array.from(this.pendingAccepts.entries())) {
+      clearTimeout(waiter.timer);
+      this.pendingAccepts.delete(key);
+      waiter.reject(new Error("Session ended"));
+    }
 
     for (const [ackKey, waiter] of Array.from(this.pendingAcks.entries())) {
       clearTimeout(waiter.timer);
@@ -1016,14 +1268,14 @@ export class FileTransferController {
 
     this.sendQueuesByPeer.clear();
 
-    for (const entry of this.retainedWebBlobs) {
+    for (const entry of this.retainedWebBlobs.values()) {
       try {
         URL.revokeObjectURL(entry.url);
       } catch {
         // ignore
       }
     }
-    this.retainedWebBlobs = [];
+    this.retainedWebBlobs.clear();
     this.retainedWebBlobBytes = 0;
   }
 }

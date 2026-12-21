@@ -30,6 +30,7 @@ import {
 } from "./media/settingsStore";
 import type { CaptureSourceInfo } from "./media/tauriNativeShare";
 import {
+  DEFAULT_MAX_HISTORY_ITEMS,
   FileTransferController,
   type FileTransferItem,
 } from "./rtc/fileTransfer";
@@ -219,12 +220,34 @@ export const App: React.FC = () => {
       (updated) => {
         setTransfers((prev) => {
           const idx = prev.findIndex((item) => item.id === updated.id);
+          let next: FileTransferItem[];
           if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = updated;
-            return copy;
+            next = [...prev];
+            next[idx] = updated;
+          } else {
+            next = [...prev, updated];
           }
-          return [...prev, updated];
+          // P2-05: Bound UI transfer history without dropping items that still hold an active downloadUrl
+          if (next.length > DEFAULT_MAX_HISTORY_ITEMS) {
+            const pruned: FileTransferItem[] = [];
+            let excess = next.length - DEFAULT_MAX_HISTORY_ITEMS;
+            for (const entry of next) {
+              const canPrune =
+                excess > 0 &&
+                !entry.downloadUrl &&
+                (entry.status === "failed" ||
+                  entry.status === "released" ||
+                  entry.status === "verified" ||
+                  entry.status === "saved");
+              if (canPrune) {
+                excess -= 1;
+                continue;
+              }
+              pruned.push(entry);
+            }
+            return pruned;
+          }
+          return next;
         });
       },
       {
@@ -1191,6 +1214,16 @@ export const App: React.FC = () => {
                         {t("fileVerified")}
                       </span>
                     )}
+                    {ft.status === "saved" && (
+                      <span className="ok-text" data-testid="transfer-saved">
+                        {t("fileSaved")}
+                      </span>
+                    )}
+                    {ft.status === "released" && (
+                      <span className="pending-text" data-testid="transfer-released">
+                        {t("fileReleased")}
+                      </span>
+                    )}
                     {ft.status === "failed" && (
                       <span className="err-text">
                         {t("fileFailed", { error: ft.error ?? "error" })}
@@ -1198,9 +1231,23 @@ export const App: React.FC = () => {
                     )}
                     {ft.savedPath && <div className="saved-path">{ft.savedPath}</div>}
                     {ft.downloadUrl && (
-                      <a href={ft.downloadUrl} download={ft.name} className="download-link">
-                        {t("fileDownload")}
-                      </a>
+                      <div className="transfer-actions">
+                        <a
+                          href={ft.downloadUrl}
+                          download={ft.name}
+                          className="download-link"
+                          onClick={() => fileTransferRef.current?.markDownloaded(ft.id)}
+                        >
+                          {t("fileDownload")}
+                        </a>
+                        <button
+                          type="button"
+                          className="small-btn"
+                          onClick={() => fileTransferRef.current?.releaseDownloadUrl(ft.id)}
+                        >
+                          {t("fileReleaseBtn")}
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>

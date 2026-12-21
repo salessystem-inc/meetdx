@@ -8,6 +8,8 @@ import type {
   SignalType,
 } from "./types";
 
+export const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
+
 export class SignalingHttpError extends Error {
   public readonly status: number;
   public readonly errorCode: string;
@@ -20,22 +22,35 @@ export class SignalingHttpError extends Error {
   }
 }
 
+export class SignalingTimeoutError extends Error {
+  public readonly timeoutMs: number;
+
+  constructor(path: string, timeoutMs: number) {
+    super(`Signaling request timed out after ${timeoutMs}ms (${path})`);
+    this.name = "SignalingTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export interface SignalingClientOptions {
   apiBaseUrl: string;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }
 
 export class SignalingClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
+  private readonly defaultTimeoutMs: number;
 
   constructor(options: SignalingClientOptions) {
     this.baseUrl = options.apiBaseUrl.replace(/\/+$/, "");
     this.fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.defaultTimeoutMs = Math.max(250, options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
   }
 
   public async preflight(): Promise<PreflightResponse> {
-    const res = await this.fetchFn(`${this.baseUrl}/preflight.php`, {
+    const res = await this.fetchWithTimeout(`${this.baseUrl}/preflight.php`, {
       method: "GET",
     });
     const data = (await res.json().catch(() => null)) as PreflightResponse | null;
@@ -119,16 +134,22 @@ export class SignalingClient {
     toPeerId: string;
     type: SignalType;
     payload: SignalPayload;
-  }): Promise<{ ok: true; signal_id: number; server_time: number }> {
+    clientSignalId?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<{ ok: true; signal_id: number; deduplicated?: boolean; server_time: number }> {
     return this.request("signal.php?action=send", {
       method: "POST",
       token: params.token,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
       body: {
         room_id: params.roomId,
         from_peer_id: params.fromPeerId,
         to_peer_id: params.toPeerId,
         type: params.type,
         payload: params.payload,
+        ...(params.clientSignalId ? { client_signal_id: params.clientSignalId } : {}),
       },
     });
   }
@@ -140,6 +161,7 @@ export class SignalingClient {
     afterId: number;
     ackId: number;
     signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<PollSignalsResponse> {
     const qs = new URLSearchParams({
       action: "poll",
@@ -152,6 +174,7 @@ export class SignalingClient {
       method: "GET",
       token: params.token,
       signal: params.signal,
+      timeoutMs: params.timeoutMs,
     });
   }
 
@@ -161,17 +184,63 @@ export class SignalingClient {
     token: string;
     afterId: number;
     signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<HeartbeatResponse> {
     return this.request<HeartbeatResponse>("signal.php?action=heartbeat", {
       method: "POST",
       token: params.token,
       signal: params.signal,
+      timeoutMs: params.timeoutMs,
       body: {
         room_id: params.roomId,
         peer_id: params.peerId,
         after_id: params.afterId,
       },
     });
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    callerSignal?: AbortSignal,
+    timeoutOverrideMs?: number
+  ): Promise<Response> {
+    // keepalive unload calls cannot reliably run custom timers; pass through directly
+    if (init.keepalive) {
+      return this.fetchFn(url, { ...init, signal: callerSignal });
+    }
+
+    const timeoutMs = Math.max(250, timeoutOverrideMs ?? this.defaultTimeoutMs);
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort();
+      } else {
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      return await this.fetchFn(url, { ...init, signal: controller.signal });
+    } catch (err) {
+      if (timedOut) {
+        throw new SignalingTimeoutError(url, timeoutMs);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal) {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+      }
+    }
   }
 
   private async request<T>(
@@ -182,6 +251,7 @@ export class SignalingClient {
       body?: Record<string, unknown>;
       signal?: AbortSignal;
       keepalive?: boolean;
+      timeoutMs?: number;
     }
   ): Promise<T> {
     const headers: Record<string, string> = {};
@@ -193,13 +263,17 @@ export class SignalingClient {
       headers["X-MeetDX-Token"] = init.token;
     }
 
-    const res = await this.fetchFn(`${this.baseUrl}/${path}`, {
-      method: init.method,
-      headers,
-      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: init.signal,
-      keepalive: init.keepalive,
-    });
+    const res = await this.fetchWithTimeout(
+      `${this.baseUrl}/${path}`,
+      {
+        method: init.method,
+        headers,
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+        keepalive: init.keepalive,
+      },
+      init.signal,
+      init.timeoutMs
+    );
 
     const data = (await res.json().catch(() => null)) as
       | (Record<string, unknown> & { ok?: boolean; error?: string; message?: string })

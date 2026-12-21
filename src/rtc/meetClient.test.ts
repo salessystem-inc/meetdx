@@ -3,7 +3,7 @@ import { createFallbackCoreRuntime } from "./coreAdapter";
 import { normalizeIceServers } from "./iceConfig";
 import { MeetClient } from "./meetClient";
 import { PeerLink } from "./peerLink";
-import { SignalingHttpError, type SignalingClient } from "./signalingClient";
+import { SignalingHttpError, SignalingTimeoutError, type SignalingClient } from "./signalingClient";
 
 class FakeDataChannel {
   public readyState: RTCDataChannelState = "connecting";
@@ -526,6 +526,147 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     // 1st + 2nd attempt rejected with 429, 3rd attempt succeeded
     expect(sendSignalSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
     expect(client.isRunning).toBe(true);
+
+    await client.leave();
+  });
+  it("P1-01: keeps own session and remaining peers alive when one target peer returns 404 TARGET_NOT_FOUND", async () => {
+    vi.useFakeTimers();
+
+    const pcsByOrder: FakePeerConnection[] = [];
+    const terminated: string[] = [];
+
+    const sendSignalSpy = vi.fn().mockImplementation(async (params: { toPeerId: string }) => {
+      if (params.toPeerId === "peer_b") {
+        throw new SignalingHttpError("Target peer not found in room", 404, "TARGET_NOT_FOUND");
+      }
+      return { ok: true, signal_id: 10, server_time: 1001 };
+    });
+
+    const mockSignaling = {
+      joinRoom: vi.fn().mockResolvedValue({
+        ok: true,
+        room_id: "room-3way",
+        title: "3Way",
+        peer_id: "peer_z", // impolite against peer_b and peer_c -> sends Offers to both
+        token: "tok_z",
+        role: "host",
+        mode: "p2p",
+        locked: false,
+        peers: [
+          { peer_id: "peer_b", display_name: "B", role: "participant" },
+          { peer_id: "peer_c", display_name: "C", role: "participant" },
+          { peer_id: "peer_z", display_name: "Z", role: "host" },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 400,
+        heartbeat_interval_ms: 5000,
+        server_time: 1000,
+      }),
+      pollSignals: vi.fn().mockResolvedValue({
+        ok: true,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer_c", display_name: "C", role: "participant" },
+          { peer_id: "peer_z", display_name: "Z", role: "host" },
+        ],
+        locked: false,
+        server_time: 1001,
+      }),
+      heartbeat: vi.fn(),
+      sendSignal: sendSignalSpy,
+      leaveRoom: vi.fn().mockResolvedValue(undefined),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      events: {
+        onSessionTerminated: (reason) => terminated.push(reason),
+      },
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcsByOrder.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-3way", displayName: "Z" });
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Own session MUST remain running, zero termination events, peer_b PC closed, peer_c PC open!
+    expect(client.isRunning).toBe(true);
+    expect(terminated).toEqual([]);
+    expect(pcsByOrder[0].closed).toBe(true); // peer_b dropped
+    expect(pcsByOrder[1].closed).toBe(false); // peer_c intact
+
+    await client.leave();
+  });
+
+  it("P2-04: reuses the exact same clientSignalId across SignalingTimeoutError retries", async () => {
+    vi.useFakeTimers();
+
+    const seenIds: string[] = [];
+    const sendSignalSpy = vi.fn().mockImplementation(async (params: { clientSignalId?: string }) => {
+      seenIds.push(params.clientSignalId ?? "");
+      if (seenIds.length === 1) {
+        throw new SignalingTimeoutError("/api/signal.php", 8000);
+      }
+      return { ok: true, signal_id: 55, deduplicated: true, server_time: 1002 };
+    });
+
+    const mockSignaling = {
+      joinRoom: vi.fn().mockResolvedValue({
+        ok: true,
+        room_id: "room-idemp",
+        title: "Idemp",
+        peer_id: "peer_z",
+        token: "tok_z",
+        role: "host",
+        mode: "p2p",
+        locked: false,
+        peers: [
+          { peer_id: "peer_a", display_name: "A", role: "participant" },
+          { peer_id: "peer_z", display_name: "Z", role: "host" },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 400,
+        heartbeat_interval_ms: 5000,
+        server_time: 1000,
+      }),
+      pollSignals: vi.fn().mockResolvedValue({
+        ok: true,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer_a", display_name: "A", role: "participant" },
+          { peer_id: "peer_z", display_name: "Z", role: "host" },
+        ],
+        locked: false,
+        server_time: 1000,
+      }),
+      heartbeat: vi.fn(),
+      sendSignal: sendSignalSpy,
+      leaveRoom: vi.fn().mockResolvedValue(undefined),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      signalRetryBaseMs: 15,
+      pcFactory: () => new FakePeerConnection() as unknown as RTCPeerConnection,
+    });
+
+    await client.join({ roomId: "room-idemp", displayName: "Z" });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(seenIds.length).toBeGreaterThanOrEqual(2);
+    expect(seenIds[0].length).toBeGreaterThan(0);
+    expect(seenIds[0]).toBe(seenIds[1]);
 
     await client.leave();
   });

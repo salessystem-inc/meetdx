@@ -78,8 +78,20 @@ final class SignalingService
                 ON signals(room_id, to_peer_id, id);
             CREATE INDEX IF NOT EXISTS idx_signals_created
                 ON signals(created_at);
+            CREATE TABLE IF NOT EXISTS signal_dedupe (
+                room_id TEXT NOT NULL,
+                from_peer_id TEXT NOT NULL,
+                client_signal_id TEXT NOT NULL,
+                signal_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (room_id, from_peer_id, client_signal_id),
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_rooms_activity
                 ON rooms(last_activity_at);
+            CREATE INDEX IF NOT EXISTS idx_signal_dedupe_created
+                ON signal_dedupe(created_at);
         SQL);
     }
 
@@ -385,7 +397,8 @@ final class SignalingService
         string $toPeerId,
         string $type,
         array $payload,
-        ?int $now = null
+        ?int $now = null,
+        ?string $clientSignalId = null
     ): array {
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
@@ -403,8 +416,43 @@ final class SignalingService
             throw new ApiException('Signal payload too large', 413, 'SIGNAL_TOO_LARGE');
         }
 
-        // Authenticate before consuming rate-limit buckets so forged tokens cannot DoS valid peers
+        $dedupeId = null;
+        if ($clientSignalId !== null && trim($clientSignalId) !== '') {
+            $trimmedId = trim($clientSignalId);
+            if (preg_match('/^[a-zA-Z0-9._-]{1,64}$/', $trimmedId) !== 1) {
+                throw new ApiException('Invalid client_signal_id format', 400, 'INVALID_CLIENT_SIGNAL_ID');
+            }
+            $dedupeId = $trimmedId;
+        }
+
+        // Authenticate before dedupe/rate-limit so forged tokens cannot probe or DoS valid peers
         $this->authenticatePeer($roomId, $fromPeerId, $token);
+
+        // P2-04: Fast-path idempotency check before consuming rate-limit or queue quota
+        if ($dedupeId !== null) {
+            $dupStmt = $this->pdo->prepare(<<<'SQL'
+                SELECT signal_id
+                FROM signal_dedupe
+                WHERE room_id = :room_id
+                  AND from_peer_id = :from_peer_id
+                  AND client_signal_id = :client_signal_id
+            SQL);
+            $dupStmt->execute([
+                ':room_id'          => $roomId,
+                ':from_peer_id'     => $fromPeerId,
+                ':client_signal_id' => $dedupeId,
+            ]);
+            $existingSignalId = $dupStmt->fetchColumn();
+            $dupStmt->closeCursor();
+            if ($existingSignalId !== false) {
+                return [
+                    'ok'           => true,
+                    'signal_id'    => (int) $existingSignalId,
+                    'deduplicated' => true,
+                    'server_time'  => $now,
+                ];
+            }
+        }
 
         $peerMax = (int) ($this->config['signal_rate_peer_max'] ?? 180);
         $peerWin = (int) ($this->config['signal_rate_peer_window_sec'] ?? 60);
@@ -421,6 +469,7 @@ final class SignalingService
         $maxPeerQueue = (int) ($this->config['max_pending_signals_per_peer'] ?? 100);
         $maxRoomQueue = (int) ($this->config['max_pending_signals_per_room'] ?? 500);
 
+        $deduplicated = false;
         $signalId = $this->runImmediateTransaction(function () use (
             $roomId,
             $fromPeerId,
@@ -430,9 +479,33 @@ final class SignalingService
             $encoded,
             $now,
             $maxPeerQueue,
-            $maxRoomQueue
+            $maxRoomQueue,
+            $dedupeId,
+            &$deduplicated
         ): int {
             $this->authenticatePeer($roomId, $fromPeerId, $token);
+
+            // Re-check idempotency atomically inside BEGIN IMMEDIATE for concurrent retry races
+            if ($dedupeId !== null) {
+                $dupStmt = $this->pdo->prepare(<<<'SQL'
+                    SELECT signal_id
+                    FROM signal_dedupe
+                    WHERE room_id = :room_id
+                      AND from_peer_id = :from_peer_id
+                      AND client_signal_id = :client_signal_id
+                SQL);
+                $dupStmt->execute([
+                    ':room_id'          => $roomId,
+                    ':from_peer_id'     => $fromPeerId,
+                    ':client_signal_id' => $dedupeId,
+                ]);
+                $existingId = $dupStmt->fetchColumn();
+                $dupStmt->closeCursor();
+                if ($existingId !== false) {
+                    $deduplicated = true;
+                    return (int) $existingId;
+                }
+            }
 
             $targetCheck = $this->pdo->prepare(
                 'SELECT 1 FROM peers WHERE room_id = :room_id AND peer_id = :peer_id'
@@ -481,16 +554,32 @@ final class SignalingService
                 ':created_at'   => $now,
             ]);
 
+            $insertedId = (int) $this->pdo->lastInsertId();
+            if ($dedupeId !== null) {
+                $recDup = $this->pdo->prepare(<<<'SQL'
+                    INSERT OR IGNORE INTO signal_dedupe (room_id, from_peer_id, client_signal_id, signal_id, created_at)
+                    VALUES (:room_id, :from_peer_id, :client_signal_id, :signal_id, :created_at)
+                SQL);
+                $recDup->execute([
+                    ':room_id'          => $roomId,
+                    ':from_peer_id'     => $fromPeerId,
+                    ':client_signal_id' => $dedupeId,
+                    ':signal_id'        => $insertedId,
+                    ':created_at'       => $now,
+                ]);
+            }
+
             $this->touchPeerAndRoom($roomId, $fromPeerId, $now);
-            return (int) $this->pdo->lastInsertId();
+            return $insertedId;
         });
 
         $this->cleanup($now, false);
 
         return [
-            'ok'          => true,
-            'signal_id'   => $signalId,
-            'server_time' => $now,
+            'ok'           => true,
+            'signal_id'    => $signalId,
+            'deduplicated' => $deduplicated,
+            'server_time'  => $now,
         ];
     }
 
@@ -674,6 +763,9 @@ final class SignalingService
             SQL);
             $delSignals->execute([':cutoff' => $signalCutoff]);
             $deletedSignals = $delSignals->rowCount();
+
+            $delDedupe = $this->pdo->prepare('DELETE FROM signal_dedupe WHERE created_at < :cutoff');
+            $delDedupe->execute([':cutoff' => $signalCutoff]);
 
             $delRooms = $this->pdo->prepare(<<<'SQL'
                 DELETE FROM rooms

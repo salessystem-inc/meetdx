@@ -547,3 +547,9 @@ select {
   color: var(--muted);
   font-style: italic;
 }
+
+.transfer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

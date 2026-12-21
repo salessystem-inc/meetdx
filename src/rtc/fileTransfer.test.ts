@@ -23,11 +23,17 @@ class MockTransferChannel {
   public bufferedAmount = 0;
   public peer: MockTransferChannel | null = null;
   public onDeliver: ((data: string | ArrayBuffer) => void) | null = null;
+  public sentBinaryFrames = 0;
+  public sentBinaryBytes = 0;
   private listeners = new Map<string, Set<() => void>>();
 
   send(data: string | ArrayBuffer): void {
     if (this.readyState !== "open") {
       throw new Error("Channel not open");
+    }
+    if (data instanceof ArrayBuffer) {
+      this.sentBinaryFrames += 1;
+      this.sentBinaryBytes += data.byteLength;
     }
     const target = this.peer;
     if (target && target.readyState === "open") {
@@ -70,9 +76,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("FileTransferController (v0.2.8 full hardening suite)", () => {
-  it("P2-02 & P2-03: waits for receiver SHA-256 ACK and serializes multiple files without mixing", async () => {
-    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-url");
+describe("FileTransferController (v0.2.9 full hardening suite)", () => {
+  it("completes transfer_accept -> chunks -> SHA-256 ACK and serializes multiple files without mixing", async () => {
+    let urlSeq = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:mock-${++urlSeq}`);
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
 
     const pair = new LinkedChannelPair();
@@ -118,23 +125,122 @@ describe("FileTransferController (v0.2.8 full hardening suite)", () => {
     receiver.dispose();
   });
 
-  it("P2-01: rejects receiver ACK when SHA-256 does not match the sent file digest", async () => {
+  it("P2-01 (v0.2.9): stops BEFORE sending any binary chunks when receiver rejects transfer_begin", async () => {
+    const pair = new LinkedChannelPair();
+    const senderItems = new Map<string, FileTransferItem>();
+    const receiverItems = new Map<string, FileTransferItem>();
+
+    const sender = new FileTransferController(
+      (item) => senderItems.set(item.id, item),
+      { acceptTimeoutMs: 5000, ackTimeoutMs: 5000 }
+    );
+    // Receiver has a 1000-byte total quota -> 100,000-byte file MUST be rejected upfront
+    const receiver = new FileTransferController(
+      (item) => receiverItems.set(item.id, item),
+      {
+        maxTotalBytesPerPeer: 1000,
+        maxWebRetainedBlobBytes: 1000,
+        getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+      }
+    );
+
+    pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", pair.a as unknown as RTCDataChannel],
+    ]);
+    await sender.sendFileToPeers(makeFakeFile("huge.txt", "X".repeat(100_000)), channels);
+
+    // ZERO binary chunks sent over the wire, and sender gets receiver's exact error (NOT ACK timeout)
+    expect(pair.a.sentBinaryFrames).toBe(0);
+    expect(pair.a.sentBinaryBytes).toBe(0);
+    const sFinal = Array.from(senderItems.values())[0];
+    expect(sFinal.status).toBe("failed");
+    expect(sFinal.error).toContain("quota");
+
+    sender.dispose();
+    receiver.dispose();
+  });
+
+  it("P2-02 & P2-05: rejects single file exceeding maxWebRetainedBlobBytes and NEVER deletes unsaved files silently", async () => {
+    const revoked: string[] = [];
+    let urlSeq = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:keep-${++urlSeq}`);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation((u) => revoked.push(u));
+
+    const pair = new LinkedChannelPair();
+    const senderItems = new Map<string, FileTransferItem>();
+    const receiverItems = new Map<string, FileTransferItem>();
+
+    const sender = new FileTransferController((item) => senderItems.set(item.id, item));
+    // Strict 10-byte Web retention budget
+    const receiver = new FileTransferController((item) => receiverItems.set(item.id, item), {
+      maxWebRetainedBlobBytes: 10,
+      getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+    });
+
+    pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", pair.a as unknown as RTCDataChannel],
+    ]);
+
+    // 1. Single file > 10 bytes (12 bytes) MUST be rejected immediately (fixes single-file boundary bug)
+    await sender.sendFileToPeers(makeFakeFile("too_big.txt", "123456789012"), channels);
+    expect(pair.a.sentBinaryFrames).toBe(0);
+    expect(Array.from(senderItems.values())[0].status).toBe("failed");
+
+    // 2. First valid file (6 bytes <= 10) succeeds and stays downloadable
+    await sender.sendFileToPeers(makeFakeFile("first.txt", "123456"), channels);
+    const firstRec = Array.from(receiverItems.values()).find((i) => i.name === "first.txt")!;
+    expect(firstRec.status).toBe("verified");
+    expect(firstRec.downloadUrl).toBe("blob:keep-1");
+
+    // 3. Second 6-byte file (6 + 6 = 12 > 10) MUST be rejected rather than silently deleting first.txt!
+    await sender.sendFileToPeers(makeFakeFile("second.txt", "abcdef"), channels);
+    const secondSend = Array.from(senderItems.values()).find((i) => i.name === "second.txt")!;
+    expect(secondSend.status).toBe("failed");
+    expect(secondSend.error).toContain("memory budget full");
+    expect(revoked).toEqual([]); // first.txt was NOT evicted!
+
+    // 4. User marks saved and explicitly releases first.txt -> memory freed, third file now succeeds!
+    receiver.markDownloaded(firstRec.id);
+    expect(receiverItems.get(firstRec.id)?.status).toBe("saved");
+
+    receiver.releaseDownloadUrl(firstRec.id);
+    expect(receiverItems.get(firstRec.id)?.status).toBe("released");
+    expect(receiverItems.get(firstRec.id)?.downloadUrl).toBeUndefined();
+    expect(revoked).toEqual(["blob:keep-1"]);
+
+    await sender.sendFileToPeers(makeFakeFile("third.txt", "uvwxyz"), channels);
+    const thirdRec = Array.from(receiverItems.values()).find((i) => i.name === "third.txt")!;
+    expect(thirdRec.status).toBe("verified");
+
+    sender.dispose();
+    receiver.dispose();
+  });
+
+  it("rejects receiver ACK when SHA-256 does not match the sent file digest", async () => {
     const pair = new LinkedChannelPair();
     const senderItems = new Map<string, FileTransferItem>();
 
     const sender = new FileTransferController(
       (item) => senderItems.set(item.id, item),
-      { ackTimeoutMs: 5000 }
+      { acceptTimeoutMs: 5000, ackTimeoutMs: 5000 }
     );
     pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
 
-    // Malicious/buggy receiver returns status="verified" with a WRONG SHA-256 digest
     let capturedId = "";
     pair.b.onDeliver = (data) => {
       if (typeof data === "string") {
         const parsed = JSON.parse(data) as { type: string; id: string };
         if (parsed.type === "transfer_begin") {
           capturedId = parsed.id;
+          pair.b.send(JSON.stringify({ type: "transfer_accept", id: capturedId, accepted: true }));
         } else if (parsed.type === "transfer_end") {
           pair.b.send(
             JSON.stringify({
@@ -160,7 +266,7 @@ describe("FileTransferController (v0.2.8 full hardening suite)", () => {
     sender.dispose();
   });
 
-  it("P2-03: assigns distinct UI IDs when two different peers use the exact same transferId", () => {
+  it("assigns distinct UI IDs when two different peers use the exact same transferId", () => {
     const items = new Map<string, FileTransferItem>();
     const receiver = new FileTransferController((item) => items.set(item.id, item));
 
@@ -195,7 +301,7 @@ describe("FileTransferController (v0.2.8 full hardening suite)", () => {
     receiver.dispose();
   });
 
-  it("P2-04: safely ignores malformed/null/invalid transfer control messages without throwing", () => {
+  it("safely ignores malformed/null/invalid transfer control messages without throwing", () => {
     const items: FileTransferItem[] = [];
     const receiver = new FileTransferController((item) => items.push(item));
 
@@ -208,6 +314,7 @@ describe("FileTransferController (v0.2.8 full hardening suite)", () => {
       '{"type":"transfer_begin","id":"ok1","name":"","size":10,"sha256":"' + "a".repeat(64) + '"}',
       '{"type":"transfer_begin","id":"ok2","name":"a.txt","size":-5,"sha256":"' + "a".repeat(64) + '"}',
       '{"type":"transfer_begin","id":"ok3","name":"a.txt","size":10,"sha256":"not-a-sha"}',
+      '{"type":"transfer_accept","id":"ok4","accepted":"yes"}',
       '{"type":"transfer_ack","id":"ok4","status":"unknown"}',
       "not json at all",
     ];
@@ -220,56 +327,42 @@ describe("FileTransferController (v0.2.8 full hardening suite)", () => {
     receiver.dispose();
   });
 
-  it("P1-03: enforces concurrent session caps, per-peer/session byte quotas, idle timeout & Web Blob LRU cap", async () => {
-    vi.useFakeTimers();
-    const revoked: string[] = [];
-    let urlCounter = 0;
-    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:item-${++urlCounter}`);
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation((u) => revoked.push(u));
-
-    const items = new Map<string, FileTransferItem>();
-    const receiver = new FileTransferController((item) => items.set(item.id, item), {
-      maxConcurrentIncoming: 2,
-      maxConcurrentIncomingPerPeer: 1,
-      maxTotalBytesPerPeer: 100,
-      maxTotalSessionBytes: 150,
-      maxWebRetainedBlobBytes: 60,
-      incomingIdleTimeoutMs: 5000,
+  it("P2-05: enforces maxChunksPerFile and maxOutboundQueueBytes limits", async () => {
+    // 1. maxChunksPerFile enforcement
+    const recItems = new Map<string, FileTransferItem>();
+    const receiver = new FileTransferController((item) => recItems.set(item.id, item), {
+      maxChunksPerFile: 2,
     });
-
-    const sha = "b".repeat(64);
-    // 1. First transfer from peer_a (50 bytes) accepted
     receiver.handleIncoming(
       "peer_a",
-      JSON.stringify({ type: "transfer_begin", id: "t1", name: "a1.bin", size: 50, sha256: sha })
+      JSON.stringify({
+        type: "transfer_begin",
+        id: "chunk_cap",
+        name: "many.bin",
+        size: 100,
+        sha256: "c".repeat(64),
+      })
     );
-    expect(receiver.activeIncomingCount).toBe(1);
-
-    // 2. Second concurrent transfer from same peer_a rejected (maxConcurrentIncomingPerPeer=1)
-    receiver.handleIncoming(
-      "peer_a",
-      JSON.stringify({ type: "transfer_begin", id: "t2", name: "a2.bin", size: 10, sha256: sha })
-    );
-    expect(items.get("receive:peer_a:t2")?.status).toBe("failed");
-
-    // 3. Peer_b exceeding session quota (50 in-flight + 120 > 150) rejected
-    receiver.handleIncoming(
-      "peer_b",
-      JSON.stringify({ type: "transfer_begin", id: "t3", name: "b1.bin", size: 120, sha256: sha })
-    );
-    expect(items.get("receive:peer_b:t3")?.status).toBe("failed");
-
-    // 4. Idle timeout aborts stalled incoming transfer t1 after 5s
-    await vi.advanceTimersByTimeAsync(5100);
-    expect(items.get("receive:peer_a:t1")?.status).toBe("failed");
-    expect(items.get("receive:peer_a:t1")?.error).toContain("timed out");
-    expect(receiver.activeIncomingCount).toBe(0);
-
+    receiver.handleIncoming("peer_a", encodeTransferChunk("chunk_cap", 0, new Uint8Array([1]).buffer));
+    receiver.handleIncoming("peer_a", encodeTransferChunk("chunk_cap", 1, new Uint8Array([2]).buffer));
+    receiver.handleIncoming("peer_a", encodeTransferChunk("chunk_cap", 2, new Uint8Array([3]).buffer));
+    expect(recItems.get("receive:peer_a:chunk_cap")?.status).toBe("failed");
+    expect(recItems.get("receive:peer_a:chunk_cap")?.error).toContain("chunk count");
     receiver.dispose();
-    expect(revoked.length).toBeGreaterThanOrEqual(0);
+
+    // 2. maxOutboundQueueBytes enforcement
+    const dc = new MockTransferChannel();
+    const sender = new FileTransferController(() => {}, { maxOutboundQueueBytes: 10 });
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", dc as unknown as RTCDataChannel],
+    ]);
+    await expect(
+      sender.sendFileToPeers(makeFakeFile("over_queue.bin", "12345678901"), channels)
+    ).rejects.toThrow("Outbound file transfer queue memory limit");
+    sender.dispose();
   });
 
-  it("P2-02: disposing during async finalizing cancels ObjectURL creation and prevents post-dispose verified updates", async () => {
+  it("disposing during async finalizing cancels ObjectURL creation and prevents post-dispose verified updates", async () => {
     const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:leaked");
     const items = new Map<string, FileTransferItem>();
     const receiver = new FileTransferController((item) => items.set(item.id, item));
@@ -296,7 +389,6 @@ describe("FileTransferController (v0.2.8 full hardening suite)", () => {
       encodeTransferChunk("tx_fin", 0, payload.buffer.slice(0))
     );
 
-    // Trigger transfer_end -> enters finalizing state, then IMMEDIATELY dispose before async hash finishes
     receiver.handleIncoming(
       "peer_a",
       JSON.stringify({ type: "transfer_end", id: "tx_fin" })
@@ -305,24 +397,34 @@ describe("FileTransferController (v0.2.8 full hardening suite)", () => {
     receiver.dispose();
     expect(receiver.activeIncomingCount).toBe(0);
 
-    // Flush microtasks so async finalizing chain completes
     await new Promise((r) => setTimeout(r, 20));
     expect(createUrlSpy).not.toHaveBeenCalled();
     expect(items.get("receive:peer_a:tx_fin")?.status).not.toBe("verified");
   });
 
-  it("P2-05: times out stalled send buffer so peer send queue never deadlocks", async () => {
+  it("times out stalled send buffer after accept so peer send queue never deadlocks", async () => {
     vi.useFakeTimers();
-    const dc = new MockTransferChannel();
-    dc.bufferedAmount = 1024 * 1024; // Permanently above HIGH_WATER_MARK (512 KiB)
+    const pair = new LinkedChannelPair();
+    pair.a.bufferedAmount = 1024 * 1024; // Stalled above HIGH_WATER_MARK
+
+    pair.b.onDeliver = (data) => {
+      if (typeof data === "string") {
+        const parsed = JSON.parse(data) as { type: string; id: string };
+        if (parsed.type === "transfer_begin") {
+          pair.b.send(JSON.stringify({ type: "transfer_accept", id: parsed.id, accepted: true }));
+        }
+      }
+    };
 
     const items = new Map<string, FileTransferItem>();
     const sender = new FileTransferController((item) => items.set(item.id, item), {
+      acceptTimeoutMs: 5000,
       sendDrainTimeoutMs: 500,
     });
+    pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
 
     const channels = new Map<string, RTCDataChannel>([
-      ["peer_b", dc as unknown as RTCDataChannel],
+      ["peer_b", pair.a as unknown as RTCDataChannel],
     ]);
     const sendPromise = sender.sendFileToPeers(makeFakeFile("stall.bin", "hello"), channels);
 

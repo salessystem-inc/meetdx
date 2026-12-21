@@ -51,6 +51,7 @@ try {
             'https'              => ['ok' => $https, 'note' => 'WebRTC camera/mic requires HTTPS'],
             'sqlite_wal'         => ['ok' => $walOk, 'mode' => $walMode, 'error' => $dbError],
             'storage_protection' => $storageProtection,
+            'db_migration'       => $config['_db_migration'] ?? ['migrated' => false, 'from' => null, 'error' => null],
         ],
         'server_time' => time(),
     ], $ready ? 200 : 503);

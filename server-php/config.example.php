@@ -2,18 +2,21 @@
 declare(strict_types=1);
 
 return [
-    // 'auto' resolves the real HTTP DOCUMENT_ROOT and prefers a sibling directory
-    // outside DOCUMENT_ROOT (dirname(DOCUMENT_ROOT) . '/meetdx-data/meetdx.sqlite').
-    // It NEVER creates a sibling meetdx-data/ inside DOCUMENT_ROOT (e.g. subdirectory installs).
-    // When dirname(DOCUMENT_ROOT) is not writable, it falls back to __DIR__ . '/data/meetdx.sqlite'
-    // only if allow_public_data_dir is true AND storage protection checks pass.
+    // 'auto' resolves DOCUMENT_ROOT and isolates each MeetDX installation into
+    // dirname(DOCUMENT_ROOT) . '/meetdx-data/<instance_id>/meetdx.sqlite'.
+    // Public webroot fallback is DISABLED by default (fail-closed, P1-03).
+    // Only set allow_public_data_dir => true if your hosting prevents writing outside
+    // DOCUMENT_ROOT AND you have verified direct HTTP access to data/*.sqlite is denied (403/404).
     'db_path'               => 'auto',
     'document_root'         => '',
-    'allow_public_data_dir' => true,
+    'instance_id'           => '',
+    'allow_public_data_dir' => false,
     // Set to true only after applying nginx.meetdx.conf.example on standalone Nginx
     // or Plesk Nginx reverse-proxy serving static files.
     'nginx_protected'       => false,
     'plesk_nginx_proxy'     => false,
+    // Internal HTTP self-probe timeout (seconds) when verifying public data/ protection
+    'http_probe_timeout_sec' => 2,
 
     'cors_origin' => '*',
 

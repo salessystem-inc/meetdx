@@ -44,7 +44,8 @@ try {
                 token: $token,
                 toPeerId: (string) ($body['to_peer_id'] ?? ''),
                 type: (string) ($body['type'] ?? ''),
-                payload: $payload
+                payload: $payload,
+                clientSignalId: isset($body['client_signal_id']) ? (string) $body['client_signal_id'] : null
             );
             meetdx_json_response($res);
 

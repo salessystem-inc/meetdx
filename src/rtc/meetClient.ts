@@ -1,7 +1,11 @@
 import { loadCoreRuntime, type CoreRuntime, type RoomSessionCore } from "./coreAdapter";
 import { normalizeIceServers } from "./iceConfig";
 import { PeerLink } from "./peerLink";
-import { SignalingClient, SignalingHttpError } from "./signalingClient";
+import {
+  SignalingClient,
+  SignalingHttpError,
+  SignalingTimeoutError,
+} from "./signalingClient";
 import type {
   DataChannelMessage,
   JoinRoomResponse,
@@ -40,26 +44,45 @@ export interface MeetClientOptions {
   coreRuntime?: CoreRuntime;
   signalingClient?: SignalingClient;
   pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
-  /** Base backoff delay (ms) for 429/5xx/network signaling retries (default: 300ms) */
   signalRetryBaseMs?: number;
+  signalRequestTimeoutMs?: number;
 }
 
+/**
+ * P1-01: Classifies ONLY explicit own-session termination API error codes.
+ * Generic HTTP 404 or `TARGET_NOT_FOUND` (another peer leaving) NEVER terminates own session!
+ */
 function classifyTerminalSignalingError(
   err: unknown
 ): { reason: SessionTerminationReason; message: string } | null {
   if (!(err instanceof SignalingHttpError)) {
     return null;
   }
-  if (err.errorCode === "PEER_NOT_FOUND") {
-    return { reason: "kicked", message: err.message };
+  switch (err.errorCode) {
+    case "PEER_NOT_FOUND":
+      return { reason: "kicked", message: err.message };
+    case "ROOM_NOT_FOUND":
+      return { reason: "room_closed", message: err.message };
+    case "UNAUTHORIZED":
+      return { reason: "unauthorized", message: err.message };
+    default:
+      return null;
   }
-  if (err.errorCode === "ROOM_NOT_FOUND" || err.status === 404) {
-    return { reason: "room_closed", message: err.message };
-  }
-  if (err.errorCode === "UNAUTHORIZED" || err.status === 401) {
-    return { reason: "unauthorized", message: err.message };
-  }
-  return null;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export class MeetClient {
@@ -67,12 +90,15 @@ export class MeetClient {
   private readonly events: MeetClientEvents;
   private readonly pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   private readonly signalRetryBaseMs: number;
-  private sdpSendSeqByKey = new Map<string, number>();
+  private readonly signalRequestTimeoutMs: number;
 
   private coreRuntime: CoreRuntime | null;
   private sessionCore: RoomSessionCore | null = null;
   private peerLinks = new Map<string, PeerLink>();
+  private peerAbortControllers = new Map<string, AbortController>();
   private localStreams = new Map<string, MediaStream>();
+  private sdpSendSeqByKey = new Map<string, number>();
+  private outboundSignalSeq = 0;
 
   private roomId = "";
   private localPeerId = "";
@@ -96,6 +122,7 @@ export class MeetClient {
 
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightAbort: AbortController | null = null;
+  private sessionAbort: AbortController | null = null;
   private running = false;
 
   constructor(options: MeetClientOptions) {
@@ -106,10 +133,7 @@ export class MeetClient {
     this.coreRuntime = options.coreRuntime ?? null;
     this.pcFactory = options.pcFactory;
     this.signalRetryBaseMs = Math.max(5, options.signalRetryBaseMs ?? 300);
-  }
-
-  public get isCoreWasm(): boolean {
-    return this.coreRuntime?.isWasm ?? false;
+    this.signalRequestTimeoutMs = Math.max(250, options.signalRequestTimeoutMs ?? 8000);
   }
 
   public get peerId(): string {
@@ -130,6 +154,10 @@ export class MeetClient {
 
   public get isRunning(): boolean {
     return this.running;
+  }
+
+  public get isCoreWasm(): boolean {
+    return this.coreRuntime?.isWasm ?? false;
   }
 
   public getTransferChannelForPeer(peerId: string): RTCDataChannel | null {
@@ -179,6 +207,7 @@ export class MeetClient {
     this.afterId = 0;
     this.pendingAckId = 0;
     this.lastAckedId = 0;
+    this.outboundSignalSeq = 0;
     this.signalingGraceUntil = Date.now() + SIGNALING_GRACE_MS;
 
     if (params.initialMediaFlags) {
@@ -195,6 +224,7 @@ export class MeetClient {
     }
 
     this.sessionCore = core.createRoomSession(this.roomId, this.localPeerId);
+    this.sessionAbort = new AbortController();
     this.running = true;
 
     this.reconcileRoomPeers(joined.peers);
@@ -288,12 +318,7 @@ export class MeetClient {
       command: "kick",
       targetPeerId,
     });
-    const link = this.peerLinks.get(targetPeerId);
-    if (link) {
-      this.events.onTransferPeerDisconnected?.(targetPeerId, "Peer removed by host");
-      link.dispose();
-      this.peerLinks.delete(targetPeerId);
-    }
+    this.dropPeerConnection(targetPeerId, "Peer removed by host");
     this.wakeFastSignaling();
   }
 
@@ -376,6 +401,23 @@ export class MeetClient {
     this.events.onSessionTerminated?.(reason, message);
   }
 
+  /**
+   * Disposes ONLY one remote peer's connection & in-flight signaling (used on peer leave or TARGET_NOT_FOUND).
+   */
+  private dropPeerConnection(peerId: string, reason: string): void {
+    const peerAbort = this.peerAbortControllers.get(peerId);
+    if (peerAbort) {
+      peerAbort.abort();
+      this.peerAbortControllers.delete(peerId);
+    }
+    const link = this.peerLinks.get(peerId);
+    if (link) {
+      this.events.onTransferPeerDisconnected?.(peerId, reason);
+      link.dispose();
+      this.peerLinks.delete(peerId);
+    }
+  }
+
   private shutdownLocalState(): void {
     this.running = false;
     if (this.loopTimer) {
@@ -384,6 +426,13 @@ export class MeetClient {
     }
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
+    this.sessionAbort?.abort();
+    this.sessionAbort = null;
+
+    for (const ctrl of this.peerAbortControllers.values()) {
+      ctrl.abort();
+    }
+    this.peerAbortControllers.clear();
 
     for (const [peerId, link] of this.peerLinks.entries()) {
       this.events.onTransferPeerDisconnected?.(peerId, "Session closed");
@@ -477,10 +526,10 @@ export class MeetClient {
           afterId: this.afterId,
           ackId: ackToSend,
           signal: abort.signal,
+          timeoutMs: this.signalRequestTimeoutMs,
         });
         if (!this.running) return;
 
-        // If server peer list no longer includes us, treat as kicked immediately
         if (!res.peers.some((p) => p.peer_id === this.localPeerId)) {
           this.terminateSession("kicked", "You were removed from the room.");
           return;
@@ -515,6 +564,7 @@ export class MeetClient {
           token: this.token,
           afterId: this.afterId,
           signal: abort.signal,
+          timeoutMs: this.signalRequestTimeoutMs,
         });
         if (!this.running) return;
 
@@ -540,8 +590,6 @@ export class MeetClient {
         return;
       }
 
-      // P1-04: Distinguish fatal session termination (kicked / auth revoked / room gone)
-      // from transient network / 5xx / 429 errors.
       const terminal = classifyTerminalSignalingError(err);
       if (terminal) {
         this.terminateSession(terminal.reason, terminal.message);
@@ -564,17 +612,15 @@ export class MeetClient {
     const diff = this.sessionCore.reconcilePeers(snapshots);
 
     for (const removedId of diff.removed_peer_ids) {
-      const link = this.peerLinks.get(removedId);
-      if (link) {
-        this.events.onTransferPeerDisconnected?.(removedId, "Peer left the room");
-        link.dispose();
-        this.peerLinks.delete(removedId);
-      }
+      this.dropPeerConnection(removedId, "Peer left the room");
     }
 
     for (const addedId of diff.added_peer_ids) {
       if (addedId === this.localPeerId || this.peerLinks.has(addedId)) continue;
       const role = this.coreRuntime.negotiationRole(this.localPeerId, addedId);
+      const peerAbort = new AbortController();
+      this.peerAbortControllers.set(addedId, peerAbort);
+
       const link = new PeerLink({
         remotePeerId: addedId,
         role,
@@ -607,6 +653,11 @@ export class MeetClient {
           onTransferMessage: (peerId, data) =>
             this.events.onTransferMessage?.(peerId, data),
           onRecoveryStarted: (peerId, gen, reason) => {
+            // Abort any stale generation HTTP retries for this peer immediately
+            const prevAbort = this.peerAbortControllers.get(peerId);
+            prevAbort?.abort();
+            this.peerAbortControllers.set(peerId, new AbortController());
+
             this.sessionCore?.setDcConnected(peerId, false);
             this.events.onTransferPeerDisconnected?.(peerId, `Reconnecting (${reason})`);
             this.events.onPeerRecovery?.(peerId, gen, reason);
@@ -645,10 +696,6 @@ export class MeetClient {
     }
   }
 
-  /**
-   * P2-01: Validates that the claimed sender inside the DataChannel JSON matches `fromPeerId`
-   * before mutating state or dispatching any UI event.
-   */
   private handleIncomingDcRaw(fromPeerId: string, raw: string): void {
     if (!this.sessionCore) return;
     try {
@@ -689,19 +736,28 @@ export class MeetClient {
   }
 
   private isRetryableSignalingError(err: unknown): boolean {
+    if (err instanceof SignalingTimeoutError) {
+      return true;
+    }
     if (err instanceof SignalingHttpError) {
-      if (err.status === 429 || err.status >= 500) {
+      if (
+        err.errorCode === "RATE_LIMITED" ||
+        err.errorCode === "SIGNAL_QUEUE_FULL" ||
+        err.status === 429 ||
+        err.status >= 500
+      ) {
         return true;
       }
       return false;
     }
-    // Network / transient fetch failure (TypeError, etc.)
     return !(err instanceof DOMException && err.name === "AbortError");
   }
 
   /**
-   * P2-06: Resilient signaling delivery with exponential backoff on 429/5xx/network errors,
-   * SDP deduplication per (peer, generation, type), and immediate abort on stale generation.
+   * P1-01 + P2-04: Resilient, idempotent signaling delivery.
+   * - Uses a stable `clientSignalId` across retries so server deduplicates dropped responses.
+   * - Bounds each HTTP request by `signalRequestTimeoutMs` and aborts immediately on leave or generation change.
+   * - On `TARGET_NOT_FOUND` (404), tears down ONLY the target peer link without ending own session.
    */
   private async sendSignalWithRetry(
     toPeerId: string,
@@ -714,7 +770,6 @@ export class MeetClient {
     const genRaw = Number((payload as Record<string, unknown>).generation ?? 0);
     const gen = Number.isFinite(genRaw) ? Math.max(0, Math.floor(genRaw)) : 0;
 
-    // Track latest SDP send sequence per (peer, generation, type) to avoid duplicate stale retries
     const isSdp = type === "offer" || type === "answer" || type === "renegotiate";
     const dedupeKey = `${toPeerId}:${gen}:${type}`;
     let mySeq = 0;
@@ -723,14 +778,28 @@ export class MeetClient {
       this.sdpSendSeqByKey.set(dedupeKey, mySeq);
     }
 
+    this.outboundSignalSeq += 1;
+    const clientSignalId = `s${gen}_${this.outboundSignalSeq}_${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
+    const peerAbortSignal = this.peerAbortControllers.get(toPeerId)?.signal;
     const maxRetries = isSdp ? 4 : 3;
     let lastError: unknown = null;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      if (!this.running) return;
+      if (!this.running || this.sessionAbort?.signal.aborted || peerAbortSignal?.aborted) {
+        return;
+      }
       const link = this.peerLinks.get(toPeerId);
       if (!link || link.currentGeneration !== gen) return;
       if (isSdp && this.sdpSendSeqByKey.get(dedupeKey) !== mySeq) return;
+
+      // Chain sessionAbort + peerAbort into one signal for this HTTP attempt
+      const attemptAbort = new AbortController();
+      const abortAttempt = () => attemptAbort.abort();
+      this.sessionAbort?.signal.addEventListener("abort", abortAttempt, { once: true });
+      peerAbortSignal?.addEventListener("abort", abortAttempt, { once: true });
 
       try {
         await this.signaling.sendSignal({
@@ -740,6 +809,9 @@ export class MeetClient {
           toPeerId,
           type,
           payload: payload as Record<string, unknown>,
+          clientSignalId,
+          signal: attemptAbort.signal,
+          timeoutMs: this.signalRequestTimeoutMs,
         });
 
         this.sendDcMessageTo(toPeerId, {
@@ -749,9 +821,20 @@ export class MeetClient {
         });
         return;
       } catch (err) {
+        // P1-01: Target peer already left -> drop ONLY that peer, keep own session running!
+        if (err instanceof SignalingHttpError && err.errorCode === "TARGET_NOT_FOUND") {
+          this.dropPeerConnection(toPeerId, "Target peer already left");
+          this.wakeFastSignaling();
+          return;
+        }
+
         const terminal = classifyTerminalSignalingError(err);
         if (terminal) {
           this.terminateSession(terminal.reason, terminal.message);
+          return;
+        }
+
+        if (attemptAbort.signal.aborted && !(err instanceof SignalingTimeoutError)) {
           return;
         }
 
@@ -761,8 +844,14 @@ export class MeetClient {
         }
 
         const backoff = this.signalRetryBaseMs * 2 ** attempt;
-        const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(this.signalRetryBaseMs / 2)));
-        await new Promise<void>((resolve) => setTimeout(resolve, backoff + jitter));
+        const jitter = Math.floor(
+          Math.random() * Math.max(10, Math.floor(this.signalRetryBaseMs / 2))
+        );
+        const keptGoing = await sleepAbortable(backoff + jitter, peerAbortSignal ?? this.sessionAbort?.signal);
+        if (!keptGoing) return;
+      } finally {
+        this.sessionAbort?.signal.removeEventListener("abort", abortAttempt);
+        peerAbortSignal?.removeEventListener("abort", abortAttempt);
       }
     }
 

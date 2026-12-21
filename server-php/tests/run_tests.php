@@ -344,35 +344,48 @@ run_test('Signaling rate limit and pending queue caps reject floods with 429', f
     'signal_rate_peer_window_sec'  => 60,
 ]);
 
-run_test('Storage protection check validates outside-webroot and .htaccess / Nginx rules', function (SignalingService $_svc): void {
+run_test('P1-03: Strict fail-closed storage protection rejects public default, PHP cli-server, and HTTP 200 probes', function (SignalingService $_svc): void {
     $webRoot = dirname(__DIR__);
-    // 1. Explicit outside-webroot DB is safe even under standalone Nginx
+    // 1. Outside-webroot DB is safe even under standalone Nginx or PHP built-in server
     $outsideCfg = [
         'db_path'   => sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_ext.sqlite',
         '_web_root' => $webRoot,
     ];
-    $chkOut = meetdx_check_storage_protection($outsideCfg, 'nginx/1.24.0');
+    $chkOut = meetdx_check_storage_protection($outsideCfg, 'nginx/1.24.0', $webRoot, [], null, 'cli-server');
     assert_true($chkOut['ok'] === true, 'outside-webroot DB is safe');
     assert_true($chkOut['outside_webroot'] === true, 'outside_webroot flag true');
 
-    // 2. Public data/ under Apache passes because repo has .htaccess deny rules
+    // 2. Public data/ fails closed by default when allow_public_data_dir is omitted/false
     $pubCfg = [
         'db_path'   => $webRoot . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
         '_web_root' => $webRoot,
     ];
-    $chkApache = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58');
-    assert_true($chkApache['ok'] === true, 'public data/ protected under Apache');
-    assert_true($chkApache['data_htaccess_ok'] === true, 'data/.htaccess verified');
-    assert_true($chkApache['root_htaccess_ok'] === true, 'root .htaccess verified');
+    $chkDefault = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
+    assert_true($chkDefault['ok'] === false, 'public data/ fails closed by default');
 
-    // 3. Public data/ under standalone Nginx without nginx_protected=true fails closed
-    $chkNginx = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0');
-    assert_true($chkNginx['ok'] === false, 'standalone Nginx fails closed without nginx_protected');
+    // 3. Even with allow_public_data_dir=true, PHP built-in server MUST fail closed
+    $pubCfg['allow_public_data_dir'] = true;
+    $chkCli = meetdx_check_storage_protection($pubCfg, 'PHP 8.2 Development Server', $webRoot, ['HTTP_HOST' => '127.0.0.1:8080'], fn () => 403, 'cli-server');
+    assert_true($chkCli['ok'] === false, 'PHP built-in server fails closed');
+    assert_true($chkCli['php_builtin_server'] === true, 'PHP built-in server detected');
 
-    // 4. Explicit nginx_protected=true passes after admin applies nginx.meetdx.conf.example
+    // 4. Apache with AllowOverride None (probe returns HTTP 200) MUST fail closed
+    $chkApache200 = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 200, 'fpm-fcgi');
+    assert_true($chkApache200['ok'] === false, 'HTTP 200 probe fails closed');
+    assert_same(200, $chkApache200['http_probe_status'], 'probe recorded HTTP 200');
+
+    // 5. Apache with verified HTTP 403 probe passes
+    $chkApache403 = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
+    assert_true($chkApache403['ok'] === true, 'Apache passes when HTTP 403 probe verified');
+    assert_true($chkApache403['http_probe_verified'] === true, 'http_probe_verified true');
+
+    // 6. Standalone Nginx fails closed without nginx_protected, passes with nginx_protected + 403 probe
+    $chkNginxFail = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
+    assert_true($chkNginxFail['ok'] === false, 'standalone Nginx fails closed without nginx_protected');
+
     $pubCfg['nginx_protected'] = true;
-    $chkNginxOk = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0');
-    assert_true($chkNginxOk['ok'] === true, 'standalone Nginx passes when nginx_protected=true');
+    $chkNginxOk = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
+    assert_true($chkNginxOk['ok'] === true, 'standalone Nginx passes with nginx_protected=true and HTTP 403 probe');
 }, $passed, $failed);
 
 run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUMENT_ROOT and blocks exposed sibling DB', function (SignalingService $_svc): void {
@@ -411,15 +424,19 @@ run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUM
 
         // 3. Plesk Apache+Nginx proxy with DB inside DOCUMENT_ROOT fails closed unless nginx_protected=true
         $pubDataCfg = [
-            'db_path'          => $dataDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
-            '_web_root'        => $installDir,
-            '_public_web_root' => $httpdocs,
+            'db_path'               => $dataDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
+            'allow_public_data_dir' => true,
+            '_web_root'             => $installDir,
+            '_public_web_root'      => $httpdocs,
         ];
+        $pleskEnv = ['HTTP_X_ACCEL_INTERNAL' => '/internal', 'HTTP_HOST' => 'meet.example.com'];
         $chkPlesk = meetdx_check_storage_protection(
             $pubDataCfg,
             'Apache',
             $httpdocs,
-            ['HTTP_X_ACCEL_INTERNAL' => '/internal']
+            $pleskEnv,
+            fn () => 403,
+            'fpm-fcgi'
         );
         assert_true($chkPlesk['plesk_nginx_proxy'] === true, 'Plesk Nginx proxy detected');
         assert_true($chkPlesk['ok'] === false, 'Plesk Nginx proxy fails closed without nginx_protected');
@@ -429,9 +446,11 @@ run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUM
             $pubDataCfg,
             'Apache',
             $httpdocs,
-            ['HTTP_X_ACCEL_INTERNAL' => '/internal']
+            $pleskEnv,
+            fn () => 403,
+            'fpm-fcgi'
         );
-        assert_true($chkPleskOk['ok'] === true, 'Plesk Nginx proxy passes once nginx_protected=true');
+        assert_true($chkPleskOk['ok'] === true, 'Plesk Nginx proxy passes once nginx_protected=true and HTTP 403 verified');
     } finally {
         // Recursive cleanup of sandbox temp dir
         $it = new RecursiveIteratorIterator(
@@ -448,6 +467,94 @@ run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUM
         @rmdir($sandbox);
     }
 }, $passed, $failed);
+
+run_test('P1-02: Multiple installs under same DOCUMENT_ROOT get isolated SQLite DBs and legacy DB migrates safely', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_multi_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $dirA = $httpdocs . DIRECTORY_SEPARATOR . 'prod';
+    $dirB = $httpdocs . DIRECTORY_SEPARATOR . 'staging';
+    mkdir($dirA . DIRECTORY_SEPARATOR . 'data', 0750, true);
+    mkdir($dirB . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        // Seed a legacy v0.2.7 DB inside prod/data/meetdx.sqlite with an existing room
+        $legacyDbA = $dirA . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $legacyPdo = meetdx_open_db($legacyDbA);
+        $legacyCfg = meetdx_load_config(dirname(__DIR__));
+        $legacySvc = new SignalingService($legacyPdo, $legacyCfg);
+        $legacySvc->createRoom('Preserved Prod Room', null, 8, 'prod-legacy-01', 1_700_000_000);
+        $legacySvc = null;
+        $legacyPdo = null;
+
+        // Resolve both installations under same DOCUMENT_ROOT
+        $resA = meetdx_resolve_db_path(['db_path' => 'auto'], $dirA, $httpdocs);
+        $resB = meetdx_resolve_db_path(['db_path' => 'auto'], $dirB, $httpdocs);
+
+        assert_true($resA['outside_webroot'] === true, 'prod DB is outside DOCUMENT_ROOT');
+        assert_true($resB['outside_webroot'] === true, 'staging DB is outside DOCUMENT_ROOT');
+        assert_true($resA['path'] !== $resB['path'], 'prod and staging use distinct SQLite DB files');
+        assert_true($resA['instance_id'] !== $resB['instance_id'], 'distinct instance IDs');
+        assert_true($resA['migration']['migrated'] === true, 'legacy v0.2.7 DB was migrated to isolated prod instance');
+        assert_true(!is_file($legacyDbA), 'legacy public data DB removed after migration');
+
+        // Verify migrated prod DB still holds the legacy room, while staging DB is isolated
+        $pdoA = meetdx_open_db($resA['path']);
+        $svcA = new SignalingService($pdoA, $legacyCfg);
+        $infoA = $svcA->getRoomInfo('prod-legacy-01', 1_700_000_005);
+        assert_same('Preserved Prod Room', $infoA['title'], 'migrated room preserved in prod DB');
+
+        $pdoB = meetdx_open_db($resB['path']);
+        $svcB = new SignalingService($pdoB, $legacyCfg);
+        assert_api_error(
+            fn () => $svcB->getRoomInfo('prod-legacy-01', 1_700_000_005),
+            'ROOM_NOT_FOUND',
+            404,
+            'staging DB is completely isolated from prod DB'
+        );
+        $pdoA = null;
+        $pdoB = null;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P2-04: sendSignal deduplicates retries by client_signal_id without duplicate rows or extra quota use', function (SignalingService $svc, PDO $pdo): void {
+    $t0 = 1_700_000_000;
+    $room = $svc->createRoom('IdempRoom', null, 4, 'room-idemp', $t0);
+    $a = $svc->joinRoom('room-idemp', 'Alice', null, $room['host_secret'], $t0);
+    $b = $svc->joinRoom('room-idemp', 'Bob', null, null, $t0);
+
+    $first = $svc->sendSignal('room-idemp', $a['peer_id'], $a['token'], $b['peer_id'], 'offer', ['sdp' => 'v=0', 'generation' => 0], $t0, 'req-offer-001');
+    assert_true($first['deduplicated'] === false, 'first send is not deduplicated');
+
+    // Simulated response drop -> sender retries exact same client_signal_id
+    $retry1 = $svc->sendSignal('room-idemp', $a['peer_id'], $a['token'], $b['peer_id'], 'offer', ['sdp' => 'v=0', 'generation' => 0], $t0 + 1, 'req-offer-001');
+    assert_true($retry1['deduplicated'] === true, 'retry is recognized as duplicate');
+    assert_same($first['signal_id'], $retry1['signal_id'], 'returns original signal_id');
+    assert_same(1, (int) $pdo->query('SELECT COUNT(*) FROM signals')->fetchColumn(), 'only 1 row in signals table');
+
+    // Even after Bob polls & ACKs (deletes row from signals), a late retry still deduplicates via signal_dedupe
+    $svc->pollSignals('room-idemp', $b['peer_id'], $b['token'], 0, $first['signal_id'], $t0 + 2);
+    assert_same(0, (int) $pdo->query('SELECT COUNT(*) FROM signals')->fetchColumn(), 'signals row purged after ACK');
+
+    $retry2 = $svc->sendSignal('room-idemp', $a['peer_id'], $a['token'], $b['peer_id'], 'offer', ['sdp' => 'v=0', 'generation' => 0], $t0 + 3, 'req-offer-001');
+    assert_true($retry2['deduplicated'] === true, 'late retry after ACK still deduplicated');
+    assert_same(0, (int) $pdo->query('SELECT COUNT(*) FROM signals')->fetchColumn(), 'late retry did NOT re-insert signal');
+}, $passed, $failed, [
+    'signal_rate_peer_max' => 1, // Strict limit=1 proves deduplicated retries do not burn rate-limit quota
+    'signal_rate_peer_window_sec' => 60,
+]);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

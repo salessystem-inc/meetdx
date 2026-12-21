@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.9 (2026-12-22)
+v0.2.8 徹底レビューの全 11 項目（P1 3件・P2 5件・CI 3件）をすべて修正・検証したリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 `TARGET_NOT_FOUND` による自分自身の誤退室を修正**: `src/rtc/meetClient.ts` で HTTP ステータス `404` 一括終了を廃止し、`ROOM_NOT_FOUND` / `PEER_NOT_FOUND` / `UNAUTHORIZED` のみ自セッション終了とする厳密なエラーコード分類へ修正。`TARGET_NOT_FOUND` 時は該当参加者との `PeerLink` のみを破棄し、自分の会議と他参加者との通話を継続。
+- **P1-02 設置インスタンスごとの SQLite 分離と既存 DB 移行**: `server-php/api/bootstrap.php` に `meetdx_resolve_instance_id()` を導入し、同一サーバー・同一 `DOCUMENT_ROOT` 配下の複数設置（例: `httpdocs/prod/`・`httpdocs/staging/`）を `<parent(DOCUMENT_ROOT)>/meetdx-data/<instance_id>/meetdx.sqlite` へ完全分離。旧 v0.2.7（`data/meetdx.sqlite`）や単一設置 v0.2.8（`meetdx-data/meetdx.sqlite`）からの WAL チェックポイント付き自動移行を実装。
+- **P1-03 SQLite 公開防止の完全 fail-closed 化**: `allow_public_data_dir` の既定値を `false` へ変更。公開ディレクトリ利用時は PHP 内蔵開発サーバー（`cli-server`）を無条件拒否し、Apache/Nginx 環境でも機密情報を含まない一時 `.sqlite` プローブに対する実 HTTP 拒否（403/404）確認が取れない場合は DB を作成せず `503 STORAGE_UNSAFE` で停止。
+
+### P2：重要な不具合の修正
+- **P2-01 転送開始時の受信可否応答（`transfer_accept`）と早期拒否**: 送信側は `transfer_begin` 後に `transfer_accept` を待機し、拒否時はバイナリチャンクを 1 バイトも送らず受信側の実エラー理由で即時終了。転送途中の失敗通知も即座に送信ループを中断。
+- **P2-02 未保存の受信ファイルの無断削除防止**: Web 版のサイレント LRU 削除を廃止し、保持メモリ上限に達した場合は新規受信を拒否して未保存ファイルを保護。UI に `verified` / `saved` / `released` の明確な状態区別と明示的な「解放」ボタンを追加。
+- **P2-03 Rust 側のファイル最終処理キャンセル**: `src-tauri/src/transfer.rs` に `TransferEntry::Finalizing { cancelled }` 状態を導入し、flush・SHA-256 検証・`commit_lock` 取得直前までキャンセル可能にしつつ、コミット後の遅着 `abort()` で保存済みファイルを誤削除しない境界を保証。
+- **P2-04 シグナリング再送の冪等性・HTTP タイムアウト**: サーバー側に `signal_dedupe` テーブルと `client_signal_id` 重複排除を実装（ACK 削除後の遅着リトライでも重複挿入・レート消費なし）。クライアント側 `SignalingClient` に既定 HTTP タイムアウトと `AbortSignal` 連動を追加。
+- **P2-05 ファイル転送の総メモリ・管理件数制限**: 単体ファイル > `maxWebRetainedBlobBytes` の境界バグを修正し、1 ファイルあたり最大チャンク数・送信キュー総メモリ上限・UI 履歴上限・`navigator.deviceMemory` に基づく Web メモリ上限自動調整を実装。
+
+### CI・回帰テスト拡充
+- 3 ブラウザ実 WebRTC E2E（Host + PeerB + PeerC で PeerB 退室後も Host と PeerC が映像・チャットを継続）を `e2e/meeting.spec.ts` に追加。
+- PHP 結合テストを 17 項目へ拡充し、`ci.yml` に実 `php -S` に対する `503 STORAGE_UNSAFE`＆DB 未作成検証ステップを追加。
+- Vitest（20 項目）・Rust Tauri（8 項目）に `TARGET_NOT_FOUND`・`clientSignalId` 冪等再送・`transfer_accept` 0 バイト拒否・未保存ファイル保護・Rust `Finalizing` キャンセルの各回帰テストを追加。
+
 ## v0.2.8 (2026-12-21)
 v0.2.7 徹底レビューの全 12 項目（P1 3件・P2 7件・CI 2件）をすべて解消した品質強化リリースです。
 
