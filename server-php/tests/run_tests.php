@@ -312,11 +312,12 @@ run_test('Signaling rate limit and pending queue caps reject floods with 429', f
     $a = $svc->joinRoom('room-limit', 'Alice', null, $room['host_secret'], $t0);
     $b = $svc->joinRoom('room-limit', 'Bob', null, null, $t0);
 
-    // Queue cap is 3 per peer
+    // Queue cap is 3 per peer; peer rate limit is 5 authenticated sendSignal attempts per 60s.
     $s1 = $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 1], $t0);
     $s2 = $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 2], $t0);
     $s3 = $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 3], $t0);
 
+    // Attempt #4 consumes rate-limit slot 4 and hits SIGNAL_QUEUE_FULL (3 unread already queued)
     assert_api_error(
         fn () => $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 4], $t0),
         'SIGNAL_QUEUE_FULL',
@@ -324,20 +325,22 @@ run_test('Signaling rate limit and pending queue caps reject floods with 429', f
         '4th unread signal hits peer queue cap'
     );
 
-    // Bob polls & ACKs all 3 -> queue frees up, then peer rate limit (4 per 60s) triggers on 5th
+    // Bob polls & ACKs all 3 -> queue frees up; attempt #5 succeeds (rate count=5), attempt #6 hits RATE_LIMITED
     $svc->pollSignals('room-limit', $b['peer_id'], $b['token'], 0, $s3['signal_id'], $t0 + 1);
-    $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 4], $t0 + 2);
+    $s4 = $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 4], $t0 + 2);
+    assert_true($s4['signal_id'] > $s3['signal_id'], 'signal succeeds once queue drains');
+
     assert_api_error(
         fn () => $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 5], $t0 + 3),
         'RATE_LIMITED',
         429,
-        '5th signal inside 60s window hits peer rate limit'
+        '6th send attempt inside 60s window hits peer rate limit'
     );
     assert_true($s2['signal_id'] > $s1['signal_id'], 'signal IDs strictly increase');
 }, $passed, $failed, [
     'max_pending_signals_per_peer' => 3,
     'max_pending_signals_per_room' => 10,
-    'signal_rate_peer_max'         => 4,
+    'signal_rate_peer_max'         => 5,
     'signal_rate_peer_window_sec'  => 60,
 ]);
 

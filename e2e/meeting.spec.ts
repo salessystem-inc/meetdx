@@ -90,7 +90,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E", () => {
       );
 
       // 6. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.6 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.7 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",

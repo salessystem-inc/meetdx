@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.7 (2026-12-21)
+- **Vitest のテスト対象分離 (`vitest.config.ts` 追加)**: `npm test` (`vitest run`) が Playwright 用 `e2e/meeting.spec.ts` を誤って収集・実行していた問題を解消し、ユニットテスト（`src/**/*.test.{ts,tsx}`）のみを対象に固定。
+- **PHP シグナリング負荷制限テスト修正 (`server-php/tests/run_tests.php`)**: Test 13 において、`SIGNAL_QUEUE_FULL` で拒否された 4 回目の認証済み送信試行もレート制限バケットに正しく計上される実装仕様に合わせ、テスト用 `signal_rate_peer_max` を `4` → `5` へ整合（キュー解放後の 5 回目成功と 6 回目の `RATE_LIMITED` 拒否を厳密に検証）。
+- **Playwright E2E 用 PHP サーバーの並列化 (`.github/workflows/ci.yml`)**: `e2e-webrtc` ジョブの PHP 開発サーバー起動時に `PHP_CLI_SERVER_WORKERS=4` を指定。
+
 ## v0.2.6 (2026-12-21)
 - **`.github/workflows/ci.yml` の YAML 構文エラー修正**:
   - `windows-package-verify` ジョブ内の `'release\bundle\nsis\*.exe'` において、生成時の文字列エスケープにより制御文字（`0x08`）とインデント外改行（`sis\*.exe`）が混入していた不具合を修正。

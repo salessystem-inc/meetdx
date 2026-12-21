@@ -146,7 +146,7 @@ jobs:
         run: npm run build
       - name: Run 2-client WebRTC E2E against live PHP 8.2 SQLite server
         run: |
-          php -S 127.0.0.1:8080 -t server-php > php_e2e.log 2>&1 &
+          PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8080 -t server-php > php_e2e.log 2>&1 &
           PHP_PID=$!
           npm run preview > vite_e2e.log 2>&1 &
           VITE_PID=$!
