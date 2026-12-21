@@ -1,3 +1,8 @@
+const mockTauriInvoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockTauriInvoke(...args),
+}));
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FileTransferController,
@@ -74,9 +79,13 @@ function makeFakeFile(name: string, content: string): File {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  mockTauriInvoke.mockReset();
+  if (typeof globalThis !== "undefined" && "window" in globalThis) {
+    delete (globalThis as unknown as { window?: Record<string, unknown> }).window;
+  }
 });
 
-describe("FileTransferController (v0.2.13 full hardening suite)", () => {
+describe("FileTransferController (v0.2.14 full hardening suite)", () => {
   it("completes transfer_accept -> chunks -> SHA-256 ACK and serializes multiple files without mixing", async () => {
     let urlSeq = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:mock-${++urlSeq}`);
@@ -607,4 +616,294 @@ describe("FileTransferController (v0.2.13 full hardening suite)", () => {
 
     sender.dispose();
   }, 30_000);
+  it("P2-01 (v0.2.14): bounds failed incoming attempts, triggers peer cooldown, and caps seenIncomingKeys", async () => {
+    const pair = new LinkedChannelPair();
+    const replies: Array<{ type: string; id: string; accepted?: boolean; status?: string; error?: string }> = [];
+    pair.a.onDeliver = (data) => {
+      if (typeof data === "string") replies.push(JSON.parse(data));
+    };
+
+    const receiver = new FileTransferController(() => {}, {
+      maxTotalIncomingFilesPerPeer: 3,
+      maxIncomingAttemptsPerPeer: 4,
+      maxConsecutiveFailuresPerPeer: 3,
+      peerFailureCooldownMs: 60_000,
+      maxSeenIncomingKeys: 10,
+      getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+    });
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const wrongSha = "f".repeat(64);
+    const badChunk = new Uint8Array([1, 2, 3, 4]).buffer;
+
+    // Send 10 failing transfers in a row (corrupted SHA-256)
+    for (let i = 0; i < 10; i++) {
+      const id = `fail_${i}`;
+      pair.a.send(
+        JSON.stringify({
+          type: "transfer_begin",
+          id,
+          name: `bad_${i}.bin`,
+          size: 4,
+          sha256: wrongSha,
+          mime: "application/octet-stream",
+        })
+      );
+      await new Promise((r) => setTimeout(r, 5));
+      pair.a.send(encodeTransferChunk(id, 0, badChunk.slice(0)));
+      pair.a.send(JSON.stringify({ type: "transfer_end", id }));
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // After 3 consecutive failures, cooldown MUST block remaining 7 transfers at transfer_begin!
+    expect(receiver.seenIncomingKeyCount).toBe(3);
+    const cooldownRejects = replies.filter(
+      (r) => r.type === "transfer_accept" && r.accepted === false && r.error?.includes("Temporarily blocked")
+    );
+    expect(cooldownRejects.length).toBe(7);
+
+    receiver.dispose();
+  });
+
+  it("P2-02 (v0.2.14): native disk write failure immediately aborts transfer, notifies sender, and never leaks unhandled rejection", async () => {
+    // Enable simulated Tauri runtime
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+
+    let chunkCalls = 0;
+    const abortedIds: string[] = [];
+    mockTauriInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "transfer_receive_begin") return { transfer_id: "ok" };
+      if (cmd === "transfer_receive_chunk") {
+        chunkCalls += 1;
+        if (chunkCalls === 2) {
+          throw new Error("No space left on device");
+        }
+        return chunkCalls * 32768;
+      }
+      if (cmd === "transfer_receive_abort") {
+        abortedIds.push(String((payload as { transferId?: string })?.transferId ?? ""));
+        return;
+      }
+      return {};
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const pair = new LinkedChannelPair();
+      const senderItems = new Map<string, FileTransferItem>();
+      const receiverItems = new Map<string, FileTransferItem>();
+
+      const sender = new FileTransferController((i) => senderItems.set(i.id, i), {
+        acceptTimeoutMs: 5000,
+        ackTimeoutMs: 5000,
+      });
+      const receiver = new FileTransferController((i) => receiverItems.set(i.id, i), {
+        getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+      });
+
+      pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
+      pair.b.onDeliver = (data) =>
+        receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+      const channels = new Map<string, RTCDataChannel>([
+        ["peer_b", pair.a as unknown as RTCDataChannel],
+      ]);
+
+      // 1 MiB file = 32 chunks; disk fails on chunk #2 -> sender must abort early with disk error
+      await sender.sendFileToPeers(makeFakeFile("diskfull.bin", "Z".repeat(1024 * 1024)), channels);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const sFinal = Array.from(senderItems.values())[0];
+      const rFinal = Array.from(receiverItems.values())[0];
+      expect(rFinal.status).toBe("failed");
+      expect(rFinal.error).toContain("No space left on device");
+      expect(sFinal.status).toBe("failed");
+      expect(sFinal.error).toContain("No space left on device");
+      expect(abortedIds.length).toBeGreaterThanOrEqual(1);
+      expect(unhandled).toEqual([]);
+
+      // Also verify maxPendingDiskBytes overflow aborts immediately on stalled disk writes
+      mockTauriInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "transfer_receive_begin") return { transfer_id: "slow" };
+        if (cmd === "transfer_receive_chunk") return new Promise(() => {}); // Stalled disk write
+        return {};
+      });
+      const slowItems = new Map<string, FileTransferItem>();
+      const slowReceiver = new FileTransferController((i) => slowItems.set(i.id, i), {
+        maxPendingDiskBytes: 10,
+        getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+      });
+      slowReceiver.handleIncoming(
+        "peer_a",
+        JSON.stringify({
+          type: "transfer_begin",
+          id: "slow_tx",
+          name: "slow.bin",
+          size: 100,
+          sha256: "a".repeat(64),
+          mime: "application/octet-stream",
+        })
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      slowReceiver.handleIncoming("peer_a", encodeTransferChunk("slow_tx", 0, new Uint8Array(8).buffer));
+      slowReceiver.handleIncoming("peer_a", encodeTransferChunk("slow_tx", 1, new Uint8Array(8).buffer));
+      expect(slowItems.get("receive:peer_a:slow_tx")?.status).toBe("failed");
+      expect(slowItems.get("receive:peer_a:slow_tx")?.error).toContain("overflow");
+
+      sender.dispose();
+      receiver.dispose();
+      slowReceiver.dispose();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("P2-03 (v0.2.14): disposing controller mid-SHA-256 calculation emits ZERO post-dispose UI updates", async () => {
+    let releaseRead!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+
+    const slowFile = {
+      name: "big_cancel.bin",
+      size: 2 * 1024 * 1024,
+      type: "application/octet-stream",
+      slice() {
+        return {
+          arrayBuffer: async () => {
+            await gate;
+            return new Uint8Array(1024 * 1024).buffer;
+          },
+        };
+      },
+    } as unknown as File;
+
+    const updatesAfterDispose: FileTransferItem[] = [];
+    let isDisposed = false;
+    const sender = new FileTransferController((item) => {
+      if (isDisposed) {
+        updatesAfterDispose.push(item);
+      }
+    });
+
+    const dc = new MockTransferChannel();
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", dc as unknown as RTCDataChannel],
+    ]);
+
+    const sendPromise = sender.sendFileToPeers(slowFile, channels);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // User leaves meeting while SHA-256 is mid-calculation
+    isDisposed = true;
+    sender.dispose();
+    releaseRead();
+
+    await sendPromise;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(updatesAfterDispose).toEqual([]);
+  });
+
+  it("CI-02 (v0.2.14): completes full 512 MiB end-to-end streaming send -> receive -> SHA-256 verify -> save ACK", async () => {
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+
+    const size512MiB = 512 * 1024 * 1024;
+    const oneMiBPattern = new Uint8Array(1024 * 1024).fill(0x5a).buffer;
+    const chunk32KiBPattern = new Uint8Array(32 * 1024).fill(0x5a).buffer;
+
+    const virtual512MiBFile = {
+      name: "full_512mib.bin",
+      size: size512MiB,
+      type: "application/octet-stream",
+      slice(start = 0, end = size512MiB) {
+        const len = Math.max(0, Math.min(end, size512MiB) - Math.max(0, start));
+        return {
+          arrayBuffer: async () => {
+            if (len === oneMiBPattern.byteLength) return oneMiBPattern;
+            if (len === chunk32KiBPattern.byteLength) return chunk32KiBPattern;
+            return new Uint8Array(len).fill(0x5a).buffer;
+          },
+        };
+      },
+      arrayBuffer: async () => {
+        throw new Error("Must NEVER call file.arrayBuffer() on 512 MiB file");
+      },
+    } as unknown as File;
+
+    // Simulate Rust disk receiver hashing & accumulating exact bytes
+    const { StreamingSha256 } = await import("./sha256");
+    let rustHasher: InstanceType<typeof StreamingSha256> | null = null;
+    let rustExpectedSha = "";
+    let rustWritten = 0;
+
+    mockTauriInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "transfer_receive_begin") {
+        const req = (payload as { req: { expected_sha256: string } }).req;
+        rustExpectedSha = req.expected_sha256;
+        rustHasher = new StreamingSha256();
+        rustWritten = 0;
+        return { transfer_id: "ok" };
+      }
+      if (cmd === "transfer_receive_chunk") {
+        const buf = payload as ArrayBuffer;
+        rustHasher?.update(buf);
+        rustWritten += buf.byteLength;
+        return rustWritten;
+      }
+      if (cmd === "transfer_receive_finish") {
+        const digest = rustHasher!.digestHex();
+        if (rustWritten !== size512MiB || digest !== rustExpectedSha) {
+          throw new Error("Rust verify mismatch");
+        }
+        return {
+          saved_path: "/downloads/full_512mib.bin",
+          bytes_written: rustWritten,
+          sha256: digest,
+        };
+      }
+      return {};
+    });
+
+    const pair = new LinkedChannelPair();
+    const senderItems = new Map<string, FileTransferItem>();
+    const receiverItems = new Map<string, FileTransferItem>();
+
+    const sender = new FileTransferController((i) => senderItems.set(i.id, i), {
+      acceptTimeoutMs: 15_000,
+      ackTimeoutMs: 30_000,
+    });
+    const receiver = new FileTransferController((i) => receiverItems.set(i.id, i), {
+      getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+    });
+
+    pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", pair.a as unknown as RTCDataChannel],
+    ]);
+
+    await sender.sendFileToPeers(virtual512MiBFile, channels);
+
+    const sFinal = Array.from(senderItems.values())[0];
+    const rFinal = Array.from(receiverItems.values())[0];
+    expect(sFinal.status).toBe("verified");
+    expect(sFinal.transferred).toBe(size512MiB);
+    expect(rFinal.status).toBe("saved");
+    expect(rFinal.transferred).toBe(size512MiB);
+    expect(rFinal.savedPath).toBe("/downloads/full_512mib.bin");
+    expect(pair.a.sentBinaryFrames).toBe(16384); // 512 MiB / 32 KiB
+
+    sender.dispose();
+    receiver.dispose();
+  }, 60_000);
 });

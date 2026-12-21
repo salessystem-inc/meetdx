@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.14 (2026-12-22)
+v0.2.13 徹底レビューの全 8 項目（P1 2件・P2 4件・CI 2件）と Web 受信側のストリーミング SHA-256 化をすべて実装したリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 SQLite 移行中の旧 DB への書き込み防止・バックアップ整合性検証**: `server-php/api/bootstrap.php` の `meetdx_migrate_legacy_sqlite()` で `PRAGMA locking_mode = EXCLUSIVE`＋`BEGIN EXCLUSIVE` により旧 PHP プロセスからの通常 UPDATE/INSERT を SQLite エンジンレベルで遮断。移行先と非公開バックアップの**両方**に対して `PRAGMA integrity_check === 'ok'`・テーブル件数・決定論的行コンテンツ SHA-256 照合を実施し、Unix 環境では排他ロック保持中に元 DB を安全に撤去するよう刷新。
+- **P1-02 HTTP 保護確認先の実設置 URL 検証（2段階プローブ）**: `server-php/api/index.php` に DB 非依存の `action=origin_probe` を追加。公開領域フォールバック時は、Phase 1 で `trusted_base_url` が本設置と同一 `data/` を共有する実体であることをランダムワンタイム証明で検証し、Phase 2 で `.sqlite`/`.sqlite-wal`/`.sqlite-shm` の拒否を確認。誤った URL からの 404 応答や別設置への誤誘導を完全に排除。
+
+### P2：重要な不具合の修正
+- **P2-01 失敗転送も含めた受信試行回数・管理件数制限**: `FileTransferController` に参加者別／会議全体の受信試行回数上限（`maxIncomingAttemptsPerPeer` / `maxIncomingAttemptsSession`）、連続失敗クールダウン（`maxConsecutiveFailuresPerPeer = 5` / 30 秒）、`seenIncomingKeys` 上限を追加。
+- **P2-02 ネイティブ版ディスク書き込み失敗時の即時停止・受信バッファ上限**: `transfer_receive_chunk` へ即時 `.catch()` を接続して未処理 Promise 例外ゼロ化＋即時 `abortSession()`＋`transfer_ack(failed)` 送信を実現。さらに書き込み待ちバッファ上限（`maxPendingDiskBytes = 8 MiB` / `maxPendingDiskChunks = 256`）を導入し、低速ディスクでのメモリ蓄積を防止。あわせて Web 受信側も `StreamingSha256` 逐次ハッシュ化へ統一し、`blob.arrayBuffer()` の全展開メモリを削減。
+- **P2-03 SHA-256 計算中のキャンセル・旧会議からの UI 更新防止**: `computeFileSha256Streaming()` に `AbortSignal` を追加し、`dispose()` 時に即時中断。`FileTransferController::emitUpdate()` ガードと `App.tsx` の会議世代番号（`callEpochRef`）による二重防御で、退室後の旧転送イベント混入を根絶。
+- **P2-04 Web 版ファイル解放時の保存完了確認**: `App.tsx` でダウンロード開始済みか否かにかかわらず、Web 版のファイル解放時に保存完了確認ダイアログを必ず表示するよう修正。
+
+### CI・回帰テスト拡充
+- PHP SQLite 結合テスト（**21 項目**）: SQLite `EXCLUSIVE` ロックによる旧プロセス UPDATE 遮断＆バックアップ整合性復元テスト、誤 URL 404／不正証明拒否の 2 段階 `origin_probe` テストを追加。
+- Rust Tauri 単体テスト（**9 項目**）: `src-tauri/src/transfer.rs` に実ディスクへの 512 MiB ストリーミング受信・SHA-256 検証・原子的保存完了テストを追加（`Cargo.toml` に `[profile.dev.package.sha2] opt-level = 3` を設定して高速実行）。
+- Vitest ユニットテスト（**31 項目**）: `sha256.test.ts` の `AbortSignal` 中断、`fileTransfer.test.ts` の連続失敗 10 回制限、ネイティブ書込エラー即時停止＆低速ディスク上限、SHA-256 計算中 `dispose()` の UI 非更新、512 MiB フルストリーミング送受信・保存 ACK 完走テストを追加。
+
 ## v0.2.13 (2026-12-22)
 - **ストリーミング SHA-256 の高速化 (`src/rtc/sha256.ts`)**: `StreamingSha256` を `Int32Array` 化・`compressBlocks()` バッチ処理化（1 MiB チャンク単位で `h0..h7` をローカル変数保持し `| 0` の 32-bit 整数演算を使用）することで、300〜512 MiB 大容量ファイル送信前のハッシュ計算速度を大幅に改善。
 - **300 MiB ストリーミングテストのタイムアウト設定 (`src/rtc/fileTransfer.test.ts`)**: 実 300 MiB 分のストリーミング SHA-256 を走らせるテストへ明示的な `30_000` ms タイムアウトを設定し、高負荷な CI ランナー上での Vitest 既定 5000ms タイムアウト超過を防止。

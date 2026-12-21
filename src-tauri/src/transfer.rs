@@ -884,4 +884,44 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn ci_512mib_full_streaming_receive_verify_and_atomic_save() {
+        let dir = make_temp_dir("512mib");
+        let mgr = TransferManager::default();
+        let total_size: u64 = MAX_TRANSFER_FILE_BYTES; // 512 MiB exact upper limit
+        let chunk = vec![0xA5u8; 1024 * 1024]; // 1 MiB reusable buffer (512 iterations)
+
+        // Compute authoritative SHA-256 incrementally (takes ~1s with opt-level=3 on sha2)
+        let mut ref_hasher = Sha256::new();
+        for _ in 0..512 {
+            ref_hasher.update(&chunk);
+        }
+        let expected_sha = format!("{:x}", ref_hasher.finalize());
+
+        mgr.begin(
+            &dir,
+            TransferBeginRequest {
+                transfer_id: "tx_512mib".into(),
+                file_name: "archive_512mib.bin".into(),
+                expected_size: total_size,
+                expected_sha256: expected_sha.clone(),
+            },
+        )
+        .unwrap();
+
+        let mut written = 0u64;
+        for _ in 0..512 {
+            written = mgr.append_chunk("tx_512mib", &chunk).unwrap();
+        }
+        assert_eq!(written, total_size);
+
+        let done = mgr.finish("tx_512mib").unwrap();
+        assert_eq!(done.bytes_written, total_size);
+        assert_eq!(done.sha256, expected_sha);
+
+        let saved_meta = fs::metadata(&done.saved_path).unwrap();
+        assert_eq!(saved_meta.len(), total_size);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

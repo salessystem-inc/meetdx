@@ -7,13 +7,18 @@ try {
     $config = meetdx_load_config();
     meetdx_apply_http_headers($config);
 
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    $action = (string) ($_GET['action'] ?? 'health');
+
+    // P1-02: Non-DB origin ownership probe used by public data/ HTTP verification
+    if ($action === 'origin_probe') {
+        meetdx_handle_origin_probe($config);
+    }
+
     meetdx_enforce_storage_protection($config);
     $pdo     = meetdx_open_db((string) $config['db_path'], (string) ($config['instance_id'] ?? ''));
     $service = new SignalingService($pdo, $config);
     $limiter = new RateLimiter($pdo);
-
-    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-    $action = (string) ($_GET['action'] ?? 'health');
 
     switch ($action) {
         case 'health':

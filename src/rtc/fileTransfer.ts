@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "../media/platformMedia";
-import { computeFileSha256Streaming } from "./sha256";
+import { StreamingSha256, computeFileSha256Streaming } from "./sha256";
 
 export const TRANSFER_CHUNK_BYTES = 32 * 1024;
 export const MAX_TRANSFER_FILE_BYTES = 512 * 1024 * 1024;
@@ -8,13 +8,20 @@ export const DEFAULT_MAX_CONCURRENT_INCOMING = 4;
 export const DEFAULT_MAX_CONCURRENT_INCOMING_PER_PEER = 2;
 export const DEFAULT_MAX_TOTAL_BYTES_PER_PEER = 1024 * 1024 * 1024; // 1 GiB
 export const DEFAULT_MAX_TOTAL_SESSION_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
-// P2-05: Outbound declared volume cap >= 512 MiB (streaming file.slice() keeps actual RAM <= ~2 MiB)
 export const DEFAULT_MAX_OUTBOUND_QUEUE_BYTES = 1024 * 1024 * 1024; // 1 GiB
 export const DEFAULT_MAX_OUTBOUND_QUEUE_ITEMS = 20;
-// P2-03: Strict file count caps to prevent 0-byte / small-file ObjectURL & UI history floods
 export const DEFAULT_MAX_RETAINED_WEB_FILES = 20;
 export const DEFAULT_MAX_TOTAL_INCOMING_FILES_PER_PEER = 50;
 export const DEFAULT_MAX_TOTAL_INCOMING_FILES_SESSION = 100;
+// P2-01 (v0.2.14): Attempt & failure bounds so failed transfers cannot grow state unboundedly
+export const DEFAULT_MAX_INCOMING_ATTEMPTS_PER_PEER = 100;
+export const DEFAULT_MAX_INCOMING_ATTEMPTS_SESSION = 200;
+export const DEFAULT_MAX_CONSECUTIVE_FAILURES_PER_PEER = 5;
+export const DEFAULT_PEER_FAILURE_COOLDOWN_MS = 30_000;
+export const DEFAULT_MAX_SEEN_INCOMING_KEYS = 256;
+// P2-02 (v0.2.14): Native disk write queue bounds for slow-disk backpressure safety
+export const DEFAULT_MAX_PENDING_DISK_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const DEFAULT_MAX_PENDING_DISK_CHUNKS = 256;
 export const DEFAULT_MAX_CHUNKS_PER_FILE =
   Math.ceil(MAX_TRANSFER_FILE_BYTES / TRANSFER_CHUNK_BYTES) + 16;
 export const DEFAULT_MAX_HISTORY_ITEMS = 50;
@@ -250,13 +257,6 @@ export function decodeTransferChunk(
   return { transferId, seq, payload };
 }
 
-async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
-  const hashBuf = await crypto.subtle.digest("SHA-256", buffer);
-  return Array.from(new Uint8Array(hashBuf))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
 function waitForBufferDrain(
   dc: RTCDataChannel,
   timeoutMs: number,
@@ -318,7 +318,11 @@ interface IncomingSession {
   chunkCount: number;
   useTauriDisk: boolean;
   chunks: ArrayBuffer[];
+  /** Incremental Web SHA-256 eliminates extra full-file blob.arrayBuffer() allocation */
+  webHasher: StreamingSha256 | null;
   writeChain: Promise<void>;
+  pendingDiskBytes: number;
+  pendingDiskChunks: number;
   replyChannel: RTCDataChannel | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   finalizing: boolean;
@@ -369,6 +373,13 @@ export interface FileTransferControllerOptions {
   maxRetainedWebFiles?: number;
   maxTotalIncomingFilesPerPeer?: number;
   maxTotalIncomingFilesSession?: number;
+  maxIncomingAttemptsPerPeer?: number;
+  maxIncomingAttemptsSession?: number;
+  maxConsecutiveFailuresPerPeer?: number;
+  peerFailureCooldownMs?: number;
+  maxSeenIncomingKeys?: number;
+  maxPendingDiskBytes?: number;
+  maxPendingDiskChunks?: number;
   maxOutboundQueueBytes?: number;
   maxOutboundQueueItems?: number;
   getChannelForPeer?: (peerId: string) => RTCDataChannel | null;
@@ -390,12 +401,19 @@ export class FileTransferController {
   private readonly maxRetainedWebFiles: number;
   private readonly maxTotalIncomingFilesPerPeer: number;
   private readonly maxTotalIncomingFilesSession: number;
+  private readonly maxIncomingAttemptsPerPeer: number;
+  private readonly maxIncomingAttemptsSession: number;
+  private readonly maxConsecutiveFailuresPerPeer: number;
+  private readonly peerFailureCooldownMs: number;
+  private readonly maxSeenIncomingKeys: number;
+  private readonly maxPendingDiskBytes: number;
+  private readonly maxPendingDiskChunks: number;
   private readonly maxOutboundQueueBytes: number;
   private readonly maxOutboundQueueItems: number;
   private readonly getChannelForPeer?: (peerId: string) => RTCDataChannel | null;
 
+  private readonly controllerAbort = new AbortController();
   private incomingByKey = new Map<string, IncomingSession>();
-  // P2-02: Tracks every (peerId:transferId) already seen/completed in this session to prevent reuse & URL leaks
   private seenIncomingKeys = new Set<string>();
   private sendQueuesByPeer = new Map<string, Promise<void>>();
   private sendAbortsByPeer = new Map<string, AbortController>();
@@ -405,8 +423,12 @@ export class FileTransferController {
 
   private receivedBytesByPeer = new Map<string, number>();
   private receivedFilesByPeer = new Map<string, number>();
+  private attemptedIncomingByPeer = new Map<string, number>();
+  private consecutiveFailuresByPeer = new Map<string, number>();
+  private peerBlockedUntilByPeer = new Map<string, number>();
   private totalReceivedSessionBytes = 0;
   private totalReceivedSessionFiles = 0;
+  private totalAttemptedIncomingSession = 0;
   private queuedOutboundBytes = 0;
   private queuedOutboundItems = 0;
 
@@ -443,6 +465,20 @@ export class FileTransferController {
       options.maxTotalIncomingFilesPerPeer ?? DEFAULT_MAX_TOTAL_INCOMING_FILES_PER_PEER;
     this.maxTotalIncomingFilesSession =
       options.maxTotalIncomingFilesSession ?? DEFAULT_MAX_TOTAL_INCOMING_FILES_SESSION;
+    this.maxIncomingAttemptsPerPeer =
+      options.maxIncomingAttemptsPerPeer ?? DEFAULT_MAX_INCOMING_ATTEMPTS_PER_PEER;
+    this.maxIncomingAttemptsSession =
+      options.maxIncomingAttemptsSession ?? DEFAULT_MAX_INCOMING_ATTEMPTS_SESSION;
+    this.maxConsecutiveFailuresPerPeer =
+      options.maxConsecutiveFailuresPerPeer ?? DEFAULT_MAX_CONSECUTIVE_FAILURES_PER_PEER;
+    this.peerFailureCooldownMs =
+      options.peerFailureCooldownMs ?? DEFAULT_PEER_FAILURE_COOLDOWN_MS;
+    this.maxSeenIncomingKeys =
+      options.maxSeenIncomingKeys ?? DEFAULT_MAX_SEEN_INCOMING_KEYS;
+    this.maxPendingDiskBytes =
+      options.maxPendingDiskBytes ?? DEFAULT_MAX_PENDING_DISK_BYTES;
+    this.maxPendingDiskChunks =
+      options.maxPendingDiskChunks ?? DEFAULT_MAX_PENDING_DISK_CHUNKS;
     this.maxOutboundQueueBytes =
       options.maxOutboundQueueBytes ?? DEFAULT_MAX_OUTBOUND_QUEUE_BYTES;
     this.maxOutboundQueueItems =
@@ -452,6 +488,10 @@ export class FileTransferController {
 
   public get activeIncomingCount(): number {
     return this.incomingByKey.size;
+  }
+
+  public get seenIncomingKeyCount(): number {
+    return this.seenIncomingKeys.size;
   }
 
   public get retainedBlobTotalBytes(): number {
@@ -467,9 +507,14 @@ export class FileTransferController {
   }
 
   /**
-   * P2-05: Streams file hashing & chunk transmission via `file.slice()` so files up to 512 MiB
-   * are sent using only ~1 MiB peak RAM instead of loading the entire file into memory.
+   * P2-03 (v0.2.14): Central UI update gate ensuring a disposed controller NEVER emits
+   * stale transfer items into a new meeting's React state.
    */
+  private emitUpdate(item: FileTransferItem): void {
+    if (this.disposed) return;
+    this.onUpdate(item);
+  }
+
   public async sendFileToPeers(
     file: File,
     channelsByPeer: Map<string, RTCDataChannel>
@@ -503,11 +548,19 @@ export class FileTransferController {
     this.queuedOutboundItems += openPeers.length;
 
     try {
-      const digest = await computeFileSha256Streaming(file);
+      // P2-03: Cancelable streaming SHA-256 linked to controllerAbort
+      const digest = await computeFileSha256Streaming(file, this.controllerAbort.signal);
+      if (this.disposed || this.controllerAbort.signal.aborted) {
+        return;
+      }
+
       const fallbackBuffer =
         typeof file.slice === "function" ? null : await file.arrayBuffer();
-      const transferId = `ft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (this.disposed || this.controllerAbort.signal.aborted) {
+        return;
+      }
 
+      const transferId = `ft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const tasks: Promise<void>[] = [];
       for (const [peerId, dc] of openPeers) {
         const uiId = makeUiTransferId("send", peerId, transferId);
@@ -522,7 +575,7 @@ export class FileTransferController {
           sha256: digest,
           status: "queued",
         };
-        this.onUpdate({ ...item });
+        this.emitUpdate({ ...item });
 
         const prevQueue = this.sendQueuesByPeer.get(peerId) ?? Promise.resolve();
         const nextTask = prevQueue
@@ -543,6 +596,16 @@ export class FileTransferController {
       }
 
       await Promise.all(tasks);
+    } catch (err) {
+      // Suppress AbortError triggered by controller dispose() during SHA-256 hashing
+      if (
+        (this.disposed || this.controllerAbort.signal.aborted) &&
+        err instanceof DOMException &&
+        err.name === "AbortError"
+      ) {
+        return;
+      }
+      throw err;
     } finally {
       this.queuedOutboundBytes = Math.max(0, this.queuedOutboundBytes - file.size);
       this.queuedOutboundItems = Math.max(0, this.queuedOutboundItems - openPeers.length);
@@ -567,10 +630,11 @@ export class FileTransferController {
     sha256: string,
     item: FileTransferItem
   ): Promise<void> {
-    if (this.disposed || dc.readyState !== "open") {
+    if (this.disposed) return;
+    if (dc.readyState !== "open") {
       item.status = "failed";
       item.error = "Transfer channel is closed";
-      this.onUpdate({ ...item });
+      this.emitUpdate({ ...item });
       return;
     }
 
@@ -588,7 +652,7 @@ export class FileTransferController {
     this.activeOutboundByKey.set(key, outboundCtrl);
 
     item.status = "transferring";
-    this.onUpdate({ ...item });
+    this.emitUpdate({ ...item });
 
     try {
       const acceptPromise = this.registerAcceptWaiter(key, peerId);
@@ -604,6 +668,7 @@ export class FileTransferController {
       dc.send(JSON.stringify(begin));
 
       const acceptRes = await acceptPromise;
+      if (this.disposed) return;
       if (!acceptRes.accepted) {
         throw new Error(acceptRes.error || "Receiver rejected file transfer");
       }
@@ -639,7 +704,7 @@ export class FileTransferController {
         dc.send(frame);
         seq += 1;
         item.transferred = end;
-        this.onUpdate({ ...item });
+        this.emitUpdate({ ...item });
       }
 
       if (outboundCtrl.remoteFailureError) {
@@ -653,9 +718,10 @@ export class FileTransferController {
       dc.send(JSON.stringify(finish));
 
       item.status = "awaiting_ack";
-      this.onUpdate({ ...item });
+      this.emitUpdate({ ...item });
 
       const ack = await ackPromise;
+      if (this.disposed) return;
       if (
         ack.status === "verified" &&
         typeof ack.sha256 === "string" &&
@@ -669,7 +735,7 @@ export class FileTransferController {
         item.status = "failed";
         item.error = ack.error || "Receiver verification failed";
       }
-      this.onUpdate({ ...item });
+      this.emitUpdate({ ...item });
     } catch (err) {
       this.clearAcceptWaiter(key);
       this.clearAckWaiter(key);
@@ -677,7 +743,7 @@ export class FileTransferController {
       item.error =
         outboundCtrl.remoteFailureError ||
         (err instanceof Error ? err.message : String(err));
-      this.onUpdate({ ...item });
+      this.emitUpdate({ ...item });
     } finally {
       peerAbort.signal.removeEventListener("abort", onPeerAbort);
       this.activeOutboundByKey.delete(key);
@@ -722,16 +788,12 @@ export class FileTransferController {
     this.pendingAcks.delete(ackKey);
   }
 
-  /**
-   * P2-04: On Web browsers, clicking a download link only guarantees the download started
-   * (user might cancel the Save dialog), so mark as `"download_started"`, not `"saved"`.
-   */
   public markDownloadStarted(uiId: string): void {
     const entry = this.retainedWebBlobs.get(uiId);
     if (!entry) return;
     entry.downloadStarted = true;
     entry.item = { ...entry.item, status: "download_started" };
-    this.onUpdate({ ...entry.item });
+    this.emitUpdate({ ...entry.item });
   }
 
   public isDownloadStarted(uiId: string): boolean {
@@ -748,7 +810,7 @@ export class FileTransferController {
     } catch {
       // ignore
     }
-    this.onUpdate({ ...entry.item, status: "released", downloadUrl: undefined });
+    this.emitUpdate({ ...entry.item, status: "released", downloadUrl: undefined });
   }
 
   public handleIncoming(
@@ -793,12 +855,12 @@ export class FileTransferController {
       decoded.payload.byteLength === 0 ||
       decoded.payload.byteLength > MAX_SINGLE_CHUNK_PAYLOAD_BYTES
     ) {
-      this.abortSession(session, "Invalid chunk payload size", dc);
+      this.abortSession(session, "Invalid chunk payload size", dc, true);
       return;
     }
     session.chunkCount += 1;
     if (session.chunkCount > this.maxChunksPerFile) {
-      this.abortSession(session, "Maximum chunk count exceeded", dc);
+      this.abortSession(session, "Maximum chunk count exceeded", dc, true);
       return;
     }
 
@@ -806,7 +868,8 @@ export class FileTransferController {
       this.abortSession(
         session,
         `Out-of-order chunk seq=${decoded.seq} (expected ${session.expectedSeq})`,
-        dc
+        dc,
+        true
       );
       return;
     }
@@ -817,23 +880,53 @@ export class FileTransferController {
       session.receivedBytes > session.size ||
       session.receivedBytes > this.maxFileBytes
     ) {
-      this.abortSession(session, "Size limit exceeded", dc);
+      this.abortSession(session, "Size limit exceeded", dc, true);
       return;
     }
 
     if (session.useTauriDisk) {
       const chunkBuf = decoded.payload;
-      session.writeChain = session.writeChain.then(async () => {
-        if (session.aborted || this.disposed) return;
-        await invoke("transfer_receive_chunk", chunkBuf, {
-          headers: { "x-transfer-id": session.key },
+      const chunkLen = chunkBuf.byteLength;
+
+      // P2-02 (v0.2.14): Enforce bounded native disk write queue & handle write errors immediately
+      if (
+        session.pendingDiskBytes + chunkLen > this.maxPendingDiskBytes ||
+        session.pendingDiskChunks + 1 > this.maxPendingDiskChunks
+      ) {
+        this.abortSession(
+          session,
+          "Receiver disk write queue overflow (disk too slow)",
+          dc,
+          false
+        );
+        return;
+      }
+
+      session.pendingDiskBytes += chunkLen;
+      session.pendingDiskChunks += 1;
+      session.writeChain = session.writeChain
+        .then(async () => {
+          if (session.aborted || this.disposed) return;
+          await invoke("transfer_receive_chunk", chunkBuf, {
+            headers: { "x-transfer-id": session.key },
+          });
+        })
+        .catch((err) => {
+          const reason = err instanceof Error ? err.message : String(err);
+          if (!session.aborted) {
+            this.abortSession(session, `Disk write failed: ${reason}`, dc, false);
+          }
+        })
+        .finally(() => {
+          session.pendingDiskBytes = Math.max(0, session.pendingDiskBytes - chunkLen);
+          session.pendingDiskChunks = Math.max(0, session.pendingDiskChunks - 1);
         });
-      });
     } else {
       session.chunks.push(decoded.payload);
+      session.webHasher?.update(decoded.payload);
     }
 
-    this.onUpdate({
+    this.emitUpdate({
       id: session.uiId,
       transferId: session.id,
       direction: "receive",
@@ -937,7 +1030,7 @@ export class FileTransferController {
     session.idleTimer = setTimeout(() => {
       session.idleTimer = null;
       if (!session.aborted && !session.finalizing && !this.disposed) {
-        this.abortSession(session, "Incoming transfer timed out (no data)", null);
+        this.abortSession(session, "Incoming transfer timed out (no data)", null, true);
       }
     }, this.incomingIdleTimeoutMs);
   }
@@ -949,6 +1042,17 @@ export class FileTransferController {
     }
   }
 
+  private notePeerFailure(peerId: string): void {
+    const nextFail = (this.consecutiveFailuresByPeer.get(peerId) ?? 0) + 1;
+    this.consecutiveFailuresByPeer.set(peerId, nextFail);
+    if (
+      this.maxConsecutiveFailuresPerPeer > 0 &&
+      nextFail >= this.maxConsecutiveFailuresPerPeer
+    ) {
+      this.peerBlockedUntilByPeer.set(peerId, Date.now() + this.peerFailureCooldownMs);
+    }
+  }
+
   private startIncoming(
     peerId: string,
     begin: TransferBeginWire,
@@ -957,7 +1061,6 @@ export class FileTransferController {
     const key = `${peerId}:${begin.id}`;
     const uiId = makeUiTransferId("receive", peerId, begin.id);
 
-    // P2-02: Reject active, retained, OR previously completed transferId reuse without mutating existing item
     if (
       this.incomingByKey.has(key) ||
       this.retainedWebBlobs.has(uiId) ||
@@ -974,7 +1077,7 @@ export class FileTransferController {
 
     const rejectBegin = (reason: string) => {
       this.sendAccept(replyChannel, begin.id, false, reason);
-      this.onUpdate({
+      this.emitUpdate({
         id: uiId,
         transferId: begin.id,
         direction: "receive",
@@ -987,6 +1090,28 @@ export class FileTransferController {
         error: reason,
       });
     };
+
+    // P2-01 (v0.2.14): Enforce cooldown after repeated consecutive failures from this peer
+    const blockedUntil = this.peerBlockedUntilByPeer.get(peerId) ?? 0;
+    if (blockedUntil > Date.now()) {
+      rejectBegin("Temporarily blocked due to repeated failed file transfers");
+      return;
+    }
+
+    // P2-01 (v0.2.14): Enforce total attempt caps (covers failed & aborted attempts too) and seen-key cap
+    const peerAttempts = this.attemptedIncomingByPeer.get(peerId) ?? 0;
+    if (peerAttempts >= this.maxIncomingAttemptsPerPeer) {
+      rejectBegin("Per-peer incoming file transfer attempt limit exceeded");
+      return;
+    }
+    if (this.totalAttemptedIncomingSession >= this.maxIncomingAttemptsSession) {
+      rejectBegin("Session incoming file transfer attempt limit exceeded");
+      return;
+    }
+    if (this.seenIncomingKeys.size >= this.maxSeenIncomingKeys) {
+      rejectBegin("Session transfer registry limit reached");
+      return;
+    }
 
     if (begin.size > this.maxFileBytes) {
       rejectBegin("File exceeds maximum per-file size limit");
@@ -1020,7 +1145,6 @@ export class FileTransferController {
       return;
     }
 
-    // P2-03: Enforce per-peer & whole-session incoming file count caps (prevents 0-byte floods)
     const peerCompletedFiles = this.receivedFilesByPeer.get(peerId) ?? 0;
     if (peerCompletedFiles + peerActive + 1 > this.maxTotalIncomingFilesPerPeer) {
       rejectBegin("Per-peer total received file count limit exceeded");
@@ -1049,7 +1173,6 @@ export class FileTransferController {
 
     const useTauriDisk = isTauriRuntime();
 
-    // P2-02 & P2-03: Enforce BOTH Web byte cap AND retained file count cap upfront
     if (!useTauriDisk) {
       if (this.retainedWebBlobs.size + webInFlightCount + 1 > this.maxRetainedWebFiles) {
         rejectBegin(
@@ -1072,6 +1195,11 @@ export class FileTransferController {
       }
     }
 
+    // Count this accepted attempt immediately so failed transfers cannot bypass limits
+    this.attemptedIncomingByPeer.set(peerId, peerAttempts + 1);
+    this.totalAttemptedIncomingSession += 1;
+    this.seenIncomingKeys.add(key);
+
     const session: IncomingSession = {
       key,
       uiId,
@@ -1086,7 +1214,10 @@ export class FileTransferController {
       chunkCount: 0,
       useTauriDisk,
       chunks: [],
+      webHasher: useTauriDisk ? null : new StreamingSha256(),
       writeChain: Promise.resolve(),
+      pendingDiskBytes: 0,
+      pendingDiskChunks: 0,
       replyChannel,
       idleTimer: null,
       finalizing: false,
@@ -1094,7 +1225,6 @@ export class FileTransferController {
     };
 
     this.incomingByKey.set(key, session);
-    this.seenIncomingKeys.add(key);
     this.resetIncomingIdleTimer(session);
 
     if (useTauriDisk) {
@@ -1114,13 +1244,13 @@ export class FileTransferController {
         .catch((err) => {
           const reason = err instanceof Error ? err.message : String(err);
           this.sendAccept(replyChannel, begin.id, false, reason);
-          this.abortSession(session, reason, null);
+          this.abortSession(session, reason, null, false);
         });
     } else {
       this.sendAccept(replyChannel, begin.id, true);
     }
 
-    this.onUpdate({
+    this.emitUpdate({
       id: session.uiId,
       transferId: session.id,
       direction: "receive",
@@ -1163,8 +1293,7 @@ export class FileTransferController {
 
           this.recordCompletedTransfer(peerId, res.bytes_written);
           this.sendAck(dc, session.id, "verified", { sha256: res.sha256 });
-          // P2-04: Native Rust save is physically synced & committed -> status = "saved"
-          this.onUpdate({
+          this.emitUpdate({
             id: session.uiId,
             transferId: session.id,
             direction: "receive",
@@ -1179,15 +1308,21 @@ export class FileTransferController {
           return;
         }
 
-        const blob = new Blob(session.chunks, { type: session.mime });
-        session.chunks = [];
-        const actualSha = await sha256Hex(await blob.arrayBuffer());
+        // Incremental StreamingSha256 already hashed every chunk: zero extra full-file ArrayBuffer copy!
+        const actualSha = session.webHasher
+          ? session.webHasher.digestHex()
+          : "";
+        session.webHasher = null;
 
         if (session.aborted || this.disposed) return;
 
-        if (blob.size !== session.size || actualSha !== session.expectedSha256) {
+        if (session.receivedBytes !== session.size || actualSha !== session.expectedSha256) {
+          session.chunks = [];
           throw new Error("SHA-256 verification failed");
         }
+
+        const blob = new Blob(session.chunks, { type: session.mime });
+        session.chunks = [];
 
         if (this.retainedWebBlobs.has(session.uiId)) {
           throw new Error("Duplicate transfer ID already retained");
@@ -1224,17 +1359,19 @@ export class FileTransferController {
         this.retainedWebBlobBytes += blob.size;
 
         this.sendAck(dc, session.id, "verified", { sha256: actualSha });
-        this.onUpdate(verifiedItem);
+        this.emitUpdate(verifiedItem);
       })
       .catch((err) => {
         if (session.aborted || this.disposed) return;
         const msg = err instanceof Error ? err.message : String(err);
+        this.notePeerFailure(peerId);
         if (session.useTauriDisk) {
           void invoke("transfer_receive_abort", { transferId: session.key }).catch(() => {});
         }
         session.chunks = [];
+        session.webHasher = null;
         this.sendAck(dc, session.id, "failed", { error: msg });
-        this.onUpdate({
+        this.emitUpdate({
           id: session.uiId,
           transferId: session.id,
           direction: "receive",
@@ -1262,12 +1399,17 @@ export class FileTransferController {
     const prevFiles = this.receivedFilesByPeer.get(peerId) ?? 0;
     this.receivedFilesByPeer.set(peerId, prevFiles + 1);
     this.totalReceivedSessionFiles += 1;
+
+    // Reset consecutive failure streak on successful verified completion
+    this.consecutiveFailuresByPeer.set(peerId, 0);
+    this.peerBlockedUntilByPeer.delete(peerId);
   }
 
   private abortSession(
     session: IncomingSession,
     reason: string,
-    replyChannel?: RTCDataChannel | null
+    replyChannel?: RTCDataChannel | null,
+    countAsPeerFailure = false
   ): void {
     if (session.aborted) return;
     session.aborted = true;
@@ -1276,6 +1418,11 @@ export class FileTransferController {
       this.incomingByKey.delete(session.key);
     }
     session.chunks = [];
+    session.webHasher = null;
+
+    if (countAsPeerFailure && !this.disposed) {
+      this.notePeerFailure(session.peerId);
+    }
 
     if (session.useTauriDisk) {
       void invoke("transfer_receive_abort", { transferId: session.key }).catch(() => {});
@@ -1284,20 +1431,18 @@ export class FileTransferController {
       replyChannel ?? session.replyChannel ?? this.getChannelForPeer?.(session.peerId) ?? null;
     this.sendAck(dc, session.id, "failed", { error: reason });
 
-    if (!this.disposed) {
-      this.onUpdate({
-        id: session.uiId,
-        transferId: session.id,
-        direction: "receive",
-        peerId: session.peerId,
-        name: session.name,
-        size: session.size,
-        transferred: session.receivedBytes,
-        sha256: session.expectedSha256,
-        status: "failed",
-        error: reason,
-      });
-    }
+    this.emitUpdate({
+      id: session.uiId,
+      transferId: session.id,
+      direction: "receive",
+      peerId: session.peerId,
+      name: session.name,
+      size: session.size,
+      transferred: session.receivedBytes,
+      sha256: session.expectedSha256,
+      status: "failed",
+      error: reason,
+    });
   }
 
   public handlePeerDisconnected(peerId: string, reason = "Peer disconnected"): void {
@@ -1309,7 +1454,7 @@ export class FileTransferController {
 
     for (const session of Array.from(this.incomingByKey.values())) {
       if (session.peerId === peerId) {
-        this.abortSession(session, reason, null);
+        this.abortSession(session, reason, null, false);
       }
     }
 
@@ -1335,6 +1480,7 @@ export class FileTransferController {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.controllerAbort.abort();
 
     for (const ctrl of this.sendAbortsByPeer.values()) {
       ctrl.abort();
@@ -1347,7 +1493,7 @@ export class FileTransferController {
     this.activeOutboundByKey.clear();
 
     for (const session of Array.from(this.incomingByKey.values())) {
-      this.abortSession(session, "Session ended", null);
+      this.abortSession(session, "Session ended", null, false);
     }
     this.incomingByKey.clear();
     this.seenIncomingKeys.clear();

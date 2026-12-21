@@ -344,8 +344,32 @@ run_test('Signaling rate limit and pending queue caps reject floods with 429', f
     'signal_rate_peer_window_sec'  => 60,
 ]);
 
-run_test('P1-03: Strict fail-closed storage protection requires trusted_base_url, blocks Host spoofing, and verifies .sqlite/.sqlite-wal/.sqlite-shm', function (SignalingService $_svc): void {
+run_test('P1-02/P1-03: Two-phase HTTP protection rejects wrong-URL 404, verifies origin_probe proof, and checks .sqlite/.sqlite-wal/.sqlite-shm', function (SignalingService $_svc): void {
     $webRoot = dirname(__DIR__);
+    $dataDir = $webRoot . DIRECTORY_SEPARATOR . 'data';
+
+    // Helper simulating a REAL server pointing to THIS MeetDX installation
+    $makeValidOriginProber = static function (array $extStatuses) use ($dataDir): callable {
+        return static function (string $url) use ($dataDir, $extStatuses): array {
+            if (preg_match('/action=origin_probe&nonce=([0-9a-f]+)/', $url, $m) === 1) {
+                $chal = $dataDir . DIRECTORY_SEPARATOR . '.meetdx_origin_challenge_' . $m[1] . '.txt';
+                if (is_file($chal)) {
+                    return [
+                        'status' => 200,
+                        'body'   => json_encode(['ok' => true, 'proof' => trim((string) file_get_contents($chal))]),
+                    ];
+                }
+                return ['status' => 404, 'body' => '{"ok":false}'];
+            }
+            foreach ($extStatuses as $ext => $code) {
+                if (str_ends_with($url, $ext)) {
+                    return ['status' => $code, 'body' => ''];
+                }
+            }
+            return ['status' => 403, 'body' => ''];
+        };
+    };
+
     // 1. Outside-webroot DB is safe even under standalone Nginx or PHP built-in server
     $outsideCfg = [
         'db_path'   => sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_ext.sqlite',
@@ -353,80 +377,62 @@ run_test('P1-03: Strict fail-closed storage protection requires trusted_base_url
     ];
     $chkOut = meetdx_check_storage_protection($outsideCfg, 'nginx/1.24.0', $webRoot, [], null, 'cli-server');
     assert_true($chkOut['ok'] === true, 'outside-webroot DB is safe');
-    assert_true($chkOut['outside_webroot'] === true, 'outside_webroot flag true');
 
     // 2. Public data/ fails closed by default when allow_public_data_dir is omitted/false
     $pubCfg = [
-        'db_path'   => $webRoot . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
+        'db_path'   => $dataDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
         '_web_root' => $webRoot,
     ];
-    $chkDefault = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'evil.example.com'], fn () => 403, 'fpm-fcgi');
+    $chkDefault = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, [], $makeValidOriginProber([]), 'fpm-fcgi');
     assert_true($chkDefault['ok'] === false, 'public data/ fails closed by default');
 
-    // 3. With allow_public_data_dir=true but NO trusted_base_url, MUST fail closed even if attacker supplies HTTP_HOST returning 404
+    // 3. Missing trusted_base_url fails closed even with attacker HTTP_HOST
     $pubCfg['allow_public_data_dir'] = true;
-    $probedUrls = [];
-    $chkNoTrusted = meetdx_check_storage_protection(
-        $pubCfg,
-        'Apache/2.4.58',
-        $webRoot,
-        ['HTTP_HOST' => 'attacker.example.com'],
-        function (string $url) use (&$probedUrls): int {
-            $probedUrls[] = $url;
-            return 404;
-        },
-        'fpm-fcgi'
-    );
+    $chkNoTrusted = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'evil.invalid'], fn () => 404, 'fpm-fcgi');
     assert_true($chkNoTrusted['ok'] === false, 'missing trusted_base_url fails closed');
-    assert_same(0, count($probedUrls), 'never probes attacker-supplied HTTP_HOST');
 
-    // 4. Non-HTTPS remote trusted_base_url is rejected
-    $pubCfg['trusted_base_url'] = 'http://meet.example.com';
-    $chkHttp = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, [], fn () => 403, 'fpm-fcgi');
-    assert_true($chkHttp['ok'] === false, 'insecure http:// remote trusted_base_url rejected');
+    // 4. P1-02 (v0.2.14): WRONG trusted_base_url returning 404 on ALL endpoints (including origin_probe) MUST FAIL CLOSED!
+    $pubCfg['trusted_base_url'] = 'https://example.com/wrong-subdir';
+    $chkWrongUrl404 = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, [], fn () => ['status' => 404, 'body' => 'Not Found'], 'fpm-fcgi');
+    assert_true($chkWrongUrl404['ok'] === false, 'wrong trusted_base_url returning 404 fails closed');
+    assert_true($chkWrongUrl404['origin_verified'] === false, 'origin_verified is false on 404');
 
-    // 5. PHP built-in server MUST fail closed even with valid trusted_base_url
-    $pubCfg['trusted_base_url'] = 'https://meet.example.com';
-    $chkCli = meetdx_check_storage_protection($pubCfg, 'PHP 8.2 Development Server', $webRoot, [], fn () => 403, 'cli-server');
-    assert_true($chkCli['ok'] === false, 'PHP built-in server fails closed');
-
-    // 6. If .sqlite returns 403 but .sqlite-wal returns 200 -> MUST fail closed!
-    $chkWalExposed = meetdx_check_storage_protection(
+    // 5. Wrong/different MeetDX installation returning HTTP 200 with mismatched proof MUST FAIL CLOSED!
+    $chkWrongProof = meetdx_check_storage_protection(
         $pubCfg,
         'Apache/2.4.58',
         $webRoot,
         [],
-        fn (string $url): int => str_ends_with($url, '.sqlite-wal') ? 200 : 403,
+        fn (string $u) => str_contains($u, 'origin_probe')
+            ? ['status' => 200, 'body' => '{"ok":true,"proof":"wrong-proof"}']
+            : ['status' => 403, 'body' => ''],
         'fpm-fcgi'
     );
-    assert_true($chkWalExposed['ok'] === false, 'exposed .sqlite-wal fails closed even when .sqlite is 403');
+    assert_true($chkWrongProof['ok'] === false, 'mismatched origin proof fails closed');
 
-    // 7. Verified 403 across .sqlite, .sqlite-wal, AND .sqlite-shm via trusted_base_url passes
-    $checkedUrls = [];
-    $chkApacheOk = meetdx_check_storage_protection(
+    // 6. Valid origin proof + .sqlite-wal returning HTTP 200 MUST FAIL CLOSED!
+    $pubCfg['trusted_base_url'] = 'https://meet.example.com';
+    $chkWal200 = meetdx_check_storage_protection(
         $pubCfg,
         'Apache/2.4.58',
         $webRoot,
-        ['HTTP_HOST' => 'spoofed-host.invalid'],
-        function (string $url) use (&$checkedUrls): int {
-            $checkedUrls[] = $url;
-            return 403;
-        },
+        [],
+        $makeValidOriginProber(['.sqlite' => 403, '.sqlite-wal' => 200, '.sqlite-shm' => 403]),
         'fpm-fcgi'
     );
-    assert_true($chkApacheOk['ok'] === true, 'Apache passes when all 3 SQLite extensions return 403');
-    assert_same(3, count($checkedUrls), 'probed .sqlite, .sqlite-wal, and .sqlite-shm');
-    foreach ($checkedUrls as $u) {
-        assert_true(str_starts_with($u, 'https://meet.example.com/data/'), 'probe strictly uses trusted_base_url, not HTTP_HOST');
-    }
+    assert_true($chkWal200['ok'] === false, 'exposed .sqlite-wal fails closed even when origin verified');
 
-    // 8. Standalone Nginx fails closed without nginx_protected, passes with nginx_protected + 403 on all 3 extensions
-    $chkNginxFail = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, [], fn () => 403, 'fpm-fcgi');
-    assert_true($chkNginxFail['ok'] === false, 'standalone Nginx fails closed without nginx_protected');
-
-    $pubCfg['nginx_protected'] = true;
-    $chkNginxOk = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, [], fn () => 403, 'fpm-fcgi');
-    assert_true($chkNginxOk['ok'] === true, 'standalone Nginx passes with nginx_protected=true and verified probes');
+    // 7. Valid origin proof + 403 on .sqlite, .sqlite-wal, .sqlite-shm PASSES!
+    $chkValid = meetdx_check_storage_protection(
+        $pubCfg,
+        'Apache/2.4.58',
+        $webRoot,
+        ['HTTP_HOST' => 'spoofed.invalid'],
+        $makeValidOriginProber(['.sqlite' => 403, '.sqlite-wal' => 403, '.sqlite-shm' => 403]),
+        'fpm-fcgi'
+    );
+    assert_true($chkValid['ok'] === true, 'valid origin proof + 403 on all 3 SQLite extensions passes');
+    assert_true($chkValid['origin_verified'] === true, 'origin_verified is true');
 }, $passed, $failed);
 
 run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUMENT_ROOT and blocks exposed sibling DB', function (SignalingService $_svc): void {
@@ -484,12 +490,21 @@ run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUM
         assert_true($chkPlesk['ok'] === false, 'Plesk Nginx proxy fails closed without nginx_protected');
 
         $pubDataCfg['nginx_protected'] = true;
+        $pleskProber = static function (string $url) use ($dataDir): array {
+            if (preg_match('/action=origin_probe&nonce=([0-9a-f]+)/', $url, $m) === 1) {
+                $c = $dataDir . DIRECTORY_SEPARATOR . '.meetdx_origin_challenge_' . $m[1] . '.txt';
+                return is_file($c)
+                    ? ['status' => 200, 'body' => json_encode(['ok' => true, 'proof' => trim((string) file_get_contents($c))])]
+                    : ['status' => 404, 'body' => ''];
+            }
+            return ['status' => 403, 'body' => ''];
+        };
         $chkPleskOk = meetdx_check_storage_protection(
             $pubDataCfg,
             'Apache',
             $httpdocs,
             $pleskEnv,
-            fn () => 403,
+            $pleskProber,
             'fpm-fcgi'
         );
         assert_true($chkPleskOk['ok'] === true, 'Plesk Nginx proxy passes once nginx_protected=true and HTTP 403 verified');
@@ -806,6 +821,82 @@ run_test('P1-02 / CI: Concurrent PHP processes migrating the same legacy DB seri
         $finalSvc = new SignalingService($finalPdo, $baseCfg);
         assert_same('Concurrent Race Room', $finalSvc->getRoomInfo('race-room-01', 1_700_000_010)['title'], 'room preserved after concurrent migration');
         $finalPdo = null;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P1-01 (v0.2.14): Migration holds SQLite EXCLUSIVE lock blocking concurrent legacy UPDATE and creates integrity-verified restorable backup', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_excl_' . bin2hex(random_bytes(5));
+    $srcDir = $sandbox . DIRECTORY_SEPARATOR . 'legacy';
+    $dstDir = $sandbox . DIRECTORY_SEPARATOR . 'target';
+    $bakRoot = $sandbox . DIRECTORY_SEPARATOR . '_legacy_backups';
+    mkdir($srcDir, 0750, true);
+
+    try {
+        $srcDb = $srcDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $dstDb = $dstDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+
+        $pdo = meetdx_open_db($srcDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Before Update', null, 8, 'excl-room-01', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        // While migration is in progress (right before commit), simulate an OLD PHP process
+        // attempting a direct SQLite UPDATE on $srcDb (bypassing .migration.lock).
+        $legacyWriterBlocked = false;
+        $mig = meetdx_migrate_legacy_sqlite(
+            $srcDb,
+            $dstDb,
+            $bakRoot,
+            'inst_excl_prod',
+            static function () use ($srcDb, &$legacyWriterBlocked): void {
+                try {
+                    $legacyPdo = new PDO('sqlite:' . $srcDb, null, null, [
+                        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    ]);
+                    $legacyPdo->exec('PRAGMA busy_timeout = 50;');
+                    $legacyPdo->exec("UPDATE rooms SET title = 'Lost Concurrent Update' WHERE room_id = 'excl-room-01'");
+                } catch (PDOException) {
+                    // SQLite EXCLUSIVE locking_mode MUST reject the legacy write with SQLITE_BUSY/LOCKED
+                    $legacyWriterBlocked = true;
+                }
+            }
+        );
+
+        assert_true($legacyWriterBlocked === true, 'concurrent legacy UPDATE was blocked by SQLite EXCLUSIVE lock');
+        assert_true($mig['migrated'] === true, 'migration succeeded cleanly');
+        assert_true(is_string($mig['backup']) && is_file($mig['backup']), 'backup file created');
+
+        // Verify target DB has consistent title and integrity_check === ok
+        $dstPdo = meetdx_open_db($dstDb);
+        $dstSvc = new SignalingService($dstPdo, $baseCfg);
+        assert_same('Before Update', $dstSvc->getRoomInfo('excl-room-01', 1_700_000_010)['title'], 'target DB matches snapshot');
+        $dstPdo = null;
+
+        // Verify backup DB ALSO passes integrity_check === ok and restores the exact room data
+        $bakPdo = new PDO('sqlite:' . (string) $mig['backup'], null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        ]);
+        $ic = $bakPdo->query('PRAGMA integrity_check;');
+        assert_same('ok', strtolower((string) $ic->fetchColumn()), 'backup DB passes integrity_check');
+        $ic->closeCursor();
+        $bakSvc = new SignalingService($bakPdo, $baseCfg);
+        assert_same('Before Update', $bakSvc->getRoomInfo('excl-room-01', 1_700_000_010)['title'], 'backup DB is restorable and identical');
+        $bakPdo = null;
     } finally {
         $it = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),

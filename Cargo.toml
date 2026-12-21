@@ -21,3 +21,6 @@ opt-level = "s"
 panic = "abort"
 # Do NOT set `strip = true` here: it strips the `target_features` custom section
 # from meetdx_core.wasm, which breaks wasm-bindgen feature detection and wasm-opt validation.
+
+[profile.dev.package.sha2]
+opt-level = 3

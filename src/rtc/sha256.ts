@@ -178,17 +178,31 @@ export const HASH_STREAM_SLICE_BYTES = 1024 * 1024; // 1 MiB bounded read window
 /**
  * Computes SHA-256 of a File/Blob incrementally using at most 1 MiB of heap memory at a time.
  */
-export async function computeFileSha256Streaming(file: File): Promise<string> {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException("SHA-256 computation aborted", "AbortError");
+  }
+}
+
+export async function computeFileSha256Streaming(
+  file: File,
+  signal?: AbortSignal
+): Promise<string> {
+  throwIfAborted(signal);
   const hasher = new StreamingSha256();
   if (typeof file.slice === "function") {
     for (let offset = 0; offset < file.size; offset += HASH_STREAM_SLICE_BYTES) {
+      throwIfAborted(signal);
       const end = Math.min(offset + HASH_STREAM_SLICE_BYTES, file.size);
       const buf = await file.slice(offset, end).arrayBuffer();
+      throwIfAborted(signal);
       hasher.update(buf);
     }
+    throwIfAborted(signal);
     return hasher.digestHex();
   }
   const buf = await file.arrayBuffer();
+  throwIfAborted(signal);
   hasher.update(buf);
   return hasher.digestHex();
 }

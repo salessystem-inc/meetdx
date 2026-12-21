@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { StreamingSha256 } from "./sha256";
+import { StreamingSha256, computeFileSha256Streaming } from "./sha256";
 
 async function webCryptoSha256(bytes: Uint8Array): Promise<string> {
   const buf = new ArrayBuffer(bytes.byteLength);
@@ -38,5 +38,29 @@ describe("StreamingSha256", () => {
       }
       expect(h2.digestHex()).toBe(expected);
     }
+  });
+  it("aborts streaming SHA-256 immediately when AbortSignal fires mid-read", async () => {
+    const abortCtrl = new AbortController();
+    let reads = 0;
+    const chunk = new Uint8Array(1024 * 1024).buffer;
+    const mockFile = {
+      size: 5 * 1024 * 1024,
+      slice() {
+        return {
+          arrayBuffer: async () => {
+            reads += 1;
+            if (reads === 2) {
+              abortCtrl.abort();
+            }
+            return chunk;
+          },
+        };
+      },
+    } as unknown as File;
+
+    await expect(
+      computeFileSha256Streaming(mockFile, abortCtrl.signal)
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(reads).toBe(2);
   });
 });

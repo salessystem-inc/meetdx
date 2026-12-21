@@ -213,11 +213,16 @@ export const App: React.FC = () => {
   const activeRecRef = useRef<ActiveLocalRecording | null>(null);
   const peerNameRef = useRef<Record<string, string>>({});
   const fileTransferRef = useRef<FileTransferController | null>(null);
+  const callEpochRef = useRef<number>(0);
 
   const createFileTransferController = useCallback(() => {
     fileTransferRef.current?.dispose();
+    callEpochRef.current += 1;
+    const myEpoch = callEpochRef.current;
     fileTransferRef.current = new FileTransferController(
       (updated) => {
+        // P2-03: Ignore any stale callback belonging to a previous meeting epoch
+        if (callEpochRef.current !== myEpoch) return;
         setTransfers((prev) => {
           const idx = prev.findIndex((item) => item.id === updated.id);
           let next: FileTransferItem[];
@@ -302,6 +307,7 @@ export const App: React.FC = () => {
     }
     setLocalCameraStream(null);
 
+    callEpochRef.current += 1;
     fileTransferRef.current?.dispose();
     fileTransferRef.current = null;
 
@@ -1252,10 +1258,10 @@ export const App: React.FC = () => {
                           onClick={() => {
                             const ctrl = fileTransferRef.current;
                             if (!ctrl) return;
-                            if (
-                              !ctrl.isDownloadStarted(ft.id) &&
-                              !window.confirm(t("fileReleaseConfirm"))
-                            ) {
+                            const confirmMsg = ctrl.isDownloadStarted(ft.id)
+                              ? t("fileReleaseConfirmStarted")
+                              : t("fileReleaseConfirm");
+                            if (!window.confirm(confirmMsg)) {
                               return;
                             }
                             ctrl.releaseDownloadUrl(ft.id);
