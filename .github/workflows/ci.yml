@@ -70,7 +70,14 @@ jobs:
           (cd web_verify && zip -r ../web-ftp-verify.zip meetdx-web)
 
           LIST=$(unzip -Z1 web-ftp-verify.zip)
-          for req in             "meetdx-web/.htaccess"             "meetdx-web/data/.htaccess"             "meetdx-web/index.html"             "meetdx-web/api/preflight.php"             "meetdx-web/api/SignalingService.php"             "meetdx-web/config.example.php"             "meetdx-web/nginx.meetdx.conf.example"; do
+          for req in \
+            "meetdx-web/.htaccess" \
+            "meetdx-web/data/.htaccess" \
+            "meetdx-web/index.html" \
+            "meetdx-web/api/preflight.php" \
+            "meetdx-web/api/SignalingService.php" \
+            "meetdx-web/config.example.php" \
+            "meetdx-web/nginx.meetdx.conf.example"; do
             echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
           done
 
@@ -184,11 +191,10 @@ jobs:
             throw "Expected meetdx.exe not found at $exePath"
           }
 
-          $nsis = Get-ChildItem -Path (Join-Path $targetDir 'releaseundle
-sis\*.exe') -ErrorAction SilentlyContinue
-          $msi  = Get-ChildItem -Path (Join-Path $targetDir 'releaseundle\msi\*.msi')  -ErrorAction SilentlyContinue
+          $nsis = Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\nsis\*.exe') -ErrorAction SilentlyContinue
+          $msi  = Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\msi\*.msi')  -ErrorAction SilentlyContinue
           if (($nsis.Count + $msi.Count) -eq 0) {
-            throw "No NSIS/MSI installer produced under $(Join-Path $targetDir 'releaseundle')"
+            throw "No NSIS/MSI installer produced under $(Join-Path $targetDir 'release\bundle')"
           }
 
           $stage = Join-Path (Get-Location) 'portable_verify'
@@ -201,7 +207,7 @@ sis\*.exe') -ErrorAction SilentlyContinue
           [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath)
           $zr = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
           try {
-            $entries = $zr.Entries | ForEach-Object { $_.FullName -replace '\','/' }
+            $entries = $zr.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
             foreach ($req in @('meetdx.exe', 'portable.flag', 'LICENSE')) {
               if ($entries -notcontains $req) {
                 throw "Missing entry in Portable ZIP: $req"

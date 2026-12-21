@@ -184,7 +184,12 @@ jobs:
           (cd web_staging && zip -r "../${ZIP_NAME}" meetdx-web)
 
           LIST=$(unzip -Z1 "${ZIP_NAME}")
-          for req in             "meetdx-web/.htaccess"             "meetdx-web/data/.htaccess"             "meetdx-web/index.html"             "meetdx-web/api/preflight.php"             "meetdx-web/nginx.meetdx.conf.example"; do
+          for req in \
+            "meetdx-web/.htaccess" \
+            "meetdx-web/data/.htaccess" \
+            "meetdx-web/index.html" \
+            "meetdx-web/api/preflight.php" \
+            "meetdx-web/nginx.meetdx.conf.example"; do
             echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
           done
 
