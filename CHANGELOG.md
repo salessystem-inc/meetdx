@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.2.8 (2026-12-21)
+v0.2.7 徹底レビューの全 12 項目（P1 3件・P2 7件・CI 2件）をすべて解消した品質強化リリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 実際の `DOCUMENT_ROOT` に基づく SQLite 非公開配置と fail-closed 強制**:
+  - `server-php/api/bootstrap.php` に `meetdx_canonicalize_path()`・`meetdx_detect_public_web_root()` を追加し、サブディレクトリ設置（例: `httpdocs/meetdx/`）でも `DOCUMENT_ROOT`（`httpdocs/`）を基準に親ディレクトリ（`../meetdx-data/`）へ配置するよう修正。公開ディレクトリ内へ無保護の兄弟フォルダを作る誤判定を根絶。
+  - Apache・Plesk Apache+Nginx プロキシ・単独 Nginx を判別し、`index.php` / `signal.php` 起動時および `preflight.php` の DB 作成前に `meetdx_enforce_storage_protection()` を強制実行（不安全な構成では `503 STORAGE_UNSAFE` で DB を開かず停止）。
+- **P1-02 本番ビルドへの Rust WASM コアの確実な同梱・ロード**:
+  - `src/rtc/coreAdapter.ts` の `/* @vite-ignore */` を廃止し、Vite が静的追跡する `import.meta.glob("../wasm/meetdx_core.js")` と `?url` による `.wasm` アセット参照へ刷新（`src/vite-env.d.ts` 追加）。
+  - `App.tsx` に `data-core-wasm="true|false"` およびランタイム表示を追加し、本番 Web / Tauri / E2E のすべてで Rust WASM の実稼働を確認可能に。
+- **P1-03 ファイル転送全体のリソース制限・ライフサイクル管理**:
+  - `src/rtc/fileTransfer.ts` に同時受信セッション数上限（全体4・ピア別2）、累計受信容量上限（ピア別1GiB・会議全体2GiB）、受信無通信タイムアウト（30秒）、Web 版 Blob 保持容量の LRU 上限（512MiB）と `releaseDownloadUrl()` を実装。
+
+### P2：重要な不具合の修正
+- **P2-01 ACK 受信時の SHA-256 照合**: `transfer_ack` 受信時に `status === "verified"` だけでなく `ack.sha256` と送信ファイルの SHA-256 の一致を厳密に検証。
+- **P2-02 受信最終処理中のキャンセル・リソース解放**: `finalizing` 状態を導入して非同期ハッシュ検証・保存完了までセッション管理を継続し、処理中の切断・`dispose()` 時に ObjectURL リークや完了誤通知を防止。
+- **P2-03 参加者別・方向別の転送 UI 管理 ID**: `makeUiTransferId(direction, peerId, transferId)` により異なる参加者からの同一転送 ID 衝突を解消。
+- **P2-04 受信プロトコルの実行時バリデーション**: `parseTransferControlWire()` で `null`・プリミティブ・配列・不正サイズ・不正 SHA-256・不正 ID を例外なく安全に破棄。
+- **P2-05 送信バッファの無通信タイムアウト**: `waitForBufferDrain()` にタイムアウト（既定 15 秒）と `AbortSignal` キャンセルを追加し、切断・停滞時の送信キューデッドロックを防止。
+- **P2-06 シグナリング失敗時の再送・復旧制御**: `MeetClient::sendSignalWithRetry()` で `429`・`5xx`・一時通信エラーに対する指数バックオフ再送、SDP 重複送信抑止、世代変更時の即時中断を実装。
+- **P2-07 起動時一時ファイル削除の厳格化**: `src-tauri/src/transfer.rs` で専用一時ディレクトリ `.meetdx_tmp/` とサイドカーメタ情報（`app="meetdx"`, `pid`, `created_at_sec`）を導入し、OS API でプロセス生存確認＋経過時間確認を満たした孤立ファイルのみを削除。
+
+### CI・回帰テスト拡充
+- PHP SQLite 結合テスト（15項目）、Rust Tauri 単体テスト（7項目）、Vitest ユニットテスト（15項目）へ拡充。
+- `ci.yml` で `dist/assets/*.wasm` および Web FTP ZIP 内 `.wasm` の存在検証を必須化。
+- `windows-package-verify` で NSIS (`.exe`) と MSI (`.msi`) の**両方**の生成と `.wasm` 同梱を必須化。
+- Playwright E2E（`e2e/meeting.spec.ts`）で本番ビルドの `data-core-wasm="true"`（実 Rust WASM 稼働）と、`getUserMedia` で取得した元 `MediaStreamTrack` 全件の強制退室後 `ended` 状態を直接検証。
+
 ## v0.2.7 (2026-12-21)
 - **Vitest のテスト対象分離 (`vitest.config.ts` 追加)**: `npm test` (`vitest run`) が Playwright 用 `e2e/meeting.spec.ts` を誤って収集・実行していた問題を解消し、ユニットテスト（`src/**/*.test.{ts,tsx}`）のみを対象に固定。
 - **PHP シグナリング負荷制限テスト修正 (`server-php/tests/run_tests.php`)**: Test 13 において、`SIGNAL_QUEUE_FULL` で拒否された 4 回目の認証済み送信試行もレート制限バケットに正しく計上される実装仕様に合わせ、テスト用 `signal_rate_peer_max` を `4` → `5` へ整合（キュー解放後の 5 回目成功と 6 回目の `RATE_LIMITED` 拒否を厳密に検証）。

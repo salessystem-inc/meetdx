@@ -40,6 +40,8 @@ export interface MeetClientOptions {
   coreRuntime?: CoreRuntime;
   signalingClient?: SignalingClient;
   pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
+  /** Base backoff delay (ms) for 429/5xx/network signaling retries (default: 300ms) */
+  signalRetryBaseMs?: number;
 }
 
 function classifyTerminalSignalingError(
@@ -64,6 +66,8 @@ export class MeetClient {
   private readonly signaling: SignalingClient;
   private readonly events: MeetClientEvents;
   private readonly pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
+  private readonly signalRetryBaseMs: number;
+  private sdpSendSeqByKey = new Map<string, number>();
 
   private coreRuntime: CoreRuntime | null;
   private sessionCore: RoomSessionCore | null = null;
@@ -101,6 +105,11 @@ export class MeetClient {
     this.events = options.events ?? {};
     this.coreRuntime = options.coreRuntime ?? null;
     this.pcFactory = options.pcFactory;
+    this.signalRetryBaseMs = Math.max(5, options.signalRetryBaseMs ?? 300);
+  }
+
+  public get isCoreWasm(): boolean {
+    return this.coreRuntime?.isWasm ?? false;
   }
 
   public get peerId(): string {
@@ -382,6 +391,7 @@ export class MeetClient {
     }
     this.peerLinks.clear();
     this.localStreams.clear();
+    this.sdpSendSeqByKey.clear();
     this.sessionCore?.dispose();
     this.sessionCore = null;
   }
@@ -572,31 +582,7 @@ export class MeetClient {
         pcFactory: this.pcFactory,
         callbacks: {
           sendSignal: async (toPeerId, type, payload) => {
-            if (!this.running) return;
-            this.wakeFastSignaling();
-            try {
-              await this.signaling.sendSignal({
-                roomId: this.roomId,
-                fromPeerId: this.localPeerId,
-                token: this.token,
-                toPeerId,
-                type,
-                payload,
-              });
-            } catch (err) {
-              const terminal = classifyTerminalSignalingError(err);
-              if (terminal) {
-                this.terminateSession(terminal.reason, terminal.message);
-                return;
-              }
-              throw err;
-            }
-            const gen = Number((payload as Record<string, unknown>).generation ?? 0);
-            this.sendDcMessageTo(toPeerId, {
-              type: "signal_wake",
-              peer_id: this.localPeerId,
-              generation: Number.isFinite(gen) ? Math.max(0, Math.floor(gen)) : 0,
-            });
+            await this.sendSignalWithRetry(toPeerId, type, payload);
           },
           onRemoteStream: (peerId, stream) =>
             this.events.onRemoteStream?.(peerId, stream),
@@ -700,6 +686,89 @@ export class MeetClient {
     if (!link) return;
     const raw = this.coreRuntime.serializeDcMessage(msg);
     link.sendControlRaw(raw);
+  }
+
+  private isRetryableSignalingError(err: unknown): boolean {
+    if (err instanceof SignalingHttpError) {
+      if (err.status === 429 || err.status >= 500) {
+        return true;
+      }
+      return false;
+    }
+    // Network / transient fetch failure (TypeError, etc.)
+    return !(err instanceof DOMException && err.name === "AbortError");
+  }
+
+  /**
+   * P2-06: Resilient signaling delivery with exponential backoff on 429/5xx/network errors,
+   * SDP deduplication per (peer, generation, type), and immediate abort on stale generation.
+   */
+  private async sendSignalWithRetry(
+    toPeerId: string,
+    type: "offer" | "answer" | "ice" | "renegotiate" | "bye",
+    payload: Record<string, unknown> | object
+  ): Promise<void> {
+    if (!this.running) return;
+    this.wakeFastSignaling();
+
+    const genRaw = Number((payload as Record<string, unknown>).generation ?? 0);
+    const gen = Number.isFinite(genRaw) ? Math.max(0, Math.floor(genRaw)) : 0;
+
+    // Track latest SDP send sequence per (peer, generation, type) to avoid duplicate stale retries
+    const isSdp = type === "offer" || type === "answer" || type === "renegotiate";
+    const dedupeKey = `${toPeerId}:${gen}:${type}`;
+    let mySeq = 0;
+    if (isSdp) {
+      mySeq = (this.sdpSendSeqByKey.get(dedupeKey) ?? 0) + 1;
+      this.sdpSendSeqByKey.set(dedupeKey, mySeq);
+    }
+
+    const maxRetries = isSdp ? 4 : 3;
+    let lastError: unknown = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (!this.running) return;
+      const link = this.peerLinks.get(toPeerId);
+      if (!link || link.currentGeneration !== gen) return;
+      if (isSdp && this.sdpSendSeqByKey.get(dedupeKey) !== mySeq) return;
+
+      try {
+        await this.signaling.sendSignal({
+          roomId: this.roomId,
+          fromPeerId: this.localPeerId,
+          token: this.token,
+          toPeerId,
+          type,
+          payload: payload as Record<string, unknown>,
+        });
+
+        this.sendDcMessageTo(toPeerId, {
+          type: "signal_wake",
+          peer_id: this.localPeerId,
+          generation: gen,
+        });
+        return;
+      } catch (err) {
+        const terminal = classifyTerminalSignalingError(err);
+        if (terminal) {
+          this.terminateSession(terminal.reason, terminal.message);
+          return;
+        }
+
+        lastError = err;
+        if (!this.isRetryableSignalingError(err) || attempt >= maxRetries) {
+          break;
+        }
+
+        const backoff = this.signalRetryBaseMs * 2 ** attempt;
+        const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(this.signalRetryBaseMs / 2)));
+        await new Promise<void>((resolve) => setTimeout(resolve, backoff + jitter));
+      }
+    }
+
+    if (lastError) {
+      throw lastError;
+    }
   }
 
   private syncRoomLock(locked: boolean): void {

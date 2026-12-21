@@ -100,6 +100,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  foreach ($req in @('meetdx-web/.htaccess','meetdx-web/data/.htaccess','meetdx-web/index.html','meetdx-web/api/preflight.php')) {" ^
   "    if ($entries -notcontains $req) { throw ('Missing required entry in Web ZIP: ' + $req) }" ^
   "  }" ^
+  "  if (-not ($entries | Where-Object { $_ -like 'meetdx-web/assets/*.wasm' })) { throw 'Missing bundled Rust .wasm asset in Web FTP ZIP' };" ^
   "} finally { $zr.Dispose() };" ^
   "Write-Host ('[OK] Verified Web FTP ZIP: ' + $zip)"
 exit /b %errorlevel%

@@ -14,13 +14,17 @@ try {
         || strtolower((string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https'
         || in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1'], true);
 
+    $storageProtection = meetdx_check_storage_protection($config);
+    $storageSafe = (bool) ($storageProtection['ok'] ?? false);
+
     $dbPath     = (string) $config['db_path'];
     $dataDir    = dirname($dbPath);
     $dbWritable = false;
     $walMode    = '';
     $dbError    = '';
 
-    if ($pdoSqlite) {
+    // Only create/open SQLite DB when storage location is verified safe (fail closed)
+    if ($pdoSqlite && $storageSafe) {
         try {
             $pdo = meetdx_open_db($dbPath);
             $service = new SignalingService($pdo, $config);
@@ -30,12 +34,11 @@ try {
         } catch (Throwable $e) {
             $dbError = $e->getMessage();
         }
+    } elseif (!$storageSafe) {
+        $dbError = 'Skipped DB creation because storage_protection check failed.';
     }
 
     $walOk = $dbWritable && $walMode === 'wal';
-    $storageProtection = meetdx_check_storage_protection($config);
-    $storageSafe = (bool) ($storageProtection['ok'] ?? false);
-
     $ready = $phpOk && $pdoSqlite && $walOk && $https && $storageSafe;
 
     meetdx_json_response([

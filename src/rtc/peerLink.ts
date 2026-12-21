@@ -471,8 +471,11 @@ export class PeerLink {
         protocol_version: PROTOCOL_VERSION,
         capabilities: PROTOCOL_CAPABILITIES,
       });
-    } catch {
-      // handled by next negotiation or ICE state watcher
+    } catch (err) {
+      // P2-06: If offer delivery failed even after retries, schedule bounded recovery
+      if (!this.disposed && this.generation === gen) {
+        this.scheduleRecovery(`offer-send-failed:${String(err)}`);
+      }
     } finally {
       this.makingOffer = false;
       if (

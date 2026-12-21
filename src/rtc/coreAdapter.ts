@@ -26,7 +26,7 @@ export interface CoreRuntime {
 }
 
 interface WasmModuleShape {
-  default: () => Promise<unknown>;
+  default: (input?: unknown) => Promise<unknown>;
   wasm_validate_room_id(input: string): string;
   wasm_negotiation_role(localPeerId: string, remotePeerId: string): NegotiationRole;
   wasm_serialize_dc_message(msg: DataChannelMessage): string;
@@ -43,6 +43,17 @@ interface WasmModuleShape {
     free(): void;
   };
 }
+
+// Vite statically discovers and bundles both the JS glue and the .wasm binary
+// whenever `npm run build:wasm` has generated `src/wasm/`, while remaining safe
+// (empty map -> fallback) when `src/wasm/` has not been built in dev/unit tests.
+const wasmJsModules = import.meta.glob("../wasm/meetdx_core.js");
+const wasmBinUrls = import.meta.glob("../wasm/meetdx_core_bg.wasm", {
+  query: "?url",
+  import: "default",
+});
+
+let cachedRuntimePromise: Promise<CoreRuntime> | null = null;
 
 export function claimedSenderOf(msg: DataChannelMessage): string {
   switch (msg.type) {
@@ -201,11 +212,28 @@ export function createFallbackCoreRuntime(): CoreRuntime {
   };
 }
 
-export async function loadCoreRuntime(): Promise<CoreRuntime> {
+async function initBundledWasmRuntime(): Promise<CoreRuntime> {
+  const jsLoaders = Object.values(wasmJsModules);
+  if (jsLoaders.length === 0) {
+    return createFallbackCoreRuntime();
+  }
+
   try {
-    const wasmPath = "../wasm/meetdx_core.js";
-    const mod = (await import(/* @vite-ignore */ wasmPath)) as unknown as WasmModuleShape;
-    await mod.default();
+    const mod = (await jsLoaders[0]()) as unknown as WasmModuleShape;
+    const binLoaders = Object.values(wasmBinUrls);
+    if (binLoaders.length > 0) {
+      const wasmUrl = (await binLoaders[0]()) as string;
+      try {
+        await mod.default({ module_or_path: wasmUrl });
+      } catch {
+        await mod.default(wasmUrl);
+      }
+    } else {
+      await mod.default();
+    }
+
+    // Smoke-check the loaded WASM exports to confirm real execution
+    mod.wasm_validate_room_id("wasm-ok");
 
     return {
       isWasm: true,
@@ -231,4 +259,11 @@ export async function loadCoreRuntime(): Promise<CoreRuntime> {
   } catch {
     return createFallbackCoreRuntime();
   }
+}
+
+export function loadCoreRuntime(): Promise<CoreRuntime> {
+  if (!cachedRuntimePromise) {
+    cachedRuntimePromise = initBundledWasmRuntime();
+  }
+  return cachedRuntimePromise;
 }

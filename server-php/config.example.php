@@ -2,13 +2,18 @@
 declare(strict_types=1);
 
 return [
-    // 'auto' prefers an outside-webroot directory (dirname(__DIR__) . '/meetdx-data/meetdx.sqlite')
-    // and falls back to __DIR__ . '/data/meetdx.sqlite' only when the parent is not writable
-    // (such as shared hosting with open_basedir) and allow_public_data_dir is true.
+    // 'auto' resolves the real HTTP DOCUMENT_ROOT and prefers a sibling directory
+    // outside DOCUMENT_ROOT (dirname(DOCUMENT_ROOT) . '/meetdx-data/meetdx.sqlite').
+    // It NEVER creates a sibling meetdx-data/ inside DOCUMENT_ROOT (e.g. subdirectory installs).
+    // When dirname(DOCUMENT_ROOT) is not writable, it falls back to __DIR__ . '/data/meetdx.sqlite'
+    // only if allow_public_data_dir is true AND storage protection checks pass.
     'db_path'               => 'auto',
+    'document_root'         => '',
     'allow_public_data_dir' => true,
-    // Set to true only after applying nginx.meetdx.conf.example when running behind standalone Nginx
+    // Set to true only after applying nginx.meetdx.conf.example on standalone Nginx
+    // or Plesk Nginx reverse-proxy serving static files.
     'nginx_protected'       => false,
+    'plesk_nginx_proxy'     => false,
 
     'cors_origin' => '*',
 
@@ -21,7 +26,7 @@ return [
     'max_peers_limit'      => 32,
     'max_signal_bytes'     => 65536,
 
-    // P2-06: Signaling abuse protection (generous enough for normal ICE + screen share bursts)
+    // Signaling abuse protection (generous enough for normal ICE + screen share bursts)
     'signal_rate_peer_max'         => 180,
     'signal_rate_peer_window_sec'  => 60,
     'signal_rate_room_max'         => 600,

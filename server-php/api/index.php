@@ -7,6 +7,7 @@ try {
     $config = meetdx_load_config();
     meetdx_apply_http_headers($config);
 
+    meetdx_enforce_storage_protection($config);
     $pdo     = meetdx_open_db((string) $config['db_path']);
     $service = new SignalingService($pdo, $config);
     $limiter = new RateLimiter($pdo);

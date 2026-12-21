@@ -49,14 +49,20 @@ jobs:
           node-version: 22
       - name: Install Node dependencies
         run: npm install
-      - name: Build WASM core
-        run: npm run build:wasm
+      - name: Build WASM core (release)
+        run: npm run build:wasm:release
       - name: TypeScript typecheck
         run: npm run typecheck
       - name: Run frontend unit tests
         run: npm test
-      - name: Verify production Web build
-        run: npm run build
+      - name: Verify production Web build bundles Rust WASM (P1-02)
+        run: |
+          npm run build
+          ls -la dist/assets
+          find dist/assets -name '*.wasm' | grep -q '\.wasm$' || {
+            echo "::error::Production Web build did not emit any .wasm asset in dist/assets/"
+            exit 1
+          }
       - name: Assemble & verify Web FTP ZIP contents (P1-02 / CI-01)
         run: |
           STAGE="web_verify/meetdx-web"
@@ -81,11 +87,24 @@ jobs:
             echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
           done
 
+          echo "$LIST" | grep -Eq '^meetdx-web/assets/.*\.wasm$' || {
+            echo "::error::Missing bundled Rust .wasm asset inside Web FTP ZIP"
+            exit 1
+          }
+
           if echo "$LIST" | grep -Eq '(server-php/tests|meetdx-web/tests|meetdx-web/config\.php$)'; then
             echo "::error::Forbidden file found inside Web FTP ZIP"
             exit 1
           fi
-          echo "Web FTP ZIP verification passed."
+          echo "Web FTP ZIP (with Rust WASM & protection files) verification passed."
+      - name: Upload compiled src/wasm & dist for downstream E2E and Desktop verify
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-wasm-bundle
+          path: |
+            src/wasm/
+            dist/
+          retention-days: 1
 
   php-api-test:
     name: PHP 8.2 & SQLite API
@@ -126,11 +145,17 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
   e2e-webrtc:
-    name: WebRTC 2-Browser E2E (Playwright)
+    name: WebRTC 2-Browser E2E with Real Rust WASM (Playwright)
     needs: [wasm-and-frontend, php-api-test]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-wasm-bundle
+          path: .
+      - name: Confirm WASM bundle present in dist/assets
+        run: find dist/assets -name '*.wasm' | grep -q '\.wasm$'
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.2"
@@ -142,8 +167,6 @@ jobs:
         run: |
           npm install
           npx playwright install --with-deps chromium
-      - name: Build production Web bundle
-        run: npm run build
       - name: Run 2-client WebRTC E2E against live PHP 8.2 SQLite server
         run: |
           PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8080 -t server-php > php_e2e.log 2>&1 &
@@ -162,23 +185,32 @@ jobs:
           npm run test:e2e
 
   windows-package-verify:
-    name: Windows Installer & Portable ZIP Verify
+    name: Windows Installer (NSIS+MSI) & Portable ZIP Verify
     needs: [tauri-compile-check]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-wasm-bundle
+          path: .
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install Node dependencies & build Web UI
+      - name: Install Node dependencies & build Web UI (with Rust WASM)
+        shell: pwsh
         run: |
           npm install
           npm run build
-      - name: Build Windows Tauri installers (NSIS / MSI)
+          $wasmFiles = Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue
+          if ($wasmFiles.Count -lt 1) {
+            throw 'Production dist\assets\*.wasm missing before Tauri desktop build!'
+          }
+      - name: Build Windows Tauri installers (NSIS & MSI)
         run: npx tauri build
-      - name: Verify cargo metadata target_directory, installers & Portable ZIP (P1-01 / CI-01)
+      - name: Verify cargo metadata target_directory, NSIS+MSI installers & Portable ZIP (P1-01 / CI-01)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -191,10 +223,13 @@ jobs:
             throw "Expected meetdx.exe not found at $exePath"
           }
 
-          $nsis = Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\nsis\*.exe') -ErrorAction SilentlyContinue
-          $msi  = Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\msi\*.msi')  -ErrorAction SilentlyContinue
-          if (($nsis.Count + $msi.Count) -eq 0) {
-            throw "No NSIS/MSI installer produced under $(Join-Path $targetDir 'release\bundle')"
+          $nsis = @(Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\nsis\*.exe') -ErrorAction SilentlyContinue)
+          $msi  = @(Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\msi\*.msi')  -ErrorAction SilentlyContinue)
+          if ($nsis.Count -lt 1) {
+            throw "Expected NSIS installer (.exe) not found under $(Join-Path $targetDir 'release\bundle\nsis')"
+          }
+          if ($msi.Count -lt 1) {
+            throw "Expected MSI installer (.msi) not found under $(Join-Path $targetDir 'release\bundle\msi')"
           }
 
           $stage = Join-Path (Get-Location) 'portable_verify'
@@ -216,4 +251,4 @@ jobs:
           } finally {
             $zr.Dispose()
           }
-          Write-Host "Windows installer count: NSIS=$($nsis.Count), MSI=$($msi.Count); Portable ZIP verified."
+          Write-Host "Windows installers verified: NSIS=$($nsis.Count), MSI=$($msi.Count); Portable ZIP verified."

@@ -193,6 +193,11 @@ jobs:
             echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
           done
 
+          echo "$LIST" | grep -Eq '^meetdx-web/assets/.*\.wasm$' || {
+            echo "::error::Missing bundled Rust .wasm asset inside Web FTP ZIP"
+            exit 1
+          }
+
           sha256sum "${ZIP_NAME}" > "SHA256SUMS-web-${TAG}.txt"
 
       - name: Upload Web FTP ZIP to Release

@@ -33,6 +33,7 @@ import {
   FileTransferController,
   type FileTransferItem,
 } from "./rtc/fileTransfer";
+import { loadCoreRuntime } from "./rtc/coreAdapter";
 import { MeetClient } from "./rtc/meetClient";
 import { SignalingClient } from "./rtc/signalingClient";
 import type {
@@ -154,6 +155,7 @@ export const App: React.FC = () => {
   );
 
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
+  const [coreIsWasm, setCoreIsWasm] = useState<boolean>(false);
   const [apiBaseUrl, setApiBaseUrl] = useState("./api");
   const [displayName, setDisplayName] = useState("Guest");
   const [roomId, setRoomId] = useState(initialRoomFromUrl);
@@ -329,6 +331,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void fetchRuntimeInfo().then(setRuntime);
+    void loadCoreRuntime().then((core) => setCoreIsWasm(core.isWasm));
     void loadPersistedSettings().then((saved) => {
       if (saved.server_url) setApiBaseUrl(saved.server_url);
       else if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
@@ -607,6 +610,7 @@ export const App: React.FC = () => {
       });
 
       clientRef.current = client;
+      setCoreIsWasm(client.isCoreWasm);
       setLocalCameraStream(camStream);
       setAudioMuted(joinMutedAudio);
       setVideoMuted(joinMutedVideo);
@@ -797,7 +801,7 @@ export const App: React.FC = () => {
 
   if (!inCall) {
     return (
-      <div className="lobby-shell" data-testid="lobby-screen">
+      <div className="lobby-shell" data-testid="lobby-screen" data-core-wasm={coreIsWasm ? "true" : "false"}>
         <div className="lobby-layout">
           <div className="lobby-preview-panel">
             <VideoTile
@@ -998,7 +1002,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="call-shell" data-testid="call-screen">
+    <div className="call-shell" data-testid="call-screen" data-core-wasm={coreIsWasm ? "true" : "false"}>
       <header className="call-header">
         <div className="call-header-left">
           <strong>{t("appTitle")}</strong>
@@ -1027,6 +1031,9 @@ export const App: React.FC = () => {
             data-cadence={cadence}
           >
             {cadence === "idle_heartbeat" ? t("statusStable") : t("statusConnecting")}
+          </span>
+          <span className="status-chip" data-testid="core-runtime-chip" data-core-wasm={coreIsWasm ? "true" : "false"}>
+            {coreIsWasm ? "Rust WASM" : "TS Core"}
           </span>
           <span className="status-chip" data-testid="participants-chip">
             {t("participantsCount", { count: peers.length })}

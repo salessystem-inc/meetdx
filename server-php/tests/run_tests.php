@@ -375,5 +375,79 @@ run_test('Storage protection check validates outside-webroot and .htaccess / Ngi
     assert_true($chkNginxOk['ok'] === true, 'standalone Nginx passes when nginx_protected=true');
 }, $passed, $failed);
 
+run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUMENT_ROOT and blocks exposed sibling DB', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_docroot_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'meetdx';
+    $dataDir = $installDir . DIRECTORY_SEPARATOR . 'data';
+    mkdir($dataDir, 0750, true);
+    file_put_contents($installDir . DIRECTORY_SEPARATOR . '.htaccess', "<FilesMatch \"\\.sqlite\">\nRequire all denied\n</FilesMatch>\n");
+    file_put_contents($dataDir . DIRECTORY_SEPARATOR . '.htaccess', "Require all denied\n");
+
+    try {
+        // 1. Auto mode with writable parent of httpdocs must place DB in sandbox/meetdx-data (OUTSIDE httpdocs), NOT httpdocs/meetdx-data
+        $resolved = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_true($resolved['outside_webroot'] === true, 'resolved path is outside DOCUMENT_ROOT');
+        assert_true(!meetdx_is_path_inside($resolved['path'], $httpdocs), 'resolved DB is NOT inside httpdocs');
+        assert_true(str_contains($resolved['path'], 'meetdx-data'), 'uses sibling meetdx-data outside httpdocs');
+
+        // 2. If someone explicitly places DB in httpdocs/meetdx-data/meetdx.sqlite (sibling inside DOCUMENT_ROOT),
+        //    outside_webroot MUST be false and protection MUST fail closed (503 STORAGE_UNSAFE)
+        $exposedCfg = [
+            'db_path'          => $httpdocs . DIRECTORY_SEPARATOR . 'meetdx-data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
+            '_web_root'        => $installDir,
+            '_public_web_root' => $httpdocs,
+        ];
+        $chkExposed = meetdx_check_storage_protection($exposedCfg, 'Apache/2.4.58', $httpdocs, []);
+        assert_true($chkExposed['outside_webroot'] === false, 'sibling inside DOCUMENT_ROOT is NOT outside_webroot');
+        assert_true($chkExposed['ok'] === false, 'unprotected sibling inside DOCUMENT_ROOT fails closed');
+
+        assert_api_error(
+            fn () => meetdx_enforce_storage_protection($exposedCfg, 'Apache/2.4.58', $httpdocs, []),
+            'STORAGE_UNSAFE',
+            503,
+            'API refuses to start on exposed sibling DB'
+        );
+
+        // 3. Plesk Apache+Nginx proxy with DB inside DOCUMENT_ROOT fails closed unless nginx_protected=true
+        $pubDataCfg = [
+            'db_path'          => $dataDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
+            '_web_root'        => $installDir,
+            '_public_web_root' => $httpdocs,
+        ];
+        $chkPlesk = meetdx_check_storage_protection(
+            $pubDataCfg,
+            'Apache',
+            $httpdocs,
+            ['HTTP_X_ACCEL_INTERNAL' => '/internal']
+        );
+        assert_true($chkPlesk['plesk_nginx_proxy'] === true, 'Plesk Nginx proxy detected');
+        assert_true($chkPlesk['ok'] === false, 'Plesk Nginx proxy fails closed without nginx_protected');
+
+        $pubDataCfg['nginx_protected'] = true;
+        $chkPleskOk = meetdx_check_storage_protection(
+            $pubDataCfg,
+            'Apache',
+            $httpdocs,
+            ['HTTP_X_ACCEL_INTERNAL' => '/internal']
+        );
+        assert_true($chkPleskOk['ok'] === true, 'Plesk Nginx proxy passes once nginx_protected=true');
+    } finally {
+        // Recursive cleanup of sandbox temp dir
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

@@ -22,6 +22,7 @@ server-php/data/*.sqlite
 server-php/data/*.sqlite-wal
 server-php/data/*.sqlite-shm
 server-php/data/*.log
+meetdx-data/
 
 # OS / IDE temporary files
 .DS_Store

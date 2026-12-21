@@ -462,4 +462,71 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     await vi.advanceTimersByTimeAsync(15_000);
     expect(pollSpy.mock.calls.length).toBe(callsAfterKick);
   });
+  it("P2-06: retries sendSignal with backoff on 429 RATE_LIMITED instead of dropping Offer/ICE", async () => {
+    vi.useFakeTimers();
+
+    const pcs: FakePeerConnection[] = [];
+    const sendSignalSpy = vi
+      .fn()
+      .mockRejectedValueOnce(new SignalingHttpError("Too many requests", 429, "RATE_LIMITED"))
+      .mockRejectedValueOnce(new SignalingHttpError("Queue full", 429, "SIGNAL_QUEUE_FULL"))
+      .mockResolvedValue({ ok: true, signal_id: 99, server_time: 1001 });
+
+    const mockSignaling = {
+      joinRoom: vi.fn().mockResolvedValue({
+        ok: true,
+        room_id: "room-retry",
+        title: "Retry",
+        peer_id: "peer_z", // lexically > peer_a -> impolite -> initiates Offer immediately
+        token: "tok_z",
+        role: "host",
+        mode: "p2p",
+        locked: false,
+        peers: [
+          { peer_id: "peer_a", display_name: "A", role: "participant" },
+          { peer_id: "peer_z", display_name: "Z", role: "host" },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 400,
+        heartbeat_interval_ms: 5000,
+        server_time: 1000,
+      }),
+      pollSignals: vi.fn().mockResolvedValue({
+        ok: true,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer_a", display_name: "A", role: "participant" },
+          { peer_id: "peer_z", display_name: "Z", role: "host" },
+        ],
+        locked: false,
+        server_time: 1000,
+      }),
+      heartbeat: vi.fn(),
+      sendSignal: sendSignalSpy,
+      leaveRoom: vi.fn().mockResolvedValue(undefined),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      signalRetryBaseMs: 20,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-retry", displayName: "Z" });
+    await vi.advanceTimersByTimeAsync(500);
+
+    // 1st + 2nd attempt rejected with 429, 3rd attempt succeeded
+    expect(sendSignalSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(client.isRunning).toBe(true);
+
+    await client.leave();
+  });
 });
