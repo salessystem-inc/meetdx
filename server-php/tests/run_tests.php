@@ -192,7 +192,8 @@ run_test('Automatic cleanup of stale peers, expired signals, and idle rooms', fu
     assert_same(1, $c1['signals'], '1 orphaned signal removed');
     assert_same(0, $c1['rooms'], 'idle room not yet past 120s TTL');
 
-    $svc->heartbeat('room-active', $alive['peer_id'], $alive['token'], 0, $t0 + 125);
+    // Refresh AliveUser at +115s (before room-idle passes 120s TTL), then verify forced cleanup at +130s
+    $svc->heartbeat('room-active', $alive['peer_id'], $alive['token'], 0, $t0 + 115);
     $c2 = $svc->cleanup($t0 + 130, true);
     assert_same(1, $c2['rooms'], '1 idle empty room removed');
 
@@ -266,6 +267,21 @@ run_test('Heartbeat reports pending_signals count for mid-call renegotiation wak
 
     $hb2 = $svc->heartbeat('room-reneg', $b['peer_id'], $b['token'], $s1['signal_id'], $t0 + 4);
     assert_same(0, $hb2['pending_signals'], '0 pending after cursor advances');
+}, $passed, $failed);
+
+run_test('Non-forced cleanup via heartbeat deletes idle room and checkpoints WAL without SQLITE_LOCKED', function (SignalingService $svc, PDO $pdo): void {
+    $t0 = 1_700_000_000;
+    $activeRoom = $svc->createRoom('ActiveHB', null, 4, 'room-hb-active', $t0);
+    $svc->createRoom('IdleHB', null, 4, 'room-hb-idle', $t0);
+    $alive = $svc->joinRoom('room-hb-active', 'AliveUser', null, $activeRoom['host_secret'], $t0);
+
+    // After 125s (> room_idle_ttl_sec=120 and > cleanup_interval_sec=10), heartbeat triggers
+    // non-forced cleanup($now, false) + PRAGMA wal_checkpoint(PASSIVE) on the same PDO connection.
+    $hb = $svc->heartbeat('room-hb-active', $alive['peer_id'], $alive['token'], 0, $t0 + 125);
+    assert_true($hb['ok'] === true, 'heartbeat succeeds without SQLITE_LOCKED');
+
+    $roomsLeft = $pdo->query('SELECT room_id FROM rooms')->fetchAll(PDO::FETCH_COLUMN);
+    assert_same(['room-hb-active'], $roomsLeft, 'idle room purged automatically during heartbeat');
 }, $passed, $failed);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);

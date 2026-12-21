@@ -84,7 +84,9 @@ final class SignalingService
      */
     public function health(): array
     {
-        $mode = (string) $this->pdo->query('PRAGMA journal_mode;')->fetchColumn();
+        $modeStmt = $this->pdo->query('PRAGMA journal_mode;');
+        $mode = (string) $modeStmt->fetchColumn();
+        $modeStmt->closeCursor();
         return [
             'ok'           => true,
             'journal_mode' => strtolower($mode),
@@ -133,7 +135,9 @@ final class SignalingService
         ): void {
             $exists = $this->pdo->prepare('SELECT 1 FROM rooms WHERE room_id = :room_id');
             $exists->execute([':room_id' => $roomId]);
-            if ($exists->fetchColumn() !== false) {
+            $alreadyExists = $exists->fetchColumn() !== false;
+            $exists->closeCursor();
+            if ($alreadyExists) {
                 throw new ApiException('Room ID already exists', 409, 'ROOM_EXISTS');
             }
 
@@ -183,6 +187,7 @@ final class SignalingService
         $countStmt = $this->pdo->prepare('SELECT COUNT(*) FROM peers WHERE room_id = :room_id');
         $countStmt->execute([':room_id' => $roomId]);
         $peerCount = (int) $countStmt->fetchColumn();
+        $countStmt->closeCursor();
 
         return [
             'ok'                => true,
@@ -250,6 +255,7 @@ final class SignalingService
             $countStmt = $this->pdo->prepare('SELECT COUNT(*) FROM peers WHERE room_id = :room_id');
             $countStmt->execute([':room_id' => $roomId]);
             $currentPeers = (int) $countStmt->fetchColumn();
+            $countStmt->closeCursor();
             if ($currentPeers >= (int) $room['max_peers']) {
                 throw new ApiException('Room is full', 409, 'ROOM_FULL');
             }
@@ -408,7 +414,9 @@ final class SignalingService
                 'SELECT 1 FROM peers WHERE room_id = :room_id AND peer_id = :peer_id'
             );
             $targetCheck->execute([':room_id' => $roomId, ':peer_id' => $toPeerId]);
-            if ($targetCheck->fetchColumn() === false) {
+            $targetExists = $targetCheck->fetchColumn() !== false;
+            $targetCheck->closeCursor();
+            if (!$targetExists) {
                 throw new ApiException('Target peer not found in room', 404, 'TARGET_NOT_FOUND');
             }
 
@@ -547,6 +555,7 @@ final class SignalingService
             ':after_id' => $afterId,
         ]);
         $pendingSignals = (int) $pendingStmt->fetchColumn();
+        $pendingStmt->closeCursor();
 
         return [
             'ok'              => true,
@@ -569,6 +578,8 @@ final class SignalingService
             $lastStmt = $this->pdo->prepare("SELECT value FROM meta WHERE key = 'last_cleanup_at'");
             $lastStmt->execute();
             $lastRun = (int) ($lastStmt->fetchColumn() ?: 0);
+            $lastStmt->closeCursor();
+            unset($lastStmt);
             if (($now - $lastRun) < $interval) {
                 return ['skipped' => true, 'peers' => 0, 'signals' => 0, 'rooms' => 0];
             }
@@ -590,6 +601,8 @@ final class SignalingService
                 $check = $this->pdo->prepare("SELECT value FROM meta WHERE key = 'last_cleanup_at'");
                 $check->execute();
                 $lastRun = (int) ($check->fetchColumn() ?: 0);
+                $check->closeCursor();
+                unset($check);
                 if (($now - $lastRun) < $interval) {
                     return ['skipped' => true, 'peers' => 0, 'signals' => 0, 'rooms' => 0];
                 }
@@ -631,7 +644,11 @@ final class SignalingService
         });
 
         if (($result['peers'] + $result['signals'] + $result['rooms']) > 0) {
-            $this->pdo->exec('PRAGMA wal_checkpoint(PASSIVE);');
+            $cpStmt = $this->pdo->query('PRAGMA wal_checkpoint(PASSIVE);');
+            if ($cpStmt !== false) {
+                $cpStmt->fetchAll();
+                $cpStmt->closeCursor();
+            }
         }
 
         return $result;
@@ -680,6 +697,7 @@ final class SignalingService
         );
         $stmt->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
         $peer = $stmt->fetch();
+        $stmt->closeCursor();
 
         if ($peer === false || !hash_equals((string) $peer['token_hash'], hash('sha256', $token))) {
             throw new ApiException('Invalid peer credentials', 401, 'UNAUTHORIZED');
@@ -696,6 +714,7 @@ final class SignalingService
         $stmt = $this->pdo->prepare('SELECT * FROM rooms WHERE room_id = :room_id');
         $stmt->execute([':room_id' => $roomId]);
         $room = $stmt->fetch();
+        $stmt->closeCursor();
         if ($room === false) {
             throw new ApiException('Room not found', 404, 'ROOM_NOT_FOUND');
         }

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.4 (2026-12-21)
+- **PHP/SQLite `SQLSTATE[HY000]: General error: 6 database table is locked` 修正**:
+  - `server-php/api/SignalingService.php` および `server-php/api/rate_limit.php` の単一行 `fetch()` / `fetchColumn()` 呼び出し直後にすべて `closeCursor()` を追加。`cleanup()` 内の `$lastStmt` カーソルが未解放のまま `PRAGMA wal_checkpoint(PASSIVE)` を実行して発生していた同一接続内 `SQLITE_LOCKED (6)` を根絶。
+  - `PRAGMA wal_checkpoint(PASSIVE)` の結果行も `query() -> fetchAll() -> closeCursor()` で確実にドレインするよう改善。
+- **PHP SQLite 結合テスト修正・拡充（計 11 項目）**: `server-php/tests/run_tests.php` の Test 6 のタイムスタンプ（`+125s` だと `heartbeat` 自身が先に空ルームを掃除する仕様だった点）を `+115s` に整理し、さらに `heartbeat` 経由の非強制 `cleanup(..., false)`＋WAL チェックポイントを直接検証する Test 11 を追加。
+
 ## v0.2.3 (2026-12-21)
 - **Windows `.bat` 全 5 本の完全 ASCII 化・堅牢化**: `push_to_github.bat`・`pull_from_github.bat`・`test_all.bat`・`build_local.bat`・`BUILD_MEETDX_RELEASE.bat` から `chcp 65001` と非 ASCII 文字列、および括弧ブロック内の遅延展開依存を全廃し、`cmd.exe` の UTF-8 読み取り位置ズレ（`'ll' is not recognized...` 等）を根本解消。
 - **別履歴リポジトリからの安全なプッシュ復旧 (`push_to_github.bat`)**: リモートに既存コミットがある状態で通常プッシュが拒否された際、`git fetch` ＋ `git merge-base` で共通履歴の有無を判定し、`--force` を使わずコンフリクトなしで反映できる `[S]` (`git reset --soft origin/main` → コミット → プッシュ) モードを追加。

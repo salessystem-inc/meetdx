@@ -34,6 +34,7 @@ final class RateLimiter
             );
             $stmt->execute([':k' => $key]);
             $row = $stmt->fetch();
+            $stmt->closeCursor();
 
             if ($row === false || ($now - (int) $row['window_start']) >= $windowSec) {
                 $up = $this->pdo->prepare(<<<'SQL'
