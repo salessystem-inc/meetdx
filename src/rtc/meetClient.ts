@@ -1,7 +1,7 @@
 import { loadCoreRuntime, type CoreRuntime, type RoomSessionCore } from "./coreAdapter";
 import { normalizeIceServers } from "./iceConfig";
 import { PeerLink } from "./peerLink";
-import { SignalingClient } from "./signalingClient";
+import { SignalingClient, SignalingHttpError } from "./signalingClient";
 import type {
   DataChannelMessage,
   JoinRoomResponse,
@@ -11,6 +11,7 @@ import type {
   PeerState,
   PeerTelemetry,
   PollCadence,
+  SessionTerminationReason,
   StreamKind,
 } from "./types";
 
@@ -25,9 +26,11 @@ export interface MeetClientEvents {
   onChatMessage?: (msg: Extract<DataChannelMessage, { type: "chat" }>) => void;
   onReaction?: (msg: Extract<DataChannelMessage, { type: "reaction" }>) => void;
   onTransferMessage?: (peerId: string, data: string | ArrayBuffer) => void;
+  onTransferPeerDisconnected?: (peerId: string, reason: string) => void;
   onPeerTelemetry?: (telemetry: PeerTelemetry) => void;
   onPeerRecovery?: (peerId: string, generation: number, reason: string) => void;
   onRoomLockedChanged?: (locked: boolean) => void;
+  onSessionTerminated?: (reason: SessionTerminationReason, message: string) => void;
   onError?: (err: Error) => void;
 }
 
@@ -37,6 +40,24 @@ export interface MeetClientOptions {
   coreRuntime?: CoreRuntime;
   signalingClient?: SignalingClient;
   pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
+}
+
+function classifyTerminalSignalingError(
+  err: unknown
+): { reason: SessionTerminationReason; message: string } | null {
+  if (!(err instanceof SignalingHttpError)) {
+    return null;
+  }
+  if (err.errorCode === "PEER_NOT_FOUND") {
+    return { reason: "kicked", message: err.message };
+  }
+  if (err.errorCode === "ROOM_NOT_FOUND" || err.status === 404) {
+    return { reason: "room_closed", message: err.message };
+  }
+  if (err.errorCode === "UNAUTHORIZED" || err.status === 401) {
+    return { reason: "unauthorized", message: err.message };
+  }
+  return null;
 }
 
 export class MeetClient {
@@ -98,6 +119,14 @@ export class MeetClient {
     return this.currentCadence;
   }
 
+  public get isRunning(): boolean {
+    return this.running;
+  }
+
+  public getTransferChannelForPeer(peerId: string): RTCDataChannel | null {
+    return this.peerLinks.get(peerId)?.getTransferChannel() ?? null;
+  }
+
   public getTransferChannels(): Map<string, RTCDataChannel> {
     const result = new Map<string, RTCDataChannel>();
     for (const [peerId, link] of this.peerLinks.entries()) {
@@ -112,7 +141,6 @@ export class MeetClient {
     displayName: string;
     passcode?: string;
     hostSecret?: string;
-    /** Pre-registered streams attached before PeerLink creation to avoid empty initial offers */
     initialStreams?: Record<string, MediaStream | null | undefined>;
     initialMediaFlags?: Partial<LocalMediaFlags>;
   }): Promise<JoinRoomResponse> {
@@ -253,6 +281,7 @@ export class MeetClient {
     });
     const link = this.peerLinks.get(targetPeerId);
     if (link) {
+      this.events.onTransferPeerDisconnected?.(targetPeerId, "Peer removed by host");
       link.dispose();
       this.peerLinks.delete(targetPeerId);
     }
@@ -332,6 +361,12 @@ export class MeetClient {
     void this.signaling.leaveRoom(roomId, peerId, token, true).catch(() => {});
   }
 
+  private terminateSession(reason: SessionTerminationReason, message: string): void {
+    if (!this.running) return;
+    this.shutdownLocalState();
+    this.events.onSessionTerminated?.(reason, message);
+  }
+
   private shutdownLocalState(): void {
     this.running = false;
     if (this.loopTimer) {
@@ -341,7 +376,8 @@ export class MeetClient {
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
 
-    for (const link of this.peerLinks.values()) {
+    for (const [peerId, link] of this.peerLinks.entries()) {
+      this.events.onTransferPeerDisconnected?.(peerId, "Session closed");
       link.dispose();
     }
     this.peerLinks.clear();
@@ -434,6 +470,12 @@ export class MeetClient {
         });
         if (!this.running) return;
 
+        // If server peer list no longer includes us, treat as kicked immediately
+        if (!res.peers.some((p) => p.peer_id === this.localPeerId)) {
+          this.terminateSession("kicked", "You were removed from the room.");
+          return;
+        }
+
         this.lastAckedId = Math.max(this.lastAckedId, ackToSend);
         this.afterId = Math.max(this.afterId, res.last_id);
         this.syncRoomLock(res.locked);
@@ -466,10 +508,14 @@ export class MeetClient {
         });
         if (!this.running) return;
 
+        if (!res.peers.some((p) => p.peer_id === this.localPeerId)) {
+          this.terminateSession("kicked", "You were removed from the room.");
+          return;
+        }
+
         this.syncRoomLock(res.locked);
         const added = this.reconcileRoomPeers(res.peers);
         if (added.length > 0 || (res.pending_signals ?? 0) > 0) {
-          // Immediately switch to FastSignaling when new peer or pending renegotiation signal exists
           this.signalingGraceUntil = Math.max(
             this.signalingGraceUntil,
             Date.now() + SIGNALING_GRACE_MS
@@ -479,9 +525,20 @@ export class MeetClient {
         }
       }
     } catch (err) {
-      if (this.running && !(err instanceof DOMException && err.name === "AbortError")) {
-        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      if (!this.running) return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
       }
+
+      // P1-04: Distinguish fatal session termination (kicked / auth revoked / room gone)
+      // from transient network / 5xx / 429 errors.
+      const terminal = classifyTerminalSignalingError(err);
+      if (terminal) {
+        this.terminateSession(terminal.reason, terminal.message);
+        return;
+      }
+
+      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
     } finally {
       if (this.inFlightAbort === abort) {
         this.inFlightAbort = null;
@@ -499,6 +556,7 @@ export class MeetClient {
     for (const removedId of diff.removed_peer_ids) {
       const link = this.peerLinks.get(removedId);
       if (link) {
+        this.events.onTransferPeerDisconnected?.(removedId, "Peer left the room");
         link.dispose();
         this.peerLinks.delete(removedId);
       }
@@ -515,17 +573,24 @@ export class MeetClient {
         callbacks: {
           sendSignal: async (toPeerId, type, payload) => {
             if (!this.running) return;
-            // Ensure sender stays in FastSignaling to receive Answer/ICE
             this.wakeFastSignaling();
-            await this.signaling.sendSignal({
-              roomId: this.roomId,
-              fromPeerId: this.localPeerId,
-              token: this.token,
-              toPeerId,
-              type,
-              payload,
-            });
-            // Instantly wake the remote peer over open DataChannel if it is in IdleHeartbeat
+            try {
+              await this.signaling.sendSignal({
+                roomId: this.roomId,
+                fromPeerId: this.localPeerId,
+                token: this.token,
+                toPeerId,
+                type,
+                payload,
+              });
+            } catch (err) {
+              const terminal = classifyTerminalSignalingError(err);
+              if (terminal) {
+                this.terminateSession(terminal.reason, terminal.message);
+                return;
+              }
+              throw err;
+            }
             const gen = Number((payload as Record<string, unknown>).generation ?? 0);
             this.sendDcMessageTo(toPeerId, {
               type: "signal_wake",
@@ -548,10 +613,16 @@ export class MeetClient {
           },
           onDataChannelMessage: (peerId, raw) =>
             this.handleIncomingDcRaw(peerId, raw),
+          onTransferChannelState: (peerId, open) => {
+            if (!open) {
+              this.events.onTransferPeerDisconnected?.(peerId, "Transfer channel closed");
+            }
+          },
           onTransferMessage: (peerId, data) =>
             this.events.onTransferMessage?.(peerId, data),
           onRecoveryStarted: (peerId, gen, reason) => {
             this.sessionCore?.setDcConnected(peerId, false);
+            this.events.onTransferPeerDisconnected?.(peerId, `Reconnecting (${reason})`);
             this.events.onPeerRecovery?.(peerId, gen, reason);
             this.wakeFastSignaling();
           },
@@ -588,10 +659,14 @@ export class MeetClient {
     }
   }
 
+  /**
+   * P2-01: Validates that the claimed sender inside the DataChannel JSON matches `fromPeerId`
+   * before mutating state or dispatching any UI event.
+   */
   private handleIncomingDcRaw(fromPeerId: string, raw: string): void {
     if (!this.sessionCore) return;
     try {
-      const msg = this.sessionCore.applyDcMessage(raw);
+      const msg = this.sessionCore.applyDcMessageFrom(fromPeerId, raw);
       if (msg.type === "chat") {
         this.events.onChatMessage?.(msg);
       } else if (msg.type === "reaction") {
@@ -607,7 +682,7 @@ export class MeetClient {
         this.events.onPeersChanged?.(this.getPeersSnapshot());
       }
     } catch {
-      // ignore malformed messages
+      // Silently drop malformed or sender-spoofed DataChannel messages
     }
   }
 

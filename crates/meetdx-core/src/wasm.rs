@@ -62,6 +62,19 @@ impl WasmRoomSession {
         serde_wasm_bindgen::to_value(&msg).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
+    /// Parses and verifies that the claimed sender matches `from_peer_id` before mutating state.
+    pub fn apply_dc_message_from(
+        &mut self,
+        from_peer_id: &str,
+        raw: &str,
+    ) -> Result<JsValue, JsValue> {
+        let msg = parse_dc_message(raw).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.inner
+            .apply_dc_message_from(from_peer_id, &msg)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_wasm_bindgen::to_value(&msg).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     pub fn recommended_cadence(&self) -> Result<JsValue, JsValue> {
         serde_wasm_bindgen::to_value(&self.inner.recommended_cadence())
             .map_err(|e| JsValue::from_str(&e.to_string()))

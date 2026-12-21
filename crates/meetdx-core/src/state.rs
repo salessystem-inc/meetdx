@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{DataChannelMessage, PeerRole, StreamKind};
+use crate::protocol::{validate_dc_sender, CoreError, DataChannelMessage, PeerRole, StreamKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSnapshot {
@@ -125,6 +125,17 @@ impl RoomState {
         }
     }
 
+    /// Validates that the message sender matches `from_peer_id` before updating room state.
+    pub fn apply_dc_message_from(
+        &mut self,
+        from_peer_id: &str,
+        msg: &DataChannelMessage,
+    ) -> Result<(), CoreError> {
+        validate_dc_sender(from_peer_id, msg)?;
+        self.apply_dc_message(msg);
+        Ok(())
+    }
+
     pub fn apply_dc_message(&mut self, msg: &DataChannelMessage) {
         match msg {
             DataChannelMessage::MediaState {
@@ -186,7 +197,7 @@ mod tests {
     use super::*;
     use crate::protocol::{
         determine_negotiation_role, parse_dc_message, serialize_dc_message, validate_room_id,
-        CoreError, NegotiationRole,
+        NegotiationRole,
     };
 
     #[test]
@@ -241,6 +252,98 @@ mod tests {
     }
 
     #[test]
+    fn rejects_spoofed_datachannel_sender_across_all_message_types() {
+        let mut state = RoomState::new("room-sec".into(), "p_local".into());
+        state.reconcile_peers(&[
+            PeerSnapshot {
+                peer_id: "p_local".into(),
+                display_name: "Me".into(),
+                role: PeerRole::Host,
+            },
+            PeerSnapshot {
+                peer_id: "p_alice".into(),
+                display_name: "Alice".into(),
+                role: PeerRole::Participant,
+            },
+            PeerSnapshot {
+                peer_id: "p_mallory".into(),
+                display_name: "Mallory".into(),
+                role: PeerRole::Participant,
+            },
+        ]);
+
+        let spoofed_cases = vec![
+            DataChannelMessage::Chat {
+                id: "c1".into(),
+                sender_id: "p_alice".into(),
+                text: "spoofed".into(),
+                sent_at_ms: 1,
+            },
+            DataChannelMessage::MediaState {
+                peer_id: "p_alice".into(),
+                audio_muted: true,
+                video_muted: true,
+                screen_sharing: true,
+            },
+            DataChannelMessage::StreamMeta {
+                peer_id: "p_alice".into(),
+                stream_id: "s1".into(),
+                kind: StreamKind::Screen,
+                active: true,
+            },
+            DataChannelMessage::HandRaise {
+                peer_id: "p_alice".into(),
+                raised: true,
+            },
+            DataChannelMessage::Reaction {
+                peer_id: "p_alice".into(),
+                emoji: "👍".into(),
+                sent_at_ms: 1,
+            },
+            DataChannelMessage::SyncRequest {
+                requester_id: "p_alice".into(),
+            },
+            DataChannelMessage::SignalWake {
+                peer_id: "p_alice".into(),
+                generation: 1,
+            },
+        ];
+
+        for msg in spoofed_cases {
+            let err = state.apply_dc_message_from("p_mallory", &msg).unwrap_err();
+            assert!(matches!(err, CoreError::SenderMismatch { .. }));
+        }
+
+        // Alice's state must remain untouched by Mallory's spoofed messages
+        let alice = state
+            .peers_snapshot()
+            .into_iter()
+            .find(|p| p.peer_id == "p_alice")
+            .unwrap();
+        assert!(!alice.audio_muted);
+        assert!(!alice.video_muted);
+        assert!(!alice.screen_sharing);
+        assert!(!alice.hand_raised);
+
+        // Authentic message from Alice succeeds
+        state
+            .apply_dc_message_from(
+                "p_alice",
+                &DataChannelMessage::HandRaise {
+                    peer_id: "p_alice".into(),
+                    raised: true,
+                },
+            )
+            .unwrap();
+        let alice_after = state
+            .peers_snapshot()
+            .into_iter()
+            .find(|p| p.peer_id == "p_alice")
+            .unwrap();
+        assert!(alice_after.hand_raised);
+    }
+
+    #[test]
     fn room_state_reconciles_peers_and_switches_cadence() {
         let mut state = RoomState::new("abc-1234-xyz".into(), "p_local".into());
         assert_eq!(state.room_id(), "abc-1234-xyz");
@@ -266,20 +369,44 @@ mod tests {
         state.set_dc_connected("p_remote", true);
         assert_eq!(state.recommended_cadence(), PollCadence::IdleHeartbeat);
 
-        state.apply_dc_message(&DataChannelMessage::StreamMeta {
-            peer_id: "p_remote".into(),
-            stream_id: "scr-1".into(),
-            kind: StreamKind::Screen,
-            active: true,
-        });
-        assert!(state.peers_snapshot().into_iter().find(|p| p.peer_id == "p_remote").unwrap().screen_sharing);
+        state
+            .apply_dc_message_from(
+                "p_remote",
+                &DataChannelMessage::StreamMeta {
+                    peer_id: "p_remote".into(),
+                    stream_id: "scr-1".into(),
+                    kind: StreamKind::Screen,
+                    active: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            state
+                .peers_snapshot()
+                .into_iter()
+                .find(|p| p.peer_id == "p_remote")
+                .unwrap()
+                .screen_sharing
+        );
 
-        state.apply_dc_message(&DataChannelMessage::StreamMeta {
-            peer_id: "p_remote".into(),
-            stream_id: "scr-1".into(),
-            kind: StreamKind::Screen,
-            active: false,
-        });
-        assert!(!state.peers_snapshot().into_iter().find(|p| p.peer_id == "p_remote").unwrap().screen_sharing);
+        state
+            .apply_dc_message_from(
+                "p_remote",
+                &DataChannelMessage::StreamMeta {
+                    peer_id: "p_remote".into(),
+                    stream_id: "scr-1".into(),
+                    kind: StreamKind::Screen,
+                    active: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            !state
+                .peers_snapshot()
+                .into_iter()
+                .find(|p| p.peer_id == "p_remote")
+                .unwrap()
+                .screen_sharing
+        );
     }
 }

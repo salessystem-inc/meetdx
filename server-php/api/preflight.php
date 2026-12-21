@@ -32,18 +32,22 @@ try {
         }
     }
 
-    $ready = $phpOk && $pdoSqlite && $dbWritable && $https;
+    $walOk = $dbWritable && $walMode === 'wal';
+    $storageProtection = meetdx_check_storage_protection($config);
+    $storageSafe = (bool) ($storageProtection['ok'] ?? false);
+
+    $ready = $phpOk && $pdoSqlite && $walOk && $https && $storageSafe;
 
     meetdx_json_response([
         'ok'     => $ready,
         'ready'  => $ready,
         'checks' => [
-            'php_version'   => ['ok' => $phpOk, 'value' => PHP_VERSION, 'required' => '>= 8.2.0'],
-            'pdo_sqlite'    => ['ok' => $pdoSqlite],
-            'mbstring'      => ['ok' => $mbstring, 'recommended' => true],
-            'https'         => ['ok' => $https, 'note' => 'WebRTC camera/mic requires HTTPS'],
-            'sqlite_wal'    => ['ok' => $dbWritable && $walMode === 'wal', 'mode' => $walMode, 'error' => $dbError],
-            'data_htaccess' => ['ok' => is_file($dataDir . '/.htaccess')],
+            'php_version'        => ['ok' => $phpOk, 'value' => PHP_VERSION, 'required' => '>= 8.2.0'],
+            'pdo_sqlite'         => ['ok' => $pdoSqlite],
+            'mbstring'           => ['ok' => $mbstring, 'recommended' => true],
+            'https'              => ['ok' => $https, 'note' => 'WebRTC camera/mic requires HTTPS'],
+            'sqlite_wal'         => ['ok' => $walOk, 'mode' => $walMode, 'error' => $dbError],
+            'storage_protection' => $storageProtection,
         ],
         'server_time' => time(),
     ], $ready ? 200 : 503);

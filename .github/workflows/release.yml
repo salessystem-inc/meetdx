@@ -112,28 +112,41 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-      - name: Package & Upload Windows Portable ZIP
+      - name: Package & Upload Windows Portable ZIP (via cargo metadata target_directory)
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          $stage = "portable_staging/MeetDX-Portable"
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $meta = (cargo metadata --format-version 1 --no-deps | Out-String) | ConvertFrom-Json
+          $targetDir = $meta.target_directory
+          $exePath = Join-Path $targetDir 'release\meetdx.exe'
+          if (-not (Test-Path $exePath)) {
+            throw "Built meetdx.exe not found at: $exePath"
+          }
+
+          $stage = Join-Path (Get-Location) 'portable_staging\MeetDX-Portable'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          Copy-Item "src-tauri/target/release/meetdx.exe" "$stage/meetdx.exe"
-          if (Test-Path "README.txt") { Copy-Item "README.txt" "$stage/README.txt" }
-          if (Test-Path "LICENSE")    { Copy-Item "LICENSE" "$stage/LICENSE" }
-
-          Set-Content -Path "$stage/portable.flag" -Value "portable=true" -Encoding UTF8
+          Copy-Item -Force $exePath (Join-Path $stage 'meetdx.exe')
+          if (Test-Path 'README.txt') { Copy-Item -Force 'README.txt' (Join-Path $stage 'README.txt') }
+          if (Test-Path 'LICENSE')    { Copy-Item -Force 'LICENSE' (Join-Path $stage 'LICENSE') }
+          Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=true' -Encoding UTF8
 
           $zipName = "MeetDX-Windows-Portable-$env:TAG.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $zipName -Force
+          $zipPath = Join-Path (Get-Location) $zipName
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
           gh release upload $env:TAG $zipName --clobber
 
   build-web-ftp:
-    name: Build Web FTP Package
+    name: Build & Verify Web FTP Package
     needs: prepare-release
     runs-on: ubuntu-22.04
     steps:
@@ -153,7 +166,7 @@ jobs:
           npm run build:wasm:release
           npm run build
 
-      - name: Assemble FTP deployment ZIP
+      - name: Assemble & verify FTP deployment ZIP
         env:
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
@@ -163,11 +176,18 @@ jobs:
           cp -r dist/* "$STAGE/"
           cp -r server-php/api "$STAGE/api"
           cp server-php/config.example.php "$STAGE/"
-          cp server-php/.htaccess "$STAGE/"
+          cp server-php/nginx.meetdx.conf.example "$STAGE/"
+          cp server-php/.htaccess "$STAGE/.htaccess"
           cp server-php/data/.htaccess "$STAGE/data/.htaccess"
 
           ZIP_NAME="MeetDX-Web-FTP-${TAG}.zip"
           (cd web_staging && zip -r "../${ZIP_NAME}" meetdx-web)
+
+          LIST=$(unzip -Z1 "${ZIP_NAME}")
+          for req in             "meetdx-web/.htaccess"             "meetdx-web/data/.htaccess"             "meetdx-web/index.html"             "meetdx-web/api/preflight.php"             "meetdx-web/nginx.meetdx.conf.example"; do
+            echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
+          done
+
           sha256sum "${ZIP_NAME}" > "SHA256SUMS-web-${TAG}.txt"
 
       - name: Upload Web FTP ZIP to Release

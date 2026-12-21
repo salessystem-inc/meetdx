@@ -34,7 +34,7 @@ jobs:
         run: cargo test -p meetdx-core --all-features
 
   wasm-and-frontend:
-    name: WASM & TypeScript UI
+    name: WASM, TypeScript & Web FTP Package Verify
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +53,32 @@ jobs:
         run: npm run build:wasm
       - name: TypeScript typecheck
         run: npm run typecheck
-      - name: Run frontend tests
+      - name: Run frontend unit tests
         run: npm test
       - name: Verify production Web build
         run: npm run build
+      - name: Assemble & verify Web FTP ZIP contents (P1-02 / CI-01)
+        run: |
+          STAGE="web_verify/meetdx-web"
+          mkdir -p "$STAGE/data"
+          cp -r dist/* "$STAGE/"
+          cp -r server-php/api "$STAGE/api"
+          cp server-php/config.example.php "$STAGE/"
+          cp server-php/nginx.meetdx.conf.example "$STAGE/"
+          cp server-php/.htaccess "$STAGE/.htaccess"
+          cp server-php/data/.htaccess "$STAGE/data/.htaccess"
+          (cd web_verify && zip -r ../web-ftp-verify.zip meetdx-web)
+
+          LIST=$(unzip -Z1 web-ftp-verify.zip)
+          for req in             "meetdx-web/.htaccess"             "meetdx-web/data/.htaccess"             "meetdx-web/index.html"             "meetdx-web/api/preflight.php"             "meetdx-web/api/SignalingService.php"             "meetdx-web/config.example.php"             "meetdx-web/nginx.meetdx.conf.example"; do
+            echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
+          done
+
+          if echo "$LIST" | grep -Eq '(server-php/tests|meetdx-web/tests|meetdx-web/config\.php$)'; then
+            echo "::error::Forbidden file found inside Web FTP ZIP"
+            exit 1
+          fi
+          echo "Web FTP ZIP verification passed."
 
   php-api-test:
     name: PHP 8.2 & SQLite API
@@ -74,7 +96,7 @@ jobs:
         run: php server-php/tests/run_tests.php
 
   tauri-compile-check:
-    name: Tauri Check & Tests (${{ matrix.os }})
+    name: Tauri Unit Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: [rust-core-test, wasm-and-frontend]
     strategy:
@@ -95,3 +117,97 @@ jobs:
         run: mkdir -p dist
       - name: Cargo test (src-tauri unit tests)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+  e2e-webrtc:
+    name: WebRTC 2-Browser E2E (Playwright)
+    needs: [wasm-and-frontend, php-api-test]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: pdo_sqlite, sqlite3, mbstring
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Node dependencies & Playwright Chromium
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+      - name: Build production Web bundle
+        run: npm run build
+      - name: Run 2-client WebRTC E2E against live PHP 8.2 SQLite server
+        run: |
+          php -S 127.0.0.1:8080 -t server-php > php_e2e.log 2>&1 &
+          PHP_PID=$!
+          npm run preview > vite_e2e.log 2>&1 &
+          VITE_PID=$!
+          trap "kill $PHP_PID $VITE_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4173/api/preflight.php >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          npm run test:e2e
+
+  windows-package-verify:
+    name: Windows Installer & Portable ZIP Verify
+    needs: [tauri-compile-check]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Node dependencies & build Web UI
+        run: |
+          npm install
+          npm run build
+      - name: Build Windows Tauri installers (NSIS / MSI)
+        run: npx tauri build
+      - name: Verify cargo metadata target_directory, installers & Portable ZIP (P1-01 / CI-01)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $meta = (cargo metadata --format-version 1 --no-deps | Out-String) | ConvertFrom-Json
+          $targetDir = $meta.target_directory
+          $exePath = Join-Path $targetDir 'release\meetdx.exe'
+          if (-not (Test-Path $exePath)) {
+            throw "Expected meetdx.exe not found at $exePath"
+          }
+
+          $nsis = Get-ChildItem -Path (Join-Path $targetDir 'releaseundle
+sis\*.exe') -ErrorAction SilentlyContinue
+          $msi  = Get-ChildItem -Path (Join-Path $targetDir 'releaseundle\msi\*.msi')  -ErrorAction SilentlyContinue
+          if (($nsis.Count + $msi.Count) -eq 0) {
+            throw "No NSIS/MSI installer produced under $(Join-Path $targetDir 'releaseundle')"
+          }
+
+          $stage = Join-Path (Get-Location) 'portable_verify'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Force $exePath (Join-Path $stage 'meetdx.exe')
+          Copy-Item -Force 'LICENSE' (Join-Path $stage 'LICENSE')
+          Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=true' -Encoding UTF8
+
+          $zipPath = Join-Path (Get-Location) 'meetdx-portable-verify.zip'
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath)
+          $zr = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = $zr.Entries | ForEach-Object { $_.FullName -replace '\','/' }
+            foreach ($req in @('meetdx.exe', 'portable.flag', 'LICENSE')) {
+              if ($entries -notcontains $req) {
+                throw "Missing entry in Portable ZIP: $req"
+              }
+            }
+          } finally {
+            $zr.Dispose()
+          }
+          Write-Host "Windows installer count: NSIS=$($nsis.Count), MSI=$($msi.Count); Portable ZIP verified."

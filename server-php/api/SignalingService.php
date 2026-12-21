@@ -19,11 +19,15 @@ final class SignalingService
     /**
      * @param array<string, mixed> $config
      */
+    private readonly RateLimiter $rateLimiter;
+
     public function __construct(
         private readonly PDO $pdo,
-        private readonly array $config
+        private readonly array $config,
+        ?RateLimiter $rateLimiter = null
     ) {
         $this->initSchema();
+        $this->rateLimiter = $rateLimiter ?? new RateLimiter($pdo);
     }
 
     public function initSchema(): void
@@ -399,6 +403,24 @@ final class SignalingService
             throw new ApiException('Signal payload too large', 413, 'SIGNAL_TOO_LARGE');
         }
 
+        // Authenticate before consuming rate-limit buckets so forged tokens cannot DoS valid peers
+        $this->authenticatePeer($roomId, $fromPeerId, $token);
+
+        $peerMax = (int) ($this->config['signal_rate_peer_max'] ?? 180);
+        $peerWin = (int) ($this->config['signal_rate_peer_window_sec'] ?? 60);
+        if ($peerMax > 0 && $peerWin > 0) {
+            $this->rateLimiter->enforce('signal_peer:' . $roomId, $peerMax, $peerWin, $fromPeerId, $now);
+        }
+
+        $roomMax = (int) ($this->config['signal_rate_room_max'] ?? 600);
+        $roomWin = (int) ($this->config['signal_rate_room_window_sec'] ?? 60);
+        if ($roomMax > 0 && $roomWin > 0) {
+            $this->rateLimiter->enforce('signal_room', $roomMax, $roomWin, $roomId, $now);
+        }
+
+        $maxPeerQueue = (int) ($this->config['max_pending_signals_per_peer'] ?? 100);
+        $maxRoomQueue = (int) ($this->config['max_pending_signals_per_room'] ?? 500);
+
         $signalId = $this->runImmediateTransaction(function () use (
             $roomId,
             $fromPeerId,
@@ -406,7 +428,9 @@ final class SignalingService
             $toPeerId,
             $type,
             $encoded,
-            $now
+            $now,
+            $maxPeerQueue,
+            $maxRoomQueue
         ): int {
             $this->authenticatePeer($roomId, $fromPeerId, $token);
 
@@ -418,6 +442,30 @@ final class SignalingService
             $targetCheck->closeCursor();
             if (!$targetExists) {
                 throw new ApiException('Target peer not found in room', 404, 'TARGET_NOT_FOUND');
+            }
+
+            if ($maxPeerQueue > 0) {
+                $pqStmt = $this->pdo->prepare(
+                    'SELECT COUNT(*) FROM signals WHERE room_id = :room_id AND to_peer_id = :to_peer_id'
+                );
+                $pqStmt->execute([':room_id' => $roomId, ':to_peer_id' => $toPeerId]);
+                $peerPending = (int) $pqStmt->fetchColumn();
+                $pqStmt->closeCursor();
+                if ($peerPending >= $maxPeerQueue) {
+                    throw new ApiException('Target peer signal queue is full', 429, 'SIGNAL_QUEUE_FULL');
+                }
+            }
+
+            if ($maxRoomQueue > 0) {
+                $rqStmt = $this->pdo->prepare(
+                    'SELECT COUNT(*) FROM signals WHERE room_id = :room_id'
+                );
+                $rqStmt->execute([':room_id' => $roomId]);
+                $roomPending = (int) $rqStmt->fetchColumn();
+                $rqStmt->closeCursor();
+                if ($roomPending >= $maxRoomQueue) {
+                    throw new ApiException('Room signal queue is full', 429, 'SIGNAL_QUEUE_FULL');
+                }
             }
 
             $stmt = $this->pdo->prepare(<<<'SQL'
@@ -699,7 +747,22 @@ final class SignalingService
         $peer = $stmt->fetch();
         $stmt->closeCursor();
 
-        if ($peer === false || !hash_equals((string) $peer['token_hash'], hash('sha256', $token))) {
+        if ($peer === false) {
+            $roomCheck = $this->pdo->prepare('SELECT 1 FROM rooms WHERE room_id = :room_id');
+            $roomCheck->execute([':room_id' => $roomId]);
+            $roomExists = $roomCheck->fetchColumn() !== false;
+            $roomCheck->closeCursor();
+            if (!$roomExists) {
+                throw new ApiException('Room no longer exists', 404, 'ROOM_NOT_FOUND');
+            }
+            throw new ApiException(
+                'You were removed from the room or your session expired',
+                401,
+                'PEER_NOT_FOUND'
+            );
+        }
+
+        if (!hash_equals((string) $peer['token_hash'], hash('sha256', $token))) {
             throw new ApiException('Invalid peer credentials', 401, 'UNAUTHORIZED');
         }
 

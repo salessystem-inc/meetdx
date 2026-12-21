@@ -10,7 +10,7 @@ import type {
 export interface RoomSessionCore {
   reconcilePeers(peers: PeerSnapshot[]): ReconcileDiff;
   setDcConnected(peerId: string, connected: boolean): void;
-  applyDcMessage(raw: string): DataChannelMessage;
+  applyDcMessageFrom(fromPeerId: string, raw: string): DataChannelMessage;
   recommendedCadence(): PollCadence;
   peersSnapshot(): PeerState[];
   dispose(): void;
@@ -37,11 +37,38 @@ interface WasmModuleShape {
   ) => {
     reconcile_peers(peers: PeerSnapshot[]): ReconcileDiff;
     set_dc_connected(peerId: string, connected: boolean): void;
-    apply_dc_message(raw: string): DataChannelMessage;
+    apply_dc_message_from(fromPeerId: string, raw: string): DataChannelMessage;
     recommended_cadence(): PollCadence;
     peers_snapshot(): PeerState[];
     free(): void;
   };
+}
+
+export function claimedSenderOf(msg: DataChannelMessage): string {
+  switch (msg.type) {
+    case "chat":
+      return msg.sender_id;
+    case "sync_request":
+      return msg.requester_id;
+    case "media_state":
+    case "stream_meta":
+    case "hand_raise":
+    case "reaction":
+    case "signal_wake":
+      return msg.peer_id;
+  }
+}
+
+export function assertDcSenderMatches(
+  expectedPeerId: string,
+  msg: DataChannelMessage
+): void {
+  const claimed = claimedSenderOf(msg);
+  if (!expectedPeerId || claimed !== expectedPeerId) {
+    throw new Error(
+      `DataChannel sender mismatch: expected '${expectedPeerId}', got '${claimed}'`
+    );
+  }
 }
 
 export function createFallbackCoreRuntime(): CoreRuntime {
@@ -135,8 +162,9 @@ export function createFallbackCoreRuntime(): CoreRuntime {
           const peer = peers.get(peerId);
           if (peer) peer.dc_connected = connected;
         },
-        applyDcMessage(raw: string): DataChannelMessage {
+        applyDcMessageFrom(fromPeerId: string, raw: string): DataChannelMessage {
           const msg = parseDcMessage(raw);
+          assertDcSenderMatches(fromPeerId, msg);
           if (msg.type === "media_state") {
             const peer = peers.get(msg.peer_id);
             if (peer) {
@@ -192,7 +220,8 @@ export async function loadCoreRuntime(): Promise<CoreRuntime> {
           reconcilePeers: (peers) => inner.reconcile_peers(peers),
           setDcConnected: (peerId, connected) =>
             inner.set_dc_connected(peerId, connected),
-          applyDcMessage: (raw) => inner.apply_dc_message(raw),
+          applyDcMessageFrom: (fromPeerId, raw) =>
+            inner.apply_dc_message_from(fromPeerId, raw),
           recommendedCadence: () => inner.recommended_cadence(),
           peersSnapshot: () => inner.peers_snapshot(),
           dispose: () => inner.free(),

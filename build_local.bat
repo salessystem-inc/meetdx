@@ -79,18 +79,29 @@ call npm run build || exit /b 1
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference = 'Stop';" ^
+  "Add-Type -AssemblyName System.IO.Compression.FileSystem;" ^
   "$ver = '%VER%';" ^
-  "$stage = 'dist_local\web_staging\meetdx-web';" ^
-  "if (Test-Path 'dist_local\web_staging') { Remove-Item -Recurse -Force 'dist_local\web_staging' };" ^
+  "$stageRoot = Join-Path (Get-Location) 'dist_local\web_staging';" ^
+  "$stage = Join-Path $stageRoot 'meetdx-web';" ^
+  "if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot };" ^
   "New-Item -ItemType Directory -Force -Path (Join-Path $stage 'data') | Out-Null;" ^
   "Copy-Item -Recurse -Force 'dist\*' $stage;" ^
   "Copy-Item -Recurse -Force 'server-php\api' (Join-Path $stage 'api');" ^
   "Copy-Item -Force 'server-php\config.example.php' $stage;" ^
-  "Copy-Item -Force 'server-php\.htaccess' $stage;" ^
+  "Copy-Item -Force 'server-php\nginx.meetdx.conf.example' $stage;" ^
+  "Copy-Item -Force 'server-php\.htaccess' (Join-Path $stage '.htaccess');" ^
   "Copy-Item -Force 'server-php\data\.htaccess' (Join-Path $stage 'data\.htaccess');" ^
-  "$zip = Join-Path 'dist_local' ('MeetDX-Web-FTP-v' + $ver + '.zip');" ^
-  "Compress-Archive -Path 'dist_local\web_staging\meetdx-web' -DestinationPath $zip -Force;" ^
-  "Write-Host ('[OK] Created: ' + $zip)"
+  "$zip = Join-Path (Get-Location) ('dist_local\MeetDX-Web-FTP-v' + $ver + '.zip');" ^
+  "if (Test-Path $zip) { Remove-Item -Force $zip };" ^
+  "[System.IO.Compression.ZipFile]::CreateFromDirectory($stageRoot, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false);" ^
+  "$zr = [System.IO.Compression.ZipFile]::OpenRead($zip);" ^
+  "try {" ^
+  "  $entries = $zr.Entries | ForEach-Object { $_.FullName -replace '\\','/' };" ^
+  "  foreach ($req in @('meetdx-web/.htaccess','meetdx-web/data/.htaccess','meetdx-web/index.html','meetdx-web/api/preflight.php')) {" ^
+  "    if ($entries -notcontains $req) { throw ('Missing required entry in Web ZIP: ' + $req) }" ^
+  "  }" ^
+  "} finally { $zr.Dispose() };" ^
+  "Write-Host ('[OK] Verified Web FTP ZIP: ' + $zip)"
 exit /b %errorlevel%
 
 :do_build_win
@@ -102,18 +113,25 @@ call npx tauri build || exit /b 1
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference = 'Stop';" ^
+  "Add-Type -AssemblyName System.IO.Compression.FileSystem;" ^
   "$ver = '%VER%';" ^
-  "$stage = 'dist_local\portable_staging\MeetDX-Portable';" ^
-  "if (Test-Path 'dist_local\portable_staging') { Remove-Item -Recurse -Force 'dist_local\portable_staging' };" ^
+  "$meta = (cargo metadata --format-version 1 --no-deps | Out-String) | ConvertFrom-Json;" ^
+  "$targetDir = $meta.target_directory;" ^
+  "$exePath = Join-Path $targetDir 'release\meetdx.exe';" ^
+  "if (-not (Test-Path $exePath)) { throw ('Built meetdx.exe not found at: ' + $exePath) };" ^
+  "$stageRoot = Join-Path (Get-Location) 'dist_local\portable_staging';" ^
+  "$stage = Join-Path $stageRoot 'MeetDX-Portable';" ^
+  "if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot };" ^
   "New-Item -ItemType Directory -Force -Path $stage | Out-Null;" ^
-  "Copy-Item -Force 'src-tauri\target\release\meetdx.exe' (Join-Path $stage 'meetdx.exe');" ^
+  "Copy-Item -Force $exePath (Join-Path $stage 'meetdx.exe');" ^
   "if (Test-Path 'README.txt') { Copy-Item -Force 'README.txt' (Join-Path $stage 'README.txt') };" ^
   "if (Test-Path 'LICENSE') { Copy-Item -Force 'LICENSE' (Join-Path $stage 'LICENSE') };" ^
   "Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=true' -Encoding UTF8;" ^
-  "$zip = Join-Path 'dist_local' ('MeetDX-Windows-Portable-v' + $ver + '.zip');" ^
-  "Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force;" ^
+  "$zip = Join-Path (Get-Location) ('dist_local\MeetDX-Windows-Portable-v' + $ver + '.zip');" ^
+  "if (Test-Path $zip) { Remove-Item -Force $zip };" ^
+  "[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false);" ^
   "Write-Host ('[OK] Portable ZIP created: ' + $zip);" ^
-  "Write-Host '[INFO] Installers: src-tauri\target\release\bundle\'"
+  "Write-Host ('[INFO] Installers dir: ' + (Join-Path $targetDir 'release\bundle'))"
 exit /b %errorlevel%
 
 :success

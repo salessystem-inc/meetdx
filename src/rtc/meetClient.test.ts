@@ -3,7 +3,7 @@ import { createFallbackCoreRuntime } from "./coreAdapter";
 import { normalizeIceServers } from "./iceConfig";
 import { MeetClient } from "./meetClient";
 import { PeerLink } from "./peerLink";
-import type { SignalingClient } from "./signalingClient";
+import { SignalingHttpError, type SignalingClient } from "./signalingClient";
 
 class FakeDataChannel {
   public readyState: RTCDataChannelState = "connecting";
@@ -30,6 +30,7 @@ class FakeDataChannel {
 
   close(): void {
     this.readyState = "closed";
+    this.onclose?.();
   }
 }
 
@@ -47,6 +48,7 @@ class FakePeerConnection {
   public controlChannel = new FakeDataChannel();
   public transferChannel = new FakeDataChannel();
   public appliedRemoteSdps: string[] = [];
+  public closed = false;
 
   createDataChannel(label: string): RTCDataChannel {
     return (label === "transfer"
@@ -85,6 +87,7 @@ class FakePeerConnection {
   }
   removeTrack(): void {}
   close(): void {
+    this.closed = true;
     this.connectionState = "closed";
   }
 }
@@ -177,7 +180,7 @@ describe("PeerLink generation recovery", () => {
   });
 });
 
-describe("MeetClient Poll <-> Heartbeat & mid-call renegotiation wake", () => {
+describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termination", () => {
   it("transitions to idle_heartbeat after grace period and wakes immediately on signal_wake or pending_signals", async () => {
     vi.useFakeTimers();
 
@@ -245,12 +248,10 @@ describe("MeetClient Poll <-> Heartbeat & mid-call renegotiation wake", () => {
     pcs[0].controlChannel.open();
     pcs[0].transferChannel.open();
 
-    // Advance past 6s signaling grace + 5s heartbeat interval
     await vi.advanceTimersByTimeAsync(11_500);
     expect(client.cadence).toBe("idle_heartbeat");
     expect(heartbeatSpy).toHaveBeenCalled();
 
-    // Incoming signal_wake over DataChannel wakes peer into fast_signaling immediately
     const pollsBeforeWake = pollSpy.mock.calls.length;
     pcs[0].controlChannel.receive(
       JSON.stringify({ type: "signal_wake", peer_id: "peer_b", generation: 0 })
@@ -259,7 +260,6 @@ describe("MeetClient Poll <-> Heartbeat & mid-call renegotiation wake", () => {
     expect(client.cadence).toBe("fast_signaling");
     expect(pollSpy.mock.calls.length).toBeGreaterThan(pollsBeforeWake);
 
-    // Return to idle_heartbeat, then verify heartbeat(pending_signals: 1) also wakes poll
     await vi.advanceTimersByTimeAsync(11_500);
     expect(client.cadence).toBe("idle_heartbeat");
 
@@ -279,5 +279,187 @@ describe("MeetClient Poll <-> Heartbeat & mid-call renegotiation wake", () => {
     expect(pollSpy.mock.calls.length).toBeGreaterThan(pollsBeforeHbWake);
 
     await client.leave();
+  });
+
+  it("P2-01: drops spoofed DataChannel chat/state/reaction messages from impersonating peer", async () => {
+    vi.useFakeTimers();
+
+    const pcs: FakePeerConnection[] = [];
+    const chats: string[] = [];
+    const reactions: string[] = [];
+
+    const mockSignaling = {
+      joinRoom: vi.fn().mockResolvedValue({
+        ok: true,
+        room_id: "room-sec",
+        title: "Sec",
+        peer_id: "peer_local",
+        token: "tok",
+        role: "host",
+        mode: "p2p",
+        locked: false,
+        peers: [
+          { peer_id: "peer_local", display_name: "Local", role: "host" },
+          { peer_id: "peer_alice", display_name: "Alice", role: "participant" },
+          { peer_id: "peer_mallory", display_name: "Mallory", role: "participant" },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 400,
+        heartbeat_interval_ms: 5000,
+        server_time: 1000,
+      }),
+      pollSignals: vi.fn().mockResolvedValue({
+        ok: true,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer_local", display_name: "Local", role: "host" },
+          { peer_id: "peer_alice", display_name: "Alice", role: "participant" },
+          { peer_id: "peer_mallory", display_name: "Mallory", role: "participant" },
+        ],
+        locked: false,
+        server_time: 1000,
+      }),
+      heartbeat: vi.fn(),
+      sendSignal: vi.fn().mockResolvedValue({ ok: true, signal_id: 1, server_time: 1000 }),
+      leaveRoom: vi.fn().mockResolvedValue(undefined),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      events: {
+        onChatMessage: (m) => chats.push(`${m.sender_id}:${m.text}`),
+        onReaction: (r) => reactions.push(`${r.peer_id}:${r.emoji}`),
+      },
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-sec", displayName: "Local" });
+    // pcs[0] = peer_alice, pcs[1] = peer_mallory
+    const malloryDc = pcs[1].controlChannel;
+    malloryDc.open();
+
+    // Mallory tries to impersonate Alice across chat, reaction, media_state, hand_raise
+    malloryDc.receive(
+      JSON.stringify({
+        type: "chat",
+        id: "spoof-1",
+        sender_id: "peer_alice",
+        text: "I am Alice (fake)",
+        sent_at_ms: 100,
+      })
+    );
+    malloryDc.receive(
+      JSON.stringify({
+        type: "reaction",
+        peer_id: "peer_alice",
+        emoji: "🎉",
+        sent_at_ms: 101,
+      })
+    );
+    malloryDc.receive(
+      JSON.stringify({
+        type: "media_state",
+        peer_id: "peer_alice",
+        audio_muted: true,
+        video_muted: true,
+        screen_sharing: true,
+      })
+    );
+
+    expect(chats).toEqual([]);
+    expect(reactions).toEqual([]);
+    const aliceState = client.getPeersSnapshot().find((p) => p.peer_id === "peer_alice");
+    expect(aliceState?.audio_muted).toBe(false);
+    expect(aliceState?.screen_sharing).toBe(false);
+
+    // Authentic message from Mallory succeeds
+    malloryDc.receive(
+      JSON.stringify({
+        type: "chat",
+        id: "real-1",
+        sender_id: "peer_mallory",
+        text: "Hello from Mallory",
+        sent_at_ms: 102,
+      })
+    );
+    expect(chats).toEqual(["peer_mallory:Hello from Mallory"]);
+
+    await client.leave();
+  });
+
+  it("P1-04: terminates session, closes PeerConnections, and stops polling on PEER_NOT_FOUND (kicked)", async () => {
+    vi.useFakeTimers();
+
+    const pcs: FakePeerConnection[] = [];
+    const terminated: Array<{ reason: string; msg: string }> = [];
+    const transferDisconnects: string[] = [];
+
+    const pollSpy = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new SignalingHttpError("Removed by host", 401, "PEER_NOT_FOUND")
+      );
+
+    const mockSignaling = {
+      joinRoom: vi.fn().mockResolvedValue({
+        ok: true,
+        room_id: "room-kick",
+        title: "Kick",
+        peer_id: "peer_guest",
+        token: "tok_g",
+        role: "participant",
+        mode: "p2p",
+        locked: false,
+        peers: [
+          { peer_id: "peer_host", display_name: "Host", role: "host" },
+          { peer_id: "peer_guest", display_name: "Guest", role: "participant" },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 400,
+        heartbeat_interval_ms: 5000,
+        server_time: 1000,
+      }),
+      pollSignals: pollSpy,
+      heartbeat: vi.fn(),
+      sendSignal: vi.fn().mockResolvedValue({ ok: true, signal_id: 1, server_time: 1000 }),
+      leaveRoom: vi.fn().mockResolvedValue(undefined),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      events: {
+        onSessionTerminated: (reason, msg) => terminated.push({ reason, msg }),
+        onTransferPeerDisconnected: (peerId) => transferDisconnects.push(peerId),
+      },
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-kick", displayName: "Guest" });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(terminated).toEqual([{ reason: "kicked", msg: "Removed by host" }]);
+    expect(client.isRunning).toBe(false);
+    expect(pcs[0].closed).toBe(true);
+    expect(transferDisconnects).toContain("peer_host");
+
+    // Advance clock well past poll/heartbeat intervals: zero additional API calls must occur
+    const callsAfterKick = pollSpy.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(pollSpy.mock.calls.length).toBe(callsAfterKick);
   });
 });

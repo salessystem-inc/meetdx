@@ -1,0 +1,13 @@
+# MeetDX Nginx / Plesk Additional Nginx Directives
+# Paste into Plesk: Websites & Domains -> Apache & nginx Settings -> Additional nginx directives
+# Or include inside your Nginx server { ... } block when hosting MeetDX under Nginx.
+
+location ~* /data/ {
+    deny all;
+    return 403;
+}
+
+location ~* (config(\.example)?\.php|\.htaccess|\.env|\.sqlite(-wal|-shm)?|\.db|\.log)$ {
+    deny all;
+    return 403;
+}

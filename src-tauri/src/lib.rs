@@ -87,6 +87,7 @@ pub fn run() {
 
             let paths = resolve_runtime_paths(exe_dir.as_deref(), &standard_app_data)?;
             let initial_settings = load_settings_from_disk(&paths.settings_path);
+            let _ = transfer::cleanup_stale_parts(&paths.data_dir.join("downloads"));
 
             app.manage(AppState {
                 paths,
@@ -102,6 +103,7 @@ pub fn run() {
             if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
                 if let Some(state) = window.try_state::<AppState>() {
                     state.media.stop_all();
+                    state.transfer.abort_all();
                 }
             }
         })

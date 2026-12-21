@@ -284,5 +284,93 @@ run_test('Non-forced cleanup via heartbeat deletes idle room and checkpoints WAL
     assert_same(['room-hb-active'], $roomsLeft, 'idle room purged automatically during heartbeat');
 }, $passed, $failed);
 
+run_test('Kicked peer receives PEER_NOT_FOUND (401) distinct from UNAUTHORIZED', function (SignalingService $svc): void {
+    $t0 = 1_700_000_000;
+    $room = $svc->createRoom('KickAuth', null, 4, 'room-kick-auth', $t0);
+    $host = $svc->joinRoom('room-kick-auth', 'Host', null, $room['host_secret'], $t0);
+    $guest = $svc->joinRoom('room-kick-auth', 'Guest', null, null, $t0);
+
+    $svc->roomControl('room-kick-auth', $host['peer_id'], $host['token'], 'kick', $guest['peer_id'], $t0 + 1);
+
+    assert_api_error(
+        fn () => $svc->pollSignals('room-kick-auth', $guest['peer_id'], $guest['token'], 0, 0, $t0 + 2),
+        'PEER_NOT_FOUND',
+        401,
+        'kicked peer poll returns PEER_NOT_FOUND'
+    );
+    assert_api_error(
+        fn () => $svc->heartbeat('room-kick-auth', $guest['peer_id'], $guest['token'], 0, $t0 + 2),
+        'PEER_NOT_FOUND',
+        401,
+        'kicked peer heartbeat returns PEER_NOT_FOUND'
+    );
+}, $passed, $failed);
+
+run_test('Signaling rate limit and pending queue caps reject floods with 429', function (SignalingService $svc): void {
+    $t0 = 1_700_000_000;
+    $room = $svc->createRoom('LimitRoom', null, 4, 'room-limit', $t0);
+    $a = $svc->joinRoom('room-limit', 'Alice', null, $room['host_secret'], $t0);
+    $b = $svc->joinRoom('room-limit', 'Bob', null, null, $t0);
+
+    // Queue cap is 3 per peer
+    $s1 = $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 1], $t0);
+    $s2 = $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 2], $t0);
+    $s3 = $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 3], $t0);
+
+    assert_api_error(
+        fn () => $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 4], $t0),
+        'SIGNAL_QUEUE_FULL',
+        429,
+        '4th unread signal hits peer queue cap'
+    );
+
+    // Bob polls & ACKs all 3 -> queue frees up, then peer rate limit (4 per 60s) triggers on 5th
+    $svc->pollSignals('room-limit', $b['peer_id'], $b['token'], 0, $s3['signal_id'], $t0 + 1);
+    $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 4], $t0 + 2);
+    assert_api_error(
+        fn () => $svc->sendSignal('room-limit', $a['peer_id'], $a['token'], $b['peer_id'], 'ice', ['c' => 5], $t0 + 3),
+        'RATE_LIMITED',
+        429,
+        '5th signal inside 60s window hits peer rate limit'
+    );
+    assert_true($s2['signal_id'] > $s1['signal_id'], 'signal IDs strictly increase');
+}, $passed, $failed, [
+    'max_pending_signals_per_peer' => 3,
+    'max_pending_signals_per_room' => 10,
+    'signal_rate_peer_max'         => 4,
+    'signal_rate_peer_window_sec'  => 60,
+]);
+
+run_test('Storage protection check validates outside-webroot and .htaccess / Nginx rules', function (SignalingService $_svc): void {
+    $webRoot = dirname(__DIR__);
+    // 1. Explicit outside-webroot DB is safe even under standalone Nginx
+    $outsideCfg = [
+        'db_path'   => sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_ext.sqlite',
+        '_web_root' => $webRoot,
+    ];
+    $chkOut = meetdx_check_storage_protection($outsideCfg, 'nginx/1.24.0');
+    assert_true($chkOut['ok'] === true, 'outside-webroot DB is safe');
+    assert_true($chkOut['outside_webroot'] === true, 'outside_webroot flag true');
+
+    // 2. Public data/ under Apache passes because repo has .htaccess deny rules
+    $pubCfg = [
+        'db_path'   => $webRoot . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
+        '_web_root' => $webRoot,
+    ];
+    $chkApache = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58');
+    assert_true($chkApache['ok'] === true, 'public data/ protected under Apache');
+    assert_true($chkApache['data_htaccess_ok'] === true, 'data/.htaccess verified');
+    assert_true($chkApache['root_htaccess_ok'] === true, 'root .htaccess verified');
+
+    // 3. Public data/ under standalone Nginx without nginx_protected=true fails closed
+    $chkNginx = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0');
+    assert_true($chkNginx['ok'] === false, 'standalone Nginx fails closed without nginx_protected');
+
+    // 4. Explicit nginx_protected=true passes after admin applies nginx.meetdx.conf.example
+    $pubCfg['nginx_protected'] = true;
+    $chkNginxOk = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0');
+    assert_true($chkNginxOk['ok'] === true, 'standalone Nginx passes when nginx_protected=true');
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

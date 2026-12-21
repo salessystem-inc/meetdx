@@ -40,6 +40,7 @@ import type {
   PeerState,
   PeerTelemetry,
   PollCadence,
+  SessionTerminationReason,
   StreamKind,
 } from "./rtc/types";
 
@@ -55,22 +56,26 @@ const VideoTile: React.FC<{
   stream: MediaStream | null;
   label: string;
   placeholderText: string;
+  tileTestId?: string;
   muted?: boolean;
   forceVideoOff?: boolean;
   speakerId?: string;
   badges?: string[];
   actionLabel?: string;
+  actionTestId?: string;
   onAction?: () => void;
   onAutoplayBlocked?: () => void;
 }> = ({
   stream,
   label,
   placeholderText,
+  tileTestId,
   muted = false,
   forceVideoOff = false,
   speakerId = "",
   badges = [],
   actionLabel,
+  actionTestId,
   onAction,
   onAutoplayBlocked,
 }) => {
@@ -100,7 +105,7 @@ const VideoTile: React.FC<{
     );
 
   return (
-    <div className="video-tile">
+    <div className="video-tile" data-testid={tileTestId}>
       {stream ? (
         <video
           ref={ref}
@@ -120,7 +125,12 @@ const VideoTile: React.FC<{
             </span>
           ))}
           {actionLabel && onAction && (
-            <button type="button" className="tile-action-btn" onClick={onAction}>
+            <button
+              type="button"
+              className="tile-action-btn"
+              data-testid={actionTestId}
+              onClick={onAction}
+            >
               {actionLabel}
             </button>
           )}
@@ -166,6 +176,7 @@ export const App: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [terminationNotice, setTerminationNotice] = useState("");
   const [audioBlocked, setAudioBlocked] = useState(false);
 
   const [peers, setPeers] = useState<PeerState[]>([]);
@@ -195,26 +206,43 @@ export const App: React.FC = () => {
   const clientRef = useRef<MeetClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const activeShareRef = useRef<ActiveScreenShare | null>(null);
+  const activeRecRef = useRef<ActiveLocalRecording | null>(null);
   const peerNameRef = useRef<Record<string, string>>({});
-
   const fileTransferRef = useRef<FileTransferController | null>(null);
-  if (!fileTransferRef.current) {
-    fileTransferRef.current = new FileTransferController((updated) => {
-      setTransfers((prev) => {
-        const idx = prev.findIndex((item) => item.id === updated.id);
-        if (idx >= 0) {
-          const copy = [...prev];
-          copy[idx] = updated;
-          return copy;
-        }
-        return [...prev, updated];
-      });
-    });
-  }
+
+  const createFileTransferController = useCallback(() => {
+    fileTransferRef.current?.dispose();
+    fileTransferRef.current = new FileTransferController(
+      (updated) => {
+        setTransfers((prev) => {
+          const idx = prev.findIndex((item) => item.id === updated.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = updated;
+            return copy;
+          }
+          return [...prev, updated];
+        });
+      },
+      {
+        getChannelForPeer: (peerId) =>
+          clientRef.current?.getTransferChannelForPeer(peerId) ?? null,
+      }
+    );
+  }, []);
 
   useEffect(() => {
     localStreamRef.current = localCameraStream;
   }, [localCameraStream]);
+
+  useEffect(() => {
+    activeShareRef.current = activeShare;
+  }, [activeShare]);
+
+  useEffect(() => {
+    activeRecRef.current = activeRec;
+  }, [activeRec]);
 
   const peerNameMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -225,6 +253,46 @@ export const App: React.FC = () => {
   useEffect(() => {
     peerNameRef.current = peerNameMap;
   }, [peerNameMap]);
+
+  /**
+   * Shared full cleanup for normal leave AND forced session termination (P1-04 / P2-04).
+   */
+  const cleanupCallResources = useCallback(async () => {
+    if (activeRecRef.current) {
+      const rec = activeRecRef.current;
+      activeRecRef.current = null;
+      await rec.stop().catch(() => {});
+      setActiveRec(null);
+    }
+    if (activeShareRef.current) {
+      const share = activeShareRef.current;
+      activeShareRef.current = null;
+      await share.stop().catch(() => {});
+      setActiveShare(null);
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      localStreamRef.current = null;
+    }
+    setLocalCameraStream(null);
+
+    fileTransferRef.current?.dispose();
+    fileTransferRef.current = null;
+
+    setInCall(false);
+    setIsHost(false);
+    setRoomLocked(false);
+    setAudioBlocked(false);
+    setSharePickerOpen(false);
+    setDevicesModalOpen(false);
+    setPeers([]);
+    setRemoteStreams({});
+    setStreamKinds({});
+    setTelemetry({});
+    setChatLog([]);
+    setTransfers([]);
+    setReactions([]);
+  }, []);
 
   const persistCurrentSettings = useCallback(
     (overrides?: { locale?: Locale; serverUrl?: string; displayName?: string }) => {
@@ -259,7 +327,6 @@ export const App: React.FC = () => {
     persistCurrentSettings({ locale: next });
   };
 
-  // Initial runtime, persisted settings & crash-recovery load
   useEffect(() => {
     void fetchRuntimeInfo().then(setRuntime);
     void loadPersistedSettings().then((saved) => {
@@ -285,18 +352,20 @@ export const App: React.FC = () => {
     });
 
     const onBeforeUnload = () => {
+      fileTransferRef.current?.dispose();
       clientRef.current?.leaveOnUnload();
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
+      fileTransferRef.current?.dispose();
       localStreamRef.current?.getTracks().forEach((tr) => tr.stop());
     };
   }, []);
 
-  // Lobby live camera/mic preview
+  // Lobby live camera/mic preview (paused while a termination notice is active until user interacts/re-joins? No, preview works normally except when user was kicked we keep preview off until they interact or stay ready)
   useEffect(() => {
-    if (inCall) return;
+    if (inCall || terminationNotice) return;
     let cancelled = false;
     let stopMeter: (() => void) | null = null;
 
@@ -329,7 +398,7 @@ export const App: React.FC = () => {
       cancelled = true;
       stopMeter?.();
     };
-  }, [inCall, selectedCameraId, selectedMicId, joinMutedAudio, joinMutedVideo]);
+  }, [inCall, terminationNotice, selectedCameraId, selectedMicId, joinMutedAudio, joinMutedVideo]);
 
   const handlePreflightCheck = async () => {
     if (!apiBaseUrl.trim()) {
@@ -345,11 +414,11 @@ export const App: React.FC = () => {
         setNotice(t("serverReady", { php: res.checks.php_version.value }));
         persistCurrentSettings();
       } else {
-        setError(
-          t("serverNotReady", {
-            detail: res.checks.sqlite_wal.error || "Check HTTPS / PHP 8.2 / SQLite",
-          })
-        );
+        const detail =
+          res.checks.storage_protection?.ok === false
+            ? res.checks.storage_protection.note
+            : res.checks.sqlite_wal.error || "Check HTTPS / PHP 8.2 / SQLite WAL";
+        setError(t("serverNotReady", { detail }));
       }
     } catch (e) {
       setError(
@@ -366,6 +435,7 @@ export const App: React.FC = () => {
       return;
     }
     setError("");
+    setTerminationNotice("");
     setBusy(true);
     try {
       const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
@@ -404,16 +474,40 @@ export const App: React.FC = () => {
     setAudioBlocked(false);
   };
 
+  const handleSessionTerminated = useCallback(
+    (reason: SessionTerminationReason, serverMsg: string) => {
+      clientRef.current = null;
+      const msgKey: MessageKey =
+        reason === "kicked"
+          ? "terminatedKicked"
+          : reason === "room_closed"
+            ? "terminatedRoomClosed"
+            : "terminatedUnauthorized";
+      const displayMsg = `${t(msgKey)}${serverMsg ? ` (${serverMsg})` : ""}`;
+      void cleanupCallResources().then(() => {
+        setTerminationNotice(displayMsg);
+        setError("");
+        setNotice("");
+      });
+    },
+    [cleanupCallResources, t]
+  );
+
   const handleJoin = async () => {
     if (!apiBaseUrl.trim() || !roomId.trim() || !displayName.trim()) {
       setError(t("missingFieldsError"));
       return;
     }
     setError("");
+    setTerminationNotice("");
     setBusy(true);
 
+    // P2-05: Track ownership of any MediaStream acquired during join so failure releases it
+    // without touching an existing lobby preview stream.
+    let camStream = localCameraStream;
+    let acquiredInJoin = false;
+
     try {
-      let camStream = localCameraStream;
       if (!camStream) {
         camStream = await openCameraMicStream({
           cameraId: selectedCameraId || undefined,
@@ -421,6 +515,7 @@ export const App: React.FC = () => {
           audioEnabled: !joinMutedAudio,
           videoEnabled: !joinMutedVideo,
         });
+        acquiredInJoin = Boolean(camStream);
       } else {
         camStream.getAudioTracks().forEach((tr) => {
           tr.enabled = !joinMutedAudio;
@@ -430,12 +525,15 @@ export const App: React.FC = () => {
         });
       }
 
+      createFileTransferController();
+
       const client = new MeetClient({
         apiBaseUrl: apiBaseUrl.trim(),
         events: {
           onPeersChanged: setPeers,
           onCadenceChanged: setCadence,
           onRoomLockedChanged: setRoomLocked,
+          onSessionTerminated: handleSessionTerminated,
           onRemoteStream: (peerId, stream) => {
             setRemoteStreams((prev) => {
               const list = prev[peerId] ?? [];
@@ -484,6 +582,9 @@ export const App: React.FC = () => {
           onTransferMessage: (peerId, data) => {
             fileTransferRef.current?.handleIncoming(peerId, data);
           },
+          onTransferPeerDisconnected: (peerId, reason) => {
+            fileTransferRef.current?.handlePeerDisconnected(peerId, reason);
+          },
           onPeerTelemetry: (tm) =>
             setTelemetry((prev) => ({ ...prev, [tm.peerId]: tm })),
           onPeerRecovery: (peerId, gen, reason) =>
@@ -492,7 +593,6 @@ export const App: React.FC = () => {
         },
       });
 
-      // Pass initial camera stream BEFORE PeerLink creation so initial Offer always carries camera/mic
       const joined = await client.join({
         roomId: roomId.trim(),
         displayName: displayName.trim(),
@@ -516,6 +616,11 @@ export const App: React.FC = () => {
       setNotice("");
       persistCurrentSettings();
     } catch (e) {
+      if (acquiredInJoin && camStream) {
+        camStream.getTracks().forEach((tr) => tr.stop());
+      }
+      fileTransferRef.current?.dispose();
+      fileTransferRef.current = null;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -523,30 +628,10 @@ export const App: React.FC = () => {
   };
 
   const handleLeave = async () => {
-    if (activeRec) {
-      await activeRec.stop().catch(() => {});
-      setActiveRec(null);
-    }
-    if (activeShare) {
-      await activeShare.stop().catch(() => {});
-      setActiveShare(null);
-    }
-    localCameraStream?.getTracks().forEach((tr) => tr.stop());
-    setLocalCameraStream(null);
-
-    await clientRef.current?.leave();
+    const client = clientRef.current;
     clientRef.current = null;
-    setInCall(false);
-    setIsHost(false);
-    setRoomLocked(false);
-    setAudioBlocked(false);
-    setPeers([]);
-    setRemoteStreams({});
-    setStreamKinds({});
-    setTelemetry({});
-    setChatLog([]);
-    setTransfers([]);
-    setReactions([]);
+    await cleanupCallResources();
+    await client?.leave();
   };
 
   const handleSwitchInCallDevices = async (nextCamId: string, nextMicId: string) => {
@@ -615,7 +700,6 @@ export const App: React.FC = () => {
       return;
     }
 
-    // Use native source picker only when an OS native capture backend is compiled in
     if (runtime?.isTauri && runtime.captureBackend !== "webview_standard") {
       try {
         const sources = await getScreenShareSources();
@@ -713,13 +797,14 @@ export const App: React.FC = () => {
 
   if (!inCall) {
     return (
-      <div className="lobby-shell">
+      <div className="lobby-shell" data-testid="lobby-screen">
         <div className="lobby-layout">
           <div className="lobby-preview-panel">
             <VideoTile
               stream={localCameraStream}
               label={`${displayName || "Guest"} ${t("youSuffix")}`}
               placeholderText={t("videoOff")}
+              tileTestId="lobby-preview-tile"
               muted
               forceVideoOff={joinMutedVideo}
               badges={[
@@ -818,6 +903,11 @@ export const App: React.FC = () => {
             {runtime?.isTauri && !apiBaseUrl.trim() && (
               <div className="banner info">{t("desktopServerHint")}</div>
             )}
+            {terminationNotice && (
+              <div className="banner error" data-testid="termination-banner">
+                {terminationNotice}
+              </div>
+            )}
             {notice && <div className="banner info">{notice}</div>}
             {error && <div className="banner error">{error}</div>}
 
@@ -825,6 +915,7 @@ export const App: React.FC = () => {
               <span>{t("apiUrlLabel")}</span>
               <div className="inline-input">
                 <input
+                  data-testid="api-url-input"
                   value={apiBaseUrl}
                   onChange={(e) => setApiBaseUrl(e.target.value)}
                   placeholder={
@@ -833,7 +924,12 @@ export const App: React.FC = () => {
                       : "./api"
                   }
                 />
-                <button type="button" onClick={handlePreflightCheck} disabled={busy}>
+                <button
+                  type="button"
+                  data-testid="preflight-btn"
+                  onClick={handlePreflightCheck}
+                  disabled={busy}
+                >
                   {t("checkServer")}
                 </button>
               </div>
@@ -842,6 +938,7 @@ export const App: React.FC = () => {
             <label className="field">
               <span>{t("displayNameLabel")}</span>
               <input
+                data-testid="display-name-input"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 maxLength={40}
@@ -852,6 +949,7 @@ export const App: React.FC = () => {
               <span>{t("roomIdLabel")}</span>
               <div className="inline-input">
                 <input
+                  data-testid="room-id-input"
                   value={roomId}
                   onChange={(e) => setRoomId(e.target.value)}
                   placeholder="abc-1234-xyz"
@@ -867,6 +965,7 @@ export const App: React.FC = () => {
             <label className="field">
               <span>{t("passcodeLabel")}</span>
               <input
+                data-testid="passcode-input"
                 type="password"
                 value={passcode}
                 onChange={(e) => setPasscode(e.target.value)}
@@ -874,11 +973,17 @@ export const App: React.FC = () => {
             </label>
 
             <div className="lobby-actions">
-              <button type="button" onClick={handleCreateRoom} disabled={busy}>
+              <button
+                type="button"
+                data-testid="create-room-btn"
+                onClick={handleCreateRoom}
+                disabled={busy}
+              >
                 {t("createRoom")}
               </button>
               <button
                 type="button"
+                data-testid="join-room-btn"
                 className="primary"
                 onClick={handleJoin}
                 disabled={busy}
@@ -893,26 +998,37 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="call-shell">
+    <div className="call-shell" data-testid="call-screen">
       <header className="call-header">
         <div className="call-header-left">
           <strong>{t("appTitle")}</strong>
-          <span className="room-code">Room: {roomId}</span>
+          <span className="room-code" data-testid="active-room-id">
+            Room: {roomId}
+          </span>
           <button type="button" className="small-btn" onClick={handleCopyInvite}>
             {t("copyInvite")}
           </button>
           {isHost && (
-            <button type="button" className="small-btn" onClick={() => void toggleRoomLock()}>
+            <button
+              type="button"
+              className="small-btn"
+              data-testid="toggle-lock-btn"
+              onClick={() => void toggleRoomLock()}
+            >
               {roomLocked ? t("unlockRoom") : t("lockRoom")}
             </button>
           )}
         </div>
         <div className="header-status">
           {roomLocked && <span className="status-chip">{t("roomLockedBadge")}</span>}
-          <span className="status-chip">
+          <span
+            className="status-chip"
+            data-testid="cadence-chip"
+            data-cadence={cadence}
+          >
             {cadence === "idle_heartbeat" ? t("statusStable") : t("statusConnecting")}
           </span>
-          <span className="status-chip">
+          <span className="status-chip" data-testid="participants-chip">
             {t("participantsCount", { count: peers.length })}
           </span>
           {activeRec && <span className="status-chip rec">● REC</span>}
@@ -936,6 +1052,7 @@ export const App: React.FC = () => {
             stream={localCameraStream}
             label={`${displayName} ${t("youSuffix")}`}
             placeholderText={t("videoOff")}
+            tileTestId="local-video-tile"
             muted
             forceVideoOff={videoMuted}
             badges={[
@@ -950,6 +1067,7 @@ export const App: React.FC = () => {
                 mode: activeShare.isNative ? "Native" : "Web",
               })}
               placeholderText={t("videoOff")}
+              tileTestId="local-screen-tile"
               muted
             />
           )}
@@ -975,9 +1093,11 @@ export const App: React.FC = () => {
                     stream={null}
                     label={peer.display_name}
                     placeholderText={t("videoOff")}
+                    tileTestId="remote-video-tile"
                     speakerId={selectedSpeakerId}
                     badges={badges}
                     actionLabel={isHost ? t("kickPeer") : undefined}
+                    actionTestId={`kick-btn-${peer.display_name}`}
                     onAction={isHost ? () => void handleKickPeer(peer.peer_id) : undefined}
                   />,
                 ];
@@ -996,10 +1116,12 @@ export const App: React.FC = () => {
                         : peer.display_name
                     }
                     placeholderText={t("videoOff")}
+                    tileTestId={isScreen ? "remote-screen-tile" : "remote-video-tile"}
                     forceVideoOff={!isScreen && peer.video_muted}
                     speakerId={selectedSpeakerId}
                     badges={!isScreen ? badges : []}
                     actionLabel={!isScreen && isHost ? t("kickPeer") : undefined}
+                    actionTestId={`kick-btn-${peer.display_name}`}
                     onAction={
                       !isScreen && isHost
                         ? () => void handleKickPeer(peer.peer_id)
@@ -1025,9 +1147,9 @@ export const App: React.FC = () => {
 
         <aside className="chat-panel">
           <div className="chat-header">{t("chatHeader")}</div>
-          <div className="chat-messages">
+          <div className="chat-messages" data-testid="chat-messages">
             {chatLog.map((m) => (
-              <div key={m.id} className="chat-item">
+              <div key={m.id} className="chat-item" data-testid="chat-item">
                 <div className="chat-sender">
                   {peerNameMap[m.sender_id] ?? m.sender_id.slice(0, 6)}
                 </div>
@@ -1037,16 +1159,30 @@ export const App: React.FC = () => {
             {transfers.map((ft) => {
               const pct = ft.size > 0 ? Math.round((ft.transferred / ft.size) * 100) : 100;
               return (
-                <div key={ft.id} className="transfer-card">
+                <div
+                  key={ft.id}
+                  className="transfer-card"
+                  data-testid={`transfer-card-${ft.direction}`}
+                  data-status={ft.status}
+                >
                   <div className="transfer-title">
                     <strong>{ft.name}</strong>
                     <span>
-                      {ft.direction === "send" ? t("fileSending") : t("fileReceiving")} ({pct}%)
+                      {ft.status === "queued"
+                        ? t("fileQueued")
+                        : ft.direction === "send"
+                          ? `${t("fileSending")} (${pct}%)`
+                          : `${t("fileReceiving")} (${pct}%)`}
                     </span>
                   </div>
                   <div className="transfer-meta">
+                    {ft.status === "awaiting_ack" && (
+                      <span className="pending-text">{t("fileAwaitingAck")}</span>
+                    )}
                     {ft.status === "verified" && (
-                      <span className="ok-text">{t("fileVerified")}</span>
+                      <span className="ok-text" data-testid="transfer-verified">
+                        {t("fileVerified")}
+                      </span>
                     )}
                     {ft.status === "failed" && (
                       <span className="err-text">
@@ -1066,11 +1202,14 @@ export const App: React.FC = () => {
           </div>
           <form className="chat-form" onSubmit={handleSendChat}>
             <input
+              data-testid="chat-input"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
               placeholder={t("chatPlaceholder")}
             />
-            <button type="submit">{t("send")}</button>
+            <button type="submit" data-testid="chat-send-btn">
+              {t("send")}
+            </button>
           </form>
         </aside>
       </div>
@@ -1093,6 +1232,7 @@ export const App: React.FC = () => {
         </button>
         <input
           ref={fileInputRef}
+          data-testid="file-upload-input"
           type="file"
           style={{ display: "none" }}
           onChange={handleFileSelected}
@@ -1115,7 +1255,12 @@ export const App: React.FC = () => {
         <button type="button" onClick={() => setDevicesModalOpen(true)}>
           {t("devicesBtn")}
         </button>
-        <button type="button" className="danger" onClick={handleLeave}>
+        <button
+          type="button"
+          className="danger"
+          data-testid="leave-btn"
+          onClick={handleLeave}
+        >
           {t("leave")}
         </button>
       </footer>

@@ -1,16 +1,21 @@
 <IfModule mod_rewrite.c>
     RewriteEngine On
 
+    # Preserve Authorization header under Apache / FastCGI / Plesk
     RewriteCond %{HTTP:Authorization} ^(.*)
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%1]
 
+    # Block direct HTTP access to the data/ directory and SQLite artifacts
+    RewriteRule ^data(/|$) - [F,L,NC]
+
+    # Enforce HTTPS (except local development)
     RewriteCond %{HTTPS} !=on
     RewriteCond %{HTTP:X-Forwarded-Proto} !https [NC]
     RewriteCond %{HTTP_HOST} !^(localhost|127\.0\.0\.1)(:[0-9]+)?$ [NC]
     RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 </IfModule>
 
-<FilesMatch "^(config(\.example)?\.php|\.htaccess|\.env|.*\.sqlite.*)$">
+<FilesMatch "^(config(\.example)?\.php|\.htaccess|\.env|.*\.sqlite(-wal|-shm)?|.*\.db|.*\.log|nginx\.meetdx\.conf\.example)$">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>

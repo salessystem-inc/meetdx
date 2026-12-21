@@ -14,6 +14,8 @@ pub enum CoreError {
     PayloadTooLarge,
     #[error("Chat message is empty or too long")]
     InvalidChatMessage,
+    #[error("DataChannel sender mismatch: expected '{expected}', got '{claimed}'")]
+    SenderMismatch { expected: String, claimed: String },
     #[error("JSON serialization/deserialization error: {0}")]
     Json(String),
 }
@@ -105,6 +107,37 @@ pub enum DataChannelMessage {
         peer_id: String,
         generation: u32,
     },
+}
+
+impl DataChannelMessage {
+    /// Returns the peer ID claimed inside the message payload.
+    pub fn claimed_sender_id(&self) -> &str {
+        match self {
+            DataChannelMessage::Chat { sender_id, .. } => sender_id,
+            DataChannelMessage::MediaState { peer_id, .. }
+            | DataChannelMessage::StreamMeta { peer_id, .. }
+            | DataChannelMessage::HandRaise { peer_id, .. }
+            | DataChannelMessage::Reaction { peer_id, .. }
+            | DataChannelMessage::SignalWake { peer_id, .. } => peer_id,
+            DataChannelMessage::SyncRequest { requester_id } => requester_id,
+        }
+    }
+}
+
+/// Verifies that the peer ID claimed inside the DataChannel message matches the authenticated
+/// P2P transport peer ID (`from_peer_id`), preventing peer impersonation.
+pub fn validate_dc_sender(
+    expected_peer_id: &str,
+    msg: &DataChannelMessage,
+) -> Result<(), CoreError> {
+    let claimed = msg.claimed_sender_id();
+    if expected_peer_id.is_empty() || claimed != expected_peer_id {
+        return Err(CoreError::SenderMismatch {
+            expected: expected_peer_id.to_string(),
+            claimed: claimed.to_string(),
+        });
+    }
+    Ok(())
 }
 
 pub fn serialize_dc_message(msg: &DataChannelMessage) -> Result<String, CoreError> {

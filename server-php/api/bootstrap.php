@@ -16,11 +16,159 @@ function meetdx_load_config(?string $baseDir = null): array
     if (is_file($customFile)) {
         $custom = require $customFile;
         if (is_array($custom)) {
-            return array_replace_recursive($defaults, $custom);
+            $defaults = array_replace_recursive($defaults, $custom);
         }
     }
 
+    $resolved = meetdx_resolve_db_path($defaults, $root);
+    $defaults['db_path'] = $resolved['path'];
+    $defaults['_db_storage_mode'] = $resolved['mode'];
+    $defaults['_db_outside_webroot'] = $resolved['outside_webroot'];
+    $defaults['_web_root'] = $root;
+
     return $defaults;
+}
+
+function meetdx_normalize_path(string $path): string
+{
+    $norm = str_replace('\\', '/', $path);
+    return rtrim($norm, '/');
+}
+
+function meetdx_is_path_inside(string $candidatePath, string $parentDir): bool
+{
+    $realParent = realpath($parentDir);
+    $parentNorm = meetdx_normalize_path($realParent !== false ? $realParent : $parentDir);
+
+    $candDir = dirname($candidatePath);
+    $realCandDir = realpath($candDir);
+    $candNorm = meetdx_normalize_path(
+        ($realCandDir !== false ? $realCandDir : $candDir) . '/' . basename($candidatePath)
+    );
+
+    if (DIRECTORY_SEPARATOR === '\\') {
+        $parentNorm = strtolower($parentNorm);
+        $candNorm = strtolower($candNorm);
+    }
+
+    return $candNorm === $parentNorm || str_starts_with($candNorm, $parentNorm . '/');
+}
+
+/**
+ * Resolves SQLite DB path, preferring outside-webroot storage when writable.
+ * @param array<string, mixed> $config
+ * @return array{path: string, outside_webroot: bool, mode: string}
+ */
+function meetdx_resolve_db_path(array $config, ?string $baseDir = null): array
+{
+    $webRoot = $baseDir ?? dirname(__DIR__);
+    $configured = trim((string) ($config['db_path'] ?? 'auto'));
+
+    if ($configured !== '' && strtolower($configured) !== 'auto') {
+        return [
+            'path'            => $configured,
+            'outside_webroot' => !meetdx_is_path_inside($configured, $webRoot),
+            'mode'            => 'explicit',
+        ];
+    }
+
+    $realWebRoot = realpath($webRoot) ?: $webRoot;
+    $parentOfWebRoot = dirname($realWebRoot);
+
+    // 1. Prefer sibling directory outside webroot when parent is writable (safe against HTTP exposure)
+    if ($parentOfWebRoot !== '' && $parentOfWebRoot !== $realWebRoot) {
+        $outsideDir = $parentOfWebRoot . DIRECTORY_SEPARATOR . 'meetdx-data';
+        $canUseOutside = false;
+        if (@is_dir($outsideDir) && @is_writable($outsideDir)) {
+            $canUseOutside = true;
+        } elseif (@is_writable($parentOfWebRoot)) {
+            if (@mkdir($outsideDir, 0750, true) || @is_dir($outsideDir)) {
+                $canUseOutside = @is_writable($outsideDir);
+            }
+        }
+        if ($canUseOutside) {
+            return [
+                'path'            => $outsideDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
+                'outside_webroot' => true,
+                'mode'            => 'outside_webroot',
+            ];
+        }
+    }
+
+    // 2. Fallback to protected public data/ directory on restricted shared hosts
+    $allowFallback = (bool) ($config['allow_public_data_dir'] ?? true);
+    if (!$allowFallback) {
+        throw new RuntimeException(
+            'Unable to write outside-webroot database directory and allow_public_data_dir is false.'
+        );
+    }
+
+    return [
+        'path'            => $webRoot . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
+        'outside_webroot' => false,
+        'mode'            => 'public_data_fallback',
+    ];
+}
+
+/**
+ * Evaluates whether the SQLite database location is safely protected from HTTP download.
+ * @param array<string, mixed> $config
+ * @return array<string, mixed>
+ */
+function meetdx_check_storage_protection(array $config, ?string $serverSoftware = null): array
+{
+    $dbPath = (string) ($config['db_path'] ?? '');
+    $webRoot = (string) ($config['_web_root'] ?? dirname(__DIR__));
+    $outside = !meetdx_is_path_inside($dbPath, $webRoot);
+
+    $software = $serverSoftware ?? (string) ($_SERVER['SERVER_SOFTWARE'] ?? '');
+    $isStandaloneNginx = stripos($software, 'nginx') !== false && stripos($software, 'apache') === false;
+    $nginxProtected = (bool) ($config['nginx_protected'] ?? false);
+
+    if ($outside) {
+        return [
+            'ok'                  => true,
+            'outside_webroot'     => true,
+            'mode'                => (string) ($config['_db_storage_mode'] ?? 'outside_webroot'),
+            'root_htaccess_ok'    => true,
+            'data_htaccess_ok'    => true,
+            'standalone_nginx'    => $isStandaloneNginx,
+            'note'                => 'Database is stored outside the web root.',
+        ];
+    }
+
+    $dataDir = dirname($dbPath);
+    $dataHt = $dataDir . DIRECTORY_SEPARATOR . '.htaccess';
+    $rootHt = $webRoot . DIRECTORY_SEPARATOR . '.htaccess';
+
+    $dataHtContent = is_file($dataHt) ? (string) @file_get_contents($dataHt) : '';
+    $rootHtContent = is_file($rootHt) ? (string) @file_get_contents($rootHt) : '';
+
+    $dataHtOk = stripos($dataHtContent, 'Require all denied') !== false
+        || stripos($dataHtContent, 'Deny from all') !== false;
+    $rootHtOk = stripos($rootHtContent, 'sqlite') !== false
+        && (stripos($rootHtContent, 'Require all denied') !== false
+            || stripos($rootHtContent, 'Deny from all') !== false);
+
+    $apacheProtected = $dataHtOk && $rootHtOk;
+    $ok = $isStandaloneNginx ? $nginxProtected : $apacheProtected;
+
+    $note = $ok
+        ? 'Database is inside webroot with verified protection rules.'
+        : ($isStandaloneNginx
+            ? 'Standalone Nginx does not read .htaccess. Move db_path outside webroot or apply nginx.meetdx.conf.example and set nginx_protected=true.'
+            : 'Missing .htaccess deny rules for data/ or .sqlite files.');
+
+    return [
+        'ok'                  => $ok,
+        'outside_webroot'     => false,
+        'mode'                => (string) ($config['_db_storage_mode'] ?? 'public_data_fallback'),
+        'root_htaccess_ok'    => $rootHtOk,
+        'data_htaccess_ok'    => $dataHtOk,
+        'standalone_nginx'    => $isStandaloneNginx,
+        'nginx_protected'     => $nginxProtected,
+        'note'                => $note,
+    ];
 }
 
 function meetdx_open_db(string $dbPath): PDO

@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.2.5 (2026-12-21)
+v0.2.4 徹底レビューの全 12 項目（P1 4件・P2 6件・CI 2件）を一括解消し、安定性・安全性・配布品質を強化したリリースです。
+
+### P1：重大な不具合・リスクの修正
+- **P1-01 Windows リリース出力先修正**: `BUILD_MEETDX_RELEASE.bat`・`build_local.bat`・`.github/workflows/release.yml` で固定パス `src-tauri/target/release/meetdx.exe` を廃止し、`cargo metadata --format-version 1 --no-deps` の `target_directory` から `meetdx.exe` と `bundle/{nsis,msi}` を動的取得するよう修正。
+- **P1-02 SQLite 非公開領域配置・保護検証・隠しファイル梱包対策**:
+  - `server-php/config.example.php` の既定 `db_path` を `'auto'` とし、Web 公開ディレクトリ外の `../meetdx-data/meetdx.sqlite` を最優先利用（書込不可な共有サーバーのみ保護付き `data/` へフォールバック）。
+  - `server-php/api/preflight.php` の `$ready` 判定に `sqlite_wal` 成立と `storage_protection`（非公開領域、または Apache `.htaccess` 検証済み／単独 Nginx は `nginx_protected` 必須）を追加。
+  - Plesk（Apache＋Nginx）および Nginx 向けに `server-php/nginx.meetdx.conf.example` を同梱し、`server-php/.htaccess` に `^data/` 遮断と `.sqlite-wal`/`.sqlite-shm` 拒否を追加。
+  - Windows バッチの ZIP 生成を `Compress-Archive` から `.NET System.IO.Compression.ZipFile` へ切り替え、隠しファイル（`.htaccess` / `data/.htaccess`）の確実な梱包と生成直後の存在検証を実装。
+- **P1-03 同名ファイル同時受信の上書き防止**: `src-tauri/src/transfer.rs` で保存先確定を受信開始時から完了時へ移動し、`commit_lock` 下の `fs::hard_link`（非対応 FS は `create_new(true)`）と大文字・小文字非依存の衝突検知により、同名ファイルの同時受信やケース違いでも既存ファイルを絶対に上書きしない原子的保存へ刷新。
+- **P1-04 強制退室時の会議終了・全リソース解放**: `SignalingService::authenticatePeer()` で `PEER_NOT_FOUND` (401) / `ROOM_NOT_FOUND` (404) / `UNAUTHORIZED` (401) を分離。`MeetClient` が致命的終了を検知すると即座に全 PeerConnection・ポーリングを停止して `onSessionTerminated` を通知し、`App.tsx` がカメラ・マイク・画面共有・録画・ファイル転送を全解放してロビーへ戻す処理を実装。
+
+### P2：重要な不具合の修正
+- **P2-01 DataChannel 送信者の本人性検証**: Rust コア（`crates/meetdx-core` + WASM）と TS フォールバック双方に `apply_dc_message_from(from_peer_id, ...)` を実装し、接続元ピア ID と電文内 ID が一致しないなりすましメッセージを全種別で破棄。
+- **P2-02 ファイル受信完了 ACK**: 受信側が SHA-256 検証・保存完了後に `transfer_ack` (`verified` / `failed`) を返信し、送信側は `awaiting_ack` 状態を経て ACK 受信後にのみ `verified` 表示とするプロトコルへ刷新。
+- **P2-03 ファイル転送キューとフレーム分離**: 参加者ごとの送信直列化キューを導入し、バイナリチャンクへ `MDXT` フレームヘッダ（`seq` + `transfer_id`）を付与して `${peerId}:${transferId}` 単位で受信セッションを分離。
+- **P2-04 切断・退室時の転送後処理**: `FileTransferController::handlePeerDisconnected()`・`dispose()`、`TransferManager::abort_all()`・起動時 `cleanup_stale_parts()` を実装し、切断・退室・再接続・ウィンドウ終了時の全経路へ接続。
+- **P2-05 入室失敗時のカメラ・マイク解放**: `App.tsx` の `handleJoin()` で新規取得ストリームの所有権フラグ（`acquiredInJoin`）を管理し、入室失敗時に新規取得トラックのみを確実に停止。
+- **P2-06 シグナリング API 負荷制限**: 認証後の参加者別（60秒/180件）・ルーム別（60秒/600件）レート制限と、宛先別（100件）・ルーム全体（500件）の未処理キュー上限（`429 SIGNAL_QUEUE_FULL`）を追加。
+
+### CI 自動テスト拡充
+- **CI-01 配布物自動検証**: `ci.yml` に Web FTP ZIP の `.htaccess` 等エントリ検証と、`windows-package-verify` ジョブ（`cargo metadata` 解決・NSIS/MSI インストーラ＆ポータブル ZIP の実生成検証）を追加。
+- **CI-02 実ブラウザ 2 クライアント WebRTC E2E**: Playwright (`e2e/meeting.spec.ts`) と `e2e-webrtc` ジョブを追加し、実 PHP 8.2 SQLite サーバー経由で 2 ブラウザの WebRTC 映像通話・チャット・SHA-256 ファイル転送 ACK・強制退室後のメディア解放を自動検証。
+
 ## v0.2.4 (2026-12-21)
 - **PHP/SQLite `SQLSTATE[HY000]: General error: 6 database table is locked` 修正**:
   - `server-php/api/SignalingService.php` および `server-php/api/rate_limit.php` の単一行 `fetch()` / `fetchColumn()` 呼び出し直後にすべて `closeCursor()` を追加。`cleanup()` 内の `$lastStmt` カーソルが未解放のまま `PRAGMA wal_checkpoint(PASSIVE)` を実行して発生していた同一接続内 `SQLITE_LOCKED (6)` を根絶。

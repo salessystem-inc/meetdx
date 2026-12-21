@@ -2,6 +2,7 @@ export type PeerRole = "host" | "participant";
 export type NegotiationRole = "polite" | "impolite";
 export type PollCadence = "fast_signaling" | "idle_heartbeat";
 export type StreamKind = "camera" | "screen";
+export type SessionTerminationReason = "kicked" | "room_closed" | "unauthorized";
 
 export interface PeerSnapshot {
   peer_id: string;
@@ -113,7 +114,12 @@ export interface PreflightResponse {
     mbstring: { ok: boolean; recommended: boolean };
     https: { ok: boolean; note: string };
     sqlite_wal: { ok: boolean; mode: string; error: string };
-    data_htaccess: { ok: boolean };
+    storage_protection: {
+      ok: boolean;
+      outside_webroot: boolean;
+      mode: string;
+      note: string;
+    };
   };
   server_time: number;
 }
