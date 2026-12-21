@@ -238,6 +238,7 @@ export const App: React.FC = () => {
                 (entry.status === "failed" ||
                   entry.status === "released" ||
                   entry.status === "verified" ||
+                  entry.status === "download_started" ||
                   entry.status === "saved");
               if (canPrune) {
                 excess -= 1;
@@ -1214,6 +1215,11 @@ export const App: React.FC = () => {
                         {t("fileVerified")}
                       </span>
                     )}
+                    {ft.status === "download_started" && (
+                      <span className="ok-text" data-testid="transfer-download-started">
+                        {t("fileDownloadStarted")}
+                      </span>
+                    )}
                     {ft.status === "saved" && (
                       <span className="ok-text" data-testid="transfer-saved">
                         {t("fileSaved")}
@@ -1236,14 +1242,24 @@ export const App: React.FC = () => {
                           href={ft.downloadUrl}
                           download={ft.name}
                           className="download-link"
-                          onClick={() => fileTransferRef.current?.markDownloaded(ft.id)}
+                          onClick={() => fileTransferRef.current?.markDownloadStarted(ft.id)}
                         >
                           {t("fileDownload")}
                         </a>
                         <button
                           type="button"
                           className="small-btn"
-                          onClick={() => fileTransferRef.current?.releaseDownloadUrl(ft.id)}
+                          onClick={() => {
+                            const ctrl = fileTransferRef.current;
+                            if (!ctrl) return;
+                            if (
+                              !ctrl.isDownloadStarted(ft.id) &&
+                              !window.confirm(t("fileReleaseConfirm"))
+                            ) {
+                              return;
+                            }
+                            ctrl.releaseDownloadUrl(ft.id);
+                          }}
                         >
                           {t("fileReleaseBtn")}
                         </button>

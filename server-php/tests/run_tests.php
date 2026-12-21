@@ -344,7 +344,7 @@ run_test('Signaling rate limit and pending queue caps reject floods with 429', f
     'signal_rate_peer_window_sec'  => 60,
 ]);
 
-run_test('P1-03: Strict fail-closed storage protection rejects public default, PHP cli-server, and HTTP 200 probes', function (SignalingService $_svc): void {
+run_test('P1-03: Strict fail-closed storage protection requires trusted_base_url, blocks Host spoofing, and verifies .sqlite/.sqlite-wal/.sqlite-shm', function (SignalingService $_svc): void {
     $webRoot = dirname(__DIR__);
     // 1. Outside-webroot DB is safe even under standalone Nginx or PHP built-in server
     $outsideCfg = [
@@ -360,32 +360,73 @@ run_test('P1-03: Strict fail-closed storage protection rejects public default, P
         'db_path'   => $webRoot . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
         '_web_root' => $webRoot,
     ];
-    $chkDefault = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
+    $chkDefault = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'evil.example.com'], fn () => 403, 'fpm-fcgi');
     assert_true($chkDefault['ok'] === false, 'public data/ fails closed by default');
 
-    // 3. Even with allow_public_data_dir=true, PHP built-in server MUST fail closed
+    // 3. With allow_public_data_dir=true but NO trusted_base_url, MUST fail closed even if attacker supplies HTTP_HOST returning 404
     $pubCfg['allow_public_data_dir'] = true;
-    $chkCli = meetdx_check_storage_protection($pubCfg, 'PHP 8.2 Development Server', $webRoot, ['HTTP_HOST' => '127.0.0.1:8080'], fn () => 403, 'cli-server');
+    $probedUrls = [];
+    $chkNoTrusted = meetdx_check_storage_protection(
+        $pubCfg,
+        'Apache/2.4.58',
+        $webRoot,
+        ['HTTP_HOST' => 'attacker.example.com'],
+        function (string $url) use (&$probedUrls): int {
+            $probedUrls[] = $url;
+            return 404;
+        },
+        'fpm-fcgi'
+    );
+    assert_true($chkNoTrusted['ok'] === false, 'missing trusted_base_url fails closed');
+    assert_same(0, count($probedUrls), 'never probes attacker-supplied HTTP_HOST');
+
+    // 4. Non-HTTPS remote trusted_base_url is rejected
+    $pubCfg['trusted_base_url'] = 'http://meet.example.com';
+    $chkHttp = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, [], fn () => 403, 'fpm-fcgi');
+    assert_true($chkHttp['ok'] === false, 'insecure http:// remote trusted_base_url rejected');
+
+    // 5. PHP built-in server MUST fail closed even with valid trusted_base_url
+    $pubCfg['trusted_base_url'] = 'https://meet.example.com';
+    $chkCli = meetdx_check_storage_protection($pubCfg, 'PHP 8.2 Development Server', $webRoot, [], fn () => 403, 'cli-server');
     assert_true($chkCli['ok'] === false, 'PHP built-in server fails closed');
-    assert_true($chkCli['php_builtin_server'] === true, 'PHP built-in server detected');
 
-    // 4. Apache with AllowOverride None (probe returns HTTP 200) MUST fail closed
-    $chkApache200 = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 200, 'fpm-fcgi');
-    assert_true($chkApache200['ok'] === false, 'HTTP 200 probe fails closed');
-    assert_same(200, $chkApache200['http_probe_status'], 'probe recorded HTTP 200');
+    // 6. If .sqlite returns 403 but .sqlite-wal returns 200 -> MUST fail closed!
+    $chkWalExposed = meetdx_check_storage_protection(
+        $pubCfg,
+        'Apache/2.4.58',
+        $webRoot,
+        [],
+        fn (string $url): int => str_ends_with($url, '.sqlite-wal') ? 200 : 403,
+        'fpm-fcgi'
+    );
+    assert_true($chkWalExposed['ok'] === false, 'exposed .sqlite-wal fails closed even when .sqlite is 403');
 
-    // 5. Apache with verified HTTP 403 probe passes
-    $chkApache403 = meetdx_check_storage_protection($pubCfg, 'Apache/2.4.58', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
-    assert_true($chkApache403['ok'] === true, 'Apache passes when HTTP 403 probe verified');
-    assert_true($chkApache403['http_probe_verified'] === true, 'http_probe_verified true');
+    // 7. Verified 403 across .sqlite, .sqlite-wal, AND .sqlite-shm via trusted_base_url passes
+    $checkedUrls = [];
+    $chkApacheOk = meetdx_check_storage_protection(
+        $pubCfg,
+        'Apache/2.4.58',
+        $webRoot,
+        ['HTTP_HOST' => 'spoofed-host.invalid'],
+        function (string $url) use (&$checkedUrls): int {
+            $checkedUrls[] = $url;
+            return 403;
+        },
+        'fpm-fcgi'
+    );
+    assert_true($chkApacheOk['ok'] === true, 'Apache passes when all 3 SQLite extensions return 403');
+    assert_same(3, count($checkedUrls), 'probed .sqlite, .sqlite-wal, and .sqlite-shm');
+    foreach ($checkedUrls as $u) {
+        assert_true(str_starts_with($u, 'https://meet.example.com/data/'), 'probe strictly uses trusted_base_url, not HTTP_HOST');
+    }
 
-    // 6. Standalone Nginx fails closed without nginx_protected, passes with nginx_protected + 403 probe
-    $chkNginxFail = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
+    // 8. Standalone Nginx fails closed without nginx_protected, passes with nginx_protected + 403 on all 3 extensions
+    $chkNginxFail = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, [], fn () => 403, 'fpm-fcgi');
     assert_true($chkNginxFail['ok'] === false, 'standalone Nginx fails closed without nginx_protected');
 
     $pubCfg['nginx_protected'] = true;
-    $chkNginxOk = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, ['HTTP_HOST' => 'example.com'], fn () => 403, 'fpm-fcgi');
-    assert_true($chkNginxOk['ok'] === true, 'standalone Nginx passes with nginx_protected=true and HTTP 403 probe');
+    $chkNginxOk = meetdx_check_storage_protection($pubCfg, 'nginx/1.24.0', $webRoot, [], fn () => 403, 'fpm-fcgi');
+    assert_true($chkNginxOk['ok'] === true, 'standalone Nginx passes with nginx_protected=true and verified probes');
 }, $passed, $failed);
 
 run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUMENT_ROOT and blocks exposed sibling DB', function (SignalingService $_svc): void {
@@ -426,6 +467,7 @@ run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUM
         $pubDataCfg = [
             'db_path'               => $dataDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite',
             'allow_public_data_dir' => true,
+            'trusted_base_url'      => 'https://meet.example.com/meetdx',
             '_web_root'             => $installDir,
             '_public_web_root'      => $httpdocs,
         ];
@@ -555,6 +597,230 @@ run_test('P2-04: sendSignal deduplicates retries by client_signal_id without dup
     'signal_rate_peer_max' => 1, // Strict limit=1 proves deduplicated retries do not burn rate-limit quota
     'signal_rate_peer_window_sec' => 60,
 ]);
+
+run_test('P1-01: Legacy shared v0.2.8 DB is NEVER stolen by staging on first access; only explicitly authorized owner migrates it', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_shared_v028_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $prodDir = $httpdocs . DIRECTORY_SEPARATOR . 'prod';
+    $stagingDir = $httpdocs . DIRECTORY_SEPARATOR . 'staging';
+    $outsideSharedDir = $sandbox . DIRECTORY_SEPARATOR . 'meetdx-data';
+    mkdir($prodDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+    mkdir($stagingDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+    mkdir($outsideSharedDir, 0750, true);
+
+    try {
+        // Seed a legacy shared v0.2.8 DB (meetdx-data/meetdx.sqlite) containing prod data
+        $sharedDb = $outsideSharedDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+        $pdo = meetdx_open_db($sharedDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Production Secret Sync', null, 8, 'prod-only-room', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        // 1. Staging accessed FIRST without explicit adopt flag -> MUST NOT steal prod's DB; fails closed with MIGRATION_REQUIRED
+        $resStaging = meetdx_resolve_db_path(['db_path' => 'auto'], $stagingDir, $httpdocs);
+        assert_true($resStaging['migration']['migrated'] === false, 'staging did NOT steal shared DB');
+        assert_same('ambiguous_shared_db', $resStaging['migration']['status'], 'reports ambiguous_shared_db');
+        assert_true(is_file($sharedDb), 'original shared DB remains completely intact');
+
+        $stagingCfg = [
+            'db_path'          => $resStaging['path'],
+            'instance_id'      => $resStaging['instance_id'],
+            '_db_migration'    => $resStaging['migration'],
+            '_web_root'        => $stagingDir,
+            '_public_web_root' => $httpdocs,
+        ];
+        assert_api_error(
+            fn () => meetdx_enforce_storage_protection($stagingCfg, 'Apache/2.4.58', $httpdocs, []),
+            'MIGRATION_REQUIRED',
+            503,
+            'staging refuses to start on ambiguous shared DB'
+        );
+
+        // 2. Prod explicitly adopts the shared DB -> migrates safely + archives private backup
+        $resProd = meetdx_resolve_db_path(['db_path' => 'auto', 'adopt_legacy_shared_db' => true], $prodDir, $httpdocs);
+        assert_true($resProd['migration']['migrated'] === true, 'prod explicitly adopted shared DB');
+        assert_true(is_string($resProd['migration']['backup']) && is_file($resProd['migration']['backup']), 'non-public backup preserved');
+        assert_true(!is_file($sharedDb), 'shared DB moved out after verified migration + backup');
+
+        // Verify prod has the room and owner_instance_id stamped
+        $prodPdo = meetdx_open_db($resProd['path']);
+        $prodSvc = new SignalingService($prodPdo, $baseCfg);
+        $info = $prodSvc->getRoomInfo('prod-only-room', 1_700_000_010);
+        assert_same('Production Secret Sync', $info['title'], 'prod preserved migrated data');
+        assert_same($resProd['instance_id'], meetdx_read_db_owner_instance_id($resProd['path']), 'owner_instance_id stamped in meta');
+        $prodPdo = null;
+
+        // 3. Staging now starts cleanly with its own isolated empty DB
+        $resStaging2 = meetdx_resolve_db_path(['db_path' => 'auto'], $stagingDir, $httpdocs);
+        assert_same('none', $resStaging2['migration']['status'], 'staging starts cleanly after prod adopted shared DB');
+        assert_true($resStaging2['path'] !== $resProd['path'], 'staging and prod DB paths are distinct');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P1-02: Failed SQLite migration rolls back cleanly, preserves original DB, and API fails closed (503 MIGRATION_FAILED)', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_mig_fail_' . bin2hex(random_bytes(5));
+    $srcDir = $sandbox . DIRECTORY_SEPARATOR . 'legacy';
+    $dstDir = $sandbox . DIRECTORY_SEPARATOR . 'target';
+    $bakRoot = $sandbox . DIRECTORY_SEPARATOR . '_legacy_backups';
+    mkdir($srcDir, 0750, true);
+
+    try {
+        $srcDb = $srcDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $dstDb = $dstDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+
+        $pdo = meetdx_open_db($srcDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Must Not Be Lost', null, 8, 'rollback-room-1', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        // Inject failure right before atomic commit
+        $mig = meetdx_migrate_legacy_sqlite(
+            $srcDb,
+            $dstDb,
+            $bakRoot,
+            'inst_test_rollback',
+            static function (): void {
+                throw new RuntimeException('Simulated disk I/O error before commit');
+            }
+        );
+
+        assert_true($mig['migrated'] === false, 'migration reported failure');
+        assert_same('failed', $mig['status'], 'status is failed');
+        assert_true(str_contains((string) $mig['error'], 'Simulated disk I/O error'), 'error message preserved');
+        assert_true(!is_file($dstDb), 'partial target DB was NOT promoted');
+        assert_true(is_file($srcDb), 'original source DB completely preserved');
+
+        // Verify original DB still intact and readable
+        $verifyPdo = meetdx_open_db($srcDb);
+        $verifySvc = new SignalingService($verifyPdo, $baseCfg);
+        $info = $verifySvc->getRoomInfo('rollback-room-1', 1_700_000_005);
+        assert_same('Must Not Be Lost', $info['title'], 'original room intact after rollback');
+        $verifyPdo = null;
+
+        // Verify API refuses to start on migration failure instead of creating an empty DB
+        $failedCfg = [
+            'db_path'          => $dstDb,
+            'instance_id'      => 'inst_test_rollback',
+            '_db_migration'    => $mig,
+            '_web_root'        => $srcDir,
+            '_public_web_root' => $srcDir,
+        ];
+        assert_api_error(
+            fn () => meetdx_enforce_storage_protection($failedCfg, 'Apache/2.4.58', $srcDir, []),
+            'MIGRATION_FAILED',
+            503,
+            'API refuses to start after migration error'
+        );
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P1-02 / CI: Concurrent PHP processes migrating the same legacy DB serialize safely via flock without data loss', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_mig_race_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'app';
+    mkdir($installDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        $legacyDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+        $pdo = meetdx_open_db($legacyDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Concurrent Race Room', null, 8, 'race-room-01', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        $bootstrapPath = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'api' . DIRECTORY_SEPARATOR . 'bootstrap.php';
+        $workerCode = sprintf(
+            'require %s; $r = meetdx_resolve_db_path(["db_path" => "auto"], %s, %s); echo json_encode($r["migration"]);',
+            var_export($bootstrapPath, true),
+            var_export($installDir, true),
+            var_export($httpdocs, true)
+        );
+
+        // Spawn 3 concurrent PHP processes attempting to resolve & migrate the exact same legacy DB
+        $procs = [];
+        $pipesList = [];
+        for ($i = 0; $i < 3; $i++) {
+            $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+            $p = proc_open([PHP_BINARY, '-r', $workerCode], $spec, $pipes);
+            assert_true(is_resource($p), 'spawned concurrent PHP worker ' . $i);
+            fclose($pipes[0]);
+            $procs[] = $p;
+            $pipesList[] = $pipes;
+        }
+
+        $migratedCount = 0;
+        foreach ($procs as $idx => $p) {
+            $out = stream_get_contents($pipesList[$idx][1]);
+            $err = stream_get_contents($pipesList[$idx][2]);
+            fclose($pipesList[$idx][1]);
+            fclose($pipesList[$idx][2]);
+            $exitCode = proc_close($p);
+            assert_same(0, $exitCode, 'worker ' . $idx . ' exited 0 (stderr=' . $err . ')');
+            $decoded = json_decode((string) $out, true);
+            assert_true(is_array($decoded), 'worker ' . $idx . ' returned valid JSON');
+            assert_same(null, $decoded['error'] ?? null, 'worker ' . $idx . ' had no migration error');
+            if (($decoded['migrated'] ?? false) === true) {
+                $migratedCount++;
+            }
+        }
+
+        assert_same(1, $migratedCount, 'exactly 1 of 3 concurrent workers executed migration');
+
+        // Confirm migrated DB holds intact data and passes integrity_check
+        $finalRes = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        $finalPdo = meetdx_open_db($finalRes['path']);
+        $chk = $finalPdo->query('PRAGMA integrity_check;');
+        assert_same('ok', strtolower((string) $chk->fetchColumn()), 'migrated DB integrity_check ok');
+        $chk->closeCursor();
+        $finalSvc = new SignalingService($finalPdo, $baseCfg);
+        assert_same('Concurrent Race Room', $finalSvc->getRoomInfo('race-room-01', 1_700_000_010)['title'], 'room preserved after concurrent migration');
+        $finalPdo = null;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @rmdir($entry->getPathname());
+            } else {
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

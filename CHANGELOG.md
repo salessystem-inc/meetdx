@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.2.11 (2026-12-22)
+v0.2.10 徹底レビューの全 10 項目（P1 3件・P2 5件・CI 2件）をすべて解消し、DB 移行安全性・SSRF 対策・ファイル転送境界条件を完成させたリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 旧共通 SQLite の別インスタンス誤移行を防止**: `server-php/api/bootstrap.php` で v0.2.8 以前の共通 DB（`meetdx-data/meetdx.sqlite`）の先着自動移行を廃止。管理者が `config.php` で `'adopt_legacy_shared_db' => true` を明示するか、DB 内 `meta.owner_instance_id` が一致した場合のみ移行し、所有関係が不明な場合は `503 MIGRATION_REQUIRED` で fail-closed 停止（副環境用には `'ignore_legacy_shared_db' => true` も用意）。
+- **P1-02 SQLite 移行の排他制御・整合性検証・非公開バックアップ・失敗時復元**: `meetdx_migrate_legacy_sqlite()` に `flock(LOCK_EX)` によるプロセス間排他ロック＋二重チェック、SQLite `VACUUM INTO`（フォールバック時は `PRAGMA wal_checkpoint(TRUNCATE)` の `busy=0 && checkpointed>=log` 厳密検証）、移行先 `PRAGMA integrity_check === 'ok'`＋テーブル件数照合、非公開 `_legacy_backups/` への検証済みバックアップ退避、失敗時の完全ロールバック＋`503 MIGRATION_FAILED` 停止を実装。
+- **P1-03 HTTP 保護確認の固定 URL 化・SSRF 対策・TLS 検証・WAL/SHM 検査・キャッシュ化**: 公開領域フォールバック時のプローブ先としてリクエスト由来 `HTTP_HOST` を完全廃止し、管理者設定の `trusted_base_url`（`https://` 必須）のみを使用。TLS 証明書検証を有効化し、`.sqlite`・`.sqlite-wal`・`.sqlite-shm` の全 3 拡張子の HTTP 拒否（401/403/404/410）を検証。`.htaccess` ハッシュ連動キャッシュ（既定 300 秒、`preflight.php` では毎回生検証）で通常 API の自己アクセス負荷を解消。
+
+### P2：重要な不具合の修正
+- **P2-01 HTTP レスポンス本文受信までのタイムアウト＆キャンセル適用**: `SignalingClient::fetchJsonWithTimeout()` で `fetch()` ヘッダー受信から `res.text()` / `JSON.parse()` 完了までタイマーと `AbortSignal` を一貫維持。
+- **P2-02 受信完了済み転送 ID 再利用による ObjectURL リーク防止**: `FileTransferController` に `seenIncomingKeys` を導入し、完了・保持済み `transferId` の再利用を `transfer_accept(accepted=false)` で即時拒否。
+- **P2-03 受信済みファイル・転送キュー・管理件数の上限**: `maxRetainedWebFiles`（既定 20）・`maxTotalIncomingFilesPerPeer`（50）・`maxTotalIncomingFilesSession`（100）・`maxOutboundQueueItems`（20）を追加し、0 バイト空ファイル大量送信による上限突破を防止。
+- **P2-04 Web 版ダウンロード開始と保存完了の明確区別**: Web 版のダウンロードリンククリック時は `"download_started"`（ダウンロード開始済）とし、物理保存完了が確認できる Tauri ネイティブ版のみ `"saved"`（保存済）とするよう分離。未ダウンロードの Web ファイルを解放する際は確認ダイアログを表示。
+- **P2-05 512 MiB 仕様と送信メモリ上限の整合**: ゼロ依存のストリーミング SHA-256（`src/rtc/sha256.ts`）と `file.slice()` チャンク読み込みを実装。送信時の実メモリ消費を ~1 MiB へ抑えつつ、512 MiB 単体ファイル送信（`DEFAULT_MAX_OUTBOUND_QUEUE_BYTES = 1 GiB`）を完全サポート。
+
+### CI・回帰テスト拡充
+- PHP SQLite 結合テストを **20 項目** へ拡充（共有 DB 先着誤移行防止、移行失敗ロールバック＆`503 MIGRATION_FAILED`、3 プロセス同時 `proc_open` 移行競合、`trusted_base_url`＆`.sqlite-wal` 露出検出）。
+- Vitest を **27 項目** へ拡充（`sha256.test.ts`、`signalingClient.test.ts` の本文停止タイムアウト＆Abort、`fileTransfer.test.ts` の転送 ID 再利用拒否・空ファイル 55 件上限・仮想 300 MiB ストリーミング送信）。
+
 ## v0.2.10 (2026-12-22)
 - **Vitest タイムアウト修正 (`src/rtc/fileTransfer.test.ts`)**: `times out stalled send buffer after accept so peer send queue never deadlocks` テストで `vi.useFakeTimers()` と Node.js WebCrypto (`crypto.subtle.digest`) スレッドプールの競合により仮想タイマーが登録前に進み 5000ms タイムアウトしていた問題を解消。実タイマー（`sendDrainTimeoutMs: 50`）で確実にタイムアウトを検証し、さらにバッファ回復後の次ファイル送信成功（キュー非デッドロック）まで検証するよう強化。
 - **テスト・CI の安定性微調整**: `server-php/tests/run_tests.php` Test 16 がテスト用サンドボックス外へディレクトリを作成しないよう整理し、`ci.yml` の実 HTTP fail-closed 確認に起動待機リトライを追加。

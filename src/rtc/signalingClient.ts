@@ -46,16 +46,21 @@ export class SignalingClient {
   constructor(options: SignalingClientOptions) {
     this.baseUrl = options.apiBaseUrl.replace(/\/+$/, "");
     this.fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-    this.defaultTimeoutMs = Math.max(250, options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
+    this.defaultTimeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
   }
 
-  public async preflight(): Promise<PreflightResponse> {
-    const res = await this.fetchWithTimeout(`${this.baseUrl}/preflight.php`, {
-      method: "GET",
-    });
-    const data = (await res.json().catch(() => null)) as PreflightResponse | null;
+  public async preflight(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<PreflightResponse> {
+    const { status, data } = await this.fetchJsonWithTimeout<PreflightResponse>(
+      `${this.baseUrl}/preflight.php`,
+      { method: "GET" },
+      options?.signal,
+      options?.timeoutMs
+    );
     if (!data) {
-      throw new SignalingHttpError(`HTTP ${res.status}`, res.status, "PREFLIGHT_ERROR");
+      throw new SignalingHttpError(`HTTP ${status}`, status, "PREFLIGHT_ERROR");
     }
     return data;
   }
@@ -65,9 +70,13 @@ export class SignalingClient {
     passcode?: string;
     maxPeers?: number;
     roomId?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<CreateRoomResponse> {
     return this.request<CreateRoomResponse>("index.php?action=create_room", {
       method: "POST",
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
       body: {
         title: params.title ?? "",
         passcode: params.passcode,
@@ -82,9 +91,13 @@ export class SignalingClient {
     displayName: string;
     passcode?: string;
     hostSecret?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<JoinRoomResponse> {
     return this.request<JoinRoomResponse>("index.php?action=join_room", {
       method: "POST",
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
       body: {
         room_id: params.roomId,
         display_name: params.displayName,
@@ -114,10 +127,14 @@ export class SignalingClient {
     token: string;
     command: "lock" | "unlock" | "kick";
     targetPeerId?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<{ ok: true; locked?: boolean; kicked_peer_id?: string; server_time: number }> {
     return this.request("index.php?action=room_control", {
       method: "POST",
       token: params.token,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
       body: {
         room_id: params.roomId,
         peer_id: params.peerId,
@@ -199,46 +216,90 @@ export class SignalingClient {
     });
   }
 
-  private async fetchWithTimeout(
+  /**
+   * P2-01: Keeps both the deadline timer AND caller AbortSignal active across BOTH
+   * fetch() header reception AND full JSON response body reading.
+   */
+  private async fetchJsonWithTimeout<T>(
     url: string,
     init: RequestInit,
     callerSignal?: AbortSignal,
     timeoutOverrideMs?: number
-  ): Promise<Response> {
-    // keepalive unload calls cannot reliably run custom timers; pass through directly
+  ): Promise<{ ok: boolean; status: number; data: T | null }> {
     if (init.keepalive) {
-      return this.fetchFn(url, { ...init, signal: callerSignal });
+      const res = await this.fetchFn(url, { ...init, signal: callerSignal });
+      const data = (await res.json().catch(() => null)) as T | null;
+      return { ok: res.ok, status: res.status, data };
     }
 
-    const timeoutMs = Math.max(250, timeoutOverrideMs ?? this.defaultTimeoutMs);
+    const timeoutMs = Math.max(50, timeoutOverrideMs ?? this.defaultTimeoutMs);
     const controller = new AbortController();
     let timedOut = false;
 
-    const onCallerAbort = () => controller.abort();
-    if (callerSignal) {
-      if (callerSignal.aborted) {
-        controller.abort();
-      } else {
+    const guardPromise = new Promise<never>((_resolve, reject) => {
+      const abortWith = (reason: Error) => {
+        if (!controller.signal.aborted) {
+          controller.abort();
+        }
+        reject(reason);
+      };
+
+      const onCallerAbort = () => {
+        abortWith(new DOMException("The operation was aborted.", "AbortError"));
+      };
+
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          onCallerAbort();
+          return;
+        }
         callerSignal.addEventListener("abort", onCallerAbort, { once: true });
       }
-    }
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        abortWith(new SignalingTimeoutError(url, timeoutMs));
+      }, timeoutMs);
+
+      controller.signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          if (callerSignal) {
+            callerSignal.removeEventListener("abort", onCallerAbort);
+          }
+        },
+        { once: true }
+      );
+    });
+    // Prevent unhandled rejection warning if work finishes before guard
+    guardPromise.catch(() => {});
+
+    const workPromise = (async () => {
+      const res = await this.fetchFn(url, { ...init, signal: controller.signal });
+      const rawText = await res.text();
+      let data: T | null = null;
+      if (rawText.trim().length > 0) {
+        try {
+          data = JSON.parse(rawText) as T;
+        } catch {
+          data = null;
+        }
+      }
+      return { ok: res.ok, status: res.status, data };
+    })();
 
     try {
-      return await this.fetchFn(url, { ...init, signal: controller.signal });
+      return await Promise.race([workPromise, guardPromise]);
     } catch (err) {
       if (timedOut) {
         throw new SignalingTimeoutError(url, timeoutMs);
       }
       throw err;
     } finally {
-      clearTimeout(timer);
-      if (callerSignal) {
-        callerSignal.removeEventListener("abort", onCallerAbort);
+      // Aborting controller in finally clears the timer and detaches callerSignal listener cleanly
+      if (!controller.signal.aborted) {
+        controller.abort();
       }
     }
   }
@@ -263,7 +324,9 @@ export class SignalingClient {
       headers["X-MeetDX-Token"] = init.token;
     }
 
-    const res = await this.fetchWithTimeout(
+    const { ok, status, data } = await this.fetchJsonWithTimeout<
+      Record<string, unknown> & { ok?: boolean; error?: string; message?: string }
+    >(
       `${this.baseUrl}/${path}`,
       {
         method: init.method,
@@ -275,14 +338,10 @@ export class SignalingClient {
       init.timeoutMs
     );
 
-    const data = (await res.json().catch(() => null)) as
-      | (Record<string, unknown> & { ok?: boolean; error?: string; message?: string })
-      | null;
-
-    if (!res.ok || !data || data.ok === false) {
+    if (!ok || !data || data.ok === false) {
       throw new SignalingHttpError(
-        String(data?.message ?? `HTTP ${res.status}`),
-        res.status,
+        String(data?.message ?? `HTTP ${status}`),
+        status,
         String(data?.error ?? "HTTP_ERROR")
       );
     }

@@ -5,18 +5,25 @@ return [
     // 'auto' resolves DOCUMENT_ROOT and isolates each MeetDX installation into
     // dirname(DOCUMENT_ROOT) . '/meetdx-data/<instance_id>/meetdx.sqlite'.
     // Public webroot fallback is DISABLED by default (fail-closed, P1-03).
-    // Only set allow_public_data_dir => true if your hosting prevents writing outside
-    // DOCUMENT_ROOT AND you have verified direct HTTP access to data/*.sqlite is denied (403/404).
-    'db_path'               => 'auto',
-    'document_root'         => '',
-    'instance_id'           => '',
-    'allow_public_data_dir' => false,
-    // Set to true only after applying nginx.meetdx.conf.example on standalone Nginx
-    // or Plesk Nginx reverse-proxy serving static files.
-    'nginx_protected'       => false,
-    'plesk_nginx_proxy'     => false,
-    // Internal HTTP self-probe timeout (seconds) when verifying public data/ protection
+    'db_path'                => 'auto',
+    'document_root'          => '',
+    'instance_id'            => '',
+
+    // P1-01: Explicit administrator authorization required to adopt a legacy shared v0.2.8 DB
+    // (dirname(DOCUMENT_ROOT) . '/meetdx-data/meetdx.sqlite'). Never auto-claimed on first access.
+    'adopt_legacy_shared_db' => false,
+    // Set to true on secondary/staging instances if a legacy shared DB exists for another instance
+    // and this instance should start fresh without touching the legacy shared DB.
+    'ignore_legacy_shared_db' => false,
+
+    // P1-03: Public webroot fallback requires BOTH explicit opt-in AND an admin-configured
+    // trusted_base_url (never derived from incoming request Host header) verified over TLS.
+    'allow_public_data_dir'  => false,
+    'trusted_base_url'       => '',
+    'nginx_protected'        => false,
+    'plesk_nginx_proxy'      => false,
     'http_probe_timeout_sec' => 2,
+    'http_probe_cache_ttl_sec' => 300,
 
     'cors_origin' => '*',
 

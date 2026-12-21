@@ -35,10 +35,6 @@ function meetdx_load_config(?string $baseDir = null, ?string $documentRoot = nul
     return $defaults;
 }
 
-/**
- * Canonically normalizes a filesystem path, resolving existing prefixes with realpath()
- * and collapsing '.' and '..' segments lexically for non-existent suffixes.
- */
 function meetdx_canonicalize_path(string $path): string
 {
     $trimmed = trim($path);
@@ -120,8 +116,6 @@ function meetdx_is_path_inside(string $candidatePath, string $parentDir): bool
 }
 
 /**
- * Determines the actual HTTP public web root using DOCUMENT_ROOT (or explicit config).
- *
  * @param array<string, mixed> $config
  */
 function meetdx_detect_public_web_root(
@@ -148,8 +142,8 @@ function meetdx_detect_public_web_root(
 }
 
 /**
- * P1-02: Resolves a stable, installation-specific identifier so multiple MeetDX installs
- * under the same webroot (e.g. httpdocs/a/ and httpdocs/b/) never share one SQLite DB.
+ * Resolves a stable, installation-specific identifier so multiple MeetDX installs
+ * under the same webroot never share one SQLite DB.
  *
  * @param array<string, mixed> $config
  */
@@ -187,76 +181,366 @@ function meetdx_resolve_instance_id(
 }
 
 /**
- * Safely migrates a legacy SQLite database file into the isolated target path:
- * flushes WAL into the main DB file before moving so no WAL frames are lost.
- *
- * @return array{migrated: bool, from: string|null, error: string|null}
+ * Reads optional `owner_instance_id` recorded in an existing SQLite DB's `meta` table.
  */
-function meetdx_migrate_legacy_sqlite(string $sourcePath, string $targetPath): array
+function meetdx_read_db_owner_instance_id(string $dbPath): ?string
 {
+    if (!is_file($dbPath) || !extension_loaded('pdo_sqlite')) {
+        return null;
+    }
+    try {
+        $pdo = new PDO('sqlite:' . $dbPath, null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        ]);
+        $pdo->exec('PRAGMA busy_timeout = 3000;');
+        $tbl = $pdo->query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'");
+        $hasMeta = $tbl !== false && $tbl->fetchColumn() !== false;
+        if ($tbl !== false) {
+            $tbl->closeCursor();
+        }
+        if (!$hasMeta) {
+            return null;
+        }
+        $stmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
+        $val = $stmt !== false ? $stmt->fetchColumn() : false;
+        if ($stmt !== false) {
+            $stmt->closeCursor();
+        }
+        $owner = is_string($val) ? trim($val) : '';
+        return $owner !== '' ? $owner : null;
+    } catch (Throwable) {
+        return null;
+    }
+}
+
+/**
+ * Collects row counts for core MeetDX tables to verify migration completeness.
+ * @return array<string, int>
+ */
+function meetdx_collect_db_table_counts(PDO $pdo): array
+{
+    $counts = [];
+    foreach (['rooms', 'peers', 'signals', 'meta'] as $table) {
+        $chk = $pdo->query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='{$table}'");
+        $exists = $chk !== false && $chk->fetchColumn() !== false;
+        if ($chk !== false) {
+            $chk->closeCursor();
+        }
+        if ($exists) {
+            $cStmt = $pdo->query("SELECT COUNT(*) FROM {$table}");
+            $counts[$table] = $cStmt !== false ? (int) $cStmt->fetchColumn() : 0;
+            if ($cStmt !== false) {
+                $cStmt->closeCursor();
+            }
+        }
+    }
+    return $counts;
+}
+
+/**
+ * P1-02: Safe, exclusively locked, integrity-verified SQLite migration with non-public backup
+ * and full rollback guarantee. Uses SQLite VACUUM INTO (or verified TRUNCATE checkpoint fallback),
+ * verifies PRAGMA integrity_check === 'ok' and table row counts, commits atomically, and archives
+ * the original DB into `$backupRoot` outside webroot instead of deleting without backup.
+ *
+ * @param callable(string): void|null $beforeCommitHook Optional hook for testing failure/rollback
+ * @return array{migrated: bool, status: string, from: string|null, backup: string|null, error: string|null}
+ */
+function meetdx_migrate_legacy_sqlite(
+    string $sourcePath,
+    string $targetPath,
+    string $backupRoot,
+    string $ownerInstanceId,
+    ?callable $beforeCommitHook = null
+): array {
+    $resultBase = [
+        'migrated' => false,
+        'status'   => 'none',
+        'from'     => null,
+        'backup'   => null,
+        'error'    => null,
+    ];
+
     if (!is_file($sourcePath) || is_file($targetPath)) {
-        return ['migrated' => false, 'from' => null, 'error' => null];
+        return $resultBase;
+    }
+
+    if (!extension_loaded('pdo_sqlite')) {
+        return [
+            'migrated' => false,
+            'status'   => 'failed',
+            'from'     => $sourcePath,
+            'backup'   => null,
+            'error'    => 'PDO SQLite extension is required for safe DB migration.',
+        ];
     }
 
     $targetDir = dirname($targetPath);
     if (!is_dir($targetDir) && !@mkdir($targetDir, 0750, true) && !is_dir($targetDir)) {
-        return ['migrated' => false, 'from' => $sourcePath, 'error' => 'Failed to create target instance dir'];
+        return [
+            'migrated' => false,
+            'status'   => 'failed',
+            'from'     => $sourcePath,
+            'backup'   => null,
+            'error'    => 'Failed to create target instance directory: ' . $targetDir,
+        ];
     }
 
-    // Flush any pending WAL pages into the main .sqlite file before moving
-    if (extension_loaded('pdo_sqlite')) {
+    if (!is_dir($backupRoot) && !@mkdir($backupRoot, 0750, true) && !is_dir($backupRoot)) {
+        return [
+            'migrated' => false,
+            'status'   => 'failed',
+            'from'     => $sourcePath,
+            'backup'   => null,
+            'error'    => 'Failed to create non-public migration backup directory: ' . $backupRoot,
+        ];
+    }
+
+    // Step 1: Acquire cross-process exclusive file lock
+    $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
+    $lockFp = @fopen($lockPath, 'c+');
+    if ($lockFp === false) {
+        return [
+            'migrated' => false,
+            'status'   => 'failed',
+            'from'     => $sourcePath,
+            'backup'   => null,
+            'error'    => 'Failed to open migration lock file.',
+        ];
+    }
+
+    if (!flock($lockFp, LOCK_EX)) {
+        fclose($lockFp);
+        return [
+            'migrated' => false,
+            'status'   => 'failed',
+            'from'     => $sourcePath,
+            'backup'   => null,
+            'error'    => 'Failed to acquire exclusive migration lock.',
+        ];
+    }
+
+    $tmpTarget = $targetPath . '.migrating.' . bin2hex(random_bytes(6));
+    $backupDir = null;
+
+    try {
+        clearstatcache(true);
+        // Double-check after acquiring lock: another PHP process may have completed migration
+        if (is_file($targetPath)) {
+            return [
+                'migrated' => false,
+                'status'   => 'already_migrated',
+                'from'     => null,
+                'backup'   => null,
+                'error'    => null,
+            ];
+        }
+        if (!is_file($sourcePath)) {
+            return $resultBase;
+        }
+
+        // Step 2: Open source DB, inspect integrity & row counts, produce consistent snapshot via VACUUM INTO
+        $srcPdo = new PDO('sqlite:' . $sourcePath, null, null, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        $srcPdo->exec('PRAGMA busy_timeout = 5000;');
+
+        $srcIntegrityStmt = $srcPdo->query('PRAGMA integrity_check;');
+        $srcIntegrity = $srcIntegrityStmt !== false ? strtolower((string) $srcIntegrityStmt->fetchColumn()) : '';
+        if ($srcIntegrityStmt !== false) {
+            $srcIntegrityStmt->closeCursor();
+        }
+        if ($srcIntegrity !== 'ok') {
+            throw new RuntimeException('Source SQLite integrity_check failed: ' . $srcIntegrity);
+        }
+
+        $sourceCounts = meetdx_collect_db_table_counts($srcPdo);
+
+        // Prefer atomic SQLite VACUUM INTO (includes all WAL frames into one clean snapshot file)
+        $vacuumOk = false;
         try {
-            $srcPdo = new PDO('sqlite:' . $sourcePath, null, null, [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            ]);
-            $srcPdo->exec('PRAGMA busy_timeout = 5000;');
-            $cp = $srcPdo->query('PRAGMA wal_checkpoint(TRUNCATE);');
-            if ($cp !== false) {
-                $cp->fetchAll();
-                $cp->closeCursor();
+            $quotedTmp = $srcPdo->quote($tmpTarget);
+            $srcPdo->exec('VACUUM INTO ' . $quotedTmp);
+            $vacuumOk = is_file($tmpTarget) && filesize($tmpTarget) > 0;
+        } catch (Throwable) {
+            $vacuumOk = false;
+        }
+
+        if (!$vacuumOk) {
+            if (is_file($tmpTarget)) {
+                @unlink($tmpTarget);
+            }
+            // Fallback: require complete TRUNCATE WAL checkpoint (busy=0 and log==checkpointed)
+            $cpStmt = $srcPdo->query('PRAGMA wal_checkpoint(TRUNCATE);');
+            $cpRow = $cpStmt !== false ? $cpStmt->fetch(PDO::FETCH_NUM) : false;
+            if ($cpStmt !== false) {
+                $cpStmt->closeCursor();
+            }
+            if (!is_array($cpRow) || count($cpRow) < 3) {
+                throw new RuntimeException('SQLite WAL checkpoint returned an invalid response.');
+            }
+            $busy = (int) $cpRow[0];
+            $logFrames = (int) $cpRow[1];
+            $checkpointed = (int) $cpRow[2];
+            if ($busy !== 0 || ($logFrames > 0 && $checkpointed < $logFrames)) {
+                throw new RuntimeException(sprintf(
+                    'Incomplete WAL checkpoint before copy (busy=%d, log=%d, checkpointed=%d).',
+                    $busy,
+                    $logFrames,
+                    $checkpointed
+                ));
             }
             $srcPdo = null;
-        } catch (Throwable) {
-            // Proceed with file-level copy including -wal/-shm if SQLite checkpoint could not run
+
+            if (!@copy($sourcePath, $tmpTarget)) {
+                throw new RuntimeException('Failed to copy source SQLite file.');
+            }
+            if (filesize($tmpTarget) !== filesize($sourcePath)) {
+                throw new RuntimeException('Copied SQLite file size mismatch.');
+            }
+        } else {
+            // Also flush source WAL cleanly before archiving
+            try {
+                $cpStmt = $srcPdo->query('PRAGMA wal_checkpoint(TRUNCATE);');
+                if ($cpStmt !== false) {
+                    $cpStmt->fetchAll();
+                    $cpStmt->closeCursor();
+                }
+            } catch (Throwable) {
+                // Source snapshot in $tmpTarget is already complete from VACUUM INTO
+            }
+            $srcPdo = null;
         }
-    }
 
-    $tmpTarget = $targetPath . '.migrating.' . bin2hex(random_bytes(4));
-    if (!@copy($sourcePath, $tmpTarget)) {
-        return ['migrated' => false, 'from' => $sourcePath, 'error' => 'Failed to copy legacy SQLite file'];
-    }
-    if (!@rename($tmpTarget, $targetPath)) {
-        @unlink($tmpTarget);
-        return ['migrated' => false, 'from' => $sourcePath, 'error' => 'Failed to commit migrated SQLite file'];
-    }
-
-    // Copy any residual WAL/SHM if non-empty
-    foreach (['-wal', '-shm'] as $suffix) {
-        $srcSide = $sourcePath . $suffix;
-        if (is_file($srcSide) && filesize($srcSide) > 0) {
-            @copy($srcSide, $targetPath . $suffix);
+        // Step 3: Verify migrated snapshot integrity + row counts + stamp owner_instance_id
+        $dstPdo = new PDO('sqlite:' . $tmpTarget, null, null, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        $dstPdo->exec('PRAGMA busy_timeout = 5000;');
+        $dstIntegrityStmt = $dstPdo->query('PRAGMA integrity_check;');
+        $dstIntegrity = $dstIntegrityStmt !== false ? strtolower((string) $dstIntegrityStmt->fetchColumn()) : '';
+        if ($dstIntegrityStmt !== false) {
+            $dstIntegrityStmt->closeCursor();
         }
-    }
-
-    // Move legacy source out of the way (prevents duplicate migration AND clears exposed public data/ file)
-    if (!@unlink($sourcePath)) {
-        @rename($sourcePath, $sourcePath . '.migrated.' . time());
-    }
-    foreach (['-wal', '-shm'] as $suffix) {
-        if (is_file($sourcePath . $suffix)) {
-            @unlink($sourcePath . $suffix);
+        if ($dstIntegrity !== 'ok') {
+            $dstPdo = null;
+            throw new RuntimeException('Migrated SQLite integrity_check failed: ' . $dstIntegrity);
         }
-    }
 
-    return ['migrated' => true, 'from' => $sourcePath, 'error' => null];
+        $targetCounts = meetdx_collect_db_table_counts($dstPdo);
+        foreach ($sourceCounts as $tbl => $expectedCount) {
+            if (($targetCounts[$tbl] ?? -1) !== $expectedCount) {
+                $dstPdo = null;
+                throw new RuntimeException(sprintf(
+                    'Row count mismatch after migration on table %s (source=%d, target=%d).',
+                    $tbl,
+                    $expectedCount,
+                    $targetCounts[$tbl] ?? -1
+                ));
+            }
+        }
+
+        // Stamp owner_instance_id in meta table so future upgrades know ownership unambiguously
+        $dstPdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+        $stamp = $dstPdo->prepare(<<<'SQL'
+            INSERT INTO meta (key, value) VALUES ('owner_instance_id', :owner)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        SQL);
+        $stamp->execute([':owner' => $ownerInstanceId]);
+        $dstPdo->exec('PRAGMA journal_mode = WAL;');
+        $cpDst = $dstPdo->query('PRAGMA wal_checkpoint(TRUNCATE);');
+        if ($cpDst !== false) {
+            $cpDst->fetchAll();
+            $cpDst->closeCursor();
+        }
+        $dstPdo = null;
+        // Clean up temp sidecar files created during verification before rename
+        foreach (['-wal', '-shm'] as $suffix) {
+            if (is_file($tmpTarget . $suffix)) {
+                @unlink($tmpTarget . $suffix);
+            }
+        }
+
+        // Step 4: Create verified non-public backup of original source DB BEFORE switching
+        $backupDir = $backupRoot . DIRECTORY_SEPARATOR . 'backup_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4));
+        if (!@mkdir($backupDir, 0750, true) && !is_dir($backupDir)) {
+            throw new RuntimeException('Failed to create legacy backup subdirectory.');
+        }
+        $backupMain = $backupDir . DIRECTORY_SEPARATOR . basename($sourcePath);
+        if (!@copy($sourcePath, $backupMain) || filesize($backupMain) !== filesize($sourcePath)) {
+            throw new RuntimeException('Failed to create verified backup of legacy SQLite file.');
+        }
+        foreach (['-wal', '-shm'] as $suffix) {
+            $srcSide = $sourcePath . $suffix;
+            if (is_file($srcSide)) {
+                $bakSide = $backupMain . $suffix;
+                if (!@copy($srcSide, $bakSide)) {
+                    throw new RuntimeException('Failed to back up legacy SQLite sidecar ' . $suffix);
+                }
+            }
+        }
+
+        if ($beforeCommitHook !== null) {
+            $beforeCommitHook($tmpTarget);
+        }
+
+        // Step 5: Atomically promote verified snapshot to targetPath
+        if (!@rename($tmpTarget, $targetPath)) {
+            throw new RuntimeException('Failed to atomically commit migrated SQLite file.');
+        }
+
+        // Step 6: Remove original source (and its sidecars) only AFTER both target & backup are verified
+        foreach (['', '-wal', '-shm'] as $suffix) {
+            $orig = $sourcePath . $suffix;
+            if (is_file($orig) && !@unlink($orig)) {
+                @rename($orig, $orig . '.migrated.' . time());
+            }
+        }
+
+        return [
+            'migrated' => true,
+            'status'   => 'migrated',
+            'from'     => $sourcePath,
+            'backup'   => $backupMain,
+            'error'    => null,
+        ];
+    } catch (Throwable $e) {
+        // Rollback: remove partial temp target and partial backup; NEVER touch original $sourcePath
+        foreach (['', '-wal', '-shm'] as $suffix) {
+            if (is_file($tmpTarget . $suffix)) {
+                @unlink($tmpTarget . $suffix);
+            }
+        }
+        if ($backupDir !== null && is_dir($backupDir)) {
+            foreach (@scandir($backupDir) ?: [] as $f) {
+                if ($f !== '.' && $f !== '..') {
+                    @unlink($backupDir . DIRECTORY_SEPARATOR . $f);
+                }
+            }
+            @rmdir($backupDir);
+        }
+
+        return [
+            'migrated' => false,
+            'status'   => 'failed',
+            'from'     => $sourcePath,
+            'backup'   => null,
+            'error'    => $e->getMessage(),
+        ];
+    } finally {
+        flock($lockFp, LOCK_UN);
+        fclose($lockFp);
+    }
 }
 
 /**
- * Resolves SQLite DB path with per-instance isolation outside DOCUMENT_ROOT,
- * performing safe one-time migration from v0.2.7 (install/data) or single-instance v0.2.8 (meetdx-data).
+ * Resolves SQLite DB path with per-instance isolation outside DOCUMENT_ROOT.
+ * P1-01: Never auto-migrates an unowned shared v0.2.8 DB (`meetdx-data/meetdx.sqlite`) on first access.
  *
  * @param array<string, mixed> $config
- * @return array{path: string, outside_webroot: bool, mode: string, instance_id: string, migration: array{migrated: bool, from: string|null, error: string|null}}
+ * @return array{path: string, outside_webroot: bool, mode: string, instance_id: string, migration: array{migrated: bool, status: string, from: string|null, backup: string|null, error: string|null}}
  */
 function meetdx_resolve_db_path(
     array $config,
@@ -268,7 +552,7 @@ function meetdx_resolve_db_path(
     $publicRoot = meetdx_detect_public_web_root($config, $installDir, $documentRoot);
     $resolvedInstanceId = $instanceId ?: meetdx_resolve_instance_id($config, $installDir, $publicRoot);
     $configured = trim((string) ($config['db_path'] ?? 'auto'));
-    $noMigration = ['migrated' => false, 'from' => null, 'error' => null];
+    $noMigration = ['migrated' => false, 'status' => 'none', 'from' => null, 'backup' => null, 'error' => null];
 
     if ($configured !== '' && strtolower($configured) !== 'auto') {
         $normConfigured = meetdx_canonicalize_path($configured);
@@ -283,7 +567,6 @@ function meetdx_resolve_db_path(
         ];
     }
 
-    // 1. Prefer per-instance directory outside DOCUMENT_ROOT: <parent(DOCUMENT_ROOT)>/meetdx-data/<instance_id>/meetdx.sqlite
     $parentOfPublicRoot = dirname($publicRoot);
     if (
         $parentOfPublicRoot !== ''
@@ -292,6 +575,7 @@ function meetdx_resolve_db_path(
     ) {
         $outsideRoot = $parentOfPublicRoot . DIRECTORY_SEPARATOR . 'meetdx-data';
         $instanceDir = $outsideRoot . DIRECTORY_SEPARATOR . $resolvedInstanceId;
+        $backupRoot = $outsideRoot . DIRECTORY_SEPARATOR . '_legacy_backups';
         $isReallyOutside = !meetdx_is_path_inside($instanceDir, $publicRoot)
             && !meetdx_is_path_inside($instanceDir, $installDir);
 
@@ -311,27 +595,42 @@ function meetdx_resolve_db_path(
             $migration = $noMigration;
 
             if (!is_file($targetPath)) {
-                // Priority A: migrate this installation's own legacy v0.2.7 DB (installDir/data/meetdx.sqlite)
+                // Case A: This installation's own legacy v0.2.7 DB (<installDir>/data/meetdx.sqlite) -> unambiguous owner
                 $legacyPublicDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
                 if (is_file($legacyPublicDb)) {
-                    $migration = meetdx_migrate_legacy_sqlite($legacyPublicDb, $targetPath);
+                    $migration = meetdx_migrate_legacy_sqlite(
+                        $legacyPublicDb,
+                        $targetPath,
+                        $backupRoot,
+                        $resolvedInstanceId
+                    );
                 } else {
-                    // Priority B: migrate single-instance v0.2.8 shared outside DB only if no sibling instance dirs have DBs yet
+                    // Case B: Legacy shared v0.2.8 DB (<outsideRoot>/meetdx.sqlite) -> NEVER guess owner on first access!
                     $legacySharedDb = $outsideRoot . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
                     if (is_file($legacySharedDb)) {
-                        $otherInstanceDbs = 0;
-                        $entries = @scandir($outsideRoot) ?: [];
-                        foreach ($entries as $entry) {
-                            if ($entry === '.' || $entry === '..' || $entry === $resolvedInstanceId) {
-                                continue;
-                            }
-                            $candDir = $outsideRoot . DIRECTORY_SEPARATOR . $entry;
-                            if (is_dir($candDir) && is_file($candDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite')) {
-                                $otherInstanceDbs++;
-                            }
-                        }
-                        if ($otherInstanceDbs === 0) {
-                            $migration = meetdx_migrate_legacy_sqlite($legacySharedDb, $targetPath);
+                        $dbOwner = meetdx_read_db_owner_instance_id($legacySharedDb);
+                        $explicitAdopt = (bool) ($config['adopt_legacy_shared_db'] ?? false);
+                        $ignoreShared = (bool) ($config['ignore_legacy_shared_db'] ?? false);
+
+                        if ($dbOwner === $resolvedInstanceId || $explicitAdopt) {
+                            $migration = meetdx_migrate_legacy_sqlite(
+                                $legacySharedDb,
+                                $targetPath,
+                                $backupRoot,
+                                $resolvedInstanceId
+                            );
+                        } elseif (!$ignoreShared) {
+                            $migration = [
+                                'migrated' => false,
+                                'status'   => 'ambiguous_shared_db',
+                                'from'     => $legacySharedDb,
+                                'backup'   => null,
+                                'error'    => sprintf(
+                                    'Legacy shared SQLite DB detected (%s). Refusing automatic migration to avoid moving production data into the wrong instance (%s). Set "adopt_legacy_shared_db" => true in config.php of the owning installation, or "ignore_legacy_shared_db" => true on secondary instances.',
+                                    $legacySharedDb,
+                                    $resolvedInstanceId
+                                ),
+                            ];
                         }
                     }
                 }
@@ -347,7 +646,6 @@ function meetdx_resolve_db_path(
         }
     }
 
-    // 2. Public fallback path (will be refused by meetdx_check_storage_protection unless explicitly opted-in AND verified blocked)
     return [
         'path'            => meetdx_canonicalize_path($installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite'),
         'outside_webroot' => false,
@@ -358,144 +656,233 @@ function meetdx_resolve_db_path(
 }
 
 /**
- * Performs an actual HTTP GET probe against a non-sensitive temporary `.sqlite` file inside
- * the public data directory to verify that the web server rejects direct downloads (403/404).
+ * Validates admin-configured `trusted_base_url` to prevent Host-header spoofing and SSRF (P1-03).
+ * Only accepts `https://...` (or `http://127.0.0.1` / `http://localhost` for local testing),
+ * with no credentials, query string, or fragment.
+ */
+function meetdx_validate_trusted_base_url(string $rawUrl): ?string
+{
+    $url = trim($rawUrl);
+    if ($url === '') {
+        return null;
+    }
+    $parts = @parse_url($url);
+    if (!is_array($parts)) {
+        return null;
+    }
+    $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+    $host = strtolower((string) ($parts['host'] ?? ''));
+    if ($host === '' || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])) {
+        return null;
+    }
+    if ($scheme !== 'https') {
+        $isLocal = in_array($host, ['localhost', '127.0.0.1', '::1'], true);
+        if (!($scheme === 'http' && $isLocal)) {
+            return null;
+        }
+    }
+    return rtrim($url, '/');
+}
+
+/**
+ * Performs a live HTTP GET probe with strict TLS verification against non-sensitive temporary
+ * `.sqlite`, `.sqlite-wal`, and `.sqlite-shm` files using ONLY admin-configured `trusted_base_url`.
+ * Caches successful verification keyed on URL + .htaccess hashes to avoid per-request worker exhaustion.
  *
  * @param array<string, mixed> $config
- * @param array<string, mixed> $env
- * @param callable(string): int|null $httpProber Optional callback returning HTTP status code for tests
- * @return array{verified: bool, http_status: int|null, probe_url: string|null, note: string}
+ * @param callable(string): int|null $httpProber Optional callback returning HTTP status for tests
+ * @return array{verified: bool, cached: bool, statuses: array<string, int|null>, note: string}
  */
 function meetdx_verify_public_dir_http_blocked(
     string $dataDir,
-    string $publicRoot,
+    string $installDir,
     array $config,
-    array $env,
-    ?callable $httpProber = null
+    ?callable $httpProber = null,
+    bool $bypassCache = false
 ): array {
+    $trustedBase = meetdx_validate_trusted_base_url((string) ($config['trusted_base_url'] ?? ''));
+    if ($trustedBase === null) {
+        return [
+            'verified' => false,
+            'cached'   => false,
+            'statuses' => [],
+            'note'     => 'Public data/ requires an explicit admin-configured trusted_base_url (https://...) in config.php; incoming Host headers are never trusted (SSRF protection).',
+        ];
+    }
+
     if (!is_dir($dataDir) && !@mkdir($dataDir, 0750, true) && !is_dir($dataDir)) {
         return [
-            'verified'    => false,
-            'http_status' => null,
-            'probe_url'   => null,
-            'note'        => 'Unable to create data directory for HTTP access probe.',
+            'verified' => false,
+            'cached'   => false,
+            'statuses' => [],
+            'note'     => 'Unable to create data directory for HTTP access probe.',
         ];
     }
-
-    $probeName = 'meetdx_access_probe_' . bin2hex(random_bytes(6)) . '.sqlite';
-    $probePath = $dataDir . DIRECTORY_SEPARATOR . $probeName;
 
     $normDataDir = meetdx_canonicalize_path($dataDir);
-    $normPublic = meetdx_canonicalize_path($publicRoot);
-    $relPath = ltrim(substr($normDataDir, strlen($normPublic)), '/');
-    $urlPath = '/' . ($relPath !== '' ? $relPath . '/' : '') . $probeName;
-
-    $scheme = ((!empty($env['HTTPS']) && $env['HTTPS'] !== 'off')
-        || strtolower((string) ($env['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https')
-        ? 'https'
-        : 'http';
-    $host = trim((string) ($env['HTTP_HOST'] ?? ($env['SERVER_NAME'] ?? '')));
-    if ($host === '') {
+    $normInstall = meetdx_canonicalize_path($installDir);
+    if (!meetdx_is_path_inside($normDataDir, $normInstall)) {
         return [
-            'verified'    => false,
-            'http_status' => null,
-            'probe_url'   => null,
-            'note'        => 'Cannot determine HTTP_HOST to verify public data/ protection.',
+            'verified' => false,
+            'cached'   => false,
+            'statuses' => [],
+            'note'     => 'Public data directory must reside inside MeetDX install directory.',
         ];
     }
-    $probeUrl = $scheme . '://' . $host . $urlPath;
 
-    if (@file_put_contents($probePath, "meetdx-non-sensitive-access-probe\n") === false) {
-        return [
-            'verified'    => false,
-            'http_status' => null,
-            'probe_url'   => $probeUrl,
-            'note'        => 'Unable to write non-sensitive probe file in data/.',
-        ];
+    $relFromInstall = ltrim(substr($normDataDir, strlen($normInstall)), '/');
+    $baseProbeUrl = $trustedBase . ($relFromInstall !== '' ? '/' . $relFromInstall : '');
+
+    // Compute fingerprint of current config + .htaccess files for safe cache invalidation
+    $rootHt = $installDir . DIRECTORY_SEPARATOR . '.htaccess';
+    $dataHt = $dataDir . DIRECTORY_SEPARATOR . '.htaccess';
+    $fingerprint = hash('sha256', json_encode([
+        'trusted_base'    => $trustedBase,
+        'rel'             => $relFromInstall,
+        'nginx_protected' => (bool) ($config['nginx_protected'] ?? false),
+        'root_ht_sha'     => is_file($rootHt) ? hash_file('sha256', $rootHt) : '',
+        'data_ht_sha'     => is_file($dataHt) ? hash_file('sha256', $dataHt) : '',
+    ]));
+
+    $cacheTtl = max(0, (int) ($config['http_probe_cache_ttl_sec'] ?? 300));
+    $cachePath = rtrim(sys_get_temp_dir(), '/\\')
+        . DIRECTORY_SEPARATOR
+        . 'meetdx_probe_cache_' . substr(hash('sha256', $normDataDir), 0, 16) . '.json';
+
+    if (!$bypassCache && $cacheTtl > 0 && $httpProber === null && is_file($cachePath)) {
+        $rawCache = @file_get_contents($cachePath);
+        if (is_string($rawCache)) {
+            $cached = @json_decode($rawCache, true);
+            if (
+                is_array($cached)
+                && ($cached['fingerprint'] ?? '') === $fingerprint
+                && ($cached['verified'] ?? false) === true
+                && (time() - (int) ($cached['verified_at'] ?? 0)) < $cacheTtl
+            ) {
+                return [
+                    'verified' => true,
+                    'cached'   => true,
+                    'statuses' => is_array($cached['statuses'] ?? null) ? $cached['statuses'] : [],
+                    'note'     => 'Verified HTTP denial (cached; invalidated automatically on .htaccess/config change).',
+                ];
+            }
+        }
     }
+
+    $token = bin2hex(random_bytes(6));
+    $extensions = ['.sqlite', '.sqlite-wal', '.sqlite-shm'];
+    $probeFiles = [];
+    $statuses = [];
 
     try {
-        $status = null;
-        if ($httpProber !== null) {
-            $status = (int) $httpProber($probeUrl);
-        } else {
-            $timeout = max(1, (int) ($config['http_probe_timeout_sec'] ?? 2));
-            if (function_exists('curl_init')) {
-                $ch = curl_init($probeUrl);
-                if ($ch !== false) {
-                    curl_setopt_array($ch, [
-                        CURLOPT_RETURNTRANSFER => true,
-                        CURLOPT_NOBODY         => false,
-                        CURLOPT_FOLLOWLOCATION => false,
-                        CURLOPT_TIMEOUT        => $timeout,
-                        CURLOPT_CONNECTTIMEOUT => $timeout,
-                        CURLOPT_SSL_VERIFYPEER => false,
-                        CURLOPT_SSL_VERIFYHOST => 0,
-                    ]);
-                    curl_exec($ch);
-                    $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-                    curl_close($ch);
-                    if ($code > 0) {
-                        $status = $code;
+        foreach ($extensions as $ext) {
+            $fname = 'meetdx_access_probe_' . $token . $ext;
+            $fpath = $dataDir . DIRECTORY_SEPARATOR . $fname;
+            if (@file_put_contents($fpath, "meetdx-non-sensitive-access-probe\n") === false) {
+                return [
+                    'verified' => false,
+                    'cached'   => false,
+                    'statuses' => $statuses,
+                    'note'     => 'Unable to write non-sensitive probe file in data/.',
+                ];
+            }
+            $probeFiles[] = $fpath;
+
+            $probeUrl = $baseProbeUrl . '/' . $fname;
+            $status = null;
+            if ($httpProber !== null) {
+                $status = (int) $httpProber($probeUrl);
+            } else {
+                $timeout = max(1, (int) ($config['http_probe_timeout_sec'] ?? 2));
+                if (function_exists('curl_init')) {
+                    $ch = curl_init($probeUrl);
+                    if ($ch !== false) {
+                        curl_setopt_array($ch, [
+                            CURLOPT_RETURNTRANSFER => true,
+                            CURLOPT_NOBODY         => false,
+                            CURLOPT_FOLLOWLOCATION => false,
+                            CURLOPT_TIMEOUT        => $timeout,
+                            CURLOPT_CONNECTTIMEOUT => $timeout,
+                            // P1-03: Strict TLS certificate verification enabled
+                            CURLOPT_SSL_VERIFYPEER => true,
+                            CURLOPT_SSL_VERIFYHOST => 2,
+                        ]);
+                        curl_exec($ch);
+                        $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+                        curl_close($ch);
+                        if ($code > 0) {
+                            $status = $code;
+                        }
                     }
                 }
-            }
-            if ($status === null) {
-                $ctx = stream_context_create([
-                    'http' => [
-                        'method'          => 'GET',
-                        'timeout'         => $timeout,
-                        'ignore_errors'   => true,
-                        'follow_location' => 0,
-                    ],
-                    'ssl' => [
-                        'verify_peer'      => false,
-                        'verify_peer_name' => false,
-                    ],
-                ]);
-                @file_get_contents($probeUrl, false, $ctx);
-                if (isset($http_response_header) && is_array($http_response_header)) {
-                    foreach ($http_response_header as $hdr) {
-                        if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $hdr, $m) === 1) {
-                            $status = (int) $m[1];
-                            break;
+                if ($status === null) {
+                    $ctx = stream_context_create([
+                        'http' => [
+                            'method'          => 'GET',
+                            'timeout'         => $timeout,
+                            'ignore_errors'   => true,
+                            'follow_location' => 0,
+                        ],
+                        'ssl' => [
+                            'verify_peer'      => true,
+                            'verify_peer_name' => true,
+                        ],
+                    ]);
+                    @file_get_contents($probeUrl, false, $ctx);
+                    if (isset($http_response_header) && is_array($http_response_header)) {
+                        foreach ($http_response_header as $hdr) {
+                            if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $hdr, $m) === 1) {
+                                $status = (int) $m[1];
+                                break;
+                            }
                         }
                     }
                 }
             }
+
+            $statuses[$ext] = $status;
+            $denied = in_array($status, [401, 403, 404, 410], true);
+            if (!$denied) {
+                $msg = $status === 200
+                    ? sprintf('CRITICAL: Web server served probe %s file with HTTP 200!', $ext)
+                    : sprintf('Could not verify HTTP denial for %s (status=%s); failing closed.', $ext, var_export($status, true));
+                return [
+                    'verified' => false,
+                    'cached'   => false,
+                    'statuses' => $statuses,
+                    'note'     => $msg,
+                ];
+            }
         }
 
-        if ($status === 403 || $status === 404 || $status === 401 || $status === 410) {
-            return [
-                'verified'    => true,
-                'http_status' => $status,
-                'probe_url'   => $probeUrl,
-                'note'        => sprintf('Verified HTTP denial (status %d) on non-sensitive .sqlite probe.', $status),
-            ];
-        }
-
-        if ($status === 200) {
-            return [
-                'verified'    => false,
-                'http_status' => 200,
-                'probe_url'   => $probeUrl,
-                'note'        => 'CRITICAL: Web server served probe .sqlite file with HTTP 200! Check AllowOverride / Nginx deny rules or move db_path outside DOCUMENT_ROOT.',
-            ];
+        if ($cacheTtl > 0 && $httpProber === null) {
+            @file_put_contents(
+                $cachePath,
+                json_encode([
+                    'fingerprint' => $fingerprint,
+                    'verified'    => true,
+                    'verified_at' => time(),
+                    'statuses'    => $statuses,
+                ]),
+                LOCK_EX
+            );
         }
 
         return [
-            'verified'    => false,
-            'http_status' => $status,
-            'probe_url'   => $probeUrl,
-            'note'        => 'Could not verify HTTP denial of public .sqlite probe (fail-closed). Move db_path outside DOCUMENT_ROOT.',
+            'verified' => true,
+            'cached'   => false,
+            'statuses' => $statuses,
+            'note'     => 'Verified HTTP denial on .sqlite, .sqlite-wal, and .sqlite-shm via trusted_base_url.',
         ];
     } finally {
-        @unlink($probePath);
+        foreach ($probeFiles as $pf) {
+            @unlink($pf);
+        }
     }
 }
 
 /**
- * P1-03: Strict fail-closed storage protection evaluation.
+ * Strict fail-closed storage & migration readiness check.
  *
  * @param array<string, mixed> $config
  * @param array<string, mixed>|null $serverVars Optional $_SERVER override for testing
@@ -509,7 +896,8 @@ function meetdx_check_storage_protection(
     ?string $documentRoot = null,
     ?array $serverVars = null,
     ?callable $httpProber = null,
-    ?string $sapiName = null
+    ?string $sapiName = null,
+    bool $bypassProbeCache = false
 ): array {
     $env = $serverVars ?? $_SERVER;
     $sapi = $sapiName ?? PHP_SAPI;
@@ -520,6 +908,22 @@ function meetdx_check_storage_protection(
         $installDir,
         $documentRoot ?? (string) ($config['_public_web_root'] ?? ($env['DOCUMENT_ROOT'] ?? ''))
     );
+
+    // P1-01 / P1-02: Fail closed immediately if DB migration failed or legacy shared DB ownership is ambiguous
+    $migration = is_array($config['_db_migration'] ?? null) ? $config['_db_migration'] : [];
+    if (!empty($migration['error'])) {
+        $status = (string) ($migration['status'] ?? 'failed');
+        return [
+            'ok'                  => false,
+            'outside_webroot'     => !meetdx_is_path_inside($dbPath, $publicRoot),
+            'public_web_root'     => $publicRoot,
+            'instance_id'         => (string) ($config['instance_id'] ?? ''),
+            'mode'                => (string) ($config['_db_storage_mode'] ?? 'outside_webroot'),
+            'migration_status'    => $status,
+            'error_code'          => $status === 'ambiguous_shared_db' ? 'MIGRATION_REQUIRED' : 'MIGRATION_FAILED',
+            'note'                => (string) $migration['error'],
+        ];
+    }
 
     $outside = $dbPath !== ''
         && !meetdx_is_path_inside($dbPath, $publicRoot)
@@ -553,7 +957,6 @@ function meetdx_check_storage_protection(
         ];
     }
 
-    // Fail-closed by default: public webroot DB is disallowed unless explicitly opted in
     $allowPublicDataDir = (bool) ($config['allow_public_data_dir'] ?? false);
     if (!$allowPublicDataDir) {
         return [
@@ -572,7 +975,6 @@ function meetdx_check_storage_protection(
         ];
     }
 
-    // PHP built-in web server NEVER enforces .htaccess -> always fail closed for public DB
     if ($isPhpBuiltinServer) {
         return [
             'ok'                  => false,
@@ -635,12 +1037,17 @@ function meetdx_check_storage_protection(
         ];
     }
 
-    // Even when config files exist (e.g. Apache with AllowOverride None), verify HTTP access is actually denied
-    $probe = meetdx_verify_public_dir_http_blocked($dataDir, $publicRoot, $config, $env, $httpProber);
-    $ok = $probe['verified'];
+    // P1-03: Probe .sqlite, .sqlite-wal, .sqlite-shm via admin-configured trusted_base_url (never HTTP_HOST)
+    $probe = meetdx_verify_public_dir_http_blocked(
+        $dataDir,
+        $installDir,
+        $config,
+        $httpProber,
+        $bypassProbeCache
+    );
 
     return [
-        'ok'                  => $ok,
+        'ok'                  => $probe['verified'],
         'outside_webroot'     => false,
         'inside_install_dir'  => $insideInstallDir,
         'public_web_root'     => $publicRoot,
@@ -653,7 +1060,8 @@ function meetdx_check_storage_protection(
         'plesk_nginx_proxy'   => $isPleskNginxProxy,
         'nginx_protected'     => $nginxProtected,
         'http_probe_verified' => $probe['verified'],
-        'http_probe_status'   => $probe['http_status'],
+        'http_probe_cached'   => $probe['cached'],
+        'http_probe_statuses' => $probe['statuses'],
         'note'                => $probe['note'],
     ];
 }
@@ -682,15 +1090,16 @@ function meetdx_enforce_storage_protection(
         $sapiName
     );
     if (empty($check['ok'])) {
+        $code = (string) ($check['error_code'] ?? 'STORAGE_UNSAFE');
         throw new ApiException(
-            'Refusing to start API: unsafe SQLite storage configuration. ' . (string) ($check['note'] ?? ''),
+            'Refusing to start API: ' . (string) ($check['note'] ?? 'unsafe SQLite storage configuration.'),
             503,
-            'STORAGE_UNSAFE'
+            $code
         );
     }
 }
 
-function meetdx_open_db(string $dbPath): PDO
+function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
 {
     $dir = dirname($dbPath);
     if (!is_dir($dir)) {
@@ -710,6 +1119,12 @@ function meetdx_open_db(string $dbPath): PDO
     $pdo->exec('PRAGMA busy_timeout = 5000;');
     $pdo->exec('PRAGMA foreign_keys = ON;');
     $pdo->exec('PRAGMA temp_store = MEMORY;');
+
+    if ($ownerInstanceId !== null && $ownerInstanceId !== '') {
+        $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+        $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
+        $stmt->execute([':owner' => $ownerInstanceId]);
+    }
 
     return $pdo;
 }

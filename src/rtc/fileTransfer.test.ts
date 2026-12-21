@@ -208,8 +208,8 @@ describe("FileTransferController (v0.2.9 full hardening suite)", () => {
     expect(revoked).toEqual([]); // first.txt was NOT evicted!
 
     // 4. User marks saved and explicitly releases first.txt -> memory freed, third file now succeeds!
-    receiver.markDownloaded(firstRec.id);
-    expect(receiverItems.get(firstRec.id)?.status).toBe("saved");
+    receiver.markDownloadStarted(firstRec.id);
+    expect(receiverItems.get(firstRec.id)?.status).toBe("download_started");
 
     receiver.releaseDownloadUrl(firstRec.id);
     expect(receiverItems.get(firstRec.id)?.status).toBe("released");
@@ -445,5 +445,166 @@ describe("FileTransferController (v0.2.9 full hardening suite)", () => {
 
     sender.dispose();
     receiver.dispose();
+  });
+  it("P2-02 (v0.2.11): rejects reuse of an already-completed transferId with zero ObjectURL leaks or byte drift", async () => {
+    const revoked: string[] = [];
+    let urlSeq = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:uniq-${++urlSeq}`);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation((u) => revoked.push(u));
+
+    const pair = new LinkedChannelPair();
+    const receiverItems = new Map<string, FileTransferItem>();
+    const receiver = new FileTransferController(
+      (item) => receiverItems.set(item.id, item),
+      { getChannelForPeer: () => pair.b as unknown as RTCDataChannel }
+    );
+
+    const replies: Array<{ type: string; accepted?: boolean; error?: string }> = [];
+    pair.a.onDeliver = (data) => {
+      if (typeof data === "string") {
+        replies.push(JSON.parse(data));
+      }
+    };
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const payload = new Uint8Array([0x41]);
+    const digest = await crypto.subtle.digest("SHA-256", payload);
+    const sha = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    // 1st transfer with id="dup_id"
+    pair.a.send(JSON.stringify({ type: "transfer_begin", id: "dup_id", name: "a.bin", size: 1, sha256: sha, mime: "application/octet-stream" }));
+    pair.a.send(encodeTransferChunk("dup_id", 0, payload.buffer.slice(0)));
+    pair.a.send(JSON.stringify({ type: "transfer_end", id: "dup_id" }));
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(receiver.retainedBlobCount).toBe(1);
+    expect(receiver.retainedBlobTotalBytes).toBe(1);
+    expect(urlSeq).toBe(1);
+
+    // 2nd transfer reusing the EXACT same id="dup_id" from same peer -> MUST be rejected immediately
+    pair.a.send(JSON.stringify({ type: "transfer_begin", id: "dup_id", name: "b.bin", size: 1, sha256: sha, mime: "application/octet-stream" }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    const rejectReply = replies.find((r) => r.type === "transfer_accept" && r.accepted === false);
+    expect(rejectReply).toBeDefined();
+    expect(rejectReply?.error).toContain("Duplicate");
+    expect(urlSeq).toBe(1); // No second ObjectURL created/leaked
+    expect(receiver.retainedBlobCount).toBe(1);
+    expect(receiver.retainedBlobTotalBytes).toBe(1);
+
+    // Releasing the single retained file drops retained bytes to EXACTLY 0
+    receiver.releaseDownloadUrl("receive:peer_a:dup_id");
+    expect(receiver.retainedBlobCount).toBe(0);
+    expect(receiver.retainedBlobTotalBytes).toBe(0);
+    expect(revoked).toEqual(["blob:uniq-1"]);
+
+    receiver.dispose();
+  });
+
+  it("P2-03 (v0.2.11): caps 55 empty (0-byte) files at maxRetainedWebFiles so memory & history stay bounded", async () => {
+    let urlSeq = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:empty-${++urlSeq}`);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const pair = new LinkedChannelPair();
+    const receiverItems = new Map<string, FileTransferItem>();
+    const receiver = new FileTransferController(
+      (item) => receiverItems.set(item.id, item),
+      { maxRetainedWebFiles: 20, getChannelForPeer: () => pair.b as unknown as RTCDataChannel }
+    );
+    const rejected: string[] = [];
+    pair.a.onDeliver = (data) => {
+      if (typeof data === "string") {
+        const msg = JSON.parse(data) as { type: string; accepted?: boolean; id: string };
+        if (msg.type === "transfer_accept" && msg.accepted === false) {
+          rejected.push(msg.id);
+        }
+      }
+    };
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const emptyDigest = await crypto.subtle.digest("SHA-256", new ArrayBuffer(0));
+    const emptySha = Array.from(new Uint8Array(emptyDigest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    for (let i = 0; i < 55; i++) {
+      const id = `empty_${i}`;
+      pair.a.send(JSON.stringify({ type: "transfer_begin", id, name: `e${i}.txt`, size: 0, sha256: emptySha, mime: "text/plain" }));
+      pair.a.send(JSON.stringify({ type: "transfer_end", id }));
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(receiver.retainedBlobCount).toBe(20);
+    expect(rejected.length).toBe(35);
+
+    receiver.dispose();
+  });
+
+  it("P2-05 (v0.2.11): accepts a 300 MiB file (> old 256 MiB cap, <= 512 MiB spec) via streaming file.slice()", async () => {
+    const size300MiB = 300 * 1024 * 1024;
+    const zeroChunk = new Uint8Array(1024 * 1024).buffer;
+
+    // Lightweight virtual 300 MiB File mock (uses O(1 MiB) RAM via slice())
+    const virtual300MiBFile = {
+      name: "video_300mb.bin",
+      size: size300MiB,
+      type: "application/octet-stream",
+      slice(start = 0, end = size300MiB) {
+        const len = Math.max(0, Math.min(end, size300MiB) - Math.max(0, start));
+        return {
+          arrayBuffer: async () =>
+            len === zeroChunk.byteLength ? zeroChunk : new ArrayBuffer(len),
+        };
+      },
+      arrayBuffer: async () => {
+        throw new Error("Must NOT load whole 300 MiB file into memory via file.arrayBuffer()");
+      },
+    } as unknown as File;
+
+    const pair = new LinkedChannelPair();
+    const senderItems = new Map<string, FileTransferItem>();
+    const sender = new FileTransferController((item) => senderItems.set(item.id, item), {
+      acceptTimeoutMs: 5000,
+    });
+
+    // Receiver immediately declines after receiving transfer_begin so test finishes in milliseconds
+    let beginSeenSize = 0;
+    let beginSeenSha = "";
+    pair.a.onDeliver = (data) => sender.handleIncoming("peer_b", data);
+    pair.b.onDeliver = (data) => {
+      if (typeof data === "string") {
+        const msg = JSON.parse(data) as { type: string; id: string; size?: number; sha256?: string };
+        if (msg.type === "transfer_begin") {
+          beginSeenSize = msg.size ?? 0;
+          beginSeenSha = msg.sha256 ?? "";
+          pair.b.send(
+            JSON.stringify({
+              type: "transfer_accept",
+              id: msg.id,
+              accepted: false,
+              error: "Declined by test receiver after verifying streaming begin",
+            })
+          );
+        }
+      }
+    };
+
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", pair.a as unknown as RTCDataChannel],
+    ]);
+
+    // Must NOT throw outbound queue limit error (256 MiB bug fixed!)
+    await sender.sendFileToPeers(virtual300MiBFile, channels);
+    expect(beginSeenSize).toBe(size300MiB);
+    expect(beginSeenSha).toMatch(/^[0-9a-f]{64}$/);
+    expect(pair.a.sentBinaryFrames).toBe(0);
+
+    sender.dispose();
   });
 });

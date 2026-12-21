@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "../media/platformMedia";
+import { computeFileSha256Streaming } from "./sha256";
 
 export const TRANSFER_CHUNK_BYTES = 32 * 1024;
 export const MAX_TRANSFER_FILE_BYTES = 512 * 1024 * 1024;
@@ -7,7 +8,13 @@ export const DEFAULT_MAX_CONCURRENT_INCOMING = 4;
 export const DEFAULT_MAX_CONCURRENT_INCOMING_PER_PEER = 2;
 export const DEFAULT_MAX_TOTAL_BYTES_PER_PEER = 1024 * 1024 * 1024; // 1 GiB
 export const DEFAULT_MAX_TOTAL_SESSION_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
-export const DEFAULT_MAX_OUTBOUND_QUEUE_BYTES = 256 * 1024 * 1024; // 256 MiB
+// P2-05: Outbound declared volume cap >= 512 MiB (streaming file.slice() keeps actual RAM <= ~2 MiB)
+export const DEFAULT_MAX_OUTBOUND_QUEUE_BYTES = 1024 * 1024 * 1024; // 1 GiB
+export const DEFAULT_MAX_OUTBOUND_QUEUE_ITEMS = 20;
+// P2-03: Strict file count caps to prevent 0-byte / small-file ObjectURL & UI history floods
+export const DEFAULT_MAX_RETAINED_WEB_FILES = 20;
+export const DEFAULT_MAX_TOTAL_INCOMING_FILES_PER_PEER = 50;
+export const DEFAULT_MAX_TOTAL_INCOMING_FILES_SESSION = 100;
 export const DEFAULT_MAX_CHUNKS_PER_FILE =
   Math.ceil(MAX_TRANSFER_FILE_BYTES / TRANSFER_CHUNK_BYTES) + 16;
 export const DEFAULT_MAX_HISTORY_ITEMS = 50;
@@ -29,6 +36,7 @@ export type FileTransferStatus =
   | "transferring"
   | "awaiting_ack"
   | "verified"
+  | "download_started"
   | "saved"
   | "released"
   | "failed";
@@ -86,9 +94,6 @@ type TransferControlWire =
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-/**
- * Adaptive Web memory cap based on navigator.deviceMemory when available.
- */
 export function computeDefaultWebMemoryCapBytes(): number {
   const nav =
     typeof navigator !== "undefined"
@@ -345,7 +350,7 @@ interface RetainedWebBlob {
   uiId: string;
   url: string;
   size: number;
-  savedByUser: boolean;
+  downloadStarted: boolean;
   item: FileTransferItem;
 }
 
@@ -361,7 +366,11 @@ export interface FileTransferControllerOptions {
   maxTotalBytesPerPeer?: number;
   maxTotalSessionBytes?: number;
   maxWebRetainedBlobBytes?: number;
+  maxRetainedWebFiles?: number;
+  maxTotalIncomingFilesPerPeer?: number;
+  maxTotalIncomingFilesSession?: number;
   maxOutboundQueueBytes?: number;
+  maxOutboundQueueItems?: number;
   getChannelForPeer?: (peerId: string) => RTCDataChannel | null;
 }
 
@@ -378,10 +387,16 @@ export class FileTransferController {
   private readonly maxTotalBytesPerPeer: number;
   private readonly maxTotalSessionBytes: number;
   private readonly maxWebRetainedBlobBytes: number;
+  private readonly maxRetainedWebFiles: number;
+  private readonly maxTotalIncomingFilesPerPeer: number;
+  private readonly maxTotalIncomingFilesSession: number;
   private readonly maxOutboundQueueBytes: number;
+  private readonly maxOutboundQueueItems: number;
   private readonly getChannelForPeer?: (peerId: string) => RTCDataChannel | null;
 
   private incomingByKey = new Map<string, IncomingSession>();
+  // P2-02: Tracks every (peerId:transferId) already seen/completed in this session to prevent reuse & URL leaks
+  private seenIncomingKeys = new Set<string>();
   private sendQueuesByPeer = new Map<string, Promise<void>>();
   private sendAbortsByPeer = new Map<string, AbortController>();
   private activeOutboundByKey = new Map<string, ActiveOutboundControl>();
@@ -389,8 +404,11 @@ export class FileTransferController {
   private pendingAcks = new Map<string, PendingAckWaiter>();
 
   private receivedBytesByPeer = new Map<string, number>();
+  private receivedFilesByPeer = new Map<string, number>();
   private totalReceivedSessionBytes = 0;
+  private totalReceivedSessionFiles = 0;
   private queuedOutboundBytes = 0;
+  private queuedOutboundItems = 0;
 
   private retainedWebBlobs = new Map<string, RetainedWebBlob>();
   private retainedWebBlobBytes = 0;
@@ -419,8 +437,16 @@ export class FileTransferController {
       options.maxTotalSessionBytes ?? DEFAULT_MAX_TOTAL_SESSION_BYTES;
     this.maxWebRetainedBlobBytes =
       options.maxWebRetainedBlobBytes ?? computeDefaultWebMemoryCapBytes();
+    this.maxRetainedWebFiles =
+      options.maxRetainedWebFiles ?? DEFAULT_MAX_RETAINED_WEB_FILES;
+    this.maxTotalIncomingFilesPerPeer =
+      options.maxTotalIncomingFilesPerPeer ?? DEFAULT_MAX_TOTAL_INCOMING_FILES_PER_PEER;
+    this.maxTotalIncomingFilesSession =
+      options.maxTotalIncomingFilesSession ?? DEFAULT_MAX_TOTAL_INCOMING_FILES_SESSION;
     this.maxOutboundQueueBytes =
       options.maxOutboundQueueBytes ?? DEFAULT_MAX_OUTBOUND_QUEUE_BYTES;
+    this.maxOutboundQueueItems =
+      options.maxOutboundQueueItems ?? DEFAULT_MAX_OUTBOUND_QUEUE_ITEMS;
     this.getChannelForPeer = options.getChannelForPeer;
   }
 
@@ -432,10 +458,18 @@ export class FileTransferController {
     return this.retainedWebBlobBytes;
   }
 
+  public get retainedBlobCount(): number {
+    return this.retainedWebBlobs.size;
+  }
+
   public get outboundQueuedTotalBytes(): number {
     return this.queuedOutboundBytes;
   }
 
+  /**
+   * P2-05: Streams file hashing & chunk transmission via `file.slice()` so files up to 512 MiB
+   * are sent using only ~1 MiB peak RAM instead of loading the entire file into memory.
+   */
   public async sendFileToPeers(
     file: File,
     channelsByPeer: Map<string, RTCDataChannel>
@@ -454,20 +488,25 @@ export class FileTransferController {
     );
     if (openPeers.length === 0) return;
 
-    // P2-05: Enforce total outbound queued memory cap (one shared rawBuffer held until all peer tasks finish)
+    if (this.queuedOutboundItems + openPeers.length > this.maxOutboundQueueItems) {
+      throw new Error(
+        "Outbound file transfer queue count limit reached; wait for current transfers to complete"
+      );
+    }
     if (this.queuedOutboundBytes + file.size > this.maxOutboundQueueBytes) {
       throw new Error(
-        "Outbound file transfer queue memory limit reached; wait for current transfers to complete"
+        "Outbound file transfer queue volume limit reached; wait for current transfers to complete"
       );
     }
 
     this.queuedOutboundBytes += file.size;
-    let rawBuffer: ArrayBuffer | null = null;
+    this.queuedOutboundItems += openPeers.length;
+
     try {
-      rawBuffer = await file.arrayBuffer();
-      const digest = await sha256Hex(rawBuffer);
+      const digest = await computeFileSha256Streaming(file);
+      const fallbackBuffer =
+        typeof file.slice === "function" ? null : await file.arrayBuffer();
       const transferId = `ft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const bufRef = rawBuffer;
 
       const tasks: Promise<void>[] = [];
       for (const [peerId, dc] of openPeers) {
@@ -489,7 +528,15 @@ export class FileTransferController {
         const nextTask = prevQueue
           .catch(() => {})
           .then(() =>
-            this.sendToSinglePeer(peerId, dc, transferId, file, bufRef, digest, item)
+            this.sendToSinglePeer(
+              peerId,
+              dc,
+              transferId,
+              file,
+              fallbackBuffer,
+              digest,
+              item
+            )
           );
         this.sendQueuesByPeer.set(peerId, nextTask);
         tasks.push(nextTask);
@@ -497,8 +544,8 @@ export class FileTransferController {
 
       await Promise.all(tasks);
     } finally {
-      rawBuffer = null;
       this.queuedOutboundBytes = Math.max(0, this.queuedOutboundBytes - file.size);
+      this.queuedOutboundItems = Math.max(0, this.queuedOutboundItems - openPeers.length);
     }
   }
 
@@ -516,7 +563,7 @@ export class FileTransferController {
     dc: RTCDataChannel,
     transferId: string,
     file: File,
-    rawBuffer: ArrayBuffer,
+    fallbackBuffer: ArrayBuffer | null,
     sha256: string,
     item: FileTransferItem
   ): Promise<void> {
@@ -544,7 +591,6 @@ export class FileTransferController {
     this.onUpdate({ ...item });
 
     try {
-      // P2-01: Register accept waiter BEFORE sending transfer_begin so immediate rejection is never missed
       const acceptPromise = this.registerAcceptWaiter(key, peerId);
 
       const begin: TransferBeginWire = {
@@ -562,9 +608,9 @@ export class FileTransferController {
         throw new Error(acceptRes.error || "Receiver rejected file transfer");
       }
 
-      // Stream binary chunks ONLY after receiver accepted; abort immediately on mid-transfer failure
       let seq = 0;
-      for (let offset = 0; offset < rawBuffer.byteLength; offset += TRANSFER_CHUNK_BYTES) {
+      const totalSize = file.size;
+      for (let offset = 0; offset < totalSize; offset += TRANSFER_CHUNK_BYTES) {
         if (outboundCtrl.remoteFailureError) {
           throw new Error(outboundCtrl.remoteFailureError);
         }
@@ -575,12 +621,21 @@ export class FileTransferController {
         if (outboundCtrl.remoteFailureError) {
           throw new Error(outboundCtrl.remoteFailureError);
         }
-        const end = Math.min(offset + TRANSFER_CHUNK_BYTES, rawBuffer.byteLength);
-        const frame = encodeTransferChunk(
-          transferId,
-          seq,
-          rawBuffer.slice(offset, end)
-        );
+
+        const end = Math.min(offset + TRANSFER_CHUNK_BYTES, totalSize);
+        const sliceBuf =
+          fallbackBuffer !== null
+            ? fallbackBuffer.slice(offset, end)
+            : await file.slice(offset, end).arrayBuffer();
+
+        if (outboundCtrl.remoteFailureError) {
+          throw new Error(outboundCtrl.remoteFailureError);
+        }
+        if (this.disposed || txAbort.signal.aborted || dc.readyState !== "open") {
+          throw new Error("Transfer channel closed during send");
+        }
+
+        const frame = encodeTransferChunk(transferId, seq, sliceBuf);
         dc.send(frame);
         seq += 1;
         item.transferred = end;
@@ -668,19 +723,21 @@ export class FileTransferController {
   }
 
   /**
-   * P2-02: Marks a received Web Blob as downloaded/saved by the user.
+   * P2-04: On Web browsers, clicking a download link only guarantees the download started
+   * (user might cancel the Save dialog), so mark as `"download_started"`, not `"saved"`.
    */
-  public markDownloaded(uiId: string): void {
+  public markDownloadStarted(uiId: string): void {
     const entry = this.retainedWebBlobs.get(uiId);
     if (!entry) return;
-    entry.savedByUser = true;
-    entry.item = { ...entry.item, status: "saved" };
+    entry.downloadStarted = true;
+    entry.item = { ...entry.item, status: "download_started" };
     this.onUpdate({ ...entry.item });
   }
 
-  /**
-   * P2-02: Explicitly releases a retained Web Blob ObjectURL (user-triggered) to reclaim quota.
-   */
+  public isDownloadStarted(uiId: string): boolean {
+    return this.retainedWebBlobs.get(uiId)?.downloadStarted ?? false;
+  }
+
   public releaseDownloadUrl(uiId: string): void {
     const entry = this.retainedWebBlobs.get(uiId);
     if (!entry) return;
@@ -732,7 +789,6 @@ export class FileTransferController {
 
     this.resetIncomingIdleTimer(session);
 
-    // P2-05: Enforce per-chunk payload bounds & max chunk count per file
     if (
       decoded.payload.byteLength === 0 ||
       decoded.payload.byteLength > MAX_SINGLE_CHUNK_PAYLOAD_BYTES
@@ -802,7 +858,6 @@ export class FileTransferController {
   private handleIncomingAck(peerId: string, ack: TransferAckWire): void {
     const ackKey = `${peerId}:${ack.id}`;
 
-    // If receiver sent an early failure ACK while sender is still waiting for accept or streaming chunks, abort immediately!
     if (ack.status === "failed") {
       const acceptWaiter = this.pendingAccepts.get(ackKey);
       if (acceptWaiter && acceptWaiter.peerId === peerId) {
@@ -899,9 +954,25 @@ export class FileTransferController {
     begin: TransferBeginWire,
     replyChannel: RTCDataChannel | null
   ): void {
+    const key = `${peerId}:${begin.id}`;
     const uiId = makeUiTransferId("receive", peerId, begin.id);
+
+    // P2-02: Reject active, retained, OR previously completed transferId reuse without mutating existing item
+    if (
+      this.incomingByKey.has(key) ||
+      this.retainedWebBlobs.has(uiId) ||
+      this.seenIncomingKeys.has(key)
+    ) {
+      this.sendAccept(
+        replyChannel,
+        begin.id,
+        false,
+        "Duplicate or already-used transfer ID; issue a new transfer ID"
+      );
+      return;
+    }
+
     const rejectBegin = (reason: string) => {
-      // P2-01: Send immediate transfer_accept(accepted=false) so sender stops BEFORE streaming chunks
       this.sendAccept(replyChannel, begin.id, false, reason);
       this.onUpdate({
         id: uiId,
@@ -922,12 +993,6 @@ export class FileTransferController {
       return;
     }
 
-    const key = `${peerId}:${begin.id}`;
-    if (this.incomingByKey.has(key)) {
-      this.sendAccept(replyChannel, begin.id, false, "Duplicate active transfer ID");
-      return;
-    }
-
     if (this.incomingByKey.size >= this.maxConcurrentIncoming) {
       rejectBegin("Too many concurrent incoming file transfers");
       return;
@@ -937,10 +1002,12 @@ export class FileTransferController {
     let peerInFlightBytes = 0;
     let totalInFlightBytes = 0;
     let webInFlightBytes = 0;
+    let webInFlightCount = 0;
     for (const active of this.incomingByKey.values()) {
       totalInFlightBytes += active.size;
       if (!active.useTauriDisk) {
         webInFlightBytes += active.size;
+        webInFlightCount += 1;
       }
       if (active.peerId === peerId) {
         peerActive += 1;
@@ -950,6 +1017,20 @@ export class FileTransferController {
 
     if (peerActive >= this.maxConcurrentIncomingPerPeer) {
       rejectBegin("Too many concurrent incoming transfers from this peer");
+      return;
+    }
+
+    // P2-03: Enforce per-peer & whole-session incoming file count caps (prevents 0-byte floods)
+    const peerCompletedFiles = this.receivedFilesByPeer.get(peerId) ?? 0;
+    if (peerCompletedFiles + peerActive + 1 > this.maxTotalIncomingFilesPerPeer) {
+      rejectBegin("Per-peer total received file count limit exceeded");
+      return;
+    }
+    if (
+      this.totalReceivedSessionFiles + this.incomingByKey.size + 1 >
+      this.maxTotalIncomingFilesSession
+    ) {
+      rejectBegin("Session total received file count limit exceeded");
       return;
     }
 
@@ -968,9 +1049,14 @@ export class FileTransferController {
 
     const useTauriDisk = isTauriRuntime();
 
-    // P2-02 & P2-05: On Web, enforce strict total memory cap (retained Blobs + in-flight incoming)
-    // WITHOUT silently evicting unsaved received files, and enforce single-file <= cap too!
+    // P2-02 & P2-03: Enforce BOTH Web byte cap AND retained file count cap upfront
     if (!useTauriDisk) {
+      if (this.retainedWebBlobs.size + webInFlightCount + 1 > this.maxRetainedWebFiles) {
+        rejectBegin(
+          "Receiver retained file count limit reached; release files before sending more"
+        );
+        return;
+      }
       if (begin.size > this.maxWebRetainedBlobBytes) {
         rejectBegin("File exceeds receiver browser memory retention limit");
         return;
@@ -980,7 +1066,7 @@ export class FileTransferController {
         this.maxWebRetainedBlobBytes
       ) {
         rejectBegin(
-          "Receiver browser memory budget full; release saved files before sending more"
+          "Receiver browser memory budget full; release files before sending more"
         );
         return;
       }
@@ -1008,6 +1094,7 @@ export class FileTransferController {
     };
 
     this.incomingByKey.set(key, session);
+    this.seenIncomingKeys.add(key);
     this.resetIncomingIdleTimer(session);
 
     if (useTauriDisk) {
@@ -1074,8 +1161,9 @@ export class FileTransferController {
 
           if (session.aborted || this.disposed) return;
 
-          this.recordCompletedBytes(peerId, res.bytes_written);
+          this.recordCompletedTransfer(peerId, res.bytes_written);
           this.sendAck(dc, session.id, "verified", { sha256: res.sha256 });
+          // P2-04: Native Rust save is physically synced & committed -> status = "saved"
           this.onUpdate({
             id: session.uiId,
             transferId: session.id,
@@ -1085,7 +1173,7 @@ export class FileTransferController {
             size: session.size,
             transferred: res.bytes_written,
             sha256: res.sha256,
-            status: "verified",
+            status: "saved",
             savedPath: res.saved_path,
           });
           return;
@@ -1101,13 +1189,18 @@ export class FileTransferController {
           throw new Error("SHA-256 verification failed");
         }
 
-        // Strict re-check before retaining ObjectURL (never evict unsaved files silently)
+        if (this.retainedWebBlobs.has(session.uiId)) {
+          throw new Error("Duplicate transfer ID already retained");
+        }
+        if (this.retainedWebBlobs.size >= this.maxRetainedWebFiles) {
+          throw new Error("Receiver retained file count limit exceeded");
+        }
         if (this.retainedWebBlobBytes + blob.size > this.maxWebRetainedBlobBytes) {
           throw new Error("Receiver browser memory retention limit exceeded");
         }
 
         const downloadUrl = URL.createObjectURL(blob);
-        this.recordCompletedBytes(peerId, blob.size);
+        this.recordCompletedTransfer(peerId, blob.size);
 
         const verifiedItem: FileTransferItem = {
           id: session.uiId,
@@ -1125,7 +1218,7 @@ export class FileTransferController {
           uiId: verifiedItem.id,
           url: downloadUrl,
           size: blob.size,
-          savedByUser: false,
+          downloadStarted: false,
           item: verifiedItem,
         });
         this.retainedWebBlobBytes += blob.size;
@@ -1161,10 +1254,14 @@ export class FileTransferController {
       });
   }
 
-  private recordCompletedBytes(peerId: string, bytes: number): void {
-    const prev = this.receivedBytesByPeer.get(peerId) ?? 0;
-    this.receivedBytesByPeer.set(peerId, prev + bytes);
+  private recordCompletedTransfer(peerId: string, bytes: number): void {
+    const prevBytes = this.receivedBytesByPeer.get(peerId) ?? 0;
+    this.receivedBytesByPeer.set(peerId, prevBytes + bytes);
     this.totalReceivedSessionBytes += bytes;
+
+    const prevFiles = this.receivedFilesByPeer.get(peerId) ?? 0;
+    this.receivedFilesByPeer.set(peerId, prevFiles + 1);
+    this.totalReceivedSessionFiles += 1;
   }
 
   private abortSession(
@@ -1253,6 +1350,7 @@ export class FileTransferController {
       this.abortSession(session, "Session ended", null);
     }
     this.incomingByKey.clear();
+    this.seenIncomingKeys.clear();
 
     for (const [key, waiter] of Array.from(this.pendingAccepts.entries())) {
       clearTimeout(waiter.timer);

@@ -8,7 +8,7 @@ try {
     meetdx_apply_http_headers($config);
 
     meetdx_enforce_storage_protection($config);
-    $pdo     = meetdx_open_db((string) $config['db_path']);
+    $pdo     = meetdx_open_db((string) $config['db_path'], (string) ($config['instance_id'] ?? ''));
     $service = new SignalingService($pdo, $config);
 
     $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
