@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.19 (2026-12-22)
+v0.2.18 徹底レビューの全 8 項目（P1 2件・P2 3件・CI 3件）をすべて実装し、ゼロデータ消失の SQLite 状態遷移移行と `CallMediaController` によるメディア・ミュート一元管理を完成させたリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 SQLite 移行失敗時のデータ保護・バックアップ維持・安全な切り替えと復元 (`server-php/api/bootstrap.php`)**:
+  - インスタンスディレクトリ内の `.migration.state.json` による明示的状態遷移（`preparing` → `verifying` → `switching` → 完了時削除 / 失敗時保持）を導入。切り替え中・失敗時は別 PHP リクエストを `.migration.lock`＋状態ファイルで確実に遮断し、途中状態の DB へアクセスさせない構造へ刷新。
+  - 検証済み非公開バックアップ（`$backupVerified === true`）は**エラー時でも絶対に削除しない**よう修正。
+  - センチネル置換後にエラーが発生した場合は、検証済みバックアップから元 DB を整合性検証付きで自動復元（復元できた場合にのみ仮昇格ターゲットを削除、復元不能ならバックアップとターゲットの**両方**を保持）。管理者向けの `meetdx_restore_sqlite_from_backup()` 復元ヘルパーも追加。
+- **P1-02 デバイス切り替え中の最新マイク・カメラミュート状態の保証 (`src/media/callMediaController.ts`, `src/App.tsx`)**:
+  - 専用コントローラー `CallMediaController` を新設し、権威あるミュート状態（`audioMuted` / `videoMuted`）を React クロージャに依存せず同期管理。
+  - デバイス切替中にマイク／カメラを OFF にしても、新ストリーム接続直前および `replaceLocalStreamTracks()` 完了直後の**両方**で最新ミュート状態を適用するため、OFF 操作が常に最優先で保証される。
+
+### P2：重要な不具合の修正
+- **P2-01 会議ごとのデバイス切り替えキュー分離 (`src/media/callMediaController.ts`)**: `leaveCall()` および `beginJoin()` ごとに `epochSwitchChain` を新規リセット。会議 A で `getUserMedia` がハングしたまま退室・会議 B へ再入室しても、会議 B のデバイス切替が一切ブロックされず、会議 A の遅着ストリームは到着時に即時停止される。
+- **P2-02 送信側 ACK 待ちと受信側最終保存タイムアウトの整合 (`src/rtc/fileTransfer.ts`)**: 受信側が最終検証・ディスク保存中に定期進捗ハートビート（`transfer_progress`: `verifying` / `saving`、既定 5 秒間隔）を送信し、送信側は受信ごとに ACK アイドルタイマーを延長（最大待機 `ackMaxWaitMs = 120s`）。低速ストレージで保存に 30〜55 秒かかっても送信側が誤失敗せず両者の状態が一致。
+- **P2-03 ロビープレビューと入室処理の競合防止 (`src/media/callMediaController.ts`, `src/App.tsx`)**: ライフサイクル状態（`lobby` / `joining` / `in_call` / `leaving`）で MediaStream 所有権を明確化。入室ボタン押下と同時に `joining` へ遷移して進行中のロビープレビューを無効化し、遅着プレビューが会議用ストリームを停止・上書きする競合を根絶。
+
+### CI・回帰テスト拡充
+- **PHP SQLite 結合テスト（24 件）**: センチネル置換後の障害注入・検証済みバックアップ維持・元 DB 自動復元・API 遮断・管理者復元テスト（Test 23）、および `switching` 状態ファイル存在時の同時アクセス遮断テスト（Test 24）を追加。
+- **Vitest ユニットテスト（44 件）**: 新設 `src/media/callMediaController.test.ts`（4 件：デバイス取得中ミュート、`replaceLocalStreamTracks` 中ミュート、会議 A ハング中の会議 B 切替独立性、ロビープレビュー遅着時の所有権保護）および `src/rtc/fileTransfer.test.ts`（低速ディスク 160ms 保存 > 60ms 基礎 ACK タイムアウトでの `transfer_progress` 延長・送受信一致検証）を追加。
+
 ## v0.2.18 (2026-12-22)
 - **入室時の会議世代番号（`callEpochRef`）二重加算バグ修正 (`src/App.tsx`)**: v0.2.16 で `handleJoin()` 冒頭に追加した `callEpochRef.current = joinEpoch` に加え、直後に呼ぶ `createFileTransferController()` 側にも従来の `callEpochRef.current += 1` が残っていたため、`client.join()` 完了後の `callEpochRef.current !== joinEpoch` 判定が必ず真になり即退室してしまっていた致命的バグを修正。`createFileTransferController(joinEpoch)` へ世代番号を明示受け渡しする設計へ統一。
 - **E2E Test 3 の非同期ルーム作成待ち補強 (`e2e/meeting.spec.ts`)**: Room 1・Room 2 の `create-room-btn` クリック後に `expect(roomIdInput).not.toHaveValue("")` 待機を追加し、ボタン非活性との競合を防止。

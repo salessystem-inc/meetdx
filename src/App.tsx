@@ -7,10 +7,13 @@ import {
   type MessageKey,
 } from "./i18n/messages";
 import {
+  CallMediaController,
+  type MediaLifecyclePhase,
+} from "./media/callMediaController";
+import {
   applySpeakerDevice,
   createMicLevelMonitor,
   enumerateAvDevices,
-  openCameraMicStream,
   type MediaDeviceList,
 } from "./media/deviceManager";
 import {
@@ -176,6 +179,7 @@ export const App: React.FC = () => {
   const [micLevel, setMicLevel] = useState(0);
 
   const [inCall, setInCall] = useState(false);
+  const [mediaPhase, setMediaPhase] = useState<MediaLifecyclePhase>("lobby");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -208,21 +212,33 @@ export const App: React.FC = () => {
 
   const clientRef = useRef<MeetClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const localStreamRef = useRef<MediaStream | null>(null);
   const activeShareRef = useRef<ActiveScreenShare | null>(null);
   const activeRecRef = useRef<ActiveLocalRecording | null>(null);
   const peerNameRef = useRef<Record<string, string>>({});
   const fileTransferRef = useRef<FileTransferController | null>(null);
-  const callEpochRef = useRef<number>(0);
-  const deviceSwitchSeqRef = useRef<number>(0);
-  const deviceSwitchChainRef = useRef<Promise<void>>(Promise.resolve());
+  const mediaCtrlRef = useRef<CallMediaController | null>(null);
+  if (!mediaCtrlRef.current) {
+    mediaCtrlRef.current = new CallMediaController({
+      onStreamChange: setLocalCameraStream,
+      onMuteChange: ({ audioMuted: a, videoMuted: v }) => {
+        setAudioMuted(a);
+        setVideoMuted(v);
+      },
+      onPhaseChange: setMediaPhase,
+      onDeviceRollback: (prevCam, prevMic) => {
+        setSelectedCameraId(prevCam);
+        setSelectedMicId(prevMic);
+      },
+      onError: (err) => setError(err.message),
+    });
+  }
 
   const createFileTransferController = useCallback((myEpoch: number) => {
     fileTransferRef.current?.dispose();
     fileTransferRef.current = new FileTransferController(
       (updated) => {
-        // P2-03: Ignore any stale callback belonging to a previous meeting epoch
-        if (callEpochRef.current !== myEpoch) return;
+        // Ignore any stale callback belonging to a previous meeting epoch
+        if (mediaCtrlRef.current?.currentEpoch !== myEpoch) return;
         setTransfers((prev) => {
           const idx = prev.findIndex((item) => item.id === updated.id);
           let next: FileTransferItem[];
@@ -264,10 +280,6 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    localStreamRef.current = localCameraStream;
-  }, [localCameraStream]);
-
-  useEffect(() => {
     activeShareRef.current = activeShare;
   }, [activeShare]);
 
@@ -294,16 +306,15 @@ export const App: React.FC = () => {
    * and WebRTC connections stop on the exact tick the user leaves or is kicked.
    */
   const cleanupCallResources = useCallback(() => {
-    // 1. Invalidate call epoch FIRST so every in-flight async media/share/recording/device op discards its result
-    callEpochRef.current += 1;
-    deviceSwitchSeqRef.current += 1;
+    // 1. Invalidate call epoch, detach old device-switch queue, and synchronously stop camera/mic tracks
+    mediaCtrlRef.current?.leaveCall();
 
     // 2. Detach & finalize recording asynchronously without ever blocking media shutdown
-    if (activeRecRef.current) {
-      const rec = activeRecRef.current;
+    const activeRecNow = activeRecRef.current;
+    if (activeRecNow) {
       activeRecRef.current = null;
       setActiveRec(null);
-      const stopPromise = rec.stop().catch(() => {});
+      const stopPromise = activeRecNow.stop().catch(() => {});
       void Promise.race([
         stopPromise,
         new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
@@ -311,22 +322,15 @@ export const App: React.FC = () => {
     }
 
     // 3. Synchronously stop all screen-share tracks (video + system audio) then finish native cleanup
-    if (activeShareRef.current) {
-      const share = activeShareRef.current;
+    const activeShareNow = activeShareRef.current;
+    if (activeShareNow) {
       activeShareRef.current = null;
       setActiveShare(null);
-      share.stream.getTracks().forEach((tr) => tr.stop());
-      void share.stop().catch(() => {});
+      activeShareNow.stream.getTracks().forEach((tr) => tr.stop());
+      void activeShareNow.stop().catch(() => {});
     }
 
-    // 4. Synchronously stop all camera & microphone tracks
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((tr) => tr.stop());
-      localStreamRef.current = null;
-    }
-    setLocalCameraStream(null);
-
-    // 5. Dispose file transfers
+    // 4. Dispose file transfers
     fileTransferRef.current?.dispose();
     fileTransferRef.current = null;
 
@@ -416,46 +420,49 @@ export const App: React.FC = () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
       navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
       fileTransferRef.current?.dispose();
-      localStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      mediaCtrlRef.current?.dispose();
     };
   }, []);
 
-  // Lobby live camera/mic preview (paused while a termination notice is active until user interacts/re-joins? No, preview works normally except when user was kicked we keep preview off until they interact or stay ready)
+  // P2-03 (v0.2.19): Lobby preview is strictly owned by CallMediaController while mediaPhase === "lobby".
+  // Clicking Join transitions to "joining" immediately, cancelling any in-flight preview acquisition.
   useEffect(() => {
-    if (inCall || terminationNotice) return;
+    if (mediaPhase !== "lobby" || terminationNotice) return;
+    const ctrl = mediaCtrlRef.current;
+    if (!ctrl) return;
     let cancelled = false;
     let stopMeter: (() => void) | null = null;
 
-    void openCameraMicStream({
-      cameraId: selectedCameraId || undefined,
-      microphoneId: selectedMicId || undefined,
-      audioEnabled: !joinMutedAudio,
-      videoEnabled: !joinMutedVideo,
-    }).then(async (stream) => {
-      if (cancelled) {
-        stream?.getTracks().forEach((tr) => tr.stop());
-        return;
-      }
-      localStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-      setLocalCameraStream(stream);
-      const list = await enumerateAvDevices();
-      if (!cancelled) {
-        setDevices(list);
-      }
-      if (stream) {
-        stopMeter = createMicLevelMonitor(stream, (lvl) => {
-          if (!cancelled) setMicLevel(lvl);
-        });
-      } else {
-        setMicLevel(0);
-      }
-    });
+    void ctrl
+      .requestLobbyPreview({
+        cameraId: selectedCameraId || undefined,
+        microphoneId: selectedMicId || undefined,
+        audioMuted: joinMutedAudio,
+        videoMuted: joinMutedVideo,
+      })
+      .then(async (stream) => {
+        if (cancelled || ctrl.currentPhase !== "lobby") {
+          return;
+        }
+        const list = await enumerateAvDevices();
+        if (!cancelled) {
+          setDevices(list);
+        }
+        if (stream) {
+          stopMeter = createMicLevelMonitor(stream, (lvl) => {
+            if (!cancelled) setMicLevel(lvl);
+          });
+        } else {
+          setMicLevel(0);
+        }
+      });
 
     return () => {
       cancelled = true;
+      ctrl.cancelLobbyPreview();
       stopMeter?.();
     };
-  }, [inCall, terminationNotice, selectedCameraId, selectedMicId, joinMutedAudio, joinMutedVideo]);
+  }, [mediaPhase, terminationNotice, selectedCameraId, selectedMicId, joinMutedAudio, joinMutedVideo]);
 
   const handlePreflightCheck = async () => {
     if (!apiBaseUrl.trim()) {
@@ -558,34 +565,28 @@ export const App: React.FC = () => {
     setTerminationNotice("");
     setBusy(true);
 
-    // P1-01 / P2-05: Track call epoch & ownership of any MediaStream acquired during join
-    const joinEpoch = callEpochRef.current + 1;
-    callEpochRef.current = joinEpoch;
-    let camStream = localCameraStream;
+    const mediaCtrl = mediaCtrlRef.current;
+    if (!mediaCtrl) {
+      setBusy(false);
+      return;
+    }
+
+    let joinEpoch = 0;
+    let camStream: MediaStream | null = null;
     let acquiredInJoin = false;
 
     try {
-      if (!camStream) {
-        camStream = await openCameraMicStream({
-          cameraId: selectedCameraId || undefined,
-          microphoneId: selectedMicId || undefined,
-          audioEnabled: !joinMutedAudio,
-          videoEnabled: !joinMutedVideo,
-        });
-        acquiredInJoin = Boolean(camStream);
-      } else {
-        camStream.getAudioTracks().forEach((tr) => {
-          tr.enabled = !joinMutedAudio;
-        });
-        camStream.getVideoTracks().forEach((tr) => {
-          tr.enabled = !joinMutedVideo;
-        });
-      }
+      const joinMedia = await mediaCtrl.beginJoin({
+        cameraId: selectedCameraId || undefined,
+        microphoneId: selectedMicId || undefined,
+        audioMuted: joinMutedAudio,
+        videoMuted: joinMutedVideo,
+      });
+      joinEpoch = joinMedia.epoch;
+      camStream = joinMedia.stream;
+      acquiredInJoin = joinMedia.acquiredInJoin;
 
-      if (callEpochRef.current !== joinEpoch) {
-        if (acquiredInJoin && camStream) {
-          camStream.getTracks().forEach((tr) => tr.stop());
-        }
+      if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
         return;
       }
 
@@ -670,10 +671,8 @@ export const App: React.FC = () => {
         },
       });
 
-      if (callEpochRef.current !== joinEpoch) {
-        if (acquiredInJoin && camStream) {
-          camStream.getTracks().forEach((tr) => tr.stop());
-        }
+      if (!mediaCtrl.completeJoin(joinEpoch, client)) {
+        mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
         fileTransferRef.current?.dispose();
         fileTransferRef.current = null;
         await client.leave().catch(() => {});
@@ -682,18 +681,13 @@ export const App: React.FC = () => {
 
       clientRef.current = client;
       setCoreIsWasm(client.isCoreWasm);
-      setLocalCameraStream(camStream);
-      setAudioMuted(joinMutedAudio);
-      setVideoMuted(joinMutedVideo);
       setRoomLocked(joined.locked);
       setIsHost(joined.role === "host");
       setInCall(true);
       setNotice("");
       persistCurrentSettings();
     } catch (e) {
-      if (acquiredInJoin && camStream) {
-        camStream.getTracks().forEach((tr) => tr.stop());
-      }
+      mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
       fileTransferRef.current?.dispose();
       fileTransferRef.current = null;
       setError(e instanceof Error ? e.message : String(e));
@@ -711,101 +705,25 @@ export const App: React.FC = () => {
   };
 
   /**
-   * P2-04 (v0.2.16): Serialized, latest-wins, call-epoch-guarded device switching with clean rollback.
+   * P1-02 + P2-01 + P2-04 (v0.2.19): Delegated to CallMediaController for authoritative mute state
+   * and per-meeting isolated device-switch queue.
    */
-  const handleSwitchInCallDevices = (
-    nextCamId: string,
-    nextMicId: string,
-    overrideFlags?: { audioMuted?: boolean; videoMuted?: boolean }
-  ) => {
-    const prevCamId = selectedCameraId;
-    const prevMicId = selectedMicId;
+  const handleSwitchInCallDevices = (nextCamId: string, nextMicId: string) => {
     setSelectedCameraId(nextCamId);
     setSelectedMicId(nextMicId);
-    if (!inCall || !clientRef.current) return;
-
-    const myEpoch = callEpochRef.current;
-    const mySeq = ++deviceSwitchSeqRef.current;
-    const targetAudioMuted = overrideFlags?.audioMuted ?? audioMuted;
-    const targetVideoMuted = overrideFlags?.videoMuted ?? videoMuted;
-
-    deviceSwitchChainRef.current = deviceSwitchChainRef.current
-      .catch(() => {})
-      .then(async () => {
-        if (callEpochRef.current !== myEpoch || deviceSwitchSeqRef.current !== mySeq) {
-          return;
-        }
-        const client = clientRef.current;
-        if (!client) return;
-
-        const newStream = await openCameraMicStream({
-          cameraId: nextCamId || undefined,
-          microphoneId: nextMicId || undefined,
-          audioEnabled: !targetAudioMuted,
-          videoEnabled: !targetVideoMuted,
-        });
-
-        // If user left or triggered a newer switch while getUserMedia was pending, dispose immediately
-        if (callEpochRef.current !== myEpoch || deviceSwitchSeqRef.current !== mySeq || clientRef.current !== client) {
-          newStream?.getTracks().forEach((tr) => tr.stop());
-          return;
-        }
-
-        if (!newStream) {
-          setSelectedCameraId(prevCamId);
-          setSelectedMicId(prevMicId);
-          return;
-        }
-
-        try {
-          await client.replaceLocalStreamTracks("camera", newStream);
-          if (callEpochRef.current !== myEpoch || clientRef.current !== client) {
-            newStream.getTracks().forEach((tr) => tr.stop());
-            return;
-          }
-          const oldStream = localStreamRef.current;
-          localStreamRef.current = newStream;
-          setLocalCameraStream(newStream);
-          oldStream?.getTracks().forEach((tr) => tr.stop());
-        } catch (err) {
-          newStream.getTracks().forEach((tr) => tr.stop());
-          setSelectedCameraId(prevCamId);
-          setSelectedMicId(prevMicId);
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      });
+    void mediaCtrlRef.current?.switchDevices(nextCamId, nextMicId);
   };
 
   const toggleAudio = () => {
-    const next = !audioMuted;
-    setAudioMuted(next);
-    const stream = localStreamRef.current;
-    if (!next && (!stream || stream.getAudioTracks().length === 0)) {
-      // P2-03: User enabled mic mid-call when no audio track was acquired at join
-      handleSwitchInCallDevices(selectedCameraId, selectedMicId, { audioMuted: false });
-      clientRef.current?.updateLocalMediaState({ audioMuted: false });
-      return;
-    }
-    stream?.getAudioTracks().forEach((tr) => {
-      tr.enabled = !next;
-    });
-    clientRef.current?.updateLocalMediaState({ audioMuted: next });
+    const ctrl = mediaCtrlRef.current;
+    if (!ctrl) return;
+    ctrl.setAudioMuted(!ctrl.isAudioMuted);
   };
 
   const toggleVideo = () => {
-    const next = !videoMuted;
-    setVideoMuted(next);
-    const stream = localStreamRef.current;
-    if (!next && (!stream || stream.getVideoTracks().length === 0)) {
-      // P2-03: User enabled camera mid-call when no video track was acquired at join
-      handleSwitchInCallDevices(selectedCameraId, selectedMicId, { videoMuted: false });
-      clientRef.current?.updateLocalMediaState({ videoMuted: false });
-      return;
-    }
-    stream?.getVideoTracks().forEach((tr) => {
-      tr.enabled = !next;
-    });
-    clientRef.current?.updateLocalMediaState({ videoMuted: next });
+    const ctrl = mediaCtrlRef.current;
+    if (!ctrl) return;
+    ctrl.setVideoMuted(!ctrl.isVideoMuted);
   };
 
   const toggleHand = () => {
@@ -841,14 +759,14 @@ export const App: React.FC = () => {
       return;
     }
 
-    const myEpoch = callEpochRef.current;
+    const myEpoch = (mediaCtrlRef.current?.currentEpoch ?? 0);
     const myClient = clientRef.current;
     if (!myClient) return;
 
     if (runtime?.isTauri && runtime.captureBackend !== "webview_standard") {
       try {
         const sources = await getScreenShareSources();
-        if (callEpochRef.current !== myEpoch || clientRef.current !== myClient) {
+        if ((mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch || clientRef.current !== myClient) {
           return;
         }
         if (sources.length > 0) {
@@ -866,7 +784,7 @@ export const App: React.FC = () => {
 
       // P1-01 (v0.2.16): If user left, was kicked, or joined another room while permission dialog was open,
       // immediately stop ALL tracks (video + system audio) and NEVER attach to a different meeting!
-      if (callEpochRef.current !== myEpoch || clientRef.current !== myClient) {
+      if ((mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch || clientRef.current !== myClient) {
         share.stream.getTracks().forEach((tr) => tr.stop());
         await share.stop().catch(() => {});
         return;
@@ -888,7 +806,7 @@ export const App: React.FC = () => {
           activeShareRef.current = null;
           setActiveShare(null);
         }
-        if (callEpochRef.current === myEpoch && clientRef.current === myClient) {
+        if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch && clientRef.current === myClient) {
           myClient.detachLocalStream("screen");
         }
       });
@@ -897,7 +815,7 @@ export const App: React.FC = () => {
       myClient.attachLocalStream("screen", share.stream);
       setActiveShare(share);
     } catch (e) {
-      if (callEpochRef.current === myEpoch) {
+      if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }
@@ -906,7 +824,7 @@ export const App: React.FC = () => {
   const startNativeSource = async (sourceId: string) => {
     setSharePickerOpen(false);
     setError("");
-    const myEpoch = callEpochRef.current;
+    const myEpoch = (mediaCtrlRef.current?.currentEpoch ?? 0);
     const myClient = clientRef.current;
     if (!myClient) return;
 
@@ -916,29 +834,29 @@ export const App: React.FC = () => {
         includeSystemAudio,
         isolateWindowAudio: sourceId.startsWith("window:"),
       });
-      if (callEpochRef.current !== myEpoch || clientRef.current !== myClient) {
+      if ((mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch || clientRef.current !== myClient) {
         share.stream.getTracks().forEach((tr) => tr.stop());
         await share.stop().catch(() => {});
         return;
       }
-      if (activeShareRef.current) {
-        const prev = activeShareRef.current;
+      const prevShare = activeShareRef.current;
+      if (prevShare) {
         activeShareRef.current = null;
-        prev.stream.getTracks().forEach((tr) => tr.stop());
-        void prev.stop().catch(() => {});
+        prevShare.stream.getTracks().forEach((tr) => tr.stop());
+        void prevShare.stop().catch(() => {});
       }
       activeShareRef.current = share;
       myClient.attachLocalStream("screen", share.stream);
       setActiveShare(share);
     } catch (e) {
-      if (callEpochRef.current === myEpoch) {
+      if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }
   };
 
   const toggleRecording = async () => {
-    const myEpoch = callEpochRef.current;
+    const myEpoch = (mediaCtrlRef.current?.currentEpoch ?? 0);
     const existingRec = activeRecRef.current;
     if (existingRec) {
       const rec = existingRec;
@@ -946,34 +864,34 @@ export const App: React.FC = () => {
       setActiveRec(null);
       try {
         const res = await rec.stop();
-        if (callEpochRef.current === myEpoch) {
+        if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
           setNotice(
             `${res.location} (${(res.totalBytes / 1024 / 1024).toFixed(2)} MB)`
           );
         }
       } catch (e) {
-        if (callEpochRef.current === myEpoch) {
+        if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
           setError(e instanceof Error ? e.message : String(e));
         }
       }
       return;
     }
 
-    const targetStream = activeShareRef.current?.stream ?? localStreamRef.current;
+    const targetStream = activeShareRef.current?.stream ?? (mediaCtrlRef.current?.stream ?? null);
     if (!targetStream) {
       setError("No active video or screen stream to record.");
       return;
     }
     try {
       const rec = await startPlatformRecording(roomId || "room", targetStream);
-      if (callEpochRef.current !== myEpoch) {
+      if ((mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch) {
         void rec.stop().catch(() => {});
         return;
       }
       activeRecRef.current = rec;
       setActiveRec(rec);
     } catch (e) {
-      if (callEpochRef.current === myEpoch) {
+      if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
       }
     }

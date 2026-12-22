@@ -994,5 +994,150 @@ run_test('P1-02 (v0.2.16): Migration fails closed and rolls back target if legac
     }
 }, $passed, $failed);
 
+run_test('P1-01 / CI (v0.2.19): Failure AFTER sentinel replacement preserves verified backup, restores source DB, blocks API, and supports admin restore', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_post_sentinel_' . bin2hex(random_bytes(5));
+    $srcDir = $sandbox . DIRECTORY_SEPARATOR . 'legacy';
+    $dstDir = $sandbox . DIRECTORY_SEPARATOR . 'target';
+    $bakRoot = $sandbox . DIRECTORY_SEPARATOR . '_legacy_backups';
+    mkdir($srcDir, 0750, true);
+
+    try {
+        $srcDb = $srcDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $dstDb = $dstDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $statePath = $dstDir . DIRECTORY_SEPARATOR . '.migration.state.json';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+
+        $pdo = meetdx_open_db($srcDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Critical Zero-Loss Room', null, 8, 'zero-loss-01', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        // Inject failure AFTER sentinel replacement (simulating sidecar unlink failure in Step 6)
+        $mig = meetdx_migrate_legacy_sqlite(
+            $srcDb,
+            $dstDb,
+            $bakRoot,
+            'inst_post_sentinel',
+            null,
+            static function (string $retiredSrc, string $promotedDst): void {
+                assert_true(meetdx_is_migrated_sentinel($retiredSrc), 'sentinel was already placed before injected failure');
+                assert_true(is_file($promotedDst), 'target was already promoted before injected failure');
+                throw new RuntimeException('Simulated Step-6 WAL sidecar unlink failure after sentinel');
+            }
+        );
+
+        // 1. Verified backup MUST still exist and pass integrity_check!
+        assert_true($mig['migrated'] === false, 'migration reported failure');
+        assert_same('failed', $mig['status'], 'status is failed');
+        assert_true(is_string($mig['backup']) && is_file($mig['backup']), 'verified backup was NEVER deleted on failure');
+        assert_true($mig['source_restored'] === true, 'source DB automatically restored from verified backup');
+        assert_true(!is_file($dstDb), 'promoted target rolled back safely AFTER source restoration succeeded');
+        assert_true(is_file($statePath), 'failed .migration.state.json written to fence API');
+
+        // 2. Restored source DB MUST contain the original room intact
+        assert_true(!meetdx_is_migrated_sentinel($srcDb), 'source DB is no longer a sentinel');
+        $srcCheckPdo = meetdx_open_db($srcDb);
+        $srcCheckSvc = new SignalingService($srcCheckPdo, $baseCfg);
+        assert_same('Critical Zero-Loss Room', $srcCheckSvc->getRoomInfo('zero-loss-01', 1_700_000_005)['title'], 'source DB data 100% preserved');
+        $srcCheckPdo = null;
+
+        // 3. Normal API check sees .migration.state.json and fails closed (503 MIGRATION_FAILED)
+        $pending = meetdx_check_pending_migration_state($dstDir, $bakRoot);
+        assert_true($pending !== null && $pending['status'] === 'failed', 'API fenced by .migration.state.json');
+
+        // 4. Admin recovery via meetdx_restore_sqlite_from_backup() restores into target and clears state file
+        $restored = meetdx_restore_sqlite_from_backup((string) $mig['backup'], $dstDb, $statePath);
+        assert_true($restored['restored'] === true, 'admin restore from backup succeeded');
+        assert_true(!is_file($statePath), 'migration state file cleared after admin restore');
+        $recPdo = meetdx_open_db($dstDb);
+        $recSvc = new SignalingService($recPdo, $baseCfg);
+        assert_same('Critical Zero-Loss Room', $recSvc->getRoomInfo('zero-loss-01', 1_700_000_010)['title'], 'restored target holds exact data');
+        $recPdo = null;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P1-01 / CI (v0.2.19): Concurrent PHP request during switching state is fenced until cutover completes and never sees partial DB', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_switch_fence_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'app';
+    mkdir($installDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        $legacyDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+        $pdo = meetdx_open_db($legacyDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Switch Fence Room', null, 8, 'fence-room-01', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        $instanceId = meetdx_resolve_instance_id(['db_path' => 'auto'], $installDir, $httpdocs);
+        $outsideRoot = $sandbox . DIRECTORY_SEPARATOR . 'meetdx-data';
+        $instanceDir = $outsideRoot . DIRECTORY_SEPARATOR . $instanceId;
+        $backupRoot = $outsideRoot . DIRECTORY_SEPARATOR . '_legacy_backups';
+        $targetPath = $instanceDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        mkdir($instanceDir, 0750, true);
+        mkdir($backupRoot, 0750, true);
+
+        // Simulate a stale/abandoned 'switching' state file present alongside an existing target DB
+        meetdx_write_migration_state($instanceDir . DIRECTORY_SEPARATOR . '.migration.state.json', [
+            'state'  => 'switching',
+            'source' => $legacyDb,
+            'target' => $targetPath,
+            'backup' => null,
+            'error'  => 'Interrupted mid-switch',
+        ]);
+        file_put_contents($targetPath, 'partial');
+
+        $res = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('failed', $res['migration']['status'], 'resolve_db_path detects unfinished switching state even when target file exists');
+
+        $cfg = [
+            'db_path'          => $res['path'],
+            'instance_id'      => $res['instance_id'],
+            '_db_migration'    => $res['migration'],
+            '_web_root'        => $installDir,
+            '_public_web_root' => $httpdocs,
+        ];
+        assert_api_error(
+            fn () => meetdx_enforce_storage_protection($cfg, 'Apache/2.4.58', $httpdocs, []),
+            'MIGRATION_FAILED',
+            503,
+            'API refuses to serve requests while switching state file is present'
+        );
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

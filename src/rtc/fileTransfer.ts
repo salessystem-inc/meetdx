@@ -27,8 +27,10 @@ export const DEFAULT_MAX_CHUNKS_PER_FILE =
 export const DEFAULT_MAX_HISTORY_ITEMS = 50;
 export const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
 export const DEFAULT_ACK_TIMEOUT_MS = 30_000;
+export const DEFAULT_ACK_MAX_WAIT_MS = 120_000;
 export const DEFAULT_INCOMING_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_FINALIZE_TIMEOUT_MS = 60_000;
+export const DEFAULT_FINALIZE_PROGRESS_INTERVAL_MS = 5_000;
 export const DEFAULT_SEND_DRAIN_TIMEOUT_MS = 15_000;
 
 const HIGH_WATER_MARK = 512 * 1024;
@@ -92,6 +94,12 @@ interface TransferEndWire {
   id: string;
 }
 
+interface TransferProgressWire {
+  type: "transfer_progress";
+  id: string;
+  phase: "verifying" | "saving";
+}
+
 interface TransferAckWire {
   type: "transfer_ack";
   id: string;
@@ -105,6 +113,7 @@ type TransferControlWire =
   | TransferAcceptWire
   | TransferCreditWire
   | TransferEndWire
+  | TransferProgressWire
   | TransferAckWire;
 
 const textEncoder = new TextEncoder();
@@ -222,6 +231,13 @@ export function parseTransferControlWire(raw: string): TransferControlWire | nul
     const { id } = obj;
     if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
     return { type: "transfer_end", id };
+  }
+
+  if (kind === "transfer_progress") {
+    const { id, phase } = obj;
+    if (typeof id !== "string" || !TRANSFER_ID_RE.test(id)) return null;
+    if (phase !== "verifying" && phase !== "saving") return null;
+    return { type: "transfer_progress", id, phase };
   }
 
   if (kind === "transfer_ack") {
@@ -361,6 +377,7 @@ interface IncomingSession {
   replyChannel: RTCDataChannel | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   finalizeTimer: ReturnType<typeof setTimeout> | null;
+  progressInterval: ReturnType<typeof setInterval> | null;
   finalizing: boolean;
   committed: boolean;
   aborted: boolean;
@@ -379,6 +396,8 @@ interface PendingAckWaiter {
   resolve: (ack: TransferAckWire) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  maxTimer: ReturnType<typeof setTimeout>;
+  extendIdle: () => void;
 }
 
 interface ActiveOutboundControl {
@@ -401,8 +420,10 @@ interface RetainedWebBlob {
 export interface FileTransferControllerOptions {
   acceptTimeoutMs?: number;
   ackTimeoutMs?: number;
+  ackMaxWaitMs?: number;
   incomingIdleTimeoutMs?: number;
   finalizeTimeoutMs?: number;
+  finalizeProgressIntervalMs?: number;
   sendDrainTimeoutMs?: number;
   maxFileBytes?: number;
   maxChunksPerFile?: number;
@@ -430,8 +451,10 @@ export class FileTransferController {
   private readonly onUpdate: (item: FileTransferItem) => void;
   private readonly acceptTimeoutMs: number;
   private readonly ackTimeoutMs: number;
+  private readonly ackMaxWaitMs: number;
   private readonly incomingIdleTimeoutMs: number;
   private readonly finalizeTimeoutMs: number;
+  private readonly finalizeProgressIntervalMs: number;
   private readonly sendDrainTimeoutMs: number;
   private readonly maxFileBytes: number;
   private readonly maxChunksPerFile: number;
@@ -485,10 +508,19 @@ export class FileTransferController {
     this.onUpdate = onUpdate;
     this.acceptTimeoutMs = options.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS;
     this.ackTimeoutMs = options.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
-    this.incomingIdleTimeoutMs =
-      options.incomingIdleTimeoutMs ?? DEFAULT_INCOMING_IDLE_TIMEOUT_MS;
     this.finalizeTimeoutMs =
       options.finalizeTimeoutMs ?? DEFAULT_FINALIZE_TIMEOUT_MS;
+    this.ackMaxWaitMs =
+      options.ackMaxWaitMs ??
+      Math.max(
+        DEFAULT_ACK_MAX_WAIT_MS,
+        this.finalizeTimeoutMs + 15_000,
+        this.ackTimeoutMs * 2
+      );
+    this.incomingIdleTimeoutMs =
+      options.incomingIdleTimeoutMs ?? DEFAULT_INCOMING_IDLE_TIMEOUT_MS;
+    this.finalizeProgressIntervalMs =
+      options.finalizeProgressIntervalMs ?? DEFAULT_FINALIZE_PROGRESS_INTERVAL_MS;
     this.sendDrainTimeoutMs =
       options.sendDrainTimeoutMs ?? DEFAULT_SEND_DRAIN_TIMEOUT_MS;
     this.maxFileBytes = options.maxFileBytes ?? MAX_TRANSFER_FILE_BYTES;
@@ -878,17 +910,47 @@ export class FileTransferController {
     this.pendingAccepts.delete(key);
   }
 
+  /**
+   * P2-02 (v0.2.19): Registers an ACK waiter whose idle deadline resets whenever the receiver
+   * reports active `transfer_progress` (verifying/saving), bounded overall by `ackMaxWaitMs`.
+   */
   private registerAckWaiter(
     ackKey: string,
     peerId: string,
     item: FileTransferItem
   ): Promise<TransferAckWire> {
     return new Promise<TransferAckWire>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const failTimeout = (msg: string) => {
+        const w = this.pendingAcks.get(ackKey);
+        if (!w) return;
+        clearTimeout(w.timer);
+        clearTimeout(w.maxTimer);
         this.pendingAcks.delete(ackKey);
-        reject(new Error("Receiver verification ACK timed out"));
-      }, this.ackTimeoutMs);
-      this.pendingAcks.set(ackKey, { peerId, item, resolve, reject, timer });
+        reject(new Error(msg));
+      };
+
+      const startIdleTimer = () =>
+        setTimeout(() => {
+          failTimeout("Receiver verification ACK timed out");
+        }, this.ackTimeoutMs);
+
+      const maxTimer = setTimeout(() => {
+        failTimeout("Receiver verification ACK exceeded maximum wait");
+      }, this.ackMaxWaitMs);
+
+      const waiter: PendingAckWaiter = {
+        peerId,
+        item,
+        resolve,
+        reject,
+        timer: startIdleTimer(),
+        maxTimer,
+        extendIdle: () => {
+          clearTimeout(waiter.timer);
+          waiter.timer = startIdleTimer();
+        },
+      };
+      this.pendingAcks.set(ackKey, waiter);
     });
   }
 
@@ -896,6 +958,7 @@ export class FileTransferController {
     const waiter = this.pendingAcks.get(ackKey);
     if (!waiter) return;
     clearTimeout(waiter.timer);
+    clearTimeout(waiter.maxTimer);
     this.pendingAcks.delete(ackKey);
   }
 
@@ -945,6 +1008,8 @@ export class FileTransferController {
         this.handleIncomingCredit(peerId, parsed);
       } else if (parsed.type === "transfer_end") {
         this.finishIncoming(peerId, parsed.id, dc);
+      } else if (parsed.type === "transfer_progress") {
+        this.handleIncomingProgress(peerId, parsed);
       } else if (parsed.type === "transfer_ack") {
         this.handleIncomingAck(peerId, parsed);
       }
@@ -1080,6 +1145,13 @@ export class FileTransferController {
     outbound.notifyCredit?.();
   }
 
+  private handleIncomingProgress(peerId: string, prog: TransferProgressWire): void {
+    const ackKey = `${peerId}:${prog.id}`;
+    const waiter = this.pendingAcks.get(ackKey);
+    if (!waiter || waiter.peerId !== peerId) return;
+    waiter.extendIdle();
+  }
+
   private handleIncomingAck(peerId: string, ack: TransferAckWire): void {
     const ackKey = `${peerId}:${ack.id}`;
 
@@ -1107,6 +1179,7 @@ export class FileTransferController {
     const waiter = this.pendingAcks.get(ackKey);
     if (!waiter || waiter.peerId !== peerId) return;
     clearTimeout(waiter.timer);
+    clearTimeout(waiter.maxTimer);
     this.pendingAcks.delete(ackKey);
     waiter.resolve(ack);
   }
@@ -1143,6 +1216,24 @@ export class FileTransferController {
       type: "transfer_credit",
       id: transferId,
       bytes,
+    };
+    try {
+      dc.send(JSON.stringify(msg));
+    } catch {
+      // ignore if channel closed simultaneously
+    }
+  }
+
+  private sendProgress(
+    dc: RTCDataChannel | null,
+    transferId: string,
+    phase: "verifying" | "saving"
+  ): void {
+    if (!dc || dc.readyState !== "open") return;
+    const msg: TransferProgressWire = {
+      type: "transfer_progress",
+      id: transferId,
+      phase,
     };
     try {
       dc.send(JSON.stringify(msg));
@@ -1198,6 +1289,10 @@ export class FileTransferController {
     if (session.finalizeTimer) {
       clearTimeout(session.finalizeTimer);
       session.finalizeTimer = null;
+    }
+    if (session.progressInterval) {
+      clearInterval(session.progressInterval);
+      session.progressInterval = null;
     }
   }
 
@@ -1391,6 +1486,7 @@ export class FileTransferController {
       replyChannel,
       idleTimer: null,
       finalizeTimer: null,
+      progressInterval: null,
       finalizing: false,
       committed: false,
       aborted: false,
@@ -1453,7 +1549,18 @@ export class FileTransferController {
     const dc =
       replyChannel ?? session.replyChannel ?? this.getChannelForPeer?.(peerId) ?? null;
 
-    // P2-02 (v0.2.16): Bounded finalization timeout so a hung disk/IPC save never leaks concurrency slots
+    // P2-02 (v0.2.19): Send immediate & periodic progress heartbeats so sender extends ACK wait during slow saves
+    const progressPhase: "verifying" | "saving" = session.useTauriDisk ? "saving" : "verifying";
+    this.sendProgress(dc, session.id, progressPhase);
+    if (this.finalizeProgressIntervalMs > 0) {
+      session.progressInterval = setInterval(() => {
+        if (!session.aborted && !session.committed && !this.disposed) {
+          this.sendProgress(dc, session.id, progressPhase);
+        }
+      }, this.finalizeProgressIntervalMs);
+    }
+
+    // Bounded finalization timeout so a hung disk/IPC save never leaks concurrency slots
     session.finalizeTimer = setTimeout(() => {
       session.finalizeTimer = null;
       if (!session.aborted && !session.committed && !this.disposed) {
@@ -1658,6 +1765,7 @@ export class FileTransferController {
     for (const [ackKey, waiter] of Array.from(this.pendingAcks.entries())) {
       if (waiter.peerId === peerId) {
         clearTimeout(waiter.timer);
+        clearTimeout(waiter.maxTimer);
         this.pendingAcks.delete(ackKey);
         waiter.reject(new Error(reason));
       }
@@ -1695,6 +1803,7 @@ export class FileTransferController {
 
     for (const [ackKey, waiter] of Array.from(this.pendingAcks.entries())) {
       clearTimeout(waiter.timer);
+      clearTimeout(waiter.maxTimer);
       this.pendingAcks.delete(ackKey);
       waiter.reject(new Error("Session ended"));
     }

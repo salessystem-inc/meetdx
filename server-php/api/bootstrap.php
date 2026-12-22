@@ -321,110 +321,263 @@ function meetdx_verify_sqlite_snapshot(string $sqlitePath, array $expectedFinger
 }
 
 /**
- * P1-01 (v0.2.14): Safe, exclusively locked SQLite migration that blocks ALL concurrent writes
- * (including from legacy PHP processes) using SQLite `PRAGMA locking_mode = EXCLUSIVE` + `BEGIN EXCLUSIVE`
- * across snapshot, backup creation, dual integrity+content verification, and cutover.
+ * Atomically writes the migration state file inside the instance directory so concurrent
+ * PHP requests never read/write a partially switched database.
  *
- * @param callable(string, PDO): void|null $beforeCommitHook Optional hook (receives tmpTarget & locked srcPdo) for testing
- * @return array{migrated: bool, status: string, from: string|null, backup: string|null, error: string|null}
+ * @param array<string, mixed> $state
+ */
+function meetdx_write_migration_state(string $statePath, array $state): void
+{
+    $dir = dirname($statePath);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0750, true);
+    }
+    $tmp = $statePath . '.tmp.' . bin2hex(random_bytes(4));
+    $json = json_encode($state, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+    if ($json === false || @file_put_contents($tmp, $json) === false) {
+        @unlink($tmp);
+        throw new RuntimeException('Failed to write migration state file: ' . $statePath);
+    }
+    if (!@rename($tmp, $statePath)) {
+        @unlink($tmp);
+        throw new RuntimeException('Failed to commit migration state file: ' . $statePath);
+    }
+}
+
+/**
+ * Reads an existing migration state file, returning null if absent or unreadable.
+ * @return array<string, mixed>|null
+ */
+function meetdx_read_migration_state(string $statePath): ?array
+{
+    if (!is_file($statePath)) {
+        return null;
+    }
+    $raw = @file_get_contents($statePath);
+    if (!is_string($raw) || trim($raw) === '') {
+        return null;
+    }
+    $decoded = @json_decode($raw, true);
+    return is_array($decoded) ? $decoded : null;
+}
+
+/**
+ * P1-01 (v0.2.19): Admin/recovery utility that restores a verified SQLite backup safely
+ * (even over a 0444 retired sentinel) with integrity_check verification before atomic promotion.
+ *
+ * @return array{restored: bool, path: string, error: string|null}
+ */
+function meetdx_restore_sqlite_from_backup(string $backupPath, string $destPath, ?string $statePath = null): array
+{
+    if (!is_file($backupPath)) {
+        return ['restored' => false, 'path' => $destPath, 'error' => 'Backup file not found: ' . $backupPath];
+    }
+    if (!extension_loaded('pdo_sqlite')) {
+        return ['restored' => false, 'path' => $destPath, 'error' => 'PDO SQLite extension is required.'];
+    }
+
+    $destDir = dirname($destPath);
+    if (!is_dir($destDir) && !@mkdir($destDir, 0750, true) && !is_dir($destDir)) {
+        return ['restored' => false, 'path' => $destPath, 'error' => 'Failed to create destination directory.'];
+    }
+
+    $tmpRestore = $destPath . '.restoring.' . bin2hex(random_bytes(6));
+    try {
+        // 1. Verify backup integrity BEFORE touching destination
+        $bakPdo = new PDO('sqlite:' . $backupPath, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+        $icStmt = $bakPdo->query('PRAGMA integrity_check;');
+        $ic = $icStmt !== false ? strtolower((string) $icStmt->fetchColumn()) : '';
+        if ($icStmt !== false) {
+            $icStmt->closeCursor();
+        }
+        $expectedFp = meetdx_compute_db_fingerprint($bakPdo);
+        $bakPdo = null;
+        if ($ic !== 'ok') {
+            throw new RuntimeException('Backup integrity_check failed: ' . $ic);
+        }
+
+        // 2. Copy to temp file in destination directory and re-verify
+        if (!@copy($backupPath, $tmpRestore) || filesize($tmpRestore) !== filesize($backupPath)) {
+            throw new RuntimeException('Failed to copy backup into temp restore file.');
+        }
+        meetdx_verify_sqlite_snapshot($tmpRestore, $expectedFp, 'Restored DB');
+
+        // 3. Ensure read-only sentinel (if present) is writable before atomic replace
+        if (is_file($destPath)) {
+            @chmod($destPath, 0644);
+        }
+        foreach (['-wal', '-shm'] as $suffix) {
+            if (is_file($destPath . $suffix)) {
+                @chmod($destPath . $suffix, 0644);
+                @unlink($destPath . $suffix);
+            }
+        }
+        if (DIRECTORY_SEPARATOR === '\\' && is_file($destPath)) {
+            @unlink($destPath);
+        }
+        if (!@rename($tmpRestore, $destPath)) {
+            throw new RuntimeException('Failed to promote restored SQLite file.');
+        }
+
+        // Clear failed migration state file if requested after successful restoration
+        if ($statePath !== null && is_file($statePath)) {
+            @unlink($statePath);
+        }
+
+        return ['restored' => true, 'path' => $destPath, 'error' => null];
+    } catch (Throwable $e) {
+        if (is_file($tmpRestore)) {
+            @unlink($tmpRestore);
+        }
+        return ['restored' => false, 'path' => $destPath, 'error' => $e->getMessage()];
+    }
+}
+
+/**
+ * P1-01 (v0.2.19): State-machine SQLite migration guaranteeing ZERO data loss on any failure:
+ *  States: preparing -> verifying -> switching -> completed (state file removed) | failed (state file kept).
+ *  - Concurrent requests block on `.migration.lock` and fail closed if `.migration.state.json` reports `failed`/`switching`.
+ *  - Verified non-public backup is NEVER deleted once verified, even on rollback/error.
+ *  - If failure occurs AFTER sentinel replacement, source DB is safely restored from verified backup
+ *    before rolling back target; if source cannot be restored, BOTH target and backup are preserved.
+ *
+ * @param callable(string, PDO): void|null $beforeCommitHook Test hook invoked while EXCLUSIVE lock held before promotion
+ * @param callable(string, string): void|null $afterSentinelHook Test hook invoked AFTER sentinel replacement (simulates step-6 failure)
+ * @return array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error: string|null}
  */
 function meetdx_migrate_legacy_sqlite(
     string $sourcePath,
     string $targetPath,
     string $backupRoot,
     string $ownerInstanceId,
-    ?callable $beforeCommitHook = null
+    ?callable $beforeCommitHook = null,
+    ?callable $afterSentinelHook = null
 ): array {
     $resultBase = [
-        'migrated' => false,
-        'status'   => 'none',
-        'from'     => null,
-        'backup'   => null,
-        'error'    => null,
+        'migrated'        => false,
+        'status'          => 'none',
+        'from'            => null,
+        'backup'          => null,
+        'source_restored' => false,
+        'error'           => null,
     ];
 
-    if (!is_file($sourcePath) || meetdx_is_migrated_sentinel($sourcePath) || is_file($targetPath)) {
-        return $resultBase;
-    }
+    $statePath = dirname($targetPath) . DIRECTORY_SEPARATOR . '.migration.state.json';
 
     if (!extension_loaded('pdo_sqlite')) {
         return [
-            'migrated' => false,
-            'status'   => 'failed',
-            'from'     => $sourcePath,
-            'backup'   => null,
-            'error'    => 'PDO SQLite extension is required for safe DB migration.',
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $sourcePath,
+            'backup'          => null,
+            'source_restored' => false,
+            'error'           => 'PDO SQLite extension is required for safe DB migration.',
         ];
     }
 
     $targetDir = dirname($targetPath);
     if (!is_dir($targetDir) && !@mkdir($targetDir, 0750, true) && !is_dir($targetDir)) {
         return [
-            'migrated' => false,
-            'status'   => 'failed',
-            'from'     => $sourcePath,
-            'backup'   => null,
-            'error'    => 'Failed to create target instance directory: ' . $targetDir,
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $sourcePath,
+            'backup'          => null,
+            'source_restored' => false,
+            'error'           => 'Failed to create target instance directory: ' . $targetDir,
         ];
     }
 
     if (!is_dir($backupRoot) && !@mkdir($backupRoot, 0750, true) && !is_dir($backupRoot)) {
         return [
-            'migrated' => false,
-            'status'   => 'failed',
-            'from'     => $sourcePath,
-            'backup'   => null,
-            'error'    => 'Failed to create non-public migration backup directory: ' . $backupRoot,
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $sourcePath,
+            'backup'          => null,
+            'source_restored' => false,
+            'error'           => 'Failed to create non-public migration backup directory: ' . $backupRoot,
         ];
     }
 
-    // Step 1: Acquire cross-process flock to serialize competing migration workers
+    // Step 1: Acquire cross-process flock to serialize competing migration & API workers
     $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
     $lockFp = @fopen($lockPath, 'c+');
     if ($lockFp === false) {
         return [
-            'migrated' => false,
-            'status'   => 'failed',
-            'from'     => $sourcePath,
-            'backup'   => null,
-            'error'    => 'Failed to open migration lock file.',
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $sourcePath,
+            'backup'          => null,
+            'source_restored' => false,
+            'error'           => 'Failed to open migration lock file.',
         ];
     }
 
     if (!flock($lockFp, LOCK_EX)) {
         fclose($lockFp);
         return [
-            'migrated' => false,
-            'status'   => 'failed',
-            'from'     => $sourcePath,
-            'backup'   => null,
-            'error'    => 'Failed to acquire exclusive migration lock.',
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $sourcePath,
+            'backup'          => null,
+            'source_restored' => false,
+            'error'           => 'Failed to acquire exclusive migration lock.',
         ];
     }
 
     $tmpTarget = $targetPath . '.migrating.' . bin2hex(random_bytes(6));
     $sentinelTmp = dirname($sourcePath) . DIRECTORY_SEPARATOR . '.meetdx_sentinel_' . bin2hex(random_bytes(6)) . '.tmp';
     $backupDir = null;
+    $backupMain = null;
+    $backupVerified = false;
     $srcPdo = null;
     $promotedTarget = false;
+    $sentinelReplaced = false;
+    $sourceFingerprint = null;
 
     try {
         clearstatcache(true);
+
+        // Check persistent state file first under lock: never overwrite or ignore a failed/incomplete migration
+        $existingState = meetdx_read_migration_state($statePath);
+        if ($existingState !== null) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => (string) ($existingState['source'] ?? $sourcePath),
+                'backup'          => isset($existingState['backup']) ? (string) $existingState['backup'] : null,
+                'source_restored' => (bool) ($existingState['source_restored'] ?? false),
+                'error'           => 'Previous DB migration did not complete cleanly ('
+                    . (string) ($existingState['state'] ?? 'unknown')
+                    . '): '
+                    . (string) ($existingState['error'] ?? 'manual recovery required using verified backup.'),
+            ];
+        }
+
         if (is_file($targetPath)) {
             return [
-                'migrated' => false,
-                'status'   => 'already_migrated',
-                'from'     => null,
-                'backup'   => null,
-                'error'    => null,
+                'migrated'        => false,
+                'status'          => 'already_migrated',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error'           => null,
             ];
         }
         if (!is_file($sourcePath) || meetdx_is_migrated_sentinel($sourcePath)) {
             return $resultBase;
         }
 
-        // Step 2: Acquire SQLite EXCLUSIVE locking_mode on source DB so NO legacy PHP process
-        // can execute UPDATE/INSERT/DELETE while snapshot, backup, and cutover run!
+        // State: preparing
+        meetdx_write_migration_state($statePath, [
+            'state'      => 'preparing',
+            'instance'   => $ownerInstanceId,
+            'source'     => $sourcePath,
+            'target'     => $targetPath,
+            'backup'     => null,
+            'started_at' => time(),
+        ]);
+
+        // Step 2: Acquire SQLite EXCLUSIVE locking_mode on source DB
         $srcPdo = new PDO('sqlite:' . $sourcePath, null, null, [
             PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -439,7 +592,6 @@ function meetdx_migrate_legacy_sqlite(
             throw new RuntimeException('Failed to enter SQLite EXCLUSIVE locking mode: ' . $lmVal);
         }
 
-        // Engage & retain the EXCLUSIVE file lock via a brief write transaction on meta
         $srcPdo->exec('BEGIN EXCLUSIVE;');
         try {
             $srcPdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
@@ -458,7 +610,6 @@ function meetdx_migrate_legacy_sqlite(
             throw $txErr;
         }
 
-        // Verify source integrity & capture deterministic row+content SHA-256 fingerprint under EXCLUSIVE lock
         $srcIntegrityStmt = $srcPdo->query('PRAGMA integrity_check;');
         $srcIntegrity = $srcIntegrityStmt !== false ? strtolower((string) $srcIntegrityStmt->fetchColumn()) : '';
         if ($srcIntegrityStmt !== false) {
@@ -470,7 +621,7 @@ function meetdx_migrate_legacy_sqlite(
 
         $sourceFingerprint = meetdx_compute_db_fingerprint($srcPdo);
 
-        // Step 3: Export BOTH target snapshot AND non-public backup while source EXCLUSIVE lock is held
+        // Step 3: Export BOTH target snapshot AND non-public backup while EXCLUSIVE lock is held
         $backupDir = $backupRoot . DIRECTORY_SEPARATOR . 'backup_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4));
         if (!@mkdir($backupDir, 0750, true) && !is_dir($backupDir)) {
             throw new RuntimeException('Failed to create legacy backup subdirectory.');
@@ -491,7 +642,6 @@ function meetdx_migrate_legacy_sqlite(
             if (is_file($destPath)) {
                 @unlink($destPath);
             }
-            // Fallback: require complete TRUNCATE WAL checkpoint under EXCLUSIVE lock
             $cpStmt = $pdo->query('PRAGMA wal_checkpoint(TRUNCATE);');
             $cpRow = $cpStmt !== false ? $cpStmt->fetch(PDO::FETCH_NUM) : false;
             if ($cpStmt !== false) {
@@ -519,11 +669,22 @@ function meetdx_migrate_legacy_sqlite(
         $exportSnapshot($srcPdo, $tmpTarget);
         $exportSnapshot($srcPdo, $backupMain);
 
+        // State: verifying
+        meetdx_write_migration_state($statePath, [
+            'state'      => 'verifying',
+            'instance'   => $ownerInstanceId,
+            'source'     => $sourcePath,
+            'target'     => $targetPath,
+            'backup'     => $backupMain,
+            'updated_at' => time(),
+        ]);
+
         // Step 4: Verify integrity_check + row counts + content SHA-256 on BOTH target AND backup!
         meetdx_verify_sqlite_snapshot($tmpTarget, $sourceFingerprint, 'Migrated target');
         meetdx_verify_sqlite_snapshot($backupMain, $sourceFingerprint, 'Non-public backup');
+        // Point of backup permanence: from this line onward, $backupMain is NEVER deleted on failure!
+        $backupVerified = true;
 
-        // Stamp owner_instance_id & remove transient migration marker from target snapshot
         $dstPdo = new PDO('sqlite:' . $tmpTarget, null, null, [
             PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -548,29 +709,39 @@ function meetdx_migrate_legacy_sqlite(
             }
         }
 
-        // Optional test hook invoked while $srcPdo STILL holds SQLite EXCLUSIVE lock
         if ($beforeCommitHook !== null) {
             $beforeCommitHook($tmpTarget, $srcPdo);
         }
 
-        // Prepare >=4KiB read-only non-SQLite sentinel file in the same directory as $sourcePath
-        // so rename($sentinelTmp, $sourcePath) is an atomic POSIX replace with ZERO gap!
         if (@file_put_contents($sentinelTmp, meetdx_build_migrated_sentinel_payload()) === false) {
             throw new RuntimeException('Failed to write legacy DB retirement sentinel file.');
         }
         @chmod($sentinelTmp, 0444);
 
-        // Step 5: Atomically promote verified snapshot to targetPath (while source EXCLUSIVE lock is STILL held!)
+        // State: switching (blocks normal API requests from accessing $targetPath until switch finishes)
+        meetdx_write_migration_state($statePath, [
+            'state'      => 'switching',
+            'instance'   => $ownerInstanceId,
+            'source'     => $sourcePath,
+            'target'     => $targetPath,
+            'backup'     => $backupMain,
+            'updated_at' => time(),
+        ]);
+
+        // Step 5: Promote verified snapshot to $targetPath while source EXCLUSIVE lock & switching state are active
         if (!@rename($tmpTarget, $targetPath)) {
             throw new RuntimeException('Failed to atomically commit migrated SQLite file.');
         }
         $promotedTarget = true;
 
-        // Step 6: Retire original source DB atomically into the read-only non-SQLite sentinel so NO
-        // legacy PHP process can re-create an empty SQLite DB or split-brain write at $sourcePath.
+        // Step 6: Atomically retire $sourcePath into the >=4KiB read-only non-SQLite sentinel
         if (DIRECTORY_SEPARATOR === '/') {
             if (!@rename($sentinelTmp, $sourcePath)) {
                 throw new RuntimeException('Failed to retire legacy SQLite DB into read-only sentinel.');
+            }
+            $sentinelReplaced = true;
+            if ($afterSentinelHook !== null) {
+                $afterSentinelHook($sourcePath, $targetPath);
             }
             foreach (['-wal', '-shm'] as $suffix) {
                 $side = $sourcePath . $suffix;
@@ -581,41 +752,49 @@ function meetdx_migrate_legacy_sqlite(
             $srcPdo = null;
         } else {
             $srcPdo = null;
-            foreach (['-wal', '-shm'] as $suffix) {
-                $side = $sourcePath . $suffix;
-                if (is_file($side) && !@unlink($side)) {
-                    throw new RuntimeException('Failed to remove legacy SQLite sidecar: ' . $suffix);
-                }
-            }
             if (is_file($sourcePath) && !@unlink($sourcePath)) {
                 throw new RuntimeException('Failed to remove legacy SQLite DB prior to sentinel placement.');
             }
             if (!@rename($sentinelTmp, $sourcePath)) {
                 throw new RuntimeException('Failed to place legacy DB retirement sentinel.');
             }
+            $sentinelReplaced = true;
+            if ($afterSentinelHook !== null) {
+                $afterSentinelHook($sourcePath, $targetPath);
+            }
+            foreach (['-wal', '-shm'] as $suffix) {
+                $side = $sourcePath . $suffix;
+                if (is_file($side) && !@unlink($side)) {
+                    throw new RuntimeException('Failed to remove legacy SQLite sidecar: ' . $suffix);
+                }
+            }
+        }
+
+        // State: completed -> remove .migration.state.json to open $targetPath to normal API traffic
+        if (is_file($statePath)) {
+            @unlink($statePath);
         }
 
         return [
-            'migrated' => true,
-            'status'   => 'migrated',
-            'from'     => $sourcePath,
-            'backup'   => $backupMain,
-            'error'    => null,
+            'migrated'        => true,
+            'status'          => 'migrated',
+            'from'            => $sourcePath,
+            'backup'          => $backupMain,
+            'source_restored' => false,
+            'error'           => null,
         ];
     } catch (Throwable $e) {
-        // Clear transient fence key on source DB before releasing EXCLUSIVE lock
         if ($srcPdo !== null) {
             try {
-                $srcPdo->exec("DELETE FROM meta WHERE key = 'migration_in_progress';");
+                if (!$sentinelReplaced) {
+                    $srcPdo->exec("DELETE FROM meta WHERE key = 'migration_in_progress';");
+                }
             } catch (Throwable) {
                 // ignore
             }
             $srcPdo = null;
         }
 
-        if ($promotedTarget && is_file($targetPath)) {
-            @unlink($targetPath);
-        }
         if (is_file($sentinelTmp)) {
             @chmod($sentinelTmp, 0644);
             @unlink($sentinelTmp);
@@ -625,21 +804,69 @@ function meetdx_migrate_legacy_sqlite(
                 @unlink($tmpTarget . $suffix);
             }
         }
-        if ($backupDir !== null && is_dir($backupDir)) {
+
+        // P1-01 CRITICAL DATA PROTECTION:
+        // 1. NEVER delete a verified backup ($backupVerified === true).
+        // 2. If $sentinelReplaced is true, restore $sourcePath from $backupMain BEFORE rolling back $targetPath.
+        //    If restoration fails, preserve BOTH $backupMain AND $targetPath!
+        $sourceRestored = false;
+        $targetPreserved = false;
+
+        if ($sentinelReplaced && $backupVerified && is_string($backupMain) && is_file($backupMain)) {
+            $restoreRes = meetdx_restore_sqlite_from_backup($backupMain, $sourcePath, null);
+            $sourceRestored = $restoreRes['restored'];
+        }
+
+        if ($promotedTarget && is_file($targetPath)) {
+            if (!$sentinelReplaced || $sourceRestored) {
+                @unlink($targetPath);
+            } else {
+                // Source could not be restored -> keep verified targetPath intact too!
+                $targetPreserved = true;
+            }
+        }
+
+        // Only remove an UNVERIFIED partial backup directory
+        if (!$backupVerified && $backupDir !== null && is_dir($backupDir)) {
             foreach (@scandir($backupDir) ?: [] as $f) {
                 if ($f !== '.' && $f !== '..') {
+                    @chmod($backupDir . DIRECTORY_SEPARATOR . $f, 0644);
                     @unlink($backupDir . DIRECTORY_SEPARATOR . $f);
                 }
             }
             @rmdir($backupDir);
+            $backupMain = null;
+        }
+
+        // Record failure state if sentinel was touched or target was preserved so API stays safely fenced
+        if ($sentinelReplaced || $targetPreserved) {
+            try {
+                meetdx_write_migration_state($statePath, [
+                    'state'            => 'failed',
+                    'instance'         => $ownerInstanceId,
+                    'source'           => $sourcePath,
+                    'target'           => $targetPath,
+                    'backup'           => $backupVerified ? $backupMain : null,
+                    'source_restored'  => $sourceRestored,
+                    'target_preserved' => $targetPreserved,
+                    'error'            => $e->getMessage(),
+                    'failed_at'        => time(),
+                ]);
+            } catch (Throwable) {
+                // ignore secondary write errors
+            }
+        } elseif (is_file($statePath)) {
+            // Failed cleanly before sentinel replacement; source DB is untouched -> clear transient preparing/verifying state
+            @unlink($statePath);
         }
 
         return [
-            'migrated' => false,
-            'status'   => 'failed',
-            'from'     => $sourcePath,
-            'backup'   => null,
-            'error'    => $e->getMessage(),
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $sourcePath,
+            'backup'          => $backupVerified ? $backupMain : null,
+            'source_restored' => $sourceRestored,
+            'error'           => $e->getMessage(),
         ];
     } finally {
         flock($lockFp, LOCK_UN);
@@ -648,8 +875,54 @@ function meetdx_migrate_legacy_sqlite(
 }
 
 /**
+ * Checks whether an instance directory currently has a pending/failed migration state.
+ * Waits briefly on `.migration.lock` if another worker is actively finishing a migration,
+ * ensuring concurrent API requests never open `$targetPath` mid-switch.
+ *
+ * @return array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error: string|null}|null
+ */
+function meetdx_check_pending_migration_state(string $instanceDir, string $backupRoot): ?array
+{
+    $statePath = $instanceDir . DIRECTORY_SEPARATOR . '.migration.state.json';
+    if (!is_file($statePath)) {
+        return null;
+    }
+
+    $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
+    $lockFp = is_dir($backupRoot) ? @fopen($lockPath, 'c+') : false;
+    if ($lockFp !== false) {
+        // Wait for any in-flight migration worker holding LOCK_EX to finish its cutover
+        flock($lockFp, LOCK_SH);
+        clearstatcache(true);
+        $state = meetdx_read_migration_state($statePath);
+        flock($lockFp, LOCK_UN);
+        fclose($lockFp);
+    } else {
+        $state = meetdx_read_migration_state($statePath);
+    }
+
+    if ($state === null) {
+        // The in-flight migration finished cleanly while we waited on LOCK_SH!
+        return null;
+    }
+
+    return [
+        'migrated'        => false,
+        'status'          => 'failed',
+        'from'            => isset($state['source']) ? (string) $state['source'] : null,
+        'backup'          => isset($state['backup']) ? (string) $state['backup'] : null,
+        'source_restored' => (bool) ($state['source_restored'] ?? false),
+        'error'           => sprintf(
+            'Database migration state is "%s": %s',
+            (string) ($state['state'] ?? 'unknown'),
+            (string) ($state['error'] ?? 'refusing API startup until recovery completes')
+        ),
+    ];
+}
+
+/**
  * @param array<string, mixed> $config
- * @return array{path: string, outside_webroot: bool, mode: string, instance_id: string, migration: array{migrated: bool, status: string, from: string|null, backup: string|null, error: string|null}}
+ * @return array{path: string, outside_webroot: bool, mode: string, instance_id: string, migration: array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error: string|null}}
  */
 function meetdx_resolve_db_path(
     array $config,
@@ -661,7 +934,14 @@ function meetdx_resolve_db_path(
     $publicRoot = meetdx_detect_public_web_root($config, $installDir, $documentRoot);
     $resolvedInstanceId = $instanceId ?: meetdx_resolve_instance_id($config, $installDir, $publicRoot);
     $configured = trim((string) ($config['db_path'] ?? 'auto'));
-    $noMigration = ['migrated' => false, 'status' => 'none', 'from' => null, 'backup' => null, 'error' => null];
+    $noMigration = [
+        'migrated'        => false,
+        'status'          => 'none',
+        'from'            => null,
+        'backup'          => null,
+        'source_restored' => false,
+        'error'           => null,
+    ];
 
     if ($configured !== '' && strtolower($configured) !== 'auto') {
         $normConfigured = meetdx_canonicalize_path($configured);
@@ -703,7 +983,11 @@ function meetdx_resolve_db_path(
             $targetPath = meetdx_canonicalize_path($instanceDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite');
             $migration = $noMigration;
 
-            if (!is_file($targetPath)) {
+            // P1-01 (v0.2.19): Check/wait on `.migration.state.json` BEFORE ever allowing access to $targetPath!
+            $pendingState = meetdx_check_pending_migration_state($instanceDir, $backupRoot);
+            if ($pendingState !== null) {
+                $migration = $pendingState;
+            } elseif (!is_file($targetPath)) {
                 $legacyPublicDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
                 if (is_file($legacyPublicDb) && !meetdx_is_migrated_sentinel($legacyPublicDb)) {
                     $migration = meetdx_migrate_legacy_sqlite(
@@ -728,11 +1012,12 @@ function meetdx_resolve_db_path(
                             );
                         } elseif (!$ignoreShared) {
                             $migration = [
-                                'migrated' => false,
-                                'status'   => 'ambiguous_shared_db',
-                                'from'     => $legacySharedDb,
-                                'backup'   => null,
-                                'error'    => sprintf(
+                                'migrated'        => false,
+                                'status'          => 'ambiguous_shared_db',
+                                'from'            => $legacySharedDb,
+                                'backup'          => null,
+                                'source_restored' => false,
+                                'error'           => sprintf(
                                     'Legacy shared SQLite DB detected (%s). Refusing automatic migration to avoid moving production data into the wrong instance (%s). Set "adopt_legacy_shared_db" => true in config.php of the owning installation, or "ignore_legacy_shared_db" => true on secondary instances.',
                                     $legacySharedDb,
                                     $resolvedInstanceId

@@ -85,7 +85,7 @@ afterEach(() => {
   }
 });
 
-describe("FileTransferController (v0.2.16 full hardening suite)", () => {
+describe("FileTransferController (v0.2.19 full hardening suite)", () => {
   it("completes transfer_accept -> chunks -> SHA-256 ACK and serializes multiple files without mixing", async () => {
     let urlSeq = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:mock-${++urlSeq}`);
@@ -1094,6 +1094,77 @@ describe("FileTransferController (v0.2.16 full hardening suite)", () => {
     await sender.sendFileToPeers(makeFakeFile("paced.bin", "P".repeat(256 * 1024)), channels);
 
     expect(creditMessagesSeen).toBeGreaterThanOrEqual(2);
+    expect(Array.from(senderItems.values())[0].status).toBe("verified");
+    expect(Array.from(receiverItems.values())[0].status).toBe("saved");
+
+    sender.dispose();
+    receiver.dispose();
+  });
+  it("P2-02 / CI (v0.2.19): slow native disk save exceeding sender base ackTimeoutMs succeeds cleanly via transfer_progress heartbeats", async () => {
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+
+    const { StreamingSha256 } = await import("./sha256");
+    let hasher: InstanceType<typeof StreamingSha256> | null = null;
+    let written = 0;
+
+    mockTauriInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "transfer_receive_begin") {
+        hasher = new StreamingSha256();
+        written = 0;
+        return { transfer_id: "ok" };
+      }
+      if (cmd === "transfer_receive_chunk") {
+        const buf = payload as ArrayBuffer;
+        hasher?.update(buf);
+        written += buf.byteLength;
+        return written;
+      }
+      if (cmd === "transfer_receive_finish") {
+        // Takes 160ms (> sender's 60ms base ackTimeoutMs, < receiver's 600ms finalizeTimeoutMs)
+        await new Promise((r) => setTimeout(r, 160));
+        return {
+          saved_path: "/slow_usb/report.bin",
+          bytes_written: written,
+          sha256: hasher!.digestHex(),
+        };
+      }
+      return {};
+    });
+
+    const pair = new LinkedChannelPair();
+    const senderItems = new Map<string, FileTransferItem>();
+    const receiverItems = new Map<string, FileTransferItem>();
+    let progressHeartbeats = 0;
+
+    const sender = new FileTransferController((i) => senderItems.set(i.id, i), {
+      acceptTimeoutMs: 2000,
+      ackTimeoutMs: 60, // Shorter than 160ms save -> would FALSELY FAIL without transfer_progress!
+      ackMaxWaitMs: 1000,
+    });
+    const receiver = new FileTransferController((i) => receiverItems.set(i.id, i), {
+      finalizeTimeoutMs: 600,
+      finalizeProgressIntervalMs: 20, // Emits progress heartbeat every 20ms during 160ms save
+      getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+    });
+
+    pair.a.onDeliver = (data) => {
+      if (typeof data === "string" && data.includes('"transfer_progress"')) {
+        progressHeartbeats += 1;
+      }
+      sender.handleIncoming("peer_b", data);
+    };
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", pair.a as unknown as RTCDataChannel],
+    ]);
+
+    await sender.sendFileToPeers(makeFakeFile("slow_save.bin", "S".repeat(65_536)), channels);
+
+    expect(progressHeartbeats).toBeGreaterThanOrEqual(3);
     expect(Array.from(senderItems.values())[0].status).toBe("verified");
     expect(Array.from(receiverItems.values())[0].status).toBe("saved");
 
