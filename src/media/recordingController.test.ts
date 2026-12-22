@@ -29,7 +29,7 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(r2).toEqual({ kind: "ignored" });
     expect(startSpy).toHaveBeenCalledTimes(1);
 
-    resolveStart({ isNative: true, stop: stopSpy });
+    resolveStart({ id: "rec-1", stop: stopSpy });
     expect(await p1).toEqual({ kind: "started" });
     expect(ctrl.currentPhase).toBe("recording");
 
@@ -63,7 +63,7 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.currentPhase).toBe("idle");
 
     // Late recording handle arrives -> MUST be stopped immediately and NOT left unmanaged!
-    resolveStart({ isNative: true, stop: lateStopSpy });
+    resolveStart({ id: "rec-late", stop: lateStopSpy });
     expect(await startPromise).toEqual({ kind: "ignored" });
     expect(lateStopSpy).toHaveBeenCalledTimes(1);
     expect(ctrl.currentPhase).toBe("idle");

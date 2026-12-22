@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.21 (2026-12-22)
+- **TypeScript strict 型チェック修正 (`TS2540` / `TS2353`)**:
+  - `src/media/callMediaController.test.ts` で読み取り専用プロパティ `MediaStreamTrack.readyState` へ直接代入していた 2 箇所を、`FakeTrack.setReadyState()` ヘルパー経由の更新へ修正。
+  - `src/media/recordingController.test.ts` のモックオブジェクトを `ActiveLocalRecording` の実型定義（`{ id: string; stop: ... }`）へ整合。
+
 ## v0.2.20 (2026-12-22)
 v0.2.19 徹底レビューの全 8 項目（P1 2件・P2 3件・CI 3件）をすべて実装し、「接続処理中の即時ミュート・即時停止」と「DB 移行状態異常時の完全 fail-closed」を完成させたリリースです。
 

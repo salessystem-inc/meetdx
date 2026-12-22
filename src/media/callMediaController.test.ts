@@ -6,6 +6,7 @@ import {
 
 interface FakeTrack extends MediaStreamTrack {
   stop: ReturnType<typeof vi.fn>;
+  setReadyState: (state: MediaStreamTrackState) => void;
   triggerEnded: () => void;
 }
 
@@ -25,6 +26,9 @@ function makeFakeTrack(kind: "audio" | "video", id: string): FakeTrack {
     removeEventListener: vi.fn((ev: string, fn: () => void) => {
       if (ev === "ended") endedListeners.delete(fn);
     }),
+    setReadyState: (state: MediaStreamTrackState) => {
+      tr.readyState = state;
+    },
     triggerEnded: () => {
       tr.readyState = "ended";
       for (const fn of Array.from(endedListeners)) {
@@ -45,7 +49,7 @@ function makeFakeStream(id: string, tracks: FakeTrack[]): MediaStream {
   } as unknown as MediaStream;
 }
 
-describe("CallMediaController (v0.2.20 full hardening suite)", () => {
+describe("CallMediaController (v0.2.21 full hardening suite)", () => {
   it("P1-02: muting mic & camera while getUserMedia is pending ensures new tracks are disabled BEFORE and AFTER replaceLocalStreamTracks", async () => {
     const initialA = makeFakeTrack("audio", "a0");
     const initialV = makeFakeTrack("video", "v0");
@@ -280,7 +284,7 @@ describe("CallMediaController (v0.2.20 full hardening suite)", () => {
     ctrl.completeJoin(joined.epoch, client);
 
     // Simulate USB mic disconnect: track becomes readyState="ended" while STILL inside stream.getAudioTracks() (length=1)!
-    unpluggedMic.readyState = "ended";
+    unpluggedMic.setReadyState("ended");
     expect(ctrl.stream?.getAudioTracks().length).toBe(1);
 
     // User toggles mute OFF -> ON: controller MUST detect no live audio track and re-acquire!
@@ -299,7 +303,7 @@ describe("CallMediaController (v0.2.20 full hardening suite)", () => {
     const recoveredStream2 = makeFakeStream("s2", [recoveredMic2, makeFakeTrack("video", "cam-1c")]);
     openStream.mockResolvedValueOnce(recoveredStream2);
 
-    recoveredMic.readyState = "ended";
+    recoveredMic.setReadyState("ended");
     ctrl.handleDevicesChanged();
     await new Promise((r) => setTimeout(r, 20));
     expect(ctrl.stream).toBe(recoveredStream2);
