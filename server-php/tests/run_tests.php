@@ -1139,5 +1139,166 @@ run_test('P1-01 / CI (v0.2.19): Concurrent PHP request during switching state is
     }
 }, $passed, $failed);
 
+run_test('P1-02 / CI (v0.2.20): Corrupted, empty, invalid-schema, or unreadable .migration.state.json fails closed (503 MIGRATION_FAILED)', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_corrupt_state_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'app';
+    mkdir($installDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        $instanceId = meetdx_resolve_instance_id(['db_path' => 'auto'], $installDir, $httpdocs);
+        $outsideRoot = $sandbox . DIRECTORY_SEPARATOR . 'meetdx-data';
+        $instanceDir = $outsideRoot . DIRECTORY_SEPARATOR . $instanceId;
+        $backupRoot = $outsideRoot . DIRECTORY_SEPARATOR . '_legacy_backups';
+        $targetPath = $instanceDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $statePath = $instanceDir . DIRECTORY_SEPARATOR . '.migration.state.json';
+        mkdir($instanceDir, 0750, true);
+        mkdir($backupRoot, 0750, true);
+
+        // Seed a valid target DB so normal resolution WOULD succeed if state file were ignored
+        $seed = meetdx_open_db($targetPath);
+        $seed = null;
+
+        $badCases = [
+            'empty file'      => '',
+            'whitespace only' => "   \n\t ",
+            'truncated json'  => '{"state":"switching",',
+            'missing state'   => '{"error":"oops"}',
+            'unknown state'   => '{"state":"mystery"}',
+            'json scalar'     => 'null',
+        ];
+
+        foreach ($badCases as $label => $content) {
+            file_put_contents($statePath, $content);
+            $res = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+            assert_same('failed', $res['migration']['status'], "resolve_db_path fails closed on {$label}");
+            $cfg = [
+                'db_path'          => $res['path'],
+                'instance_id'      => $res['instance_id'],
+                '_db_migration'    => $res['migration'],
+                '_web_root'        => $installDir,
+                '_public_web_root' => $httpdocs,
+            ];
+            assert_api_error(
+                fn () => meetdx_enforce_storage_protection($cfg, 'Apache/2.4.58', $httpdocs, []),
+                'MIGRATION_FAILED',
+                503,
+                "storage protection rejects {$label} with 503 MIGRATION_FAILED"
+            );
+            assert_api_error(
+                fn () => meetdx_open_db($targetPath),
+                'MIGRATION_FAILED',
+                503,
+                "meetdx_open_db refuses to open DB on {$label}"
+            );
+        }
+
+        // Unreadable file (chmod 0000) when running as non-root on Unix
+        if (DIRECTORY_SEPARATOR === '/' && (!function_exists('posix_geteuid') || posix_geteuid() !== 0)) {
+            file_put_contents($statePath, '{"state":"completed"}');
+            @chmod($statePath, 0000);
+            $resUnreadable = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+            @chmod($statePath, 0644);
+            assert_same('failed', $resUnreadable['migration']['status'], 'unreadable state file fails closed');
+        }
+
+        // Removing the state file restores normal DB access cleanly
+        @unlink($statePath);
+        $okRes = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('none', $okRes['migration']['status'], 'normal resolution succeeds once state file is absent');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P1-02 / CI (v0.2.20): Normal API request waits on LOCK_SH during active LOCK_EX migration and sees finalized DB without race', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_lock_sync_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'app';
+    mkdir($installDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        $legacyDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+        $pdo = meetdx_open_db($legacyDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Synchronized Cutover Room', null, 8, 'sync-cut-01', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        $instanceId = meetdx_resolve_instance_id(['db_path' => 'auto'], $installDir, $httpdocs);
+        $outsideRoot = $sandbox . DIRECTORY_SEPARATOR . 'meetdx-data';
+        $instanceDir = $outsideRoot . DIRECTORY_SEPARATOR . $instanceId;
+        $backupRoot = $outsideRoot . DIRECTORY_SEPARATOR . '_legacy_backups';
+        $targetPath = $instanceDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        mkdir($instanceDir, 0750, true);
+        mkdir($backupRoot, 0750, true);
+
+        // Hold LOCK_EX + write 'switching' state from a child worker for 250ms, then complete migration cleanly
+        $bootstrapPath = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'api' . DIRECTORY_SEPARATOR . 'bootstrap.php';
+        $migratorCode = sprintf(
+            'require %s; $r = meetdx_migrate_legacy_sqlite(%s, %s, %s, %s, function() { usleep(250000); }); echo json_encode($r);',
+            var_export($bootstrapPath, true),
+            var_export($legacyDb, true),
+            var_export($targetPath, true),
+            var_export($backupRoot, true),
+            var_export($instanceId, true)
+        );
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = proc_open([PHP_BINARY, '-r', $migratorCode], $spec, $pipes);
+        assert_true(is_resource($proc), 'spawned slow migrator worker');
+        fclose($pipes[0]);
+
+        // Give worker 60ms to acquire LOCK_EX and enter migration
+        usleep(60000);
+
+        // Now run normal API resolution concurrently -> MUST wait cleanly on LOCK_SH and observe finalized DB!
+        $apiRes = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        $migOut = stream_get_contents($pipes[1]);
+        $migErr = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $exitCode = proc_close($proc);
+
+        assert_same(0, $exitCode, 'migrator exited 0 (stderr=' . $migErr . ')');
+        $migJson = json_decode((string) $migOut, true);
+        assert_true(is_array($migJson) && ($migJson['migrated'] ?? false) === true, 'migrator completed cleanly');
+        assert_same(null, $apiRes['migration']['error'], 'concurrent API saw zero migration errors after LOCK_SH wait');
+
+        $apiPdo = meetdx_open_db($apiRes['path']);
+        $apiSvc = new SignalingService($apiPdo, $baseCfg);
+        assert_same('Synchronized Cutover Room', $apiSvc->getRoomInfo('sync-cut-01', 1_700_000_010)['title'], 'concurrent API reads finalized migrated room');
+        $apiPdo = null;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

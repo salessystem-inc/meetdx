@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.20 (2026-12-22)
+v0.2.19 徹底レビューの全 8 項目（P1 2件・P2 3件・CI 3件）をすべて実装し、「接続処理中の即時ミュート・即時停止」と「DB 移行状態異常時の完全 fail-closed」を完成させたリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 接続処理中 MediaStream の即時ミュート・即時停止 (`src/media/callMediaController.ts`)**: `CallMediaController` に接続処理中ストリーム集合（`pendingStreams`）を追加。`replaceLocalStreamTracks()` の非同期完了前でも、`setAudioMuted()` / `setVideoMuted()` が `activeStream` と `pendingStreams` の双方へ即座にミュートを反映し、`leaveCall()` / `dispose()` が双方の全トラックを同期的に即時停止する設計へ完成。
+- **P1-02 SQLite 移行状態ファイル異常時の完全 fail-closed と通常 API の排他同期 (`server-php/api/bootstrap.php`)**:
+  - `meetdx_read_migration_state()` を 3 値識別（`absent` / `valid` / `corrupt`）へ刷新し、空ファイル・破損 JSON・不正スキーマ・読み取り不可ファイルすべてを `503 MIGRATION_FAILED` で厳格に遮断。
+  - `meetdx_resolve_db_path()` 内の状態ファイル検証とターゲット DB 存在確認、および `meetdx_open_db()` の PDO 接続直前に `.migration.lock` の共有ロック（`LOCK_SH`）同期を適用し、移行中ワーカーと通常 API リクエストの TOCTOU 競合を根絶。
+
+### P2：重要な不具合の修正
+- **P2-01 ロビー選択デバイスと入室時使用デバイスの一致保証 (`src/media/callMediaController.ts`)**: プレビューストリームが実際に取得した `(activeStreamCameraId, activeStreamMicId)` を保持し、`beginJoin()` で選択中デバイスと完全一致する場合のみ再利用。ロビーで別カメラへ切替直後に入室しても旧カメラを使わず確実に新カメラを取得。
+- **P2-02 終了済みカメラ・マイクトラックの再取得・自動復旧 (`src/media/callMediaController.ts`, `src/App.tsx`)**: 再取得条件をトラック配列長ではなく `readyState === "live"` の有無へ変更。さらにトラックの `ended` イベント監視と `devicechange` 時の `handleDevicesChanged()` 自動復旧を追加。
+- **P2-03 録画開始・終了の状態管理と二重開始防止 (`src/media/recordingController.ts`, `src/App.tsx`)**: `RecordingController`（`idle` → `starting` → `recording` → `stopping`）を新設し、開始中・終了中の連打を無視（ボタンも非活性化）。退室時の `forceStopDetached()` で開始待ち中の遅着録画ハンドルも確実に停止。
+
+### CI・回帰テスト拡充
+- **PHP SQLite 結合テスト（26 件）**: 空・破損 JSON・不正スキーマ・読み取り不可 `.migration.state.json` での `503 MIGRATION_FAILED`（Test 25）、および `proc_open` による `LOCK_EX` 移行中ワーカーと通常 API の同時アクセス `LOCK_SH` 同期テスト（Test 26）を追加。
+- **Vitest ユニットテスト（48 件）**: `callMediaController.test.ts` に `replaceLocalStreamTracks` 完了**前**の即時ミュート＆即時退室検証、ロビーデバイス変更直後の入室検証、USB マイク切断（`ended` 残存）後の再取得＆`devicechange` 復旧検証を追加。新設 `recordingController.test.ts`（2 件）で連打二重開始防止と開始中離脱の遅着停止を検証。
+
 ## v0.2.19 (2026-12-22)
 v0.2.18 徹底レビューの全 8 項目（P1 2件・P2 3件・CI 3件）をすべて実装し、ゼロデータ消失の SQLite 状態遷移移行と `CallMediaController` によるメディア・ミュート一元管理を完成させたリリースです。
 

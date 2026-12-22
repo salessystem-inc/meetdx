@@ -20,12 +20,14 @@ import {
   fetchRuntimeInfo,
   getScreenShareSources,
   recoverIncompleteRecordings,
-  startPlatformRecording,
   startPlatformScreenShare,
-  type ActiveLocalRecording,
   type ActiveScreenShare,
   type RuntimeInfo,
 } from "./media/platformMedia";
+import {
+  RecordingController,
+  type RecordingPhase,
+} from "./media/recordingController";
 import {
   buildInviteUrl,
   loadPersistedSettings,
@@ -208,12 +210,17 @@ export const App: React.FC = () => {
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
   const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
-  const [activeRec, setActiveRec] = useState<ActiveLocalRecording | null>(null);
+  const [recordingPhase, setRecordingPhase] = useState<RecordingPhase>("idle");
 
   const clientRef = useRef<MeetClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeShareRef = useRef<ActiveScreenShare | null>(null);
-  const activeRecRef = useRef<ActiveLocalRecording | null>(null);
+  const recCtrlRef = useRef<RecordingController | null>(null);
+  if (!recCtrlRef.current) {
+    recCtrlRef.current = new RecordingController({
+      onPhaseChange: setRecordingPhase,
+    });
+  }
   const peerNameRef = useRef<Record<string, string>>({});
   const fileTransferRef = useRef<FileTransferController | null>(null);
   const mediaCtrlRef = useRef<CallMediaController | null>(null);
@@ -283,10 +290,6 @@ export const App: React.FC = () => {
     activeShareRef.current = activeShare;
   }, [activeShare]);
 
-  useEffect(() => {
-    activeRecRef.current = activeRec;
-  }, [activeRec]);
-
   const peerNameMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const p of peers) map[p.peer_id] = p.display_name;
@@ -309,17 +312,8 @@ export const App: React.FC = () => {
     // 1. Invalidate call epoch, detach old device-switch queue, and synchronously stop camera/mic tracks
     mediaCtrlRef.current?.leaveCall();
 
-    // 2. Detach & finalize recording asynchronously without ever blocking media shutdown
-    const activeRecNow = activeRecRef.current;
-    if (activeRecNow) {
-      activeRecRef.current = null;
-      setActiveRec(null);
-      const stopPromise = activeRecNow.stop().catch(() => {});
-      void Promise.race([
-        stopPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
-      ]);
-    }
+    // 2. Detach & finalize recording asynchronously (also cancels any in-flight 'starting' recording)
+    recCtrlRef.current?.forceStopDetached(10_000);
 
     // 3. Synchronously stop all screen-share tracks (video + system audio) then finish native cleanup
     const activeShareNow = activeShareRef.current;
@@ -413,6 +407,7 @@ export const App: React.FC = () => {
     };
     const onDeviceChange = () => {
       void enumerateAvDevices().then(setDevices).catch(() => {});
+      mediaCtrlRef.current?.handleDevicesChanged();
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
@@ -856,40 +851,24 @@ export const App: React.FC = () => {
   };
 
   const toggleRecording = async () => {
-    const myEpoch = (mediaCtrlRef.current?.currentEpoch ?? 0);
-    const existingRec = activeRecRef.current;
-    if (existingRec) {
-      const rec = existingRec;
-      activeRecRef.current = null;
-      setActiveRec(null);
-      try {
-        const res = await rec.stop();
-        if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
-          setNotice(
-            `${res.location} (${(res.totalBytes / 1024 / 1024).toFixed(2)} MB)`
-          );
-        }
-      } catch (e) {
-        if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
-          setError(e instanceof Error ? e.message : String(e));
-        }
-      }
-      return;
-    }
-
+    const recCtrl = recCtrlRef.current;
+    if (!recCtrl) return;
+    const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
     const targetStream = activeShareRef.current?.stream ?? (mediaCtrlRef.current?.stream ?? null);
-    if (!targetStream) {
-      setError("No active video or screen stream to record.");
-      return;
-    }
     try {
-      const rec = await startPlatformRecording(roomId || "room", targetStream);
-      if ((mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch) {
-        void rec.stop().catch(() => {});
-        return;
+      const res = await recCtrl.toggle({
+        roomId: roomId || "room",
+        targetStream,
+        getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+      });
+      if (
+        res.kind === "stopped" &&
+        (mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch
+      ) {
+        setNotice(
+          `${res.location} (${(res.totalBytes / 1024 / 1024).toFixed(2)} MB)`
+        );
       }
-      activeRecRef.current = rec;
-      setActiveRec(rec);
     } catch (e) {
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
@@ -1166,7 +1145,7 @@ export const App: React.FC = () => {
           <span className="status-chip" data-testid="participants-chip">
             {t("participantsCount", { count: peers.length })}
           </span>
-          {activeRec && <span className="status-chip rec">● REC</span>}
+          {recordingPhase === "recording" && <span className="status-chip rec">● REC</span>}
           <button type="button" className="lang-btn" onClick={toggleLocale}>
             {locale === "ja" ? "EN" : "JA"}
           </button>
@@ -1398,8 +1377,13 @@ export const App: React.FC = () => {
         <button type="button" data-testid="screen-share-btn" onClick={openOrStopScreenShare}>
           {activeShare ? t("shareStop") : t("shareStart")}
         </button>
-        <button type="button" data-testid="record-btn" onClick={toggleRecording}>
-          {activeRec ? t("recStop") : t("recStart")}
+        <button
+          type="button"
+          data-testid="record-btn"
+          disabled={recordingPhase === "starting" || recordingPhase === "stopping"}
+          onClick={toggleRecording}
+        >
+          {recordingPhase === "recording" ? t("recStop") : t("recStart")}
         </button>
         <button type="button" onClick={() => fileInputRef.current?.click()}>
           {t("sendFile")}

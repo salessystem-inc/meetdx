@@ -35,14 +35,14 @@ function stopAllTracks(stream: MediaStream | null | undefined): void {
 }
 
 /**
- * Unified Media Lifecycle Controller (v0.2.19):
- *  - P1-02: Maintains authoritative synchronous mute state (`audioMuted` / `videoMuted`) and
- *    re-applies latest mute flags to any newly acquired MediaStream BOTH before and after
- *    async `replaceLocalStreamTracks()`, guaranteeing mute/OFF always wins over device switches.
- *  - P2-01: Isolates each meeting epoch's device-switch queue (`deviceSwitchChain` is reset on
- *    every call boundary) so a hung `getUserMedia` from Meeting A NEVER blocks Meeting B.
- *  - P2-03: Enforces explicit MediaStream ownership across `"lobby" | "joining" | "in_call" | "leaving"`
- *    so late-resolving lobby previews NEVER stop or overwrite a stream owned by joining/in-call.
+ * Unified Media Lifecycle Controller (v0.2.20):
+ *  - P1-01: Tracks BOTH `activeStream` AND in-flight `pendingStreams` (during async replaceTrack).
+ *    Mute operations immediately disable tracks across ALL managed streams, and leaveCall()/dispose()
+ *    synchronously stop every track across BOTH `activeStream` and `pendingStreams`.
+ *  - P2-01: Tracks the exact `(activeStreamCameraId, activeStreamMicId)` of the active preview stream;
+ *    `beginJoin()` only reuses a lobby preview when BOTH camera & microphone selections match.
+ *  - P2-02: Checks `readyState === "live"` (not array length) for ended/unplugged USB devices,
+ *    listens to track `"ended"` events, and supports automatic recovery on `devicechange`.
  */
 export class CallMediaController {
   private readonly callbacks: CallMediaControllerCallbacks;
@@ -55,13 +55,19 @@ export class CallMediaController {
   private lobbySeq = 0;
 
   private activeStream: MediaStream | null = null;
+  private activeStreamCameraId: string | null = null;
+  private activeStreamMicId: string | null = null;
+  /** P1-01 (v0.2.20): Streams currently being attached/replaced via async WebRTC calls */
+  private pendingStreams = new Set<MediaStream>();
+  private trackEndedCleanups: Array<() => void> = [];
+
   private activeClient: MediaTrackClientAdapter | null = null;
   private audioMuted = false;
   private videoMuted = false;
   private selectedCameraId = "";
   private selectedMicId = "";
 
-  // Per-call-epoch isolated device switch queue (reset on every meeting boundary, P2-01)
+  // Per-call-epoch isolated device switch queue (reset on every meeting boundary)
   private epochSwitchChain: Promise<void> = Promise.resolve();
   private epochSwitchSeq = 0;
 
@@ -93,9 +99,10 @@ export class CallMediaController {
     return this.videoMuted;
   }
 
-  /**
-   * Synchronously enforces authoritative mute flags on every track of `stream`.
-   */
+  public get pendingStreamCount(): number {
+    return this.pendingStreams.size;
+  }
+
   public applyAuthoritativeMuteFlags(stream: MediaStream | null): void {
     if (!stream) return;
     for (const tr of stream.getAudioTracks()) {
@@ -106,33 +113,103 @@ export class CallMediaController {
     }
   }
 
+  private hasLiveTrackOfKind(
+    stream: MediaStream | null,
+    kind: "audio" | "video"
+  ): boolean {
+    if (!stream) return false;
+    const tracks =
+      kind === "audio" ? stream.getAudioTracks() : stream.getVideoTracks();
+    return tracks.some((tr) => tr.readyState === "live");
+  }
+
+  private forEachManagedStream(fn: (stream: MediaStream) => void): void {
+    if (this.activeStream) {
+      fn(this.activeStream);
+    }
+    for (const pending of this.pendingStreams) {
+      if (pending !== this.activeStream) {
+        fn(pending);
+      }
+    }
+  }
+
+  private clearTrackEndedListeners(): void {
+    for (const cleanup of this.trackEndedCleanups) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+    }
+    this.trackEndedCleanups = [];
+  }
+
   /**
-   * P2-03: Acquires or updates the lobby preview stream ONLY while phase === "lobby".
-   * Any preview resolving after `beginJoin()` is immediately stopped without touching join/call media.
+   * P2-02: Watches active call tracks for unexpected hardware disconnect (`ended`) and triggers
+   * automatic device re-acquisition if the user has that media kind enabled.
    */
+  private bindTrackEndedListeners(stream: MediaStream | null): void {
+    this.clearTrackEndedListeners();
+    if (!stream) return;
+
+    for (const tr of stream.getTracks()) {
+      if (typeof tr.addEventListener !== "function") continue;
+      const onEnded = () => {
+        if (this.getPhase() !== "in_call" || this.activeStream !== stream) {
+          return;
+        }
+        const needAudio = tr.kind === "audio" && !this.audioMuted;
+        const needVideo = tr.kind === "video" && !this.videoMuted;
+        if (needAudio || needVideo) {
+          void this.switchDevices(this.selectedCameraId, this.selectedMicId);
+        }
+      };
+      tr.addEventListener("ended", onEnded, { once: true });
+      this.trackEndedCleanups.push(() => {
+        if (typeof tr.removeEventListener === "function") {
+          tr.removeEventListener("ended", onEnded);
+        }
+      });
+    }
+  }
+
+  private setActiveStream(
+    stream: MediaStream | null,
+    cameraId: string | null,
+    micId: string | null
+  ): void {
+    this.activeStream = stream;
+    this.activeStreamCameraId = stream ? cameraId : null;
+    this.activeStreamMicId = stream ? micId : null;
+    this.bindTrackEndedListeners(stream);
+    this.callbacks.onStreamChange?.(stream);
+  }
+
   public async requestLobbyPreview(sel: {
     cameraId?: string;
     microphoneId?: string;
     audioMuted: boolean;
     videoMuted: boolean;
   }): Promise<MediaStream | null> {
-    if (this.phase !== "lobby") {
+    if (this.getPhase() !== "lobby") {
       return null;
     }
     const myLobbySeq = ++this.lobbySeq;
-    this.selectedCameraId = sel.cameraId ?? "";
-    this.selectedMicId = sel.microphoneId ?? "";
+    const reqCamId = sel.cameraId ?? "";
+    const reqMicId = sel.microphoneId ?? "";
+    this.selectedCameraId = reqCamId;
+    this.selectedMicId = reqMicId;
     this.audioMuted = sel.audioMuted;
     this.videoMuted = sel.videoMuted;
 
     const newStream = await this.openStreamFn({
-      cameraId: this.selectedCameraId || undefined,
-      microphoneId: this.selectedMicId || undefined,
+      cameraId: reqCamId || undefined,
+      microphoneId: reqMicId || undefined,
       audioEnabled: !this.audioMuted,
       videoEnabled: !this.videoMuted,
     });
 
-    // If user clicked Join (phase !== "lobby") or changed lobby devices while pending -> discard safely
     if (this.getPhase() !== "lobby" || this.getLobbySeq() !== myLobbySeq) {
       stopAllTracks(newStream);
       return null;
@@ -140,8 +217,7 @@ export class CallMediaController {
 
     this.applyAuthoritativeMuteFlags(newStream);
     const oldStream = this.activeStream;
-    this.activeStream = newStream;
-    this.callbacks.onStreamChange?.(newStream);
+    this.setActiveStream(newStream, reqCamId, reqMicId);
     if (oldStream && oldStream !== newStream) {
       stopAllTracks(oldStream);
     }
@@ -153,8 +229,8 @@ export class CallMediaController {
   }
 
   /**
-   * P2-03 & P2-01: Atomically transitions `lobby -> joining`, cancels any pending lobby preview,
-   * starts a fresh call epoch & isolated device-switch queue, and transfers or acquires the initial stream.
+   * P2-01 (v0.2.20): Reuses existing lobby preview ONLY if it has live tracks AND its acquired
+   * `(activeStreamCameraId, activeStreamMicId)` match the user's current selection.
    */
   public async beginJoin(opts: {
     cameraId?: string;
@@ -166,12 +242,13 @@ export class CallMediaController {
     this.setPhase("joining");
 
     const joinEpoch = ++this.callEpoch;
-    // Fresh isolated queue for the new meeting (never waits on any prior meeting's hung getUserMedia)
     this.epochSwitchChain = Promise.resolve();
     this.epochSwitchSeq = 0;
 
-    this.selectedCameraId = opts.cameraId ?? "";
-    this.selectedMicId = opts.microphoneId ?? "";
+    const reqCamId = opts.cameraId ?? "";
+    const reqMicId = opts.microphoneId ?? "";
+    this.selectedCameraId = reqCamId;
+    this.selectedMicId = reqMicId;
     this.audioMuted = opts.audioMuted;
     this.videoMuted = opts.videoMuted;
     this.callbacks.onMuteChange?.({
@@ -179,21 +256,23 @@ export class CallMediaController {
       videoMuted: this.videoMuted,
     });
 
-    // Reuse live lobby stream if available (ownership now transferred to "joining")
     let stream = this.activeStream;
     const hasLiveTrack = Boolean(
       stream && stream.getTracks().some((tr) => tr.readyState === "live")
     );
+    const deviceMatches =
+      this.activeStreamCameraId === reqCamId &&
+      this.activeStreamMicId === reqMicId;
     let acquiredInJoin = false;
 
-    if (!stream || !hasLiveTrack) {
-      if (stream) {
-        stopAllTracks(stream);
-        this.activeStream = null;
-      }
+    if (!stream || !hasLiveTrack || !deviceMatches) {
+      const stalePreview = stream;
+      this.setActiveStream(null, null, null);
+      stopAllTracks(stalePreview);
+
       const fresh = await this.openStreamFn({
-        cameraId: this.selectedCameraId || undefined,
-        microphoneId: this.selectedMicId || undefined,
+        cameraId: reqCamId || undefined,
+        microphoneId: reqMicId || undefined,
         audioEnabled: !this.audioMuted,
         videoEnabled: !this.videoMuted,
       });
@@ -205,20 +284,17 @@ export class CallMediaController {
 
       stream = fresh;
       acquiredInJoin = Boolean(fresh);
-      this.activeStream = stream;
-      this.callbacks.onStreamChange?.(stream);
+      this.applyAuthoritativeMuteFlags(stream);
+      this.setActiveStream(stream, reqCamId, reqMicId);
+    } else {
+      this.applyAuthoritativeMuteFlags(stream);
     }
 
-    this.applyAuthoritativeMuteFlags(stream);
     return { epoch: joinEpoch, stream, acquiredInJoin };
   }
 
-  /**
-   * Finalizes `joining -> in_call` once MeetClient.join() succeeds.
-   * Returns false if the epoch was invalidated during join (caller should leave & clean up).
-   */
   public completeJoin(epoch: number, client: MediaTrackClientAdapter): boolean {
-    if (this.callEpoch !== epoch || this.phase !== "joining") {
+    if (this.getEpoch() !== epoch || this.getPhase() !== "joining") {
       return false;
     }
     this.activeClient = client;
@@ -227,30 +303,27 @@ export class CallMediaController {
     return true;
   }
 
-  /**
-   * Reverts `joining -> lobby` on join error, stopping ONLY newly acquired streams.
-   */
   public failJoin(
     epoch: number,
     acquiredInJoin: boolean,
     acquiredStream: MediaStream | null
   ): void {
     if (acquiredInJoin && acquiredStream) {
+      this.pendingStreams.delete(acquiredStream);
       stopAllTracks(acquiredStream);
       if (this.activeStream === acquiredStream) {
-        this.activeStream = null;
-        this.callbacks.onStreamChange?.(null);
+        this.setActiveStream(null, null, null);
       }
     }
-    if (this.callEpoch === epoch && this.phase === "joining") {
+    if (this.getEpoch() === epoch && this.getPhase() === "joining") {
       this.activeClient = null;
       this.setPhase("lobby");
     }
   }
 
   /**
-   * Synchronously tears down active call media, increments epoch, detaches old device-switch queue,
-   * and returns cleanly to `"lobby"`.
+   * P1-01 (v0.2.20): Synchronously stops ALL tracks on BOTH `activeStream` AND every in-flight
+   * `pendingStreams` entry the instant the user leaves or is kicked.
    */
   public leaveCall(): number {
     this.setPhase("leaving");
@@ -258,21 +331,26 @@ export class CallMediaController {
     const nextEpoch = ++this.callEpoch;
     this.activeClient = null;
 
-    // P2-01: Detach old meeting's device-switch chain immediately so next meeting starts unblocked!
     this.epochSwitchChain = Promise.resolve();
     this.epochSwitchSeq = 0;
 
+    // Immediately stop every pending (in-flight replaceTrack) stream synchronously!
+    for (const pending of Array.from(this.pendingStreams)) {
+      stopAllTracks(pending);
+    }
+    this.pendingStreams.clear();
+
     const oldStream = this.activeStream;
-    this.activeStream = null;
+    this.setActiveStream(null, null, null);
     stopAllTracks(oldStream);
-    this.callbacks.onStreamChange?.(null);
 
     this.setPhase("lobby");
     return nextEpoch;
   }
 
   /**
-   * P1-02: Authoritative mic mute toggle. Always takes precedence over any in-flight device switch.
+   * P1-01 + P2-02: Immediately applies audio mute across BOTH `activeStream` AND `pendingStreams`,
+   * and re-acquires a live microphone if unmuting when only ended/absent audio tracks exist.
    */
   public setAudioMuted(muted: boolean): void {
     this.audioMuted = muted;
@@ -281,26 +359,26 @@ export class CallMediaController {
       videoMuted: this.videoMuted,
     });
 
-    const stream = this.activeStream;
-    if (stream) {
-      for (const tr of stream.getAudioTracks()) {
+    this.forEachManagedStream((st) => {
+      for (const tr of st.getAudioTracks()) {
         tr.enabled = !muted;
       }
-    }
+    });
     this.activeClient?.updateLocalMediaState({ audioMuted: muted });
 
-    // P2-03: If unmuting mid-call when no live audio track was acquired at join, acquire one
     if (
-      this.phase === "in_call" &&
+      this.getPhase() === "in_call" &&
       !muted &&
-      (!stream || stream.getAudioTracks().length === 0)
+      !this.hasLiveTrackOfKind(this.activeStream, "audio") &&
+      this.pendingStreams.size === 0
     ) {
       void this.switchDevices(this.selectedCameraId, this.selectedMicId);
     }
   }
 
   /**
-   * P1-02: Authoritative camera mute toggle. Always takes precedence over any in-flight device switch.
+   * P1-01 + P2-02: Immediately applies video mute across BOTH `activeStream` AND `pendingStreams`,
+   * and re-acquires a live camera if enabling video when only ended/absent video tracks exist.
    */
   public setVideoMuted(muted: boolean): void {
     this.videoMuted = muted;
@@ -309,35 +387,47 @@ export class CallMediaController {
       videoMuted: this.videoMuted,
     });
 
-    const stream = this.activeStream;
-    if (stream) {
-      for (const tr of stream.getVideoTracks()) {
+    this.forEachManagedStream((st) => {
+      for (const tr of st.getVideoTracks()) {
         tr.enabled = !muted;
       }
-    }
+    });
     this.activeClient?.updateLocalMediaState({ videoMuted: muted });
 
-    // P2-03: If enabling video mid-call when no live video track was acquired at join, acquire one
     if (
-      this.phase === "in_call" &&
+      this.getPhase() === "in_call" &&
       !muted &&
-      (!stream || stream.getVideoTracks().length === 0)
+      !this.hasLiveTrackOfKind(this.activeStream, "video") &&
+      this.pendingStreams.size === 0
     ) {
       void this.switchDevices(this.selectedCameraId, this.selectedMicId);
     }
   }
 
   /**
-   * P1-02 + P2-01 + P2-04: Serialized, latest-wins, epoch-isolated in-call device switching.
-   * Re-applies the LATEST authoritative mute flags right before AND right after `replaceLocalStreamTracks`.
+   * P2-02: Invoked on `navigator.mediaDevices` `devicechange` event so re-connecting a USB
+   * microphone or camera automatically recovers ended/missing live tracks during a call.
    */
+  public handleDevicesChanged(): void {
+    if (this.getPhase() !== "in_call" || !this.activeClient) {
+      return;
+    }
+    const missingAudio =
+      !this.audioMuted && !this.hasLiveTrackOfKind(this.activeStream, "audio");
+    const missingVideo =
+      !this.videoMuted && !this.hasLiveTrackOfKind(this.activeStream, "video");
+    if ((missingAudio || missingVideo) && this.pendingStreams.size === 0) {
+      void this.switchDevices(this.selectedCameraId, this.selectedMicId);
+    }
+  }
+
   public switchDevices(nextCameraId: string, nextMicId: string): Promise<void> {
     const prevCamId = this.selectedCameraId;
     const prevMicId = this.selectedMicId;
     this.selectedCameraId = nextCameraId;
     this.selectedMicId = nextMicId;
 
-    if (this.phase !== "in_call" || !this.activeClient) {
+    if (this.getPhase() !== "in_call" || !this.activeClient) {
       return Promise.resolve();
     }
 
@@ -364,7 +454,6 @@ export class CallMediaController {
           videoEnabled: !this.videoMuted,
         });
 
-        // Stale epoch, left call, or superseded by a newer device switch -> immediately stop tracks
         if (
           this.getEpoch() !== myEpoch ||
           this.getPhase() !== "in_call" ||
@@ -382,8 +471,10 @@ export class CallMediaController {
           return;
         }
 
-        // P1-02: Enforce LATEST mute state BEFORE attaching new tracks to PeerConnections!
+        // P1-01: Register `newStream` into `pendingStreams` BEFORE async replaceLocalStreamTracks
+        // so any mute or leaveCall() occurring mid-replace controls it immediately!
         this.applyAuthoritativeMuteFlags(newStream);
+        this.pendingStreams.add(newStream);
 
         try {
           await myClient.replaceLocalStreamTracks("camera", newStream);
@@ -397,12 +488,10 @@ export class CallMediaController {
             return;
           }
 
-          // P1-02: Re-enforce LATEST mute state AFTER async replaceLocalStreamTracks() completes!
           this.applyAuthoritativeMuteFlags(newStream);
 
           const oldStream = this.activeStream;
-          this.activeStream = newStream;
-          this.callbacks.onStreamChange?.(newStream);
+          this.setActiveStream(newStream, nextCameraId, nextMicId);
           if (oldStream && oldStream !== newStream) {
             stopAllTracks(oldStream);
           }
@@ -416,11 +505,12 @@ export class CallMediaController {
               err instanceof Error ? err : new Error(String(err))
             );
           }
+        } finally {
+          this.pendingStreams.delete(newStream);
         }
       });
 
-    // Attach to current epoch's chain only if epoch hasn't already changed
-    if (this.callEpoch === myEpoch) {
+    if (this.getEpoch() === myEpoch) {
       this.epochSwitchChain = nextTask;
     }
     return nextTask;
@@ -431,8 +521,15 @@ export class CallMediaController {
     this.callEpoch += 1;
     this.activeClient = null;
     this.epochSwitchChain = Promise.resolve();
+    this.clearTrackEndedListeners();
+    for (const pending of Array.from(this.pendingStreams)) {
+      stopAllTracks(pending);
+    }
+    this.pendingStreams.clear();
     stopAllTracks(this.activeStream);
     this.activeStream = null;
+    this.activeStreamCameraId = null;
+    this.activeStreamMicId = null;
   }
 
   private getPhase(): MediaLifecyclePhase {

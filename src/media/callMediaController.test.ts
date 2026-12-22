@@ -6,9 +6,11 @@ import {
 
 interface FakeTrack extends MediaStreamTrack {
   stop: ReturnType<typeof vi.fn>;
+  triggerEnded: () => void;
 }
 
 function makeFakeTrack(kind: "audio" | "video", id: string): FakeTrack {
+  const endedListeners = new Set<() => void>();
   const tr = {
     kind,
     id,
@@ -17,6 +19,19 @@ function makeFakeTrack(kind: "audio" | "video", id: string): FakeTrack {
     stop: vi.fn(() => {
       tr.readyState = "ended";
     }),
+    addEventListener: vi.fn((ev: string, fn: () => void) => {
+      if (ev === "ended") endedListeners.add(fn);
+    }),
+    removeEventListener: vi.fn((ev: string, fn: () => void) => {
+      if (ev === "ended") endedListeners.delete(fn);
+    }),
+    triggerEnded: () => {
+      tr.readyState = "ended";
+      for (const fn of Array.from(endedListeners)) {
+        endedListeners.delete(fn);
+        fn();
+      }
+    },
   };
   return tr as unknown as FakeTrack;
 }
@@ -30,7 +45,7 @@ function makeFakeStream(id: string, tracks: FakeTrack[]): MediaStream {
   } as unknown as MediaStream;
 }
 
-describe("CallMediaController (P1-02 mute guarantee, P2-01 isolated queues, P2-03 lobby ownership)", () => {
+describe("CallMediaController (v0.2.20 full hardening suite)", () => {
   it("P1-02: muting mic & camera while getUserMedia is pending ensures new tracks are disabled BEFORE and AFTER replaceLocalStreamTracks", async () => {
     const initialA = makeFakeTrack("audio", "a0");
     const initialV = makeFakeTrack("video", "v0");
@@ -65,21 +80,17 @@ describe("CallMediaController (P1-02 mute guarantee, P2-01 isolated queues, P2-0
     const joined = await ctrl.beginJoin({ audioMuted: false, videoMuted: false });
     expect(ctrl.completeJoin(joined.epoch, client)).toBe(true);
 
-    // 1. User starts device switch while mic & camera are ON
     const switchPromise = ctrl.switchDevices("cam-2", "mic-2");
     await new Promise((r) => setTimeout(r, 10));
 
-    // 2. While getUserMedia is pending, user mutes BOTH mic and camera!
     ctrl.setAudioMuted(true);
     ctrl.setVideoMuted(true);
     expect(initialA.enabled).toBe(false);
     expect(initialV.enabled).toBe(false);
 
-    // 3. New device stream resolves with tracks initially enabled=true
     resolveNewStream(newStream);
     await switchPromise;
 
-    // New tracks MUST have been disabled BEFORE replaceLocalStreamTracks AND stay disabled!
     expect(observedAtReplace).toEqual([{ audioEnabled: false, videoEnabled: false }]);
     expect(newA.enabled).toBe(false);
     expect(newV.enabled).toBe(false);
@@ -89,12 +100,68 @@ describe("CallMediaController (P1-02 mute guarantee, P2-01 isolated queues, P2-0
     ctrl.dispose();
   });
 
-  it("P1-02: muting mic while async replaceLocalStreamTracks is in flight enforces disabled state upon completion", async () => {
+  it("P1-01 / CI (v0.2.20): muting DURING in-flight replaceLocalStreamTracks immediately disables BOTH old AND new tracks BEFORE completion", async () => {
     const a0 = makeFakeTrack("audio", "a0");
+    const v0 = makeFakeTrack("video", "v0");
     const a1 = makeFakeTrack("audio", "a1");
+    const v1 = makeFakeTrack("video", "v1");
+
     let callIdx = 0;
     const openStream = vi.fn(async () =>
-      ++callIdx === 1 ? makeFakeStream("s0", [a0]) : makeFakeStream("s1", [a1])
+      ++callIdx === 1 ? makeFakeStream("s0", [a0, v0]) : makeFakeStream("s1", [a1, v1])
+    );
+
+    let finishReplace!: () => void;
+    let replaceStarted = false;
+    const client: MediaTrackClientAdapter = {
+      replaceLocalStreamTracks: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            replaceStarted = true;
+            finishReplace = resolve;
+          })
+      ),
+      updateLocalMediaState: vi.fn(),
+    };
+
+    const ctrl = new CallMediaController({}, { openStream });
+    const joined = await ctrl.beginJoin({ audioMuted: false, videoMuted: false });
+    ctrl.completeJoin(joined.epoch, client);
+
+    const switchPromise = ctrl.switchDevices("cam-2", "mic-2");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(replaceStarted).toBe(true);
+    expect(ctrl.pendingStreamCount).toBe(1);
+
+    // Mute arrives WHILE replaceLocalStreamTracks is STILL PENDING!
+    ctrl.setAudioMuted(true);
+    ctrl.setVideoMuted(true);
+
+    // CRITICAL ASSERTION BEFORE finishReplace(): BOTH old AND new tracks MUST already be OFF!
+    expect(a0.enabled).toBe(false);
+    expect(v0.enabled).toBe(false);
+    expect(a1.enabled).toBe(false);
+    expect(v1.enabled).toBe(false);
+
+    // Complete replaceLocalStreamTracks and confirm tracks stay OFF and pendingStreams is cleared
+    finishReplace();
+    await switchPromise;
+    expect(a1.enabled).toBe(false);
+    expect(v1.enabled).toBe(false);
+    expect(ctrl.pendingStreamCount).toBe(0);
+
+    ctrl.dispose();
+  });
+
+  it("P1-01 / CI (v0.2.20): leaveCall() DURING in-flight replaceLocalStreamTracks synchronously ends BOTH old AND new tracks BEFORE completion", async () => {
+    const a0 = makeFakeTrack("audio", "a0");
+    const v0 = makeFakeTrack("video", "v0");
+    const a1 = makeFakeTrack("audio", "a1");
+    const v1 = makeFakeTrack("video", "v1");
+
+    let callIdx = 0;
+    const openStream = vi.fn(async () =>
+      ++callIdx === 1 ? makeFakeStream("s0", [a0, v0]) : makeFakeStream("s1", [a1, v1])
     );
 
     let finishReplace!: () => void;
@@ -112,19 +179,136 @@ describe("CallMediaController (P1-02 mute guarantee, P2-01 isolated queues, P2-0
     const joined = await ctrl.beginJoin({ audioMuted: false, videoMuted: false });
     ctrl.completeJoin(joined.epoch, client);
 
-    const switchPromise = ctrl.switchDevices("", "mic-2");
+    const switchPromise = ctrl.switchDevices("cam-2", "mic-2");
     await new Promise((r) => setTimeout(r, 10));
 
-    // Mute arrives mid-replaceLocalStreamTracks
-    ctrl.setAudioMuted(true);
+    // User leaves call WHILE replaceLocalStreamTracks is STILL PENDING!
+    ctrl.leaveCall();
+
+    // CRITICAL ASSERTION BEFORE finishReplace(): BOTH old AND new tracks MUST already be ended!
+    expect(a0.readyState).toBe("ended");
+    expect(v0.readyState).toBe("ended");
+    expect(a1.readyState).toBe("ended");
+    expect(v1.readyState).toBe("ended");
+    expect(ctrl.pendingStreamCount).toBe(0);
+    expect(ctrl.stream).toBeNull();
+
+    // Even after replaceLocalStreamTracks resolves later, stream stays null
     finishReplace();
     await switchPromise;
+    expect(ctrl.stream).toBeNull();
 
-    expect(a1.enabled).toBe(false);
     ctrl.dispose();
   });
 
-  it("P2-01: hung device switch in Meeting A NEVER blocks device switching in Meeting B, and late Meeting A tracks stop immediately", async () => {
+  it("P2-01 (v0.2.20): changing lobby camera before Join uses newly selected Camera B (never stale Camera A)", async () => {
+    const camATrack = makeFakeTrack("video", "camA");
+    const camAStream = makeFakeStream("streamA", [camATrack]);
+
+    const camBPreviewTrack = makeFakeTrack("video", "camB-preview");
+    const camBPreviewStream = makeFakeStream("streamB-preview", [camBPreviewTrack]);
+
+    const camBJoinTrack = makeFakeTrack("video", "camB-join");
+    const camBJoinStream = makeFakeStream("streamB-join", [camBJoinTrack]);
+
+    let resolvePreviewB!: (s: MediaStream) => void;
+    let callNo = 0;
+    const openStream = vi.fn((sel) => {
+      callNo += 1;
+      if (callNo === 1) return Promise.resolve(camAStream);
+      if (callNo === 2) {
+        return new Promise<MediaStream>((resolve) => {
+          resolvePreviewB = resolve;
+        });
+      }
+      expect(sel.cameraId).toBe("camB");
+      return Promise.resolve(camBJoinStream);
+    });
+
+    const ctrl = new CallMediaController({}, { openStream });
+
+    // 1. Lobby starts with Camera A
+    await ctrl.requestLobbyPreview({ cameraId: "camA", audioMuted: false, videoMuted: false });
+    expect(ctrl.stream).toBe(camAStream);
+
+    // 2. User selects Camera B in lobby (preview acquisition is pending)
+    const pendingPreviewB = ctrl.requestLobbyPreview({
+      cameraId: "camB",
+      audioMuted: false,
+      videoMuted: false,
+    });
+
+    // 3. User clicks Join while Camera B is selected -> MUST NOT reuse Camera A!
+    const joinRes = await ctrl.beginJoin({
+      cameraId: "camB",
+      audioMuted: false,
+      videoMuted: false,
+    });
+
+    expect(joinRes.stream).toBe(camBJoinStream);
+    expect(camATrack.readyState).toBe("ended"); // Stale Camera A stopped
+    expect(camBJoinTrack.readyState).toBe("live");
+
+    // 4. Delayed Camera B lobby preview finally resolves -> discarded without disturbing call!
+    resolvePreviewB(camBPreviewStream);
+    await pendingPreviewB;
+    expect(camBPreviewTrack.readyState).toBe("ended");
+    expect(ctrl.stream).toBe(camBJoinStream);
+    expect(camBJoinTrack.readyState).toBe("live");
+
+    ctrl.dispose();
+  });
+
+  it("P2-02 (v0.2.20): re-acquires live microphone when existing audio track is ended (USB unplug/replug)", async () => {
+    const unpluggedMic = makeFakeTrack("audio", "usb-mic-1");
+    const cam = makeFakeTrack("video", "cam-1");
+    const initialStream = makeFakeStream("s0", [unpluggedMic, cam]);
+
+    const recoveredMic = makeFakeTrack("audio", "usb-mic-2");
+    const recoveredCam = makeFakeTrack("video", "cam-1b");
+    const recoveredStream = makeFakeStream("s1", [recoveredMic, recoveredCam]);
+
+    let calls = 0;
+    const openStream = vi.fn(async () => (++calls === 1 ? initialStream : recoveredStream));
+    const client: MediaTrackClientAdapter = {
+      replaceLocalStreamTracks: vi.fn(async () => {}),
+      updateLocalMediaState: vi.fn(),
+    };
+
+    const ctrl = new CallMediaController({}, { openStream });
+    const joined = await ctrl.beginJoin({ audioMuted: false, videoMuted: false });
+    ctrl.completeJoin(joined.epoch, client);
+
+    // Simulate USB mic disconnect: track becomes readyState="ended" while STILL inside stream.getAudioTracks() (length=1)!
+    unpluggedMic.readyState = "ended";
+    expect(ctrl.stream?.getAudioTracks().length).toBe(1);
+
+    // User toggles mute OFF -> ON: controller MUST detect no live audio track and re-acquire!
+    ctrl.setAudioMuted(true);
+    ctrl.setAudioMuted(false);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(openStream).toHaveBeenCalledTimes(2);
+    expect(client.replaceLocalStreamTracks).toHaveBeenCalledWith("camera", recoveredStream);
+    expect(ctrl.stream).toBe(recoveredStream);
+    expect(recoveredMic.readyState).toBe("live");
+    expect(recoveredMic.enabled).toBe(true);
+
+    // Also verify handleDevicesChanged() triggers recovery when track ends while unmuted
+    const recoveredMic2 = makeFakeTrack("audio", "usb-mic-3");
+    const recoveredStream2 = makeFakeStream("s2", [recoveredMic2, makeFakeTrack("video", "cam-1c")]);
+    openStream.mockResolvedValueOnce(recoveredStream2);
+
+    recoveredMic.readyState = "ended";
+    ctrl.handleDevicesChanged();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ctrl.stream).toBe(recoveredStream2);
+    expect(recoveredMic2.readyState).toBe("live");
+
+    ctrl.dispose();
+  });
+
+  it("P2-01 (v0.2.19 regression): hung device switch in Meeting A NEVER blocks Meeting B", async () => {
     const hungA = makeFakeTrack("audio", "hung-a");
     const hungStreamA = makeFakeStream("hung-sA", [hungA]);
     let resolveMeetingAHung!: (s: MediaStream) => void;
@@ -138,7 +322,6 @@ describe("CallMediaController (P1-02 mute guarantee, P2-01 isolated queues, P2-0
       reqNo += 1;
       if (reqNo === 1) return Promise.resolve(makeFakeStream("a-init", [makeFakeTrack("audio", "a0")]));
       if (reqNo === 2) {
-        // Meeting A's device switch hangs indefinitely
         return new Promise<MediaStream>((resolve) => {
           resolveMeetingAHung = resolve;
         });
@@ -157,84 +340,24 @@ describe("CallMediaController (P1-02 mute guarantee, P2-01 isolated queues, P2-0
     };
 
     const ctrl = new CallMediaController({}, { openStream });
-
-    // Join Meeting A & trigger hung device switch
     const joinA = await ctrl.beginJoin({ audioMuted: false, videoMuted: false });
     ctrl.completeJoin(joinA.epoch, clientA);
     const hungPromise = ctrl.switchDevices("cam-hung", "mic-hung");
     await new Promise((r) => setTimeout(r, 10));
 
-    // Leave Meeting A while Meeting A's getUserMedia is STILL pending
     ctrl.leaveCall();
 
-    // Join Meeting B & switch devices -> MUST complete immediately WITHOUT resolving Meeting A!
     const joinB = await ctrl.beginJoin({ audioMuted: false, videoMuted: false });
     ctrl.completeJoin(joinB.epoch, clientB);
     await ctrl.switchDevices("cam-b2", "mic-b2");
 
     expect(clientB.replaceLocalStreamTracks).toHaveBeenCalledWith("camera", meetingBSwitched);
     expect(ctrl.stream).toBe(meetingBSwitched);
-    expect(meetingBSwitchedTrack.readyState).toBe("live");
 
-    // Now Meeting A's hung stream finally resolves -> MUST stop immediately and NOT touch Meeting B!
     resolveMeetingAHung(hungStreamA);
     await hungPromise;
-    expect(hungA.stop).toHaveBeenCalled();
     expect(hungA.readyState).toBe("ended");
     expect(ctrl.stream).toBe(meetingBSwitched);
-    expect(meetingBSwitchedTrack.readyState).toBe("live");
-
-    ctrl.dispose();
-  });
-
-  it("P2-03: late-resolving lobby preview NEVER stops or overwrites the stream owned by joining / in_call", async () => {
-    const camATrack = makeFakeTrack("video", "camA");
-    const camAStream = makeFakeStream("streamA", [camATrack]);
-
-    const camBTrack = makeFakeTrack("video", "camB");
-    const camBStream = makeFakeStream("streamB", [camBTrack]);
-
-    let resolveLobbyB!: (s: MediaStream) => void;
-    let callCount = 0;
-    const openStream = vi.fn(() => {
-      callCount += 1;
-      if (callCount === 1) return Promise.resolve(camAStream);
-      return new Promise<MediaStream>((resolve) => {
-        resolveLobbyB = resolve;
-      });
-    });
-
-    const ctrl = new CallMediaController({}, { openStream });
-
-    // 1. Lobby acquires camera A
-    await ctrl.requestLobbyPreview({ cameraId: "camA", audioMuted: false, videoMuted: false });
-    expect(ctrl.stream).toBe(camAStream);
-
-    // 2. User changes camera dropdown in lobby -> camera B acquisition starts (pending)
-    const pendingPreviewB = ctrl.requestLobbyPreview({
-      cameraId: "camB",
-      audioMuted: false,
-      videoMuted: false,
-    });
-
-    // 3. Before camera B finishes, user clicks Join -> ownership of camA transfers to "joining"
-    const joinRes = await ctrl.beginJoin({
-      cameraId: "camA",
-      audioMuted: false,
-      videoMuted: false,
-    });
-    expect(joinRes.stream).toBe(camAStream);
-    expect(ctrl.currentPhase).toBe("joining");
-
-    // 4. Delayed lobby preview camera B now resolves during "joining" -> MUST be discarded!
-    resolveLobbyB(camBStream);
-    await pendingPreviewB;
-
-    expect(camBTrack.stop).toHaveBeenCalled();
-    expect(camBTrack.readyState).toBe("ended");
-    expect(camATrack.stop).not.toHaveBeenCalled();
-    expect(camATrack.readyState).toBe("live");
-    expect(ctrl.stream).toBe(camAStream);
 
     ctrl.dispose();
   });

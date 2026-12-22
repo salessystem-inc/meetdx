@@ -345,20 +345,114 @@ function meetdx_write_migration_state(string $statePath, array $state): void
 }
 
 /**
- * Reads an existing migration state file, returning null if absent or unreadable.
- * @return array<string, mixed>|null
+ * P1-02 (v0.2.20): Strict fail-closed migration state reader distinguishing:
+ *  - 'absent'  : state file genuinely does not exist
+ *  - 'valid'   : readable JSON object containing a recognized 'state' string
+ *  - 'corrupt' : exists (or non-regular file), unreadable, empty, malformed JSON, or invalid schema
+ *
+ * @return array{status: 'absent'|'valid'|'corrupt', state: array<string, mixed>|null, error: string|null}
  */
-function meetdx_read_migration_state(string $statePath): ?array
+function meetdx_read_migration_state(string $statePath): array
 {
+    clearstatcache(true, $statePath);
+    if (!file_exists($statePath) && !is_link($statePath)) {
+        return ['status' => 'absent', 'state' => null, 'error' => null];
+    }
     if (!is_file($statePath)) {
-        return null;
+        return [
+            'status' => 'corrupt',
+            'state'  => null,
+            'error'  => 'Migration state path exists but is not a readable regular file.',
+        ];
     }
     $raw = @file_get_contents($statePath);
-    if (!is_string($raw) || trim($raw) === '') {
+    if (!is_string($raw)) {
+        return [
+            'status' => 'corrupt',
+            'state'  => null,
+            'error'  => 'Migration state file exists but cannot be read (check permissions).',
+        ];
+    }
+    if (trim($raw) === '') {
+        return [
+            'status' => 'corrupt',
+            'state'  => null,
+            'error'  => 'Migration state file is empty (possible interrupted write).',
+        ];
+    }
+    try {
+        $decoded = json_decode($raw, true, 16, JSON_THROW_ON_ERROR);
+    } catch (JsonException) {
+        return [
+            'status' => 'corrupt',
+            'state'  => null,
+            'error'  => 'Migration state file contains corrupted JSON.',
+        ];
+    }
+    $allowedStates = ['preparing', 'verifying', 'switching', 'failed', 'completed'];
+    if (
+        !is_array($decoded)
+        || !isset($decoded['state'])
+        || !is_string($decoded['state'])
+        || !in_array($decoded['state'], $allowedStates, true)
+    ) {
+        return [
+            'status' => 'corrupt',
+            'state'  => null,
+            'error'  => 'Migration state file schema is invalid or unrecognized.',
+        ];
+    }
+    return ['status' => 'valid', 'state' => $decoded, 'error' => null];
+}
+
+/**
+ * Converts a non-absent, non-completed migration state read result into a fail-closed migration array.
+ *
+ * @param array{status: 'absent'|'valid'|'corrupt', state: array<string, mixed>|null, error: string|null} $read
+ * @return array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error: string|null}|null
+ */
+function meetdx_migration_error_from_state_read(array $read, ?string $defaultSource = null): ?array
+{
+    if ($read['status'] === 'absent') {
         return null;
     }
-    $decoded = @json_decode($raw, true);
-    return is_array($decoded) ? $decoded : null;
+    if ($read['status'] === 'corrupt') {
+        return [
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $defaultSource,
+            'backup'          => null,
+            'source_restored' => false,
+            'error'           => 'Corrupted or unreadable migration state file: '
+                . (string) ($read['error'] ?? 'manual recovery required'),
+        ];
+    }
+    $state = $read['state'];
+    if (!is_array($state)) {
+        return [
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => $defaultSource,
+            'backup'          => null,
+            'source_restored' => false,
+            'error'           => 'Invalid migration state payload.',
+        ];
+    }
+    if (($state['state'] ?? '') === 'completed') {
+        return null;
+    }
+    return [
+        'migrated'        => false,
+        'status'          => 'failed',
+        'from'            => isset($state['source']) ? (string) $state['source'] : $defaultSource,
+        'backup'          => isset($state['backup']) ? (string) $state['backup'] : null,
+        'source_restored' => (bool) ($state['source_restored'] ?? false),
+        'error'           => sprintf(
+            'Database migration state is "%s": %s',
+            (string) ($state['state'] ?? 'unknown'),
+            (string) ($state['error'] ?? 'refusing API startup until recovery completes')
+        ),
+    ];
 }
 
 /**
@@ -537,20 +631,13 @@ function meetdx_migrate_legacy_sqlite(
     try {
         clearstatcache(true);
 
-        // Check persistent state file first under lock: never overwrite or ignore a failed/incomplete migration
-        $existingState = meetdx_read_migration_state($statePath);
-        if ($existingState !== null) {
-            return [
-                'migrated'        => false,
-                'status'          => 'failed',
-                'from'            => (string) ($existingState['source'] ?? $sourcePath),
-                'backup'          => isset($existingState['backup']) ? (string) $existingState['backup'] : null,
-                'source_restored' => (bool) ($existingState['source_restored'] ?? false),
-                'error'           => 'Previous DB migration did not complete cleanly ('
-                    . (string) ($existingState['state'] ?? 'unknown')
-                    . '): '
-                    . (string) ($existingState['error'] ?? 'manual recovery required using verified backup.'),
-            ];
+        // Check persistent state file first under LOCK_EX: fail closed on ANY corrupt or incomplete state
+        $existingStateErr = meetdx_migration_error_from_state_read(
+            meetdx_read_migration_state($statePath),
+            $sourcePath
+        );
+        if ($existingStateErr !== null) {
+            return $existingStateErr;
         }
 
         if (is_file($targetPath)) {
@@ -884,40 +971,36 @@ function meetdx_migrate_legacy_sqlite(
 function meetdx_check_pending_migration_state(string $instanceDir, string $backupRoot): ?array
 {
     $statePath = $instanceDir . DIRECTORY_SEPARATOR . '.migration.state.json';
-    if (!is_file($statePath)) {
-        return null;
-    }
-
     $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
+
+    // Always synchronize against .migration.lock (LOCK_SH) when backupRoot exists so concurrent
+    // requests wait for any active LOCK_EX migration worker rather than racing state inspection.
     $lockFp = is_dir($backupRoot) ? @fopen($lockPath, 'c+') : false;
     if ($lockFp !== false) {
-        // Wait for any in-flight migration worker holding LOCK_EX to finish its cutover
-        flock($lockFp, LOCK_SH);
-        clearstatcache(true);
-        $state = meetdx_read_migration_state($statePath);
-        flock($lockFp, LOCK_UN);
-        fclose($lockFp);
+        if (!flock($lockFp, LOCK_SH)) {
+            fclose($lockFp);
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error'           => 'Failed to acquire shared migration lock.',
+            ];
+        }
+        try {
+            clearstatcache(true);
+            $read = meetdx_read_migration_state($statePath);
+        } finally {
+            flock($lockFp, LOCK_UN);
+            fclose($lockFp);
+        }
     } else {
-        $state = meetdx_read_migration_state($statePath);
+        clearstatcache(true);
+        $read = meetdx_read_migration_state($statePath);
     }
 
-    if ($state === null) {
-        // The in-flight migration finished cleanly while we waited on LOCK_SH!
-        return null;
-    }
-
-    return [
-        'migrated'        => false,
-        'status'          => 'failed',
-        'from'            => isset($state['source']) ? (string) $state['source'] : null,
-        'backup'          => isset($state['backup']) ? (string) $state['backup'] : null,
-        'source_restored' => (bool) ($state['source_restored'] ?? false),
-        'error'           => sprintf(
-            'Database migration state is "%s": %s',
-            (string) ($state['state'] ?? 'unknown'),
-            (string) ($state['error'] ?? 'refusing API startup until recovery completes')
-        ),
-    ];
+    return meetdx_migration_error_from_state_read($read);
 }
 
 /**
@@ -981,13 +1064,49 @@ function meetdx_resolve_db_path(
 
         if ($canUseOutside) {
             $targetPath = meetdx_canonicalize_path($instanceDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite');
+            $statePath = $instanceDir . DIRECTORY_SEPARATOR . '.migration.state.json';
             $migration = $noMigration;
 
-            // P1-01 (v0.2.19): Check/wait on `.migration.state.json` BEFORE ever allowing access to $targetPath!
-            $pendingState = meetdx_check_pending_migration_state($instanceDir, $backupRoot);
+            // P1-02 (v0.2.20): Acquire LOCK_SH around BOTH migration-state verification AND
+            // target-DB existence check so a concurrent worker cannot start migrating in between.
+            if (!is_dir($backupRoot)) {
+                @mkdir($backupRoot, 0750, true);
+            }
+            $pendingState = null;
+            $targetExists = false;
+            $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
+            $shLockFp = is_dir($backupRoot) ? @fopen($lockPath, 'c+') : false;
+            if ($shLockFp !== false) {
+                if (!flock($shLockFp, LOCK_SH)) {
+                    fclose($shLockFp);
+                    $pendingState = [
+                        'migrated'        => false,
+                        'status'          => 'failed',
+                        'from'            => null,
+                        'backup'          => null,
+                        'source_restored' => false,
+                        'error'           => 'Failed to acquire shared migration lock during DB resolution.',
+                    ];
+                } else {
+                    try {
+                        clearstatcache(true);
+                        $pendingState = meetdx_migration_error_from_state_read(
+                            meetdx_read_migration_state($statePath)
+                        );
+                        $targetExists = is_file($targetPath);
+                    } finally {
+                        flock($shLockFp, LOCK_UN);
+                        fclose($shLockFp);
+                    }
+                }
+            } else {
+                $pendingState = meetdx_check_pending_migration_state($instanceDir, $backupRoot);
+                $targetExists = is_file($targetPath);
+            }
+
             if ($pendingState !== null) {
                 $migration = $pendingState;
-            } elseif (!is_file($targetPath)) {
+            } elseif (!$targetExists) {
                 $legacyPublicDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
                 if (is_file($legacyPublicDb) && !meetdx_is_migrated_sentinel($legacyPublicDb)) {
                     $migration = meetdx_migrate_legacy_sqlite(
@@ -1592,6 +1711,15 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
     }
 
     $dir = dirname($dbPath);
+    $parentBackupRoot = dirname($dir) . DIRECTORY_SEPARATOR . '_legacy_backups';
+    $pendingErr = meetdx_check_pending_migration_state($dir, $parentBackupRoot);
+    if ($pendingErr !== null) {
+        throw new ApiException(
+            'Refusing to open SQLite DB: ' . (string) ($pendingErr['error'] ?? 'incomplete/corrupt migration state'),
+            503,
+            'MIGRATION_FAILED'
+        );
+    }
     if (!is_dir($dir)) {
         if (!mkdir($dir, 0750, true) && !is_dir($dir)) {
             throw new RuntimeException('Failed to create data directory: ' . $dir);
