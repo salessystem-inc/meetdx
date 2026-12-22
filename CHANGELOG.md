@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.18 (2026-12-22)
+- **入室時の会議世代番号（`callEpochRef`）二重加算バグ修正 (`src/App.tsx`)**: v0.2.16 で `handleJoin()` 冒頭に追加した `callEpochRef.current = joinEpoch` に加え、直後に呼ぶ `createFileTransferController()` 側にも従来の `callEpochRef.current += 1` が残っていたため、`client.join()` 完了後の `callEpochRef.current !== joinEpoch` 判定が必ず真になり即退室してしまっていた致命的バグを修正。`createFileTransferController(joinEpoch)` へ世代番号を明示受け渡しする設計へ統一。
+- **E2E Test 3 の非同期ルーム作成待ち補強 (`e2e/meeting.spec.ts`)**: Room 1・Room 2 の `create-room-btn` クリック後に `expect(roomIdInput).not.toHaveValue("")` 待機を追加し、ボタン非活性との競合を防止。
+
 ## v0.2.17 (2026-12-22)
 - **TypeScript strict 型チェック修正 (`TS2339` / `TS7006` / `TS2322`)**:
   - `src/App.tsx` の `openOrStopScreenShare()`（および `toggleRecording()`）で `activeShareRef.current` を直接 `if` 判定したことで `await` 後の `activeShareRef.current` が `never` 型へ絞り込まれていた問題を、ローカル変数（`existingShare` / `concurrentShare`）経由の参照へ変更して解消。

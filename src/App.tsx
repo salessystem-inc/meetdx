@@ -217,10 +217,8 @@ export const App: React.FC = () => {
   const deviceSwitchSeqRef = useRef<number>(0);
   const deviceSwitchChainRef = useRef<Promise<void>>(Promise.resolve());
 
-  const createFileTransferController = useCallback(() => {
+  const createFileTransferController = useCallback((myEpoch: number) => {
     fileTransferRef.current?.dispose();
-    callEpochRef.current += 1;
-    const myEpoch = callEpochRef.current;
     fileTransferRef.current = new FileTransferController(
       (updated) => {
         // P2-03: Ignore any stale callback belonging to a previous meeting epoch
@@ -584,7 +582,14 @@ export const App: React.FC = () => {
         });
       }
 
-      createFileTransferController();
+      if (callEpochRef.current !== joinEpoch) {
+        if (acquiredInJoin && camStream) {
+          camStream.getTracks().forEach((tr) => tr.stop());
+        }
+        return;
+      }
+
+      createFileTransferController(joinEpoch);
 
       const client = new MeetClient({
         apiBaseUrl: apiBaseUrl.trim(),
@@ -669,6 +674,8 @@ export const App: React.FC = () => {
         if (acquiredInJoin && camStream) {
           camStream.getTracks().forEach((tr) => tr.stop());
         }
+        fileTransferRef.current?.dispose();
+        fileTransferRef.current = null;
         await client.leave().catch(() => {});
         return;
       }

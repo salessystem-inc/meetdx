@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.17)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.18)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.17)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.17 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.18 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.17)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.2.17): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.2.18): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -328,7 +328,9 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.17)", () => {
       // Room 1: Host creates & joins, Guest joins
       await hostPage.getByTestId("display-name-input").fill("HostRoom1");
       await hostPage.getByTestId("create-room-btn").click();
-      const room1Id = await hostPage.getByTestId("room-id-input").inputValue();
+      const hostRoom1Input = hostPage.getByTestId("room-id-input");
+      await expect(hostRoom1Input).not.toHaveValue("");
+      const room1Id = await hostRoom1Input.inputValue();
       await hostPage.getByTestId("join-room-btn").click();
       await expect(hostPage.getByTestId("call-screen")).toBeVisible();
 
@@ -371,8 +373,10 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.17)", () => {
       expect(camTracksAfterKick.live).toBe(0);
 
       // Guest now creates & joins a COMPLETELY NEW Room 2
-      await guestPage.getByTestId("room-id-input").fill("");
+      const guestRoom2Input = guestPage.getByTestId("room-id-input");
+      await guestRoom2Input.fill("");
       await guestPage.getByTestId("create-room-btn").click();
+      await expect(guestRoom2Input).not.toHaveValue("");
       await guestPage.getByTestId("join-room-btn").click();
       await expect(guestPage.getByTestId("call-screen")).toBeVisible();
 
