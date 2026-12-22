@@ -295,4 +295,74 @@ describe("ScreenShareController (P2-05 state machine & race protection)", () => 
     expect(newShare.handleStop).toHaveBeenCalledTimes(1);
     expect(clientB.detachLocalStream).toHaveBeenCalledWith("screen");
   });
+  it("P1-01 / CI (v0.2.30): slow rollback stop() from failed Meeting A share NEVER clears Meeting B's active share or phase", async () => {
+    let releaseOldStop!: () => void;
+    const oldShareStop = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseOldStop = resolve;
+        })
+    );
+
+    const oldShareObj = makeShare("scr-roomA-fail");
+    oldShareObj.share.stop = oldShareStop;
+
+    const newShareObj = makeShare("scr-roomB-active");
+    let callNo = 0;
+    const startSpy = vi.fn(async () => (++callNo === 1 ? oldShareObj.share : newShareObj.share));
+
+    const clientA: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(() => {
+        throw new Error("Room A attachLocalStream failed");
+      }),
+      detachLocalStream: vi.fn(),
+    };
+    const clientB: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(),
+      detachLocalStream: vi.fn(),
+    };
+    let currentClient: ScreenShareClientAdapter = clientA;
+    let currentEpoch = 1;
+
+    const ctrl = new ScreenShareController({}, { startShare: startSpy });
+
+    // 1. Meeting A starts share -> attach throws -> enters catch() rollback awaiting oldShareStop()
+    const failedStartA = ctrl.start({
+      client: clientA,
+      getClient: () => currentClient,
+      getCallEpoch: () => currentEpoch,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(oldShareStop).toHaveBeenCalledTimes(1);
+
+    // 2. While Meeting A's rollback stop() is STILL pending, user leaves Meeting A, joins Meeting B, starts Share B!
+    ctrl.forceStop();
+    currentEpoch = 2;
+    currentClient = clientB;
+
+    const startResB = await ctrl.start({
+      client: clientB,
+      getClient: () => currentClient,
+      getCallEpoch: () => currentEpoch,
+    });
+    expect(startResB.kind).toBe("started");
+    expect(ctrl.currentPhase).toBe("sharing");
+    expect(ctrl.currentShare).toBe(newShareObj.share);
+
+    // 3. Delayed rollback stop() from Meeting A now finishes -> MUST NOT wipe Meeting B's state!
+    releaseOldStop();
+    const resA = await failedStartA;
+    expect(resA).toEqual({ kind: "ignored" });
+
+    expect(ctrl.currentPhase).toBe("sharing");
+    expect(ctrl.currentShare).toBe(newShareObj.share);
+    expect(newShareObj.videoStop).not.toHaveBeenCalled();
+
+    // 4. Normal stop() on Meeting B still works cleanly!
+    const stopResB = await ctrl.stop(clientB);
+    expect(stopResB).toEqual({ kind: "stopped" });
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(newShareObj.videoStop).toHaveBeenCalled();
+    expect(clientB.detachLocalStream).toHaveBeenCalledWith("screen");
+  });
 });

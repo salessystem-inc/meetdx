@@ -2269,28 +2269,43 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
     $pdo->exec('PRAGMA temp_store = MEMORY;');
 
     if ($ownerInstanceId !== null && $ownerInstanceId !== '') {
+        // P2-01 (v0.2.30): Atomically claim OR verify `owner_instance_id` inside BEGIN IMMEDIATE
+        // and ALWAYS re-read the committed value before writing the initialized marker.
         $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
-        $ownerStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
-        $existingOwner = $ownerStmt !== false ? $ownerStmt->fetchColumn() : false;
-        if ($ownerStmt !== false) {
-            $ownerStmt->closeCursor();
+        $actualOwnerStr = '';
+        $pdo->exec('BEGIN IMMEDIATE;');
+        try {
+            $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
+            $stmt->execute([':owner' => $ownerInstanceId]);
+
+            $ownerStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
+            $actualOwner = $ownerStmt !== false ? $ownerStmt->fetchColumn() : false;
+            if ($ownerStmt !== false) {
+                $ownerStmt->closeCursor();
+            }
+            $actualOwnerStr = is_string($actualOwner) ? trim($actualOwner) : '';
+            $pdo->exec('COMMIT;');
+        } catch (Throwable $txErr) {
+            try {
+                $pdo->exec('ROLLBACK;');
+            } catch (Throwable) {
+                // ignore
+            }
+            $pdo = null;
+            throw $txErr;
         }
-        $existingOwnerStr = is_string($existingOwner) ? trim($existingOwner) : '';
-        if ($existingOwnerStr !== '' && $existingOwnerStr !== $ownerInstanceId) {
+
+        if ($actualOwnerStr !== $ownerInstanceId) {
             $pdo = null;
             throw new ApiException(
                 sprintf(
                     'Refusing to open SQLite DB: internal owner_instance_id "%s" does not match "%s".',
-                    $existingOwnerStr,
+                    $actualOwnerStr,
                     $ownerInstanceId
                 ),
                 503,
                 'DB_MISMATCH'
             );
-        }
-        if ($existingOwnerStr === '') {
-            $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
-            $stmt->execute([':owner' => $ownerInstanceId]);
         }
         meetdx_write_db_initialized_marker($dbPath, $ownerInstanceId);
     }

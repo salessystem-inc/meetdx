@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.30 (2026-12-22)
+v0.2.29 徹底レビューの全 8 項目（P1 1件・P2 4件・CI 3件）をすべて解消し、「所有権の保証」「終了の保証」「結果の保証」の 3 原則を全コントローラー＆DB 層へ貫徹した、v0.2 系最終仕上げリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 画面共有ロールバックの `await` 完了後の世代・所有権再確認 (`src/media/screenShareController.ts`)**: `start()` の `catch` ロールバック処理で `await stopShareTracksAndHandle(acquiredShare)` 完了後に `this.getShareEpoch() !== myShareEpoch || params.getCallEpoch() !== myCallEpoch` を再確認するよう修正。古い会議の画面共有ロールバックが遅れて完了しても、別会議で開始された新しい画面共有の `activeShare`・`activeShareEpoch`・`phase` を一切上書き・消去しない所有権保証を確立。
+
+### P2：重要な不具合の修正
+- **P2-01 SQLite 所有者登録の原子化・登録後の所有者照合 (`server-php/api/bootstrap.php`)**: `meetdx_open_db()` 内の `meta.owner_instance_id` 登録を `BEGIN IMMEDIATE` トランザクションへ収め、`INSERT OR IGNORE` 実行後に確定済み所有者を必ず再取得・照合。同時初期化で競り負けた別インスタンスはマーカーを書き込まず即座に `503 DB_MISMATCH` で拒否。
+- **P2-02 Rust 録画キャンセル要求と書き込み終了時の競合解消 (`src-tauri/src/media/recorder.rs`)**: `RecordingSlot` へ単一所有フラグ `salvage_claimed: AtomicBool` と待機スレッド起動フラグ `abort_waiter_spawned: AtomicBool` を導入。`abort()` が `TryLockError::WouldBlock` を受けた場合は専用の回収待機スレッド（`meetdx-rec-salvage`）を 1 本だけ起動し、実行中の `append_chunk` がキャンセル確認直後にロック解放した場合でも確実に後続サルベージを実行（重複回収・結果上書きは `salvage_claimed` で完全排除）。
+- **P2-03 録画保存タイムアウト後の `recording_status` 照会・結果の正確な判定 (`src/media/platformMedia.ts`)**: `recording_stop` がタイムアウトまたは失敗した際、`recording_abort` の戻り値が `null` か例外かにかかわらず常に `queryNativeRecordingStatus()` で Rust の確定状態を照会。既に `committed` 済みの場合は誤って失敗表示にせず `outcome: "saved"` として正確に返却。
+- **P2-04 回収待ち録画の最終結果追跡・UI 反映 (`src/media/recordingController.ts`, `src/App.tsx`)**: `RecordingController::trackPendingSalvage()` を実装し、`pending_salvage` 録画 ID を一定間隔でポーリング監視。会議退室後（ロビー復帰後）であっても Rust の回収完了・正常保存・失敗が確定した時点で `onSalvageResolved` 経由で UI 通知へ自動反映（アンマウント時は `dispose()` で全タイマー解放）。
+
+### CI・回帰テスト拡充
+- **PHP SQLite 結合テスト（33 件）**: `proc_open` で 2 つの PHP プロセス（`inst-alpha` / `inst-beta`）が同一明示 SQLite DB を同時初期化する競合テスト（Test 33：勝者 1 件・敗者 `503 DB_MISMATCH`・DB 内部所有者とマーカー所有者の完全一致）を追加。
+- **Rust Tauri 単体テスト（15 件）**: `append_chunk_internal` が `cancelled` 確認を通過した後・ロック解放直前に `abort()` が到着する競合ウィンドウを再現し、バックグラウンド回収スレッドが確実に `partial_salvaged` へ回収することを検証するテストを追加。
+- **Vitest ユニットテスト（74 件）**: `screenShareController.test.ts`（ロールバック `stop()` 待機中の退室・再入室・新共有非破壊）、`platformMedia.test.ts`（`recording_stop` タイムアウト→`recording_abort=null`→`recording_status="committed"` での `outcome="saved"` 判定）、`recordingController.test.ts`（`pending_salvage` の退室後ポーリング完了→`onSalvageResolved` 発火）を追加。
+
 ## v0.2.29 (2026-12-22)
 v0.2.28 徹底レビューの全 8 項目（P1 1件・P2 5件・CI 2件）をすべて実装・検証し、旧操作から新操作への非干渉保証・SQLite 所有者厳密照合・録画結果 UI 分類・実録画完走＆音声デコード検証を完成させたリリースです。
 

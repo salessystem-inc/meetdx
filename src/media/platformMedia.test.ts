@@ -536,4 +536,50 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     expect(res.location).toBe("/busy.webm.part");
     expect(autoOutcomes).toEqual(["pending_salvage"]);
   });
+  it("P2-03 / CI (v0.2.30): reports outcome='saved' (NOT failed) when recording_stop times out, recording_abort returns null, and recording_status confirms 'committed'", async () => {
+    installFakeRecorder(true);
+
+    const calls: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === "recording_start") {
+        return { recording_id: "rec_late_commit", part_path: "/lc.part", final_path: "/lc.webm" };
+      }
+      if (cmd === "recording_append_chunk") {
+        return { recording_id: "rec_late_commit", last_seq: 1, total_bytes: 2048 };
+      }
+      if (cmd === "recording_stop") {
+        // Takes longer than JS finalizeTimeoutMs (40ms), while Rust actually commits cleanly!
+        return new Promise(() => {});
+      }
+      if (cmd === "recording_abort") {
+        // Already committed & removed from active map in Rust -> abort returns Ok(None) -> null!
+        return null;
+      }
+      if (cmd === "recording_status") {
+        return {
+          recording_id: "rec_late_commit",
+          state: "committed",
+          final_path: "/lc.webm",
+          total_bytes: 2048,
+          error: null,
+        };
+      }
+      return {};
+    });
+
+    const rec = await startPlatformRecording("room-late-commit", dummyStream, {
+      finalizeTimeoutMs: 40,
+    });
+    FakeMediaRecorder.instances[0].emitChunk(2048);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const res = await rec.stop();
+    expect(calls).toContain("recording_status");
+    expect(res.outcome).toBe("saved");
+    expect(res.recordingId).toBe("rec_late_commit");
+    expect(res.location).toBe("/lc.webm");
+    expect(res.totalBytes).toBe(2048);
+    expect(res.partial).toBeUndefined();
+  });
 });

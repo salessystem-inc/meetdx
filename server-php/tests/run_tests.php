@@ -1702,5 +1702,79 @@ run_test('P2-02 / CI (v0.2.29): Missing owner instance in marker AND internal SQ
     }
 }, $passed, $failed);
 
+run_test('P2-01 / CI (v0.2.30): Concurrent initialization of same explicit SQLite by two distinct instances allows ONLY one winner and keeps DB & marker owner consistent', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_owner_race_' . bin2hex(random_bytes(5));
+    mkdir($sandbox, 0750, true);
+
+    try {
+        $sharedDb = $sandbox . DIRECTORY_SEPARATOR . 'shared_explicit.sqlite';
+        $bootstrapPath = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'api' . DIRECTORY_SEPARATOR . 'bootstrap.php';
+
+        $spawnWorker = static function (string $instId) use ($bootstrapPath, $sharedDb) {
+            $code = sprintf(
+                'require %s; try { $pdo = meetdx_open_db(%s, %s); $pdo = null; echo json_encode(["ok" => true, "inst" => %s]); } catch (ApiException $e) { echo json_encode(["ok" => false, "code" => $e->errorCode, "status" => $e->statusCode, "inst" => %s]); } catch (Throwable $e) { echo json_encode(["ok" => false, "code" => "ERR", "msg" => $e->getMessage(), "inst" => %s]); }',
+                var_export($bootstrapPath, true),
+                var_export($sharedDb, true),
+                var_export($instId, true),
+                var_export($instId, true),
+                var_export($instId, true),
+                var_export($instId, true)
+            );
+            $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+            $proc = proc_open([PHP_BINARY, '-r', $code], $spec, $pipes);
+            assert_true(is_resource($proc), 'spawned worker for ' . $instId);
+            fclose($pipes[0]);
+            return [$proc, $pipes];
+        };
+
+        [$p1, $pipes1] = $spawnWorker('inst-alpha');
+        [$p2, $pipes2] = $spawnWorker('inst-beta');
+
+        $results = [];
+        foreach ([[$p1, $pipes1], [$p2, $pipes2]] as [$proc, $pipes]) {
+            $out = stream_get_contents($pipes[1]);
+            $err = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $rc = proc_close($proc);
+            assert_same(0, $rc, 'worker exited 0 (stderr=' . $err . ')');
+            $decoded = json_decode((string) $out, true);
+            assert_true(is_array($decoded), 'worker returned valid JSON: ' . (string) $out);
+            $results[] = $decoded;
+        }
+
+        $winners = array_values(array_filter($results, static fn (array $r): bool => ($r['ok'] ?? false) === true));
+        $losers = array_values(array_filter($results, static fn (array $r): bool => ($r['ok'] ?? false) === false));
+
+        assert_same(1, count($winners), 'EXACTLY one instance won SQLite ownership');
+        assert_same(1, count($losers), 'EXACTLY one instance was rejected');
+        assert_same('DB_MISMATCH', $losers[0]['code'] ?? null, 'losing instance got DB_MISMATCH');
+        assert_same(503, $losers[0]['status'] ?? null, 'losing instance got HTTP 503');
+
+        $winnerInst = (string) $winners[0]['inst'];
+        $dbOwner = meetdx_read_db_owner_instance_id($sharedDb);
+        assert_same($winnerInst, $dbOwner, 'SQLite internal owner matches winner');
+
+        $marker = meetdx_read_db_initialized_marker(meetdx_db_initialized_marker_path($sharedDb));
+        assert_same('valid', $marker['status'], 'initialized marker is valid');
+        assert_same($winnerInst, $marker['data']['instance'] ?? null, 'initialized marker owner matches SQLite internal owner');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

@@ -193,13 +193,14 @@ export class ScreenShareController {
         return { kind: "ignored" };
       }
 
-      // Current epoch rollback (e.g. attachLocalStream failed)
+      // Current epoch rollback (e.g. attachLocalStream failed):
+      // Clear OUR handle/client state synchronously BEFORE awaiting async native capture stop.
       if (acquiredShare) {
         if (this.activeShare === acquiredShare) {
           this.activeShare = null;
           this.activeShareEpoch = null;
         }
-        if (attachedToClient) {
+        if (attachedToClient && params.getCallEpoch() === myCallEpoch && params.getClient() === params.client) {
           try {
             params.client.detachLocalStream("screen");
           } catch {
@@ -208,6 +209,17 @@ export class ScreenShareController {
         }
         await stopShareTracksAndHandle(acquiredShare);
       }
+
+      // P1-01 (v0.2.30): ALWAYS re-verify shareEpoch & callEpoch AFTER async stop completes!
+      // If the user left Meeting A, joined Meeting B, and started a new share while stop() awaited,
+      // NEVER touch the new share's activeShare, activeShareEpoch, or phase!
+      if (
+        this.getShareEpoch() !== myShareEpoch ||
+        params.getCallEpoch() !== myCallEpoch
+      ) {
+        return { kind: "ignored" };
+      }
+
       this.activeShare = null;
       this.activeShareEpoch = null;
       this.setPhase("idle");

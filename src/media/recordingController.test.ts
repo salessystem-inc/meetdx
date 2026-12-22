@@ -34,7 +34,7 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.currentPhase).toBe("recording");
 
     const stopped = await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
-    expect(stopped).toEqual({ kind: "stopped", outcome: "saved", location: "/rec/out.webm", totalBytes: 1024 });
+    expect(stopped).toEqual({ kind: "stopped", outcome: "saved", recordingId: "rec-1", location: "/rec/out.webm", totalBytes: 1024 });
     expect(stopSpy).toHaveBeenCalledTimes(1);
     expect(ctrl.currentPhase).toBe("idle");
     expect(phases).toEqual(["starting", "recording", "stopping", "idle"]);
@@ -67,5 +67,90 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(await startPromise).toEqual({ kind: "ignored" });
     expect(lateStopSpy).toHaveBeenCalledTimes(1);
     expect(ctrl.currentPhase).toBe("idle");
+  });
+  it("P2-04 / CI (v0.2.30): polls recording_status for pending_salvage and delivers final outcome via onSalvageResolved even AFTER leaving the meeting", async () => {
+    const stopSpy = vi.fn(async () => ({
+      outcome: "pending_salvage" as const,
+      recordingId: "rec-salvage-99",
+      location: "/rec/busy.webm.part",
+      totalBytes: 0,
+      partial: true,
+      error: "disk busy",
+    }));
+
+    let pollCount = 0;
+    const queryStatus = vi.fn(async (id: string) => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        return {
+          recording_id: id,
+          state: "active" as const,
+          final_path: null,
+          total_bytes: 0,
+          error: null,
+        };
+      }
+      return {
+        recording_id: id,
+        state: "partial_salvaged" as const,
+        final_path: "/rec/partial_99.webm",
+        total_bytes: 4096,
+        error: "Salvaged after busy disk I/O completed",
+      };
+    });
+
+    const resolved: Array<{ outcome: string; location: string; totalBytes: number }> = [];
+    let currentCallEpoch = 1;
+
+    const ctrl = new RecordingController(
+      {
+        onSalvageResolved: (r) =>
+          resolved.push({
+            outcome: r.outcome,
+            location: r.location,
+            totalBytes: r.totalBytes,
+          }),
+      },
+      {
+        startRecording: async () => ({ id: "rec-salvage-99", stop: stopSpy }),
+        queryStatus,
+        salvagePollIntervalMs: 15,
+        salvagePollMaxAttempts: 5,
+      }
+    );
+
+    await ctrl.toggle({
+      roomId: "r1",
+      targetStream: dummyStream,
+      getCallEpoch: () => currentCallEpoch,
+    });
+
+    const stopped = await ctrl.toggle({
+      roomId: "r1",
+      targetStream: dummyStream,
+      getCallEpoch: () => currentCallEpoch,
+    });
+    expect(stopped.kind).toBe("stopped");
+    if (stopped.kind === "stopped") {
+      expect(stopped.outcome).toBe("pending_salvage");
+    }
+    expect(ctrl.pendingSalvageCount).toBe(1);
+
+    // User leaves the meeting while salvage is still pending!
+    currentCallEpoch = 2;
+
+    // Background poller completes on poll #2 and fires onSalvageResolved even in the lobby!
+    await new Promise((r) => setTimeout(r, 80));
+    expect(pollCount).toBe(2);
+    expect(ctrl.pendingSalvageCount).toBe(0);
+    expect(resolved).toEqual([
+      {
+        outcome: "partial",
+        location: "/rec/partial_99.webm",
+        totalBytes: 4096,
+      },
+    ]);
+
+    ctrl.dispose();
   });
 });

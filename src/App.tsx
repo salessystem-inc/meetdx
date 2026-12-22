@@ -261,6 +261,32 @@ export const App: React.FC = () => {
           );
         }
       },
+      onSalvageResolved: (res) => {
+        const sizeMb = (res.totalBytes / 1024 / 1024).toFixed(2);
+        const loc = detectInitialLocale();
+        if (res.outcome === "saved" && res.location) {
+          setNotice(
+            translate(loc, "recordingSavedNotice", {
+              location: res.location,
+              sizeMb,
+            })
+          );
+        } else if (res.outcome === "partial" && res.location) {
+          setNotice(
+            translate(loc, "recordingPartialNotice", {
+              reason: res.error ?? "partial",
+              location: res.location,
+              sizeMb,
+            })
+          );
+        } else {
+          setError(
+            translate(loc, "recordingFailedError", {
+              reason: res.error ?? "no data saved",
+            })
+          );
+        }
+      },
       onError: (err) => setError(err.message),
     });
   }
@@ -459,6 +485,7 @@ export const App: React.FC = () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
       navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
       fileTransferRef.current?.dispose();
+      recCtrlRef.current?.dispose();
       mediaCtrlRef.current?.dispose();
     };
   }, []);

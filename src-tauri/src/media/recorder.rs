@@ -89,6 +89,10 @@ enum SlotPhase {
 
 struct RecordingSlot {
     cancelled: AtomicBool,
+    /// P2-02 (v0.2.30): Ensures exactly ONE thread ever executes salvage/abort finalization.
+    salvage_claimed: AtomicBool,
+    /// Ensures at most ONE background salvage waiter thread is spawned on WouldBlock.
+    abort_waiter_spawned: AtomicBool,
     phase: Mutex<SlotPhase>,
     inner: Mutex<Option<ActiveRecording>>,
 }
@@ -366,6 +370,8 @@ impl RecorderManager {
 
         let slot = Arc::new(RecordingSlot {
             cancelled: AtomicBool::new(false),
+            salvage_claimed: AtomicBool::new(false),
+            abort_waiter_spawned: AtomicBool::new(false),
             phase: Mutex::new(SlotPhase::Active),
             inner: Mutex::new(Some(ActiveRecording {
                 file,
@@ -393,29 +399,35 @@ impl RecorderManager {
         seq: u64,
         bytes: &[u8],
     ) -> Result<RecordingProgress, String> {
-        self.append_chunk_internal(recording_id, seq, bytes, |file, data, do_sync| {
-            file.write_all(data)
-                .map_err(|e| format!("Failed to write recording chunk: {e}"))?;
-            if do_sync {
-                file.sync_data()
-                    .map_err(|e| format!("Failed to sync recording file: {e}"))?;
-            }
-            Ok(())
-        })
+        self.append_chunk_internal(
+            recording_id,
+            seq,
+            bytes,
+            |file, data, do_sync| {
+                file.write_all(data)
+                    .map_err(|e| format!("Failed to write recording chunk: {e}"))?;
+                if do_sync {
+                    file.sync_data()
+                        .map_err(|e| format!("Failed to sync recording file: {e}"))?;
+                }
+                Ok(())
+            },
+            || {},
+        )
     }
 
-    /// P2-03 (v0.2.29): Unified write/cancellation path guarantees that even if `write_all` or
-    /// `sync_data` returns an error while `cancelled` is true, the slot is ALWAYS removed and
-    /// any previously written bytes are salvaged cleanly (no leaked slot in `active`).
-    fn append_chunk_internal<F>(
+    /// P2-02 (v0.2.30): Unified write/cancellation path with single-owner `salvage_claimed` guard.
+    fn append_chunk_internal<F, H>(
         &self,
         recording_id: &str,
         seq: u64,
         bytes: &[u8],
         write_op: F,
+        after_check_before_unlock_hook: H,
     ) -> Result<RecordingProgress, String>
     where
         F: FnOnce(&mut File, &[u8], bool) -> Result<(), String>,
+        H: FnOnce(),
     {
         let slot = {
             let guard = self
@@ -482,6 +494,7 @@ impl RecorderManager {
                     return Err(format!("Recording {recording_id} aborted during chunk write"));
                 }
 
+                after_check_before_unlock_hook();
                 Ok(progress)
             }
             Err(write_err) => {
@@ -638,6 +651,49 @@ impl RecorderManager {
         commit_res
     }
 
+    /// Executes single-owner salvage once `slot.inner` lock is held.
+    fn execute_locked_salvage(
+        &self,
+        recording_id: &str,
+        slot: &RecordingSlot,
+        mut inner_guard: std::sync::MutexGuard<'_, Option<ActiveRecording>>,
+        error: Option<String>,
+    ) -> Option<RecordingResult> {
+        let already_committed = slot
+            .phase
+            .lock()
+            .map(|p| *p == SlotPhase::Committed)
+            .unwrap_or(false);
+        if already_committed {
+            drop(inner_guard);
+            self.remove_slot(recording_id);
+            return None;
+        }
+
+        if slot
+            .salvage_claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // Another thread already claimed salvage ownership; never double-run or overwrite outcome!
+            drop(inner_guard);
+            return None;
+        }
+
+        let rec_opt = inner_guard.take();
+        if let Ok(mut pg) = slot.phase.lock() {
+            if *pg != SlotPhase::Committed {
+                *pg = SlotPhase::Aborted;
+            }
+        }
+        drop(inner_guard);
+
+        let salvaged = rec_opt.and_then(|rec| finalize_aborted_recording(recording_id, rec));
+        self.record_abort_outcome(recording_id, &salvaged, error);
+        self.remove_slot(recording_id);
+        salvaged
+    }
+
     pub fn abort(&self, recording_id: &str) -> Result<Option<RecordingResult>, String> {
         let slot = {
             let guard = self
@@ -653,31 +709,38 @@ impl RecorderManager {
         slot.cancelled.store(true, Ordering::SeqCst);
 
         let result = match slot.inner.try_lock() {
-            Ok(mut inner_guard) => {
-                let rec_opt = inner_guard.take();
-                let mut already_committed = false;
-                if let Ok(mut pg) = slot.phase.lock() {
-                    if *pg == SlotPhase::Committed {
-                        already_committed = true;
-                    } else {
-                        *pg = SlotPhase::Aborted;
-                    }
+            Ok(inner_guard) => Ok(self.execute_locked_salvage(recording_id, &slot, inner_guard, None)),
+            Err(TryLockError::WouldBlock) => {
+                // P2-02 (v0.2.30): Spawn at most ONE dedicated salvage waiter thread so even if
+                // the busy append_chunk thread already passed its `cancelled` check right before
+                // unlocking, salvage ALWAYS runs immediately upon unlock!
+                if slot
+                    .abort_waiter_spawned
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let mgr_bg = self.clone();
+                    let slot_bg = slot.clone();
+                    let id_bg = recording_id.to_string();
+                    let _ = std::thread::Builder::new()
+                        .name("meetdx-rec-salvage".to_string())
+                        .spawn(move || {
+                            if let Ok(guard) = slot_bg.inner.lock() {
+                                if slot_bg.cancelled.load(Ordering::SeqCst) {
+                                    let _ = mgr_bg.execute_locked_salvage(
+                                        &id_bg,
+                                        &slot_bg,
+                                        guard,
+                                        Some("Salvaged after busy disk I/O completed".to_string()),
+                                    );
+                                }
+                            }
+                        });
                 }
-                drop(inner_guard);
-                self.remove_slot(recording_id);
-
-                if already_committed {
-                    Ok(None)
-                } else {
-                    let salvaged =
-                        rec_opt.and_then(|rec| finalize_aborted_recording(recording_id, rec));
-                    self.record_abort_outcome(recording_id, &salvaged, None);
-                    Ok(salvaged)
-                }
+                Err(format!(
+                    "Recording {recording_id} abort signaled while disk I/O is busy; partial file will be salvaged once I/O unblocks or on next startup"
+                ))
             }
-            Err(TryLockError::WouldBlock) => Err(format!(
-                "Recording {recording_id} abort signaled while disk I/O is busy; partial file will be salvaged once I/O unblocks or on next startup"
-            )),
             Err(TryLockError::Poisoned(_)) => Err("RecordingSlot lock poisoned".to_string()),
         };
         result
@@ -740,6 +803,13 @@ impl RecorderManager {
         rec: ActiveRecording,
         error: Option<String>,
     ) {
+        if slot
+            .salvage_claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
         let salvaged = finalize_aborted_recording(recording_id, rec);
         if let Ok(mut pg) = slot.phase.lock() {
             if *pg != SlotPhase::Committed {
@@ -1031,11 +1101,17 @@ mod tests {
 
         // Simulate disk I/O failing while abort() was concurrently signaled (WouldBlock)
         let write_err = mgr
-            .append_chunk_internal(&h.recording_id, 2, b"failing-second-chunk", |_f, _d, _s| {
-                let abort_res = mgr.abort(&h.recording_id);
-                assert!(abort_res.is_err());
-                Err("No space left on device".to_string())
-            })
+            .append_chunk_internal(
+                &h.recording_id,
+                2,
+                b"failing-second-chunk",
+                |_f, _d, _s| {
+                    let abort_res = mgr.abort(&h.recording_id);
+                    assert!(abort_res.is_err());
+                    Err("No space left on device".to_string())
+                },
+                || {},
+            )
             .unwrap_err();
         assert!(write_err.contains("No space left on device"));
 
@@ -1081,6 +1157,58 @@ mod tests {
             fs::read(&done.final_path).unwrap(),
             b"live-recording-frame-1-frame-2"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p2_02_v0230_abort_arriving_after_cancelled_check_before_unlock_still_salvages_and_clears_slot() {
+        let dir = make_temp_dir("post_check_race");
+        let mgr = RecorderManager::default();
+
+        let h = mgr
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-race-unlock".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+
+        // Trigger abort() strictly AFTER append_chunk passed its cancelled check and BEFORE it drops inner_guard!
+        let progress = mgr
+            .append_chunk_internal(
+                &h.recording_id,
+                1,
+                b"race-window-payload",
+                |file, data, _| {
+                    file.write_all(data).map_err(|e| e.to_string())?;
+                    Ok(())
+                },
+                || {
+                    let abort_res = mgr.abort(&h.recording_id);
+                    assert!(abort_res.is_err());
+                    assert!(abort_res.unwrap_err().contains("abort signaled"));
+                },
+            )
+            .unwrap();
+        assert_eq!(progress.total_bytes, 19);
+
+        // Background salvage waiter thread MUST acquire inner_guard immediately after unlock and salvage!
+        let mut final_snap = mgr.status(&h.recording_id);
+        for _ in 0..50 {
+            if final_snap.state == "partial_salvaged" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            final_snap = mgr.status(&h.recording_id);
+        }
+
+        assert_eq!(final_snap.state, "partial_salvaged");
+        assert_eq!(final_snap.total_bytes, 19);
+        let saved = final_snap.final_path.expect("expected salvaged path");
+        assert_eq!(fs::read(&saved).unwrap(), b"race-window-payload");
 
         let _ = fs::remove_dir_all(&dir);
     }
