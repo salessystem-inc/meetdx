@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -67,16 +67,25 @@ struct ActiveRecording {
     total_bytes: u64,
 }
 
-/// P2-01 (v0.2.24): Per-recording slot with atomic cancellation flag so abort/stop on one
-/// recording never blocks on or gets wedged by another recording's I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotPhase {
+    Active,
+    Finalizing,
+    Committed,
+    Aborted,
+}
+
+/// P2-03 (v0.2.27): Per-recording slot retained in `active` across `Active -> Finalizing`
+/// so `abort()` can signal cancellation immediately even while disk flush/sync is in progress.
 struct RecordingSlot {
     cancelled: AtomicBool,
+    phase: Mutex<SlotPhase>,
     inner: Mutex<Option<ActiveRecording>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RecorderManager {
-    active: Mutex<HashMap<String, Arc<RecordingSlot>>>,
+    active: Arc<Mutex<HashMap<String, Arc<RecordingSlot>>>>,
 }
 
 #[cfg(unix)]
@@ -124,8 +133,6 @@ fn open_recording_part_exclusive(part_path: &Path) -> Result<File, String> {
         .map_err(|e| format!("Failed to create part file: {e}"))
 }
 
-/// P2-04 (v0.2.24): Non-blocking probe checking whether `part_path` is currently locked/held open
-/// by an active recording (either another MeetDX process or another active RecorderManager).
 #[cfg(unix)]
 fn is_part_file_actively_locked(part_path: &Path) -> bool {
     use std::os::unix::io::AsRawFd;
@@ -217,6 +224,53 @@ fn is_other_process_alive(_pid: u32) -> bool {
     false
 }
 
+fn finalize_aborted_recording(
+    recording_id: &str,
+    mut rec: ActiveRecording,
+) -> Option<RecordingResult> {
+    let _ = rec.file.flush();
+    let _ = rec.file.sync_all();
+    drop(rec.file);
+
+    let disk_bytes = fs::metadata(&rec.part_path)
+        .map(|m| m.len())
+        .unwrap_or(rec.total_bytes);
+    let salvaged_bytes = rec.total_bytes.max(disk_bytes);
+
+    if salvaged_bytes == 0 {
+        let _ = fs::remove_file(&rec.part_path);
+        let _ = fs::remove_file(&rec.meta_path);
+        return None;
+    }
+
+    let partial_name = rec
+        .final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("partial_{n}"))
+        .unwrap_or_else(|| format!("partial_{recording_id}.webm"));
+    let partial_path = rec
+        .final_path
+        .parent()
+        .map(|p| p.join(&partial_name))
+        .unwrap_or_else(|| PathBuf::from(&partial_name));
+
+    let final_location = if fs::rename(&rec.part_path, &partial_path).is_ok() {
+        let _ = fs::remove_file(&rec.meta_path);
+        partial_path
+    } else {
+        rec.part_path.clone()
+    };
+
+    let duration_sec = unix_now_sec().saturating_sub(rec.started_at_sec);
+    Some(RecordingResult {
+        recording_id: recording_id.to_string(),
+        final_path: final_location.to_string_lossy().into_owned(),
+        total_bytes: salvaged_bytes,
+        duration_sec,
+    })
+}
+
 impl RecorderManager {
     pub fn start(
         &self,
@@ -280,6 +334,7 @@ impl RecorderManager {
 
         let slot = Arc::new(RecordingSlot {
             cancelled: AtomicBool::new(false),
+            phase: Mutex::new(SlotPhase::Active),
             inner: Mutex::new(Some(ActiveRecording {
                 file,
                 part_path,
@@ -325,9 +380,15 @@ impl RecorderManager {
             .inner
             .lock()
             .map_err(|_| "RecordingSlot lock poisoned".to_string())?;
+
         if slot.cancelled.load(Ordering::SeqCst) {
+            if let Some(rec) = inner_guard.take() {
+                drop(inner_guard);
+                self.finish_slot_abort(recording_id, &slot, rec);
+            }
             return Err(format!("Recording {recording_id} was cancelled"));
         }
+
         let rec = inner_guard
             .as_mut()
             .ok_or_else(|| format!("Recording {recording_id} already finalized"))?;
@@ -352,43 +413,107 @@ impl RecorderManager {
         rec.last_seq = seq;
         rec.total_bytes += bytes.len() as u64;
 
-        Ok(RecordingProgress {
+        let progress = RecordingProgress {
             recording_id: recording_id.to_string(),
             last_seq: rec.last_seq,
             total_bytes: rec.total_bytes,
-        })
+        };
+
+        // If abort() was signaled while write_all/sync_data was executing, salvage immediately now!
+        if slot.cancelled.load(Ordering::SeqCst) {
+            if let Some(rec_owned) = inner_guard.take() {
+                drop(inner_guard);
+                self.finish_slot_abort(recording_id, &slot, rec_owned);
+            }
+            return Err(format!("Recording {recording_id} aborted during chunk write"));
+        }
+
+        Ok(progress)
     }
 
     pub fn stop(&self, recording_id: &str) -> Result<RecordingResult, String> {
+        self.stop_internal(recording_id, || {})
+    }
+
+    /// P2-03 (v0.2.27): Keeps `slot` registered in `active` during `SlotPhase::Finalizing`
+    /// so `abort()` can cancel cleanly right up to the atomic `fs::rename` commit boundary.
+    fn stop_internal<F>(
+        &self,
+        recording_id: &str,
+        before_commit_hook: F,
+    ) -> Result<RecordingResult, String>
+    where
+        F: FnOnce(),
+    {
         let slot = {
-            let mut guard = self
+            let guard = self
                 .active
                 .lock()
                 .map_err(|_| "RecorderManager lock poisoned".to_string())?;
             guard
-                .remove(recording_id)
+                .get(recording_id)
+                .cloned()
                 .ok_or_else(|| format!("Unknown recording_id: {recording_id}"))?
         };
 
-        let mut rec = {
-            let mut inner_guard = slot
-                .inner
+        {
+            let mut phase_guard = slot
+                .phase
                 .lock()
-                .map_err(|_| "RecordingSlot lock poisoned".to_string())?;
-            inner_guard
-                .take()
-                .ok_or_else(|| format!("Unknown recording_id: {recording_id}"))?
+                .map_err(|_| "RecordingSlot phase lock poisoned".to_string())?;
+            if *phase_guard != SlotPhase::Active {
+                return Err(format!("Recording {recording_id} is not active ({:?})", *phase_guard));
+            }
+            if slot.cancelled.load(Ordering::SeqCst) {
+                return Err(format!("Recording {recording_id} was cancelled"));
+            }
+            *phase_guard = SlotPhase::Finalizing;
+        }
+
+        let mut inner_guard = slot
+            .inner
+            .lock()
+            .map_err(|_| "RecordingSlot lock poisoned".to_string())?;
+
+        let Some(mut rec) = inner_guard.take() else {
+            drop(inner_guard);
+            self.remove_slot(recording_id);
+            return Err(format!("Unknown recording_id: {recording_id}"));
         };
 
-        rec.file
-            .flush()
-            .and_then(|_| rec.file.sync_all())
-            .map_err(|e| format!("Failed to flush recording file: {e}"))?;
+        if let Err(e) = rec.file.flush().and_then(|_| rec.file.sync_all()) {
+            drop(inner_guard);
+            self.finish_slot_abort(recording_id, &slot, rec);
+            return Err(format!("Failed to flush recording file: {e}"));
+        }
+
+        // Hook for testing cancellation right before atomic commit while slot is Finalizing
+        before_commit_hook();
+
+        // Check if abort() arrived during flush/sync BEFORE promoting final file
+        if slot.cancelled.load(Ordering::SeqCst) {
+            drop(inner_guard);
+            self.finish_slot_abort(recording_id, &slot, rec);
+            return Err(format!("Recording {recording_id} was aborted during finalization"));
+        }
+
         drop(rec.file);
 
-        fs::rename(&rec.part_path, &rec.final_path)
-            .map_err(|e| format!("Failed to finalize recording file: {e}"))?;
+        if let Err(e) = fs::rename(&rec.part_path, &rec.final_path) {
+            drop(inner_guard);
+            if let Ok(mut pg) = slot.phase.lock() {
+                *pg = SlotPhase::Aborted;
+            }
+            self.remove_slot(recording_id);
+            return Err(format!("Failed to finalize recording file: {e}"));
+        }
         let _ = fs::remove_file(&rec.meta_path);
+
+        if let Ok(mut pg) = slot.phase.lock() {
+            *pg = SlotPhase::Committed;
+        }
+        drop(inner_guard);
+        self.remove_slot(recording_id);
 
         let duration_sec = unix_now_sec().saturating_sub(rec.started_at_sec);
         Ok(RecordingResult {
@@ -399,74 +524,46 @@ impl RecorderManager {
         })
     }
 
-    /// P2-01 & P2-02: Marks recording cancelled immediately, removes from active registry,
-    /// cleans up 0-byte failures, or salvages >0-byte partial recordings as `partial_<final>`.
+    /// P2-03 (v0.2.27): Non-blocking cancellation signal!
+    /// - Sets `cancelled = true` immediately so any blocked `append_chunk`/`stop` knows to salvage.
+    /// - Uses `try_lock()` on `slot.inner`: if I/O is idle, salvages/cleans up immediately;
+    ///   if I/O is currently blocked in OS write/sync, returns cleanly without hanging the caller
+    ///   and leaves cleanup to the finishing I/O thread (or startup recovery).
     pub fn abort(&self, recording_id: &str) -> Result<Option<RecordingResult>, String> {
         let slot = {
-            let mut guard = self
+            let guard = self
                 .active
                 .lock()
                 .map_err(|_| "RecorderManager lock poisoned".to_string())?;
-            match guard.remove(recording_id) {
-                Some(s) => s,
+            match guard.get(recording_id) {
+                Some(s) => s.clone(),
                 None => return Ok(None),
             }
         };
 
         slot.cancelled.store(true, Ordering::SeqCst);
 
-        let mut rec = {
-            let mut inner_guard = slot
-                .inner
-                .lock()
-                .map_err(|_| "RecordingSlot lock poisoned".to_string())?;
-            match inner_guard.take() {
-                Some(r) => r,
-                None => return Ok(None),
+        match slot.inner.try_lock() {
+            Ok(mut inner_guard) => {
+                let rec_opt = inner_guard.take();
+                drop(inner_guard);
+                if let Ok(mut pg) = slot.phase.lock() {
+                    if *pg != SlotPhase::Committed {
+                        *pg = SlotPhase::Aborted;
+                    }
+                }
+                self.remove_slot(recording_id);
+                Ok(rec_opt.and_then(|rec| finalize_aborted_recording(recording_id, rec)))
             }
-        };
-
-        let _ = rec.file.flush();
-        let _ = rec.file.sync_all();
-        drop(rec.file);
-
-        let disk_bytes = fs::metadata(&rec.part_path)
-            .map(|m| m.len())
-            .unwrap_or(rec.total_bytes);
-        let salvaged_bytes = rec.total_bytes.max(disk_bytes);
-
-        if salvaged_bytes == 0 {
-            let _ = fs::remove_file(&rec.part_path);
-            let _ = fs::remove_file(&rec.meta_path);
-            return Ok(None);
+            Err(TryLockError::WouldBlock) => {
+                // Disk I/O is currently blocked inside OS write/sync. Cancellation flag is set,
+                // so finishing I/O will immediately salvage/abort rather than promoting a final file.
+                Err(format!(
+                    "Recording {recording_id} abort signaled while disk I/O is busy; partial file will be salvaged once I/O unblocks or on next startup"
+                ))
+            }
+            Err(TryLockError::Poisoned(_)) => Err("RecordingSlot lock poisoned".to_string()),
         }
-
-        let partial_name = rec
-            .final_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| format!("partial_{n}"))
-            .unwrap_or_else(|| format!("partial_{recording_id}.webm"));
-        let partial_path = rec
-            .final_path
-            .parent()
-            .map(|p| p.join(&partial_name))
-            .unwrap_or_else(|| PathBuf::from(&partial_name));
-
-        let final_location = if fs::rename(&rec.part_path, &partial_path).is_ok() {
-            let _ = fs::remove_file(&rec.meta_path);
-            partial_path
-        } else {
-            rec.part_path.clone()
-        };
-
-        let duration_sec = unix_now_sec().saturating_sub(rec.started_at_sec);
-        Ok(Some(RecordingResult {
-            recording_id: recording_id.to_string(),
-            final_path: final_location.to_string_lossy().into_owned(),
-            total_bytes: salvaged_bytes,
-            duration_sec,
-        }))
     }
 
     pub fn abort_all(&self) {
@@ -479,8 +576,22 @@ impl RecorderManager {
         }
     }
 
-    /// P2-04 (v0.2.24): Safely recovers incomplete recordings while EXCLUDING any recording
-    /// actively held by this manager, another live MeetDX PID, or an active OS file lock.
+    fn finish_slot_abort(&self, recording_id: &str, slot: &RecordingSlot, rec: ActiveRecording) {
+        let _ = finalize_aborted_recording(recording_id, rec);
+        if let Ok(mut pg) = slot.phase.lock() {
+            if *pg != SlotPhase::Committed {
+                *pg = SlotPhase::Aborted;
+            }
+        }
+        self.remove_slot(recording_id);
+    }
+
+    fn remove_slot(&self, recording_id: &str) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(recording_id);
+        }
+    }
+
     pub fn recover_incomplete(&self, dir: &Path) -> Result<Vec<RecoveredRecording>, String> {
         if !dir.is_dir() {
             return Ok(Vec::new());
@@ -511,7 +622,6 @@ impl RecorderManager {
                 continue;
             };
 
-            // Never touch recordings owned by this manager or another live process
             if active_ids.iter().any(|id| id == &meta.recording_id) {
                 continue;
             }
@@ -525,7 +635,6 @@ impl RecorderManager {
                 continue;
             }
 
-            // Never touch a .part file currently locked open by an active recorder instance
             if is_part_file_actively_locked(&part_path) {
                 continue;
             }
@@ -587,7 +696,6 @@ mod tests {
         let dir = make_temp_dir("crash");
         let mgr = RecorderManager::default();
 
-        // 1. Normal flow
         let h1 = mgr
             .start(
                 &dir,
@@ -604,7 +712,6 @@ mod tests {
         let res = mgr.stop(&h1.recording_id).unwrap();
         assert_eq!(fs::read(&res.final_path).unwrap(), b"chunk-1chunk-2");
 
-        // 2. Simulated crash (drop manager without calling stop -> OS lock released!)
         {
             let crashed = RecorderManager::default();
             let h2 = crashed
@@ -670,12 +777,60 @@ mod tests {
     }
 
     #[test]
+    fn p2_03_abort_during_finalizing_cancels_promotion_and_salvages_partial_without_deadlock() {
+        let dir = make_temp_dir("fin_abort");
+        let mgr = RecorderManager::default();
+
+        let h = mgr
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-fin".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+        mgr.append_chunk(&h.recording_id, 1, b"partial-video-frame")
+            .unwrap();
+
+        let stop_err = mgr
+            .stop_internal(&h.recording_id, || {
+                // While stop() holds slot.inner in Finalizing phase, abort() must NOT deadlock!
+                let abort_res = mgr.abort(&h.recording_id);
+                assert!(abort_res.is_err());
+                assert!(abort_res.unwrap_err().contains("abort signaled"));
+            })
+            .unwrap_err();
+        assert!(stop_err.contains("aborted during finalization"));
+        assert!(!Path::new(&h.final_path).exists());
+
+        // Partial salvaged file must exist instead of the normal final file
+        let partial_entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.starts_with("partial_"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(partial_entries.len(), 1);
+        assert_eq!(
+            fs::read(partial_entries[0].path()).unwrap(),
+            b"partial-video-frame"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn p2_04_recover_incomplete_excludes_actively_locked_recording_from_second_instance() {
         let dir = make_temp_dir("active_lock");
         let live_instance = RecorderManager::default();
         let second_instance = RecorderManager::default();
 
-        // Instance 1 starts recording and writes live data (holds OS exclusive lock on .part)
         let h = live_instance
             .start(
                 &dir,
@@ -690,12 +845,10 @@ mod tests {
             .append_chunk(&h.recording_id, 1, b"live-recording-frame-1")
             .unwrap();
 
-        // Instance 2 starts up in the same recordings dir and runs recovery -> MUST skip live .part!
         let recovered = second_instance.recover_incomplete(&dir).unwrap();
         assert_eq!(recovered.len(), 0);
         assert!(Path::new(&h.part_path).is_file());
 
-        // Instance 1 continues writing and finishes normally without interference
         live_instance
             .append_chunk(&h.recording_id, 2, b"-frame-2")
             .unwrap();

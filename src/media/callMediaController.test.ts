@@ -50,7 +50,7 @@ function makeFakeStream(id: string, tracks: FakeTrack[]): MediaStream {
   } as unknown as MediaStream;
 }
 
-describe("CallMediaController (v0.2.22 full hardening suite)", () => {
+describe("CallMediaController (v0.2.27 full hardening suite)", () => {
   it("P1-02: muting mic & camera while getUserMedia is pending ensures new tracks are disabled BEFORE and AFTER replaceLocalStreamTracks", async () => {
     const initialA = makeFakeTrack("audio", "a0");
     const initialV = makeFakeTrack("video", "v0");
@@ -421,6 +421,66 @@ describe("CallMediaController (v0.2.22 full hardening suite)", () => {
     expect(openStream).toHaveBeenCalledTimes(2);
     expect(joined.stream).toBe(realStreamA);
     expect(ctrl.actualMicrophoneId).toBe("micA");
+
+    ctrl.dispose();
+  });
+  it("P2-01 (v0.2.27): old overlapping device acquisition finishing late NEVER stops new acquisition's partial mic track", async () => {
+    const oldMicA = makeFakeTrack("audio", "mic-A", "micA");
+    const newMicB = makeFakeTrack("audio", "mic-B", "micB");
+    const newCamB = makeFakeTrack("video", "cam-B", "camB");
+    const newPartialStreamB = makeFakeStream("partial-B", [newMicB]);
+    const finalStreamB = makeFakeStream("final-B", [newMicB, newCamB]);
+
+    let resolveOpA!: (s: MediaStream | null) => void;
+    let resolveOpB!: (s: MediaStream | null) => void;
+    let callCount = 0;
+
+    const openStream = vi.fn((_sel, opts) => {
+      callCount += 1;
+      if (callCount === 1) {
+        // Op A acquires partial audio A, then waits
+        opts?.onPartialStream?.(makeFakeStream("partial-A", [oldMicA]));
+        return new Promise<MediaStream | null>((resolve) => {
+          resolveOpA = resolve;
+        });
+      }
+      // Op B acquires partial audio B, then waits
+      opts?.onPartialStream?.(newPartialStreamB);
+      return new Promise<MediaStream | null>((resolve) => {
+        resolveOpB = resolve;
+      });
+    });
+
+    const ctrl = new CallMediaController({}, { openStream });
+
+    // 1. Start lobby preview A (acquires partial micA)
+    const pA = ctrl.requestLobbyPreview({
+      cameraId: "camA",
+      microphoneId: "micA",
+      audioMuted: false,
+      videoMuted: false,
+    });
+    // 2. Switch to lobby preview B BEFORE A finishes (acquires partial micB)
+    const pB = ctrl.requestLobbyPreview({
+      cameraId: "camB",
+      microphoneId: "micB",
+      audioMuted: false,
+      videoMuted: false,
+    });
+
+    // 3. Old Op A finishes late -> MUST clean ONLY Op A's micA, NEVER Op B's micB!
+    resolveOpA(null);
+    await pA;
+    expect(oldMicA.readyState).toBe("ended");
+    expect(newMicB.readyState).toBe("live");
+    expect(newMicB.stop).not.toHaveBeenCalled();
+
+    // 4. Op B completes -> micB remains live and active!
+    resolveOpB(finalStreamB);
+    const active = await pB;
+    expect(active).toBe(finalStreamB);
+    expect(newMicB.readyState).toBe("live");
+    expect(newCamB.readyState).toBe("live");
 
     ctrl.dispose();
   });

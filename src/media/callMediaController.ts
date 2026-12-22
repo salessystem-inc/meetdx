@@ -80,8 +80,9 @@ export class CallMediaController {
   private activeStreamMicFallback = false;
 
   private pendingStreams = new Set<MediaStream>();
-  /** P2-06 (v0.2.24): Tracks partial streams acquired mid-fallback (e.g. audio while video waits) */
-  private partialAcquireStreams = new Set<MediaStream>();
+  /** P2-01 (v0.2.27): Per-acquisition-op partial stream registry so old ops NEVER stop new ops' tracks */
+  private partialAcquireByOp = new Map<number, Set<MediaStream>>();
+  private acquireOpSeq = 0;
   private lobbyAbort: AbortController | null = null;
   private epochMediaAbort: AbortController | null = null;
   private trackEndedCleanups: Array<() => void> = [];
@@ -179,9 +180,11 @@ export class CallMediaController {
         fn(pending);
       }
     }
-    for (const partial of this.partialAcquireStreams) {
-      if (partial !== this.activeStream && !this.pendingStreams.has(partial)) {
-        fn(partial);
+    for (const opSet of this.partialAcquireByOp.values()) {
+      for (const partial of opSet) {
+        if (partial !== this.activeStream && !this.pendingStreams.has(partial)) {
+          fn(partial);
+        }
       }
     }
   }
@@ -290,17 +293,26 @@ export class CallMediaController {
     });
   }
 
-  private trackPartialStream(stream: MediaStream): void {
+  private trackPartialStream(opId: number, stream: MediaStream): void {
     this.applyAuthoritativeMuteFlags(stream);
-    this.partialAcquireStreams.add(stream);
+    let set = this.partialAcquireByOp.get(opId);
+    if (!set) {
+      set = new Set<MediaStream>();
+      this.partialAcquireByOp.set(opId, set);
+    }
+    set.add(stream);
   }
 
-  private clearTrackedPartials(exceptStream?: MediaStream | null): void {
-    for (const st of Array.from(this.partialAcquireStreams)) {
-      this.partialAcquireStreams.delete(st);
+  private clearTrackedPartialsForOp(
+    opId: number,
+    exceptStream?: MediaStream | null
+  ): void {
+    const opSet = this.partialAcquireByOp.get(opId);
+    if (!opSet) return;
+    this.partialAcquireByOp.delete(opId);
+    const mergedTracks = new Set(exceptStream ? exceptStream.getTracks() : []);
+    for (const st of opSet) {
       if (st !== exceptStream && st !== this.activeStream) {
-        // Keep tracks that were merged into `exceptStream` alive!
-        const mergedTracks = new Set(exceptStream ? exceptStream.getTracks() : []);
         for (const tr of st.getTracks()) {
           if (!mergedTracks.has(tr)) {
             try {
@@ -311,6 +323,12 @@ export class CallMediaController {
           }
         }
       }
+    }
+  }
+
+  private clearAllTrackedPartials(): void {
+    for (const opId of Array.from(this.partialAcquireByOp.keys())) {
+      this.clearTrackedPartialsForOp(opId, null);
     }
   }
 
@@ -327,6 +345,7 @@ export class CallMediaController {
     const myAbort = new AbortController();
     this.lobbyAbort = myAbort;
 
+    const myOpId = ++this.acquireOpSeq;
     const myLobbySeq = ++this.lobbySeq;
     const reqCamId = sel.cameraId ?? "";
     const reqMicId = sel.microphoneId ?? "";
@@ -344,16 +363,20 @@ export class CallMediaController {
       },
       {
         signal: myAbort.signal,
-        onPartialStream: (partial) => this.trackPartialStream(partial),
+        onPartialStream: (partial) => this.trackPartialStream(myOpId, partial),
       }
     );
 
+    if (this.lobbyAbort === myAbort) {
+      this.lobbyAbort = null;
+    }
+
     if (this.getPhase() !== "lobby" || this.getLobbySeq() !== myLobbySeq) {
-      this.clearTrackedPartials(null);
+      this.clearTrackedPartialsForOp(myOpId, null);
       stopAllTracks(newStream);
       return null;
     }
-    this.clearTrackedPartials(newStream);
+    this.clearTrackedPartialsForOp(myOpId, newStream);
     this.applyAuthoritativeMuteFlags(newStream);
     const oldStream = this.activeStream;
     this.setActiveStream(newStream, reqCamId, reqMicId);
@@ -422,6 +445,7 @@ export class CallMediaController {
       this.setActiveStream(null, null, null);
       stopAllTracks(stalePreview);
 
+      const myOpId = ++this.acquireOpSeq;
       const fresh = await this.openStreamFn(
         {
           cameraId: reqCamId || undefined,
@@ -431,16 +455,20 @@ export class CallMediaController {
         },
         {
           signal: joinAbort.signal,
-          onPartialStream: (partial) => this.trackPartialStream(partial),
+          onPartialStream: (partial) => this.trackPartialStream(myOpId, partial),
         }
       );
 
+      if (this.epochMediaAbort === joinAbort) {
+        this.epochMediaAbort = null;
+      }
+
       if (this.getEpoch() !== joinEpoch || this.getPhase() !== "joining") {
-        this.clearTrackedPartials(null);
+        this.clearTrackedPartialsForOp(myOpId, null);
         stopAllTracks(fresh);
         return { epoch: joinEpoch, stream: null, acquiredInJoin: false };
       }
-      this.clearTrackedPartials(fresh);
+      this.clearTrackedPartialsForOp(myOpId, fresh);
 
       stream = fresh;
       acquiredInJoin = Boolean(fresh);
@@ -495,10 +523,7 @@ export class CallMediaController {
     this.epochMediaAbort?.abort();
     this.epochMediaAbort = null;
 
-    for (const partial of Array.from(this.partialAcquireStreams)) {
-      stopAllTracks(partial);
-    }
-    this.partialAcquireStreams.clear();
+    this.clearAllTrackedPartials();
 
     for (const pending of Array.from(this.pendingStreams)) {
       stopAllTracks(pending);
@@ -604,6 +629,7 @@ export class CallMediaController {
         const switchAbort = new AbortController();
         this.epochMediaAbort = switchAbort;
 
+        const myOpId = ++this.acquireOpSeq;
         const newStream = await this.openStreamFn(
           {
             cameraId: nextCameraId || undefined,
@@ -613,9 +639,13 @@ export class CallMediaController {
           },
           {
             signal: switchAbort.signal,
-            onPartialStream: (partial) => this.trackPartialStream(partial),
+            onPartialStream: (partial) => this.trackPartialStream(myOpId, partial),
           }
         );
+
+        if (this.epochMediaAbort === switchAbort) {
+          this.epochMediaAbort = null;
+        }
 
         if (
           this.getEpoch() !== myEpoch ||
@@ -623,11 +653,11 @@ export class CallMediaController {
           this.getClient() !== myClient ||
           this.getSwitchSeq() !== mySeq
         ) {
-          this.clearTrackedPartials(null);
+          this.clearTrackedPartialsForOp(myOpId, null);
           stopAllTracks(newStream);
           return;
         }
-        this.clearTrackedPartials(newStream);
+        this.clearTrackedPartialsForOp(myOpId, newStream);
 
         if (!newStream) {
           this.selectedCameraId = prevCamId;
@@ -689,10 +719,7 @@ export class CallMediaController {
     this.lobbyAbort = null;
     this.epochMediaAbort?.abort();
     this.epochMediaAbort = null;
-    for (const partial of Array.from(this.partialAcquireStreams)) {
-      stopAllTracks(partial);
-    }
-    this.partialAcquireStreams.clear();
+    this.clearAllTrackedPartials();
     for (const pending of Array.from(this.pendingStreams)) {
       stopAllTracks(pending);
     }

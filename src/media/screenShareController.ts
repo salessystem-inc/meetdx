@@ -22,6 +22,7 @@ export interface ScreenShareControllerDeps {
     isolateWindowAudio?: boolean;
     targetFps?: number;
     maxWidth?: number;
+    signal?: AbortSignal;
   }) => Promise<ActiveScreenShare>;
 }
 
@@ -54,6 +55,7 @@ export class ScreenShareController {
   private phase: ScreenSharePhase = "idle";
   private activeShare: ActiveScreenShare | null = null;
   private shareEpoch = 0;
+  private startAbort: AbortController | null = null;
   private endedListenerCleanup: (() => void) | null = null;
 
   constructor(
@@ -94,13 +96,19 @@ export class ScreenShareController {
 
     const myCallEpoch = params.getCallEpoch();
     const myShareEpoch = ++this.shareEpoch;
+    this.startAbort?.abort();
+    const myStartAbort = new AbortController();
+    this.startAbort = myStartAbort;
     this.setPhase("starting");
 
     let acquiredShare: ActiveScreenShare | null = null;
     let notifiedShare = false;
 
     try {
-      const share = await this.startFn(params.options);
+      const share = await this.startFn({
+        ...params.options,
+        signal: myStartAbort.signal,
+      });
       acquiredShare = share;
 
       if (
@@ -149,12 +157,25 @@ export class ScreenShareController {
         };
       }
 
+      if (this.startAbort === myStartAbort) {
+        this.startAbort = null;
+      }
       this.activeShare = share;
       this.setPhase("sharing");
       notifiedShare = true;
       this.callbacks.onShareChange?.(share);
       return { kind: "started", share };
     } catch (err) {
+      if (this.startAbort === myStartAbort) {
+        this.startAbort = null;
+      }
+      if (
+        this.getShareEpoch() !== myShareEpoch &&
+        err instanceof DOMException &&
+        err.name === "AbortError"
+      ) {
+        return { kind: "ignored" };
+      }
       // P1-02: Full atomic rollback so a failed attach NEVER leaks tracks or leaves partial peer sharing
       this.clearEndedListener();
       if (acquiredShare) {
@@ -213,6 +234,8 @@ export class ScreenShareController {
 
   public forceStop(): void {
     this.shareEpoch += 1;
+    this.startAbort?.abort();
+    this.startAbort = null;
     this.clearEndedListener();
     const share = this.activeShare;
     this.activeShare = null;

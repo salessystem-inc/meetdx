@@ -9,6 +9,7 @@ import {
 export const DEFAULT_MAX_WEB_RECORDING_BYTES = 512 * 1024 * 1024; // 512 MiB strict ceiling
 export const DEFAULT_MAX_PENDING_NATIVE_RECORDING_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const DEFAULT_MAX_PENDING_NATIVE_RECORDING_CHUNKS = 64;
+export const DEFAULT_RECORDING_START_TIMEOUT_MS = 15_000;
 export const DEFAULT_RECORDING_CHUNK_WRITE_TIMEOUT_MS = 15_000;
 export const DEFAULT_RECORDING_FINALIZE_TIMEOUT_MS = 15_000;
 
@@ -53,6 +54,8 @@ export interface StartRecordingOptions {
   maxPendingNativeWriteBytes?: number;
   /** Native edition cap on queued chunk count awaiting Rust disk writes */
   maxPendingNativeWriteChunks?: number;
+  /** Timeout for native `recording_start` IPC (ms) */
+  startTimeoutMs?: number;
   /** Per-chunk Rust IPC write timeout (ms) */
   chunkWriteTimeoutMs?: number;
   /** Maximum time to wait for MediaRecorder stop / write drain / Rust finalize (ms) */
@@ -74,7 +77,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.26",
+      version: "0.2.27",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -122,7 +125,12 @@ export async function startPlatformScreenShare(options?: {
   isolateWindowAudio?: boolean;
   targetFps?: number;
   maxWidth?: number;
+  signal?: AbortSignal;
 }): Promise<ActiveScreenShare> {
+  if (options?.signal?.aborted) {
+    throw new DOMException("Screen share aborted", "AbortError");
+  }
+
   if (isTauriRuntime() && options?.sourceId) {
     const native: ActiveNativeShare = await startNativeScreenShare({
       sourceId: options.sourceId,
@@ -130,6 +138,7 @@ export async function startPlatformScreenShare(options?: {
       maxWidth: options.maxWidth ?? 1920,
       includeSystemAudio: options.includeSystemAudio ?? false,
       isolateWindowAudio: options.isolateWindowAudio ?? true,
+      signal: options.signal,
     });
     return {
       stream: native.stream,
@@ -142,6 +151,13 @@ export async function startPlatformScreenShare(options?: {
     video: { frameRate: { ideal: options?.targetFps ?? 20, max: 30 } },
     audio: options?.includeSystemAudio ?? true,
   });
+
+  if (options?.signal?.aborted) {
+    for (const track of stream.getTracks()) {
+      track.stop();
+    }
+    throw new DOMException("Screen share aborted", "AbortError");
+  }
 
   return {
     stream,
@@ -224,13 +240,16 @@ function bindStreamAllTracksEnded(
   };
 }
 
+type RecorderStopOutcome = "stopped" | "timeout" | "error";
+
 /**
- * P1-01, P2-01, P2-02, P2-03 (v0.2.24): Hardened local recording for both Tauri Native and Web:
- *  - Normal stop preserves the final `dataavailable` chunk emitted before `onstop` (fixes short & final-chunk loss).
- *  - Abnormal abort (disk full, IPC timeout, queue overflow) stops accepting new chunks immediately,
- *    bounds drain & finalize wait with explicit timeouts, and salvages partial data via `recording_abort`.
- *  - Natural MediaRecorder stop / stream tracks ending automatically finalizes and notifies `onAutoStop`.
- *  - Web mode strictly enforces `maxWebRecordingBytes` BEFORE pushing chunks so RAM never exceeds the ceiling.
+ * P1-01, P2-02, P2-03 (v0.2.27): Hardened local recording for both Tauri Native and Web:
+ *  - `stopRecorderWithTimeout()` returns `"stopped" | "timeout" | "error"`, NEVER misclassifying
+ *    a timed-out or failed MediaRecorder stop as a clean normal save (P1-01).
+ *  - Native `recording_start` has a bounded timeout and aborts any late-resolving Rust handle (P2-03).
+ *  - Web mode tracks `webPartialReason` and blocks `ondataavailable` re-entry during `finalizeWeb()`,
+ *    ensuring a final chunk exceeding `maxWebRecordingBytes` always reports `partial: true, error`
+ *    while preserving all prior chunks cleanly (P2-02).
  */
 export async function startPlatformRecording(
   roomId: string,
@@ -239,6 +258,10 @@ export async function startPlatformRecording(
 ): Promise<ActiveLocalRecording> {
   const mimeType = selectRecordingMimeType();
   const recorder = new MediaRecorder(stream, { mimeType });
+  const startTimeoutMs = Math.max(
+    20,
+    options.startTimeoutMs ?? DEFAULT_RECORDING_START_TIMEOUT_MS
+  );
   const chunkWriteTimeoutMs = Math.max(
     20,
     options.chunkWriteTimeoutMs ?? DEFAULT_RECORDING_CHUNK_WRITE_TIMEOUT_MS
@@ -248,32 +271,32 @@ export async function startPlatformRecording(
     options.finalizeTimeoutMs ?? DEFAULT_RECORDING_FINALIZE_TIMEOUT_MS
   );
 
-  let stopWaiters: Array<() => void> = [];
-  const resolveStopWaiters = () => {
+  let stopWaiters: Array<(outcome: RecorderStopOutcome) => void> = [];
+  const resolveStopWaiters = (outcome: RecorderStopOutcome) => {
     const list = stopWaiters.splice(0, stopWaiters.length);
     for (const fn of list) {
-      fn();
+      fn(outcome);
     }
   };
 
-  const stopRecorderWithTimeout = (): Promise<void> => {
+  const stopRecorderWithTimeout = (): Promise<RecorderStopOutcome> => {
     if (recorder.state === "inactive") {
-      return Promise.resolve();
+      return Promise.resolve("stopped");
     }
-    return new Promise<void>((resolve) => {
+    return new Promise<RecorderStopOutcome>((resolve) => {
       let settled = false;
-      const done = () => {
+      const done = (outcome: RecorderStopOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve();
+        resolve(outcome);
       };
-      const timer = setTimeout(done, finalizeTimeoutMs);
+      const timer = setTimeout(() => done("timeout"), finalizeTimeoutMs);
       stopWaiters.push(done);
       try {
         recorder.stop();
       } catch {
-        done();
+        done("error");
       }
     });
   };
@@ -288,20 +311,42 @@ export async function startPlatformRecording(
       options.maxPendingNativeWriteChunks ?? DEFAULT_MAX_PENDING_NATIVE_RECORDING_CHUNKS
     );
 
-    const handle = await invoke<{
+    // P2-03: Timeout-bounded recording_start IPC with compensating abort if handle arrives late
+    let startTimedOut = false;
+    const rawStartPromise = invoke<{
       recording_id: string;
       part_path: string;
       final_path: string;
     }>("recording_start", {
       req: { room_id: roomId, mime_type: mimeType, custom_dir: null },
     });
+    rawStartPromise
+      .then((lateHandle) => {
+        if (startTimedOut && lateHandle?.recording_id) {
+          void invoke("recording_abort", {
+            recordingId: lateHandle.recording_id,
+          }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    let handle: { recording_id: string; part_path: string; final_path: string };
+    try {
+      handle = await withTimeout(
+        rawStartPromise,
+        startTimeoutMs,
+        "Recording start IPC timed out"
+      );
+    } catch (startIpcErr) {
+      startTimedOut = true;
+      throw startIpcErr;
+    }
 
     let seq = 0;
     let pendingWriteBytes = 0;
     let pendingWriteChunks = 0;
     let writeChain: Promise<void> = Promise.resolve();
     let writeError: Error | null = null;
-    // P1-01: Keep acceptingChunks=true during NORMAL stop until onstop fires so final chunk is preserved!
     let acceptingChunks = true;
     let aborted = false;
     let userStopping = false;
@@ -326,7 +371,6 @@ export async function startPlatformRecording(
         } catch (stopErr) {
           writeError = stopErr instanceof Error ? stopErr : new Error(String(stopErr));
           aborted = true;
-          // Fall through to abort/salvage path below
         }
       }
 
@@ -380,7 +424,6 @@ export async function startPlatformRecording(
       autoStopReason?: string
     ): Promise<RecordingStopOutput> => {
       if (finalizePromise) return finalizePromise;
-      // Guard synchronously BEFORE entering async IIFE so synchronous recorder.onstop cannot re-enter!
       finalizing = true;
       if (!autoStopReason) {
         userStopping = true;
@@ -388,12 +431,28 @@ export async function startPlatformRecording(
       cleanupTrackWatchers();
 
       finalizePromise = (async () => {
-        // Step 1: Stop MediaRecorder while acceptingChunks remains true (for normal/natural stop)
-        // so the browser's final `dataavailable` event fires and enqueues onto `writeChain`!
-        await stopRecorderWithTimeout();
+        const stopOutcome = await stopRecorderWithTimeout();
         acceptingChunks = false;
 
-        // Step 2: Wait for `writeChain` bounded by `finalizeTimeoutMs` (P2-01: never hang forever)
+        // P1-01: Treat MediaRecorder stop timeout or exception as partial/abnormal, NEVER normal save!
+        if (stopOutcome === "timeout") {
+          aborted = true;
+          if (!writeError) {
+            writeError = new Error(
+              "MediaRecorder stop timed out; final recording chunk may be missing"
+            );
+            options.onError?.(writeError);
+          }
+        } else if (stopOutcome === "error") {
+          aborted = true;
+          if (!writeError) {
+            writeError = new Error(
+              "MediaRecorder stop threw an error; final recording chunk may be missing"
+            );
+            options.onError?.(writeError);
+          }
+        }
+
         let drainTimedOut = false;
         await new Promise<void>((resolve) => {
           let settled = false;
@@ -432,7 +491,9 @@ export async function startPlatformRecording(
       aborted = true;
       acceptingChunks = false;
       options.onError?.(err);
-      void finalizeNative(err.message);
+      if (!finalizing && !finalizePromise) {
+        void finalizeNative(err.message);
+      }
     };
 
     recorder.ondataavailable = (ev) => {
@@ -479,9 +540,8 @@ export async function startPlatformRecording(
         });
     };
 
-    // P2-02: Handle natural MediaRecorder stop (e.g. screen share or camera ended)
     recorder.onstop = () => {
-      resolveStopWaiters();
+      resolveStopWaiters("stopped");
       if (!userStopping && !finalizing && !finalizePromise) {
         void finalizeNative("Recording stopped automatically (media stream ended)");
       }
@@ -514,7 +574,7 @@ export async function startPlatformRecording(
     };
   }
 
-  // --- Web Edition Recording (P2-02 natural end + P2-03 strict memory ceiling) ---
+  // --- Web Edition Recording (P1-01 stop outcome + P2-02 unified partial reason & zero re-entry) ---
   const maxWebBytes = Math.max(
     1,
     options.maxWebRecordingBytes ?? DEFAULT_MAX_WEB_RECORDING_BYTES
@@ -525,6 +585,7 @@ export async function startPlatformRecording(
   let webUserStopping = false;
   let webFinalizing = false;
   let webAutoStopNotified = false;
+  let webPartialReason: string | null = null;
   let webFinalizePromise: Promise<RecordingStopOutput> | null = null;
   let cleanupWebTrackWatchers: () => void = () => {};
 
@@ -532,7 +593,6 @@ export async function startPlatformRecording(
     autoStopReason?: string
   ): Promise<RecordingStopOutput> => {
     if (webFinalizePromise) return webFinalizePromise;
-    // Guard synchronously BEFORE entering async IIFE so synchronous recorder.onstop cannot re-enter!
     webFinalizing = true;
     if (!autoStopReason) {
       webUserStopping = true;
@@ -540,8 +600,18 @@ export async function startPlatformRecording(
     cleanupWebTrackWatchers();
 
     webFinalizePromise = (async () => {
-      await stopRecorderWithTimeout();
+      const stopOutcome = await stopRecorderWithTimeout();
       acceptingWebChunks = false;
+
+      if (stopOutcome === "timeout" && !webPartialReason) {
+        webPartialReason =
+          "MediaRecorder stop timed out; final recording chunk may be missing";
+        options.onError?.(new Error(webPartialReason));
+      } else if (stopOutcome === "error" && !webPartialReason) {
+        webPartialReason =
+          "MediaRecorder stop threw an error; final recording chunk may be missing";
+        options.onError?.(new Error(webPartialReason));
+      }
 
       const blob = new Blob(chunks, { type: mimeType });
       chunks.length = 0;
@@ -563,10 +633,11 @@ export async function startPlatformRecording(
         setTimeout(() => URL.revokeObjectURL(url), 5000);
       }
 
+      const combinedPartialReason = autoStopReason ?? webPartialReason;
       const out: RecordingStopOutput = {
         location: filename,
         totalBytes: blob.size,
-        ...(autoStopReason ? { partial: true, error: autoStopReason } : {}),
+        ...(combinedPartialReason ? { partial: true, error: combinedPartialReason } : {}),
       };
       if (autoStopReason && !webAutoStopNotified) {
         webAutoStopNotified = true;
@@ -580,12 +651,15 @@ export async function startPlatformRecording(
   recorder.ondataavailable = (ev) => {
     if (!acceptingWebChunks || ev.data.size === 0) return;
 
-    // P2-03: Strict ceiling check BEFORE pushing chunk so retained bytes NEVER exceed maxWebBytes
+    // P2-02 & P2-03: Strict ceiling BEFORE push. Never re-enter finalizeWeb() if already finalizing!
     if (accumulatedBytes + ev.data.size > maxWebBytes) {
       acceptingWebChunks = false;
-      void finalizeWeb(
-        "Web recording memory limit reached; stopped before exceeding limit."
-      );
+      const limitMsg =
+        "Web recording memory limit reached; final chunk truncated to stay within limit.";
+      webPartialReason = limitMsg;
+      if (!webFinalizing && !webFinalizePromise) {
+        void finalizeWeb(limitMsg);
+      }
       return;
     }
 
@@ -594,14 +668,17 @@ export async function startPlatformRecording(
 
     if (accumulatedBytes >= maxWebBytes) {
       acceptingWebChunks = false;
-      void finalizeWeb(
-        "Web recording memory limit reached; recording saved automatically."
-      );
+      const limitMsg =
+        "Web recording memory limit reached; recording saved automatically.";
+      webPartialReason = limitMsg;
+      if (!webFinalizing && !webFinalizePromise) {
+        void finalizeWeb(limitMsg);
+      }
     }
   };
 
   recorder.onstop = () => {
-    resolveStopWaiters();
+    resolveStopWaiters("stopped");
     if (!webUserStopping && !webFinalizing && !webFinalizePromise) {
       void finalizeWeb("Recording stopped automatically (media stream ended)");
     }
@@ -610,8 +687,11 @@ export async function startPlatformRecording(
   recorder.onerror = () => {
     acceptingWebChunks = false;
     const err = new Error("Web MediaRecorder encountered an internal error");
+    webPartialReason = err.message;
     options.onError?.(err);
-    void finalizeWeb(err.message);
+    if (!webFinalizing && !webFinalizePromise) {
+      void finalizeWeb(err.message);
+    }
   };
 
   cleanupWebTrackWatchers = bindStreamAllTracksEnded(stream, () => {

@@ -35,6 +35,7 @@ export interface StartNativeShareOptions {
   includeSystemAudio?: boolean;
   isolateWindowAudio?: boolean;
   mixMicrophoneTrack?: MediaStreamTrack | null;
+  signal?: AbortSignal;
 }
 
 export interface ActiveNativeShare {
@@ -53,9 +54,25 @@ export async function listNativeCaptureSources(): Promise<CaptureSourceInfo[]> {
   });
 }
 
+function createAbortError(): Error {
+  return new DOMException("Native screen share aborted", "AbortError");
+}
+
+/**
+ * P2-05 (v0.2.27): Supports `AbortSignal` across multi-stage native capture startup
+ * (screen capture -> system audio bridge -> system audio capture). If aborted while
+ * system audio is pending, already-started screen capture is stopped immediately.
+ * In `stop()`, screen & audio stop IPCs run in parallel via `Promise.allSettled`
+ * so one failing/stalling never blocks stopping the other.
+ */
 export async function startNativeScreenShare(
   options: StartNativeShareOptions
 ): Promise<ActiveNativeShare> {
+  const signal = options.signal;
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   const targetFps = options.targetFps ?? 20;
   const maxWidth = options.maxWidth ?? 1920;
 
@@ -63,6 +80,45 @@ export async function startNativeScreenShare(
   let audioBridge: NativeAudioBridge | null = null;
   let screenSessionId: string | null = null;
   let audioSessionId: string | null = null;
+  let cleanupStarted = false;
+
+  const cleanupResources = async (): Promise<void> => {
+    const sId = screenSessionId;
+    const aId = audioSessionId;
+    const vb = videoBridge;
+    const ab = audioBridge;
+    screenSessionId = null;
+    audioSessionId = null;
+    videoBridge = null;
+    audioBridge = null;
+
+    const tasks: Array<Promise<unknown>> = [];
+    if (sId) {
+      tasks.push(
+        invoke("media_stop_screen_capture", { sessionId: sId }).catch(() => {})
+      );
+    }
+    if (aId) {
+      tasks.push(
+        invoke("media_stop_system_audio", { sessionId: aId }).catch(() => {})
+      );
+    }
+    if (vb) {
+      tasks.push(vb.dispose().catch(() => {}));
+    }
+    if (ab) {
+      tasks.push(ab.dispose().catch(() => {}));
+    }
+    await Promise.allSettled(tasks);
+  };
+
+  const onStartupAbort = () => {
+    if (!cleanupStarted) {
+      cleanupStarted = true;
+      void cleanupResources();
+    }
+  };
+  signal?.addEventListener("abort", onStartupAbort, { once: true });
 
   try {
     videoBridge = new NativeVideoBridge(
@@ -95,12 +151,20 @@ export async function startNativeScreenShare(
     );
     screenSessionId = screenInfo.session_id;
 
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
     if (options.includeSystemAudio) {
       audioBridge = await NativeAudioBridge.create({
         sampleRate: 48_000,
         channels: 2,
         mixMicrophoneTrack: options.mixMicrophoneTrack ?? null,
       });
+
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
 
       const onAudio = new Channel<ArrayBuffer>();
       onAudio.onmessage = (raw) => {
@@ -127,43 +191,42 @@ export async function startNativeScreenShare(
         }
       );
       audioSessionId = audioInfo.session_id;
+
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
     }
 
-    const tracks: MediaStreamTrack[] = [videoBridge.track];
-    if (audioBridge) {
-      tracks.push(audioBridge.track);
+    signal?.removeEventListener("abort", onStartupAbort);
+
+    if (!videoBridge) {
+      throw createAbortError();
+    }
+
+    const activeVideoBridge = videoBridge;
+    const activeAudioBridge = audioBridge;
+    const tracks: MediaStreamTrack[] = [activeVideoBridge.track];
+    if (activeAudioBridge) {
+      tracks.push(activeAudioBridge.track);
     }
     const stream = new MediaStream(tracks);
 
-    if ("contentHint" in videoBridge.track) {
-      videoBridge.track.contentHint = "detail";
+    if ("contentHint" in activeVideoBridge.track) {
+      activeVideoBridge.track.contentHint = "detail";
     }
 
-    let stopped = false;
-    const stop = async (): Promise<void> => {
-      if (stopped) return;
-      stopped = true;
-
-      if (screenSessionId) {
-        await invoke("media_stop_screen_capture", {
-          sessionId: screenSessionId,
-        }).catch(() => {});
-        screenSessionId = null;
+    let stopPromise: Promise<void> | null = null;
+    const stop = (): Promise<void> => {
+      if (!stopPromise) {
+        stopPromise = cleanupResources();
       }
-      if (audioSessionId) {
-        await invoke("media_stop_system_audio", {
-          sessionId: audioSessionId,
-        }).catch(() => {});
-        audioSessionId = null;
-      }
-      await videoBridge?.dispose();
-      await audioBridge?.dispose();
+      return stopPromise;
     };
 
     return {
       stream,
-      videoTrack: videoBridge.track,
-      audioTrack: audioBridge?.track ?? null,
+      videoTrack: activeVideoBridge.track,
+      audioTrack: activeAudioBridge?.track ?? null,
 
       attachToPeerConnection(pc: RTCPeerConnection): RTCRtpSender[] {
         const senders: RTCRtpSender[] = [];
@@ -187,24 +250,15 @@ export async function startNativeScreenShare(
       },
 
       setSystemVolume(gain: number): void {
-        audioBridge?.setSystemVolume(gain);
+        activeAudioBridge?.setSystemVolume(gain);
       },
 
       stop,
     };
   } catch (err) {
-    if (screenSessionId) {
-      await invoke("media_stop_screen_capture", {
-        sessionId: screenSessionId,
-      }).catch(() => {});
-    }
-    if (audioSessionId) {
-      await invoke("media_stop_system_audio", {
-        sessionId: audioSessionId,
-      }).catch(() => {});
-    }
-    await videoBridge?.dispose();
-    await audioBridge?.dispose();
+    signal?.removeEventListener("abort", onStartupAbort);
+    cleanupStarted = true;
+    await cleanupResources();
     throw err;
   }
 }

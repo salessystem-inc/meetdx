@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.26)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.27)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.26)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.26 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.27 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.26)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.2.26): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.2.27): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -406,6 +406,114 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.26)", () => {
     } finally {
       await hostCtx.close();
       await guestCtx.close();
+    }
+  });
+  test("CI-02 (v0.2.27): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+    browser,
+  }) => {
+    const ctx = await browser.newContext({
+      permissions: ["camera", "microphone"],
+      acceptDownloads: true,
+    });
+    const page = await ctx.newPage();
+
+    try {
+      await page.goto("/");
+      await page.getByTestId("display-name-input").fill("RecorderE2E");
+      await page.getByTestId("create-room-btn").click();
+      const roomInput = page.getByTestId("room-id-input");
+      await expect(roomInput).not.toHaveValue("");
+      await page.getByTestId("join-room-btn").click();
+      await expect(page.getByTestId("call-screen")).toBeVisible();
+
+      // Ensure local preview video is actively producing frames before recording
+      await expect(async () => {
+        const localDims = await page
+          .locator('[data-testid="local-video-tile"] video')
+          .first()
+          .evaluate((v: HTMLVideoElement) => ({
+            readyState: v.readyState,
+            width: v.videoWidth,
+          }));
+        expect(localDims.readyState).toBeGreaterThanOrEqual(2);
+        expect(localDims.width).toBeGreaterThan(0);
+      }).toPass({ timeout: 15_000 });
+
+      // Start real MediaRecorder WebM recording, capture ~2.4s, then stop and capture downloaded file
+      await page.getByTestId("record-btn").click();
+      await expect(page.locator(".status-chip.rec")).toBeVisible({ timeout: 10_000 });
+      await page.waitForTimeout(2400);
+
+      const [download] = await Promise.all([
+        page.waitForEvent("download", { timeout: 15_000 }),
+        page.getByTestId("record-btn").click(),
+      ]);
+
+      expect(download.suggestedFilename()).toMatch(/^meetdx_.*\.webm$/);
+      const filePath = await download.path();
+      expect(filePath).toBeTruthy();
+
+      const fs = await import("node:fs");
+      const rawBytes = fs.readFileSync(filePath!);
+      expect(rawBytes.byteLength).toBeGreaterThan(1000);
+      // Verify EBML/WebM container magic header (0x1A 0x45 0xDF 0xA3)
+      expect(rawBytes[0]).toBe(0x1a);
+      expect(rawBytes[1]).toBe(0x45);
+      expect(rawBytes[2]).toBe(0xdf);
+      expect(rawBytes[3]).toBe(0xa3);
+
+      // Load the actual saved .webm file into a <video> element and verify real decoding & playback!
+      const b64 = rawBytes.toString("base64");
+      const playback = await page.evaluate(async (base64Data: string) => {
+        const bin = atob(base64Data);
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        const blob = new Blob([u8], { type: "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const v = document.createElement("video");
+        v.muted = true;
+        v.playsInline = true;
+        v.src = url;
+        document.body.appendChild(v);
+
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error("Timed out loading recorded WebM")), 10_000);
+            v.onloadeddata = () => {
+              clearTimeout(t);
+              resolve();
+            };
+            v.onerror = () => {
+              clearTimeout(t);
+              reject(new Error("Video element failed to decode recorded WebM"));
+            };
+          });
+
+          await v.play();
+          await new Promise((r) => setTimeout(r, 350));
+          return {
+            readyState: v.readyState,
+            videoWidth: v.videoWidth,
+            videoHeight: v.videoHeight,
+            currentTime: v.currentTime,
+            paused: v.paused,
+          };
+        } finally {
+          v.pause();
+          v.remove();
+          URL.revokeObjectURL(url);
+        }
+      }, b64);
+
+      expect(playback.readyState).toBeGreaterThanOrEqual(2);
+      expect(playback.videoWidth).toBeGreaterThan(0);
+      expect(playback.videoHeight).toBeGreaterThan(0);
+      expect(playback.currentTime).toBeGreaterThan(0);
+
+      await page.getByTestId("leave-btn").click();
+      await expect(page.getByTestId("lobby-screen")).toBeVisible();
+    } finally {
+      await ctx.close();
     }
   });
 });

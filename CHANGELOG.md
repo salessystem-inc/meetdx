@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.2.27 (2026-12-22)
+v0.2.26 徹底レビューの全 8 項目（P1 1件・P2 5件・CI 2件）をすべて実装し、録画停止タイムアウト判定・部分デバイス取得の操作別分離・Rust 非同期録画 I/O・実再生 E2E 検証まで完成させたリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 MediaRecorder 停止タイムアウト・例外時の誤った正常保存判定を修正 (`src/media/platformMedia.ts`)**: `stopRecorderWithTimeout()` の戻り値を `"stopped" | "timeout" | "error"` へ明確化。`timeout` または `error` 発生時は正常保存扱いとせず、ネイティブ版は `recording_abort` へ遷移して部分録画（`partial: true`, `error`）として回収、Web 版も `partial: true`, `error` 付きで警告通知。
+
+### P2：重要な不具合の修正
+- **P2-01 部分取得済みメディアの管理をデバイス取得操作ごとに分離 (`src/media/callMediaController.ts`)**: 共有 `Set`（`partialAcquireStreams`）を廃止し、取得操作 ID 単位の `Map<number, Set<MediaStream>>`（`partialAcquireByOp`）へ刷新。古いデバイス取得処理が遅れて終了しても、自分の操作 ID に紐づく部分ストリームのみを解放し、新しいデバイス取得処理のライブマイクを決して停止しない構造へ修正。
+- **P2-02 Web 録画停止時の容量超過通知・finalize 再入防止 (`src/media/platformMedia.ts`)**: `webPartialReason` を導入し、通常停止中に到着した最終チャンクが `maxWebRecordingBytes` を超過した場合も `finalizeWeb()` を再入させず、既存チャンクを保持したまま最終結果へ `partial: true` とエラー理由を反映。
+- **P2-03 Rust 録画 IPC の非同期化・実行状態管理・開始タイムアウト・安全な中断 (`src-tauri/src/media/recorder.rs`, `src-tauri/src/media/mod.rs`, `src/media/platformMedia.ts`)**:
+  - Rust 全 5 種の録画 Tauri コマンドを `async fn` + `tauri::async_runtime::spawn_blocking` へ移行し、低速・応答停止ディスクでも IPC コマンドスレッドを占有しない構成へ刷新。
+  - `RecordingSlot` を `Active` → `Finalizing` → `Committed`/`Aborted` で状態管理し、`Finalizing` 中も `active` マップに保持。`abort()` は `cancelled` を即座に立てて `try_lock()` によりノンブロッキングに動作し、進行中の `append_chunk`/`stop` が完了時点でキャンセルを検知して部分録画サルベージへ切り替える設計を実装。
+  - TS 側 `recording_start` IPC にも `startTimeoutMs`（既定 15 秒）と遅着ハンドルへの補償 `recording_abort` を追加。
+- **P2-04 SQLite 初期設置マーカーの DB 単位分離・所有者照合 (`server-php/api/bootstrap.php`)**: 初期設置マーカーを `.db.initialized.json` 固定から DB ファイル単位（`.<db_filename>.initialized.json`）へ分離（旧 `.db.initialized.json` は `target` 一致時のみ後方互換読み込み）。検証時に `target` パスと `instance` ID の両方を照合し、不一致時は `503 DB_MISMATCH` で fail-closed 遮断。
+- **P2-05 ネイティブ画面共有の部分取得管理・キャンセル対応 (`src/media/tauriNativeShare.ts`, `src/media/platformMedia.ts`, `src/media/screenShareController.ts`)**: `startNativeScreenShare()` へ `AbortSignal` を導入し、画面キャプチャ成功・システム音声取得待ち中に退室した場合も即座に `media_stop_screen_capture` を実行。`stop()` も `Promise.allSettled` で画面・音声の停止を並列独立実行。
+
+### CI・回帰テスト拡充
+- **Playwright E2E（4 件）**: Test 4 として実 Chromium で約 2.4 秒間の WebM 録画を実行→ダウンロードされた `.webm` のサイズ・EBML ヘッダー（`1A 45 DF A3`）検証→`<video>` 要素での実デコード＆実再生（`videoWidth > 0`, `videoHeight > 0`, `currentTime > 0`）を検証。
+- **PHP SQLite 結合テスト（30 件）**: 同一ディレクトリへの 2 つの明示 DB（`production.sqlite` / `staging.sqlite`）独立マーカー検証・別インスタンスからの交差アクセス `503 DB_MISMATCH` 検証（Test 30）を追加。
+- **Rust Tauri 単体テスト（13 件）**: `Finalizing` 中のノンブロッキング `abort()` がデッドロックせず正式昇格を阻止して `partial_` サルベージへ切り替わるテストを追加。
+- **Vitest ユニットテスト（67 件）**: `platformMedia.test.ts`（Native/Web 停止タイムアウト、Web 停止時の非同期＆同期最終チャンク容量超過、`recording_start` タイムアウト補償 `abort`）、`callMediaController.test.ts`（重複デバイス取得時の新マイク非停止）、新設 `tauriNativeShare.test.ts`（システム音声待ち中キャンセル＆独立停止）を追加。
+
 ## v0.2.26 (2026-12-22)
 - **録画終了処理の同期再入バグ修正 (`src/media/platformMedia.ts`)**: `finalizeNative()` / `finalizeWeb()` で `finalizePromise = (async () => { await stopRecorderWithTimeout(); ... })()` の代入完了前に `recorder.stop()` → `recorder.onstop()` が同期発火した際、`!finalizePromise` が真のまま再入して `onAutoStop` が 2 回呼ばれていた問題を修正。`finalizing` / `webFinalizing` ガードを非同期 IIFE 開始前に同期セットし、`autoStopNotified` による 1 回限定保証を追加。
 

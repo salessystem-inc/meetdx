@@ -1443,7 +1443,7 @@ run_test('P2-05 / CI (v0.2.24): Fresh install persists .db.initialized.json and 
         assert_same('none', $res1['migration']['status'], 'brand-new install resolves cleanly');
         $dbPath = $res1['path'];
         $instanceId = $res1['instance_id'];
-        $markerPath = dirname($dbPath) . DIRECTORY_SEPARATOR . '.db.initialized.json';
+        $markerPath = meetdx_db_initialized_marker_path($dbPath);
         assert_true(!is_file($markerPath), 'marker does not exist before first DB open');
 
         // 2. First API startup opens DB with instance_id -> creates DB AND persists .db.initialized.json
@@ -1499,6 +1499,74 @@ run_test('P2-05 / CI (v0.2.24): Fresh install persists .db.initialized.json and 
         assert_true(meetdx_reset_db_initialized_marker($dbPath) === true, 'admin marker reset succeeds');
         $resReset = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
         assert_same('none', $resReset['migration']['status'], 're-initialization allowed after explicit admin reset');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P2-04 / CI (v0.2.27): Two explicit SQLite DBs in the same directory get independent initialized markers and reject instance/target mismatch', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_multidb_dir_' . bin2hex(random_bytes(5));
+    $sharedDir = $sandbox . DIRECTORY_SEPARATOR . 'private-data';
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $prodWeb = $httpdocs . DIRECTORY_SEPARATOR . 'prod';
+    $stageWeb = $httpdocs . DIRECTORY_SEPARATOR . 'staging';
+    mkdir($sharedDir, 0750, true);
+    mkdir($prodWeb, 0750, true);
+    mkdir($stageWeb, 0750, true);
+
+    try {
+        $prodDb = $sharedDir . DIRECTORY_SEPARATOR . 'production.sqlite';
+        $stageDb = $sharedDir . DIRECTORY_SEPARATOR . 'staging.sqlite';
+
+        $prodInst = meetdx_resolve_instance_id([], $prodWeb, $httpdocs);
+        $stageInst = meetdx_resolve_instance_id([], $stageWeb, $httpdocs);
+        assert_true($prodInst !== $stageInst, 'distinct instance IDs');
+
+        // 1. Initialize production.sqlite -> creates .production.sqlite.initialized.json
+        $pdoP = meetdx_open_db($prodDb, $prodInst);
+        $pdoP = null;
+        assert_true(is_file(meetdx_db_initialized_marker_path($prodDb)), 'per-DB marker created for production.sqlite');
+
+        // 2. Staging using staging.sqlite in the SAME directory MUST resolve cleanly as a new DB (no false DB_MISSING!)
+        $resStage = meetdx_resolve_db_path(['db_path' => $stageDb], $stageWeb, $httpdocs);
+        assert_same('none', $resStage['migration']['status'], 'staging.sqlite is NOT blocked by production.sqlite marker');
+
+        $pdoS = meetdx_open_db($stageDb, $stageInst);
+        $pdoS = null;
+        assert_true(is_file(meetdx_db_initialized_marker_path($stageDb)), 'per-DB marker created for staging.sqlite');
+
+        // 3. Both DBs remain independently valid
+        assert_same('none', meetdx_resolve_db_path(['db_path' => $prodDb], $prodWeb, $httpdocs)['migration']['status'], 'production.sqlite valid');
+        assert_same('none', meetdx_resolve_db_path(['db_path' => $stageDb], $stageWeb, $httpdocs)['migration']['status'], 'staging.sqlite valid');
+
+        // 4. Deleting staging.sqlite blocks ONLY staging (503 DB_MISSING), NOT production!
+        @unlink($stageDb);
+        assert_same('failed', meetdx_resolve_db_path(['db_path' => $stageDb], $stageWeb, $httpdocs)['migration']['status'], 'missing staging.sqlite blocked');
+        assert_same('none', meetdx_resolve_db_path(['db_path' => $prodDb], $prodWeb, $httpdocs)['migration']['status'], 'production.sqlite unaffected by missing staging.sqlite');
+
+        // 5. Staging instance trying to open production.sqlite MUST fail closed with 503 DB_MISMATCH!
+        $resCross = meetdx_resolve_db_path(['db_path' => $prodDb], $stageWeb, $httpdocs);
+        assert_same('failed', $resCross['migration']['status'], 'cross-instance DB access rejected');
+        assert_same('DB_MISMATCH', $resCross['migration']['error_code'] ?? null, 'error_code is DB_MISMATCH');
+        assert_api_error(
+            fn () => meetdx_open_db($prodDb, $stageInst),
+            'DB_MISMATCH',
+            503,
+            'meetdx_open_db rejects mismatched instance owner with 503 DB_MISMATCH'
+        );
     } finally {
         $it = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),

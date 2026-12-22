@@ -189,16 +189,19 @@ pub fn media_stop_system_audio(
 }
 
 #[tauri::command]
-pub fn recording_start(
+pub async fn recording_start(
     state: State<'_, AppState>,
     req: recorder::RecordingStartRequest,
 ) -> Result<recorder::RecordingHandle, String> {
     let base_dir = state.paths.data_dir.join("recordings");
-    state.recorder.start(&base_dir, req)
+    let rec_mgr = state.recorder.clone();
+    tauri::async_runtime::spawn_blocking(move || rec_mgr.start(&base_dir, req))
+        .await
+        .map_err(|e| format!("Recording start task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn recording_append_chunk(
+pub async fn recording_append_chunk(
     state: State<'_, AppState>,
     request: Request<'_>,
 ) -> Result<recorder::RecordingProgress, String> {
@@ -206,7 +209,8 @@ pub fn recording_append_chunk(
         .headers()
         .get("x-recording-id")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| "Missing x-recording-id header".to_string())?;
+        .ok_or_else(|| "Missing x-recording-id header".to_string())?
+        .to_string();
 
     let seq = request
         .headers()
@@ -216,35 +220,47 @@ pub fn recording_append_chunk(
         .ok_or_else(|| "Missing or invalid x-chunk-seq header".to_string())?;
 
     let bytes = match request.body() {
-        InvokeBody::Raw(data) => data.as_slice(),
+        InvokeBody::Raw(data) => data.to_vec(),
         InvokeBody::Json(_) => {
             return Err("Expected Raw binary payload for recording chunk".to_string());
         }
     };
 
-    state.recorder.append_chunk(recording_id, seq, bytes)
+    let rec_mgr = state.recorder.clone();
+    tauri::async_runtime::spawn_blocking(move || rec_mgr.append_chunk(&recording_id, seq, &bytes))
+        .await
+        .map_err(|e| format!("Recording append task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn recording_stop(
+pub async fn recording_stop(
     state: State<'_, AppState>,
     recording_id: String,
 ) -> Result<recorder::RecordingResult, String> {
-    state.recorder.stop(&recording_id)
+    let rec_mgr = state.recorder.clone();
+    tauri::async_runtime::spawn_blocking(move || rec_mgr.stop(&recording_id))
+        .await
+        .map_err(|e| format!("Recording stop task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn recording_abort(
+pub async fn recording_abort(
     state: State<'_, AppState>,
     recording_id: String,
 ) -> Result<Option<recorder::RecordingResult>, String> {
-    state.recorder.abort(&recording_id)
+    let rec_mgr = state.recorder.clone();
+    tauri::async_runtime::spawn_blocking(move || rec_mgr.abort(&recording_id))
+        .await
+        .map_err(|e| format!("Recording abort task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn recording_recover_incomplete(
+pub async fn recording_recover_incomplete(
     state: State<'_, AppState>,
 ) -> Result<Vec<recorder::RecoveredRecording>, String> {
     let base_dir = state.paths.data_dir.join("recordings");
-    state.recorder.recover_incomplete(&base_dir)
+    let rec_mgr = state.recorder.clone();
+    tauri::async_runtime::spawn_blocking(move || rec_mgr.recover_incomplete(&base_dir))
+        .await
+        .map_err(|e| format!("Recording recovery task failed: {e}"))?
 }

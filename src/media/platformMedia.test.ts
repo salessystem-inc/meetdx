@@ -10,6 +10,8 @@ import { startPlatformRecording } from "./platformMedia";
 class FakeMediaRecorder {
   public static nextStartError: Error | null = null;
   public static nextFinalChunkSize = 0;
+  public static nextAsyncFinalChunkSize = 0;
+  public static nextHangStop = false;
   public static instances: FakeMediaRecorder[] = [];
   public static isTypeSupported = () => true;
 
@@ -18,10 +20,16 @@ class FakeMediaRecorder {
   public onstop: (() => void) | null = null;
   public onerror: (() => void) | null = null;
   private finalChunkSize: number;
+  private asyncFinalChunkSize: number;
+  private hangStop: boolean;
 
   constructor(_stream: MediaStream, _opts?: MediaRecorderOptions) {
     this.finalChunkSize = FakeMediaRecorder.nextFinalChunkSize;
+    this.asyncFinalChunkSize = FakeMediaRecorder.nextAsyncFinalChunkSize;
+    this.hangStop = FakeMediaRecorder.nextHangStop;
     FakeMediaRecorder.nextFinalChunkSize = 0;
+    FakeMediaRecorder.nextAsyncFinalChunkSize = 0;
+    FakeMediaRecorder.nextHangStop = false;
     FakeMediaRecorder.instances.push(this);
   }
 
@@ -44,6 +52,19 @@ class FakeMediaRecorder {
    */
   stop(): void {
     if (this.state === "inactive") return;
+    if (this.hangStop) {
+      // Simulate hung MediaRecorder that never fires onstop
+      return;
+    }
+    if (this.asyncFinalChunkSize > 0) {
+      const sz = this.asyncFinalChunkSize;
+      setTimeout(() => {
+        this.state = "inactive";
+        this.emitChunk(sz);
+        this.onstop?.();
+      }, 10);
+      return;
+    }
     this.state = "inactive";
     if (this.finalChunkSize > 0) {
       this.emitChunk(this.finalChunkSize);
@@ -69,6 +90,8 @@ const origMediaRecorder = globalThis.MediaRecorder;
 afterEach(() => {
   FakeMediaRecorder.nextStartError = null;
   FakeMediaRecorder.nextFinalChunkSize = 0;
+  FakeMediaRecorder.nextAsyncFinalChunkSize = 0;
+  FakeMediaRecorder.nextHangStop = false;
   FakeMediaRecorder.instances = [];
   mockInvoke.mockReset();
   Object.defineProperty(globalThis, "MediaRecorder", {
@@ -368,5 +391,114 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     const stopRes2 = await rec2.stop();
     expect(stopRes2.totalBytes).toBe(1200);
     expect(stopRes2.partial).toBe(true);
+  });
+  it("P1-01 (v0.2.27): MediaRecorder stop timeout marks Native & Web recording as partial with error (NEVER normal save)", async () => {
+    // 1. Native path: stop() hangs -> timeout triggers recording_abort & returns partial: true + error
+    installFakeRecorder(true);
+    let written = 0;
+    const calls: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      calls.push(cmd);
+      if (cmd === "recording_start") {
+        return { recording_id: "rec_st_to", part_path: "/to.part", final_path: "/to.webm" };
+      }
+      if (cmd === "recording_append_chunk") {
+        written += (payload as ArrayBuffer).byteLength;
+        return { recording_id: "rec_st_to", last_seq: 1, total_bytes: written };
+      }
+      if (cmd === "recording_abort") {
+        return { recording_id: "rec_st_to", final_path: "/partial_to.webm", total_bytes: written, duration_sec: 1 };
+      }
+      return {};
+    });
+
+    FakeMediaRecorder.nextHangStop = true;
+    const recNative = await startPlatformRecording("room-to", dummyStream, {
+      finalizeTimeoutMs: 40,
+    });
+    const mrN = FakeMediaRecorder.instances[0];
+    mrN.emitChunk(100);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const resN = await recNative.stop();
+    expect(calls).toContain("recording_abort");
+    expect(calls).not.toContain("recording_stop");
+    expect(resN.partial).toBe(true);
+    expect(resN.error).toContain("timed out");
+    expect(resN.totalBytes).toBe(100);
+
+    // 2. Web path: stop() hangs -> returns partial: true + error
+    if ("window" in globalThis) {
+      delete (globalThis as unknown as { window?: unknown }).window;
+    }
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:web-to");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    FakeMediaRecorder.nextHangStop = true;
+
+    const recWeb = await startPlatformRecording("room-web-to", dummyStream, {
+      finalizeTimeoutMs: 40,
+    });
+    const mrW = FakeMediaRecorder.instances[1];
+    mrW.emitChunk(100);
+    const resW = await recWeb.stop();
+    expect(resW.partial).toBe(true);
+    expect(resW.error).toContain("timed out");
+    expect(resW.totalBytes).toBe(100);
+  });
+
+  it("P2-02 (v0.2.27): Web normal stop where final chunk exceeds maxWebRecordingBytes reports partial=true and preserves prior 800B (both async & sync)", async () => {
+    installFakeRecorder(false);
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:web-trunc");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    // Case A: Async final chunk (800B + 600B > 1024B)
+    FakeMediaRecorder.nextAsyncFinalChunkSize = 600;
+    const recAsync = await startPlatformRecording("room-async-trunc", dummyStream, {
+      maxWebRecordingBytes: 1024,
+    });
+    FakeMediaRecorder.instances[0].emitChunk(800);
+    const resAsync = await recAsync.stop();
+    expect(resAsync.totalBytes).toBe(800);
+    expect(resAsync.partial).toBe(true);
+    expect(resAsync.error).toContain("memory limit");
+
+    // Case B: Synchronous final chunk during stop() (800B + 600B > 1024B -> zero re-entry, preserves 800B!)
+    FakeMediaRecorder.nextFinalChunkSize = 600;
+    const recSync = await startPlatformRecording("room-sync-trunc", dummyStream, {
+      maxWebRecordingBytes: 1024,
+    });
+    FakeMediaRecorder.instances[1].emitChunk(800);
+    const resSync = await recSync.stop();
+    expect(resSync.totalBytes).toBe(800);
+    expect(resSync.partial).toBe(true);
+    expect(resSync.error).toContain("memory limit");
+  });
+
+  it("P2-03 (v0.2.27): recording_start IPC timeout rejects and issues compensating recording_abort if Rust handle arrives late", async () => {
+    installFakeRecorder(true);
+    let resolveLateStart!: (h: { recording_id: string; part_path: string; final_path: string }) => void;
+    const abortedIds: string[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "recording_start") {
+        return new Promise((resolve) => {
+          resolveLateStart = resolve;
+        });
+      }
+      if (cmd === "recording_abort") {
+        abortedIds.push(String((payload as { recordingId?: string })?.recordingId ?? ""));
+        return null;
+      }
+      return {};
+    });
+
+    await expect(
+      startPlatformRecording("room-start-to", dummyStream, { startTimeoutMs: 40 })
+    ).rejects.toThrow("Recording start IPC timed out");
+
+    // Late Rust recording_start finally resolves -> MUST fire compensating recording_abort!
+    resolveLateStart({ recording_id: "rec_late_99", part_path: "/l.part", final_path: "/l.webm" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(abortedIds).toEqual(["rec_late_99"]);
   });
 });
