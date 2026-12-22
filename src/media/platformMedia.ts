@@ -100,7 +100,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.30",
+      version: "0.2.31",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -400,7 +400,9 @@ export async function startPlatformRecording(
     const releaseRustRecording = async (
       isErrorPath: boolean
     ): Promise<RecordingStopOutput> => {
+      let stopAttempted = false;
       if (!isErrorPath) {
+        stopAttempted = true;
         try {
           const result = await withTimeout(
             invoke<{ final_path: string; total_bytes: number }>("recording_stop", {
@@ -422,6 +424,7 @@ export async function startPlatformRecording(
       }
 
       let salvaged: { final_path: string; total_bytes: number } | null = null;
+      let abortFailed = false;
       let abortIndicatedBusy = false;
       try {
         const abortRes = await withTimeout(
@@ -435,6 +438,7 @@ export async function startPlatformRecording(
           salvaged = abortRes;
         }
       } catch (abortErr) {
+        abortFailed = true;
         const abortMsg = abortErr instanceof Error ? abortErr.message : String(abortErr);
         if (abortMsg.includes("abort signaled") || abortMsg.includes("timed out")) {
           abortIndicatedBusy = true;
@@ -454,12 +458,15 @@ export async function startPlatformRecording(
         };
       }
 
-      // P2-03 (v0.2.30): ALWAYS consult `recording_status` whenever `recording_abort` returned null
-      // OR threw (e.g. if Rust actually committed the final file right after JS stop timed out!).
-      const snap = await queryNativeRecordingStatus(
-        handle.recording_id,
-        Math.min(2000, finalizeTimeoutMs)
-      );
+      // P2-03 (v0.2.31): Query `recording_status` whenever stop was attempted, chunks were written,
+      // or abort failed/was busy (skipping redundant status IPC on clean 0-byte start failure abort).
+      const snap =
+        stopAttempted || seq > 0 || abortFailed
+          ? await queryNativeRecordingStatus(
+              handle.recording_id,
+              Math.min(2000, finalizeTimeoutMs)
+            )
+          : null;
 
       if (snap) {
         if (snap.state === "committed" && snap.final_path) {

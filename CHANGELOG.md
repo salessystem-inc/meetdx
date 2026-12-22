@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.2.31 (2026-12-22)
+- **録画開始失敗時の冗長な `recording_status` 照会を抑止 (`src/media/platformMedia.ts`)**: `MediaRecorder.start()` 失敗時のようにチャンク未書き込み（`seq === 0`）・`recording_stop` 未実行かつ `recording_abort` が正常に `null` を返したケースでは不要な `recording_status` IPC を行わないよう条件を整理（`stopAttempted || seq > 0 || abortFailed` の場合のみ照会）。Vitest 全 74 件との整合を完了。
+
 ## v0.2.30 (2026-12-22)
 v0.2.29 徹底レビューの全 8 項目（P1 1件・P2 4件・CI 3件）をすべて解消し、「所有権の保証」「終了の保証」「結果の保証」の 3 原則を全コントローラー＆DB 層へ貫徹した、v0.2 系最終仕上げリリースです。
 
