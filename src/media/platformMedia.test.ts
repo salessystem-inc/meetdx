@@ -147,7 +147,14 @@ describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/que
 
   it("P2-03: aborts and salvages native recording when slow-disk pending write queue exceeds maxPendingNativeWriteBytes", async () => {
     installFakeRecorder(true);
+    let markFirstWriteStarted!: () => void;
+    const firstWriteStarted = new Promise<void>((resolve) => {
+      markFirstWriteStarted = resolve;
+    });
     let releaseFirstWrite!: () => void;
+    const firstWriteGate = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
     const calls: string[] = [];
 
     mockInvoke.mockImplementation(async (cmd: string) => {
@@ -156,9 +163,8 @@ describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/que
         return { recording_id: "rec_slow", part_path: "/s.part", final_path: "/s.webm" };
       }
       if (cmd === "recording_append_chunk") {
-        await new Promise<void>((resolve) => {
-          releaseFirstWrite = resolve;
-        });
+        markFirstWriteStarted();
+        await firstWriteGate;
         return { recording_id: "rec_slow", last_seq: 1, total_bytes: 1024 };
       }
       if (cmd === "recording_abort") {
@@ -174,7 +180,8 @@ describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/que
     });
 
     const mr = FakeMediaRecorder.instances[0];
-    mr.emitChunk(1024); // Queued & blocked in disk write
+    mr.emitChunk(1024); // Queued & enters slow disk write
+    await firstWriteStarted; // Confirmed blocked inside recording_append_chunk
     mr.emitChunk(1024); // 2048 > 1500 -> triggers queue overflow!
 
     expect(errors.length).toBe(1);
