@@ -447,4 +447,159 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
       revokeSpy.mockRestore();
     }
   });
+  it("P2-02 & P2-03 / CI-02 (v0.2.35): enforces combined Web memory budget (retained + active) and NEVER silently evicts unsaved recordings", async () => {
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    try {
+      const observedCaps: Array<number | undefined> = [];
+      let recNum = 0;
+
+      const ctrl = new RecordingController(
+        {},
+        {
+          persistStorage: null,
+          isNativeRuntime: () => false,
+          maxRetainedWebRecordings: 3,
+          maxRetainedWebRecordingBytes: 512 * 1024 * 1024, // 512 MiB total budget
+          startRecording: async (_room, _st, opts) => {
+            recNum += 1;
+            observedCaps.push(opts?.maxWebRecordingBytes);
+            const id = `web-rec-${recNum}`;
+            const size = recNum === 1 ? 300 * 1024 * 1024 : 212 * 1024 * 1024;
+            return {
+              id,
+              stop: async () => ({
+                outcome: "download_started" as const,
+                recordingId: id,
+                location: `${id}.webm`,
+                downloadUrl: `blob:${id}`,
+                totalBytes: size,
+              }),
+            };
+          },
+        }
+      );
+
+      // 1. First recording: full 512 MiB available, saves 300 MiB -> retained = 300 MiB
+      await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+      await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+      expect(observedCaps[0]).toBe(512 * 1024 * 1024);
+      expect(ctrl.totalRetainedWebBytes).toBe(300 * 1024 * 1024);
+      expect(ctrl.remainingWebRecordingBudgetBytes).toBe(212 * 1024 * 1024);
+
+      // 2. Second recording: maxWebRecordingBytes MUST be capped to remaining 212 MiB!
+      await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+      await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+      expect(observedCaps[1]).toBe(212 * 1024 * 1024);
+      // BOTH recordings retained, ZERO silent eviction!
+      expect(ctrl.retainedRecordings.map((r) => r.id)).toEqual(["web-rec-1", "web-rec-2"]);
+      expect(revokeSpy).not.toHaveBeenCalled();
+      expect(ctrl.remainingWebRecordingBudgetBytes).toBe(0);
+
+      // 3. Third recording while budget is 0 -> MUST reject cleanly and NOT evict web-rec-1!
+      await expect(
+        ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 })
+      ).rejects.toThrow("budget is full");
+      expect(ctrl.retainedRecordings.map((r) => r.id)).toEqual(["web-rec-1", "web-rec-2"]);
+      expect(revokeSpy).not.toHaveBeenCalled();
+
+      // 4. After user explicitly releases web-rec-1, 300 MiB budget opens up again!
+      ctrl.releaseRetainedRecording("web-rec-1");
+      expect(revokeSpy).toHaveBeenCalledWith("blob:web-rec-1");
+      expect(ctrl.remainingWebRecordingBudgetBytes).toBe(300 * 1024 * 1024);
+
+      ctrl.dispose();
+    } finally {
+      revokeSpy.mockRestore();
+    }
+  });
+
+  it("P2-04 & P2-01 / CI-02 (v0.2.35): coalesces concurrent auto-poll + manual recheck into a SINGLE notification and keeps 'unknown' until explicitly dismissed", async () => {
+    let resolveQuery!: (snap: {
+      recording_id: string;
+      state: "committed";
+      final_path: string;
+      total_bytes: number;
+      error: null;
+    }) => void;
+    const queryStatus = vi.fn(
+      () =>
+        new Promise<{
+          recording_id: string;
+          state: "committed";
+          final_path: string;
+          total_bytes: number;
+          error: null;
+        }>((resolve) => {
+          resolveQuery = resolve;
+        })
+    );
+
+    const notifications: Array<{ outcome: string; location: string }> = [];
+    const ctrl = new RecordingController(
+      {
+        onSalvageResolved: (r) =>
+          notifications.push({ outcome: r.outcome, location: r.location }),
+      },
+      {
+        persistStorage: null,
+        queryStatus,
+        salvagePollIntervalMs: 15,
+        salvagePollMaxAttempts: 5,
+      }
+    );
+
+    // Start auto-poll -> wait until first poll IPC is in flight
+    ctrl.trackPendingSalvage("rec-race-1", "disk busy");
+    await new Promise((r) => setTimeout(r, 25));
+    expect(queryStatus).toHaveBeenCalledTimes(1);
+
+    // While auto-poll IPC is STILL in flight, user clicks manual "Check Save Status"!
+    const manualPromise = ctrl.recheckPendingSalvages();
+    // Coalesced onto the exact same in-flight query (no duplicate IPC)!
+    expect(queryStatus).toHaveBeenCalledTimes(1);
+
+    // Resolve query -> BOTH callers finish, and onSalvageResolved fires EXACTLY ONCE!
+    resolveQuery({
+      recording_id: "rec-race-1",
+      state: "committed",
+      final_path: "/rec/once.webm",
+      total_bytes: 5000,
+      error: null,
+    });
+    const manualOut = await manualPromise;
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(manualOut.length).toBe(1);
+    expect(manualOut[0].outcome).toBe("saved");
+    expect(notifications).toEqual([{ outcome: "saved", location: "/rec/once.webm" }]);
+    expect(ctrl.pendingSalvageCount).toBe(0);
+    // Ensure no stale timer fired a second query
+    expect(queryStatus).toHaveBeenCalledTimes(1);
+
+    // P2-01: Verify "unknown" status is NOT silently removed on recheck until explicit dismiss!
+    const ctrlUnknown = new RecordingController(
+      {},
+      {
+        persistStorage: null,
+        queryStatus: async (id) => ({
+          recording_id: id,
+          state: "unknown",
+          final_path: null,
+          total_bytes: 0,
+          error: null,
+        }),
+        salvagePollIntervalMs: 500,
+      }
+    );
+    ctrlUnknown.trackPendingSalvage("rec-unk-1", "disk busy");
+    await ctrlUnknown.recheckPendingSalvages();
+    expect(ctrlUnknown.pendingSalvageIds).toEqual(["rec-unk-1"]);
+    expect(ctrlUnknown.pendingSalvageDetails[0].statusUnknown).toBe(true);
+
+    ctrlUnknown.dismissPendingSalvage("rec-unk-1");
+    expect(ctrlUnknown.pendingSalvageCount).toBe(0);
+
+    ctrl.dispose();
+    ctrlUnknown.dispose();
+  });
 });

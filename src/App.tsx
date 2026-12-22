@@ -25,6 +25,7 @@ import {
 } from "./media/platformMedia";
 import {
   RecordingController,
+  type PendingSalvageInfo,
   type RecordingPhase,
   type RetainedWebRecording,
 } from "./media/recordingController";
@@ -216,7 +217,7 @@ export const App: React.FC = () => {
   const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
   const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
   const [recordingPhase, setRecordingPhase] = useState<RecordingPhase>("idle");
-  const [pendingSalvageIds, setPendingSalvageIds] = useState<string[]>([]);
+  const [pendingSalvageItems, setPendingSalvageItems] = useState<PendingSalvageInfo[]>([]);
   const [retainedRecordings, setRetainedRecordings] = useState<RetainedWebRecording[]>([]);
 
   const clientRef = useRef<MeetClient | null>(null);
@@ -281,6 +282,14 @@ export const App: React.FC = () => {
             reason: res.error ?? reason ?? "disk busy",
           })
         );
+      } else if (res.outcome === "failed_recoverable" && res.location) {
+        setError(
+          translate(loc, "recordingFailedRecoverableError", {
+            reason: res.error ?? reason ?? "finalize failed",
+            location: res.location,
+            sizeMb,
+          })
+        );
       } else {
         setError(
           translate(loc, "recordingFailedError", {
@@ -298,7 +307,7 @@ export const App: React.FC = () => {
       onPhaseChange: setRecordingPhase,
       onAutoStop: (reason, res) => presentRecordingOutcome(res, reason),
       onSalvageResolved: (res) => presentRecordingOutcome(res),
-      onPendingSalvageChange: setPendingSalvageIds,
+      onPendingSalvageDetailsChange: setPendingSalvageItems,
       onRetainedRecordingsChange: setRetainedRecordings,
       onError: (err) => setError(err.message),
     });
@@ -484,7 +493,7 @@ export const App: React.FC = () => {
       }
     });
     if (recCtrlRef.current && recCtrlRef.current.pendingSalvageCount > 0) {
-      setPendingSalvageIds(recCtrlRef.current.pendingSalvageIds);
+      setPendingSalvageItems(recCtrlRef.current.pendingSalvageDetails);
       void recCtrlRef.current.recheckPendingSalvages();
     }
 
@@ -956,21 +965,39 @@ export const App: React.FC = () => {
 
   const renderRecordingActionBanners = () => (
     <>
-      {pendingSalvageIds.length > 0 && (
+      {pendingSalvageItems.length > 0 && (
         <div className="banner info banner-actions" data-testid="recording-salvage-banner">
           <span>
-            {t("recordingSalvageBanner", { count: String(pendingSalvageIds.length) })}
+            {t("recordingSalvageBanner", { count: String(pendingSalvageItems.length) })}
           </span>
-          <button
-            type="button"
-            className="small-btn"
-            data-testid="recheck-salvage-btn"
-            onClick={() => {
-              void recCtrlRef.current?.recheckPendingSalvages();
-            }}
-          >
-            {t("recordingRecheckBtn")}
-          </button>
+          <span className="banner-retained-actions">
+            <button
+              type="button"
+              className="small-btn"
+              data-testid="recheck-salvage-btn"
+              onClick={() => {
+                void recCtrlRef.current?.recheckPendingSalvages();
+              }}
+            >
+              {t("recordingRecheckBtn")}
+            </button>
+            {pendingSalvageItems.some((item) => item.statusUnknown) && (
+              <button
+                type="button"
+                className="small-btn"
+                data-testid="dismiss-unknown-salvage-btn"
+                onClick={() => {
+                  for (const item of pendingSalvageItems) {
+                    if (item.statusUnknown) {
+                      recCtrlRef.current?.dismissPendingSalvage(item.recordingId);
+                    }
+                  }
+                }}
+              >
+                {t("recordingDismissPendingBtn")}
+              </button>
+            )}
+          </span>
         </div>
       )}
       {retainedRecordings.length > 0 && (
@@ -997,7 +1024,12 @@ export const App: React.FC = () => {
                   type="button"
                   className="small-btn"
                   data-testid="recording-release-btn"
-                  onClick={() => recCtrlRef.current?.releaseRetainedRecording(rec.id)}
+                  onClick={() => {
+                    if (!window.confirm(t("recordingReleaseConfirm"))) {
+                      return;
+                    }
+                    recCtrlRef.current?.releaseRetainedRecording(rec.id);
+                  }}
                 >
                   {t("recordingDismissBtn")}
                 </button>

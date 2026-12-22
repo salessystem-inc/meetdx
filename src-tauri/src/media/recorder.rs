@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-const MAX_RECORDED_OUTCOMES: usize = 64;
+const MAX_RECORDED_OUTCOMES: usize = 256;
+const OUTCOMES_FILENAME: &str = ".recording_outcomes.json";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RecordingStartRequest {
@@ -39,10 +40,10 @@ pub struct RecordingResult {
     pub duration_sec: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingStatusSnapshot {
     pub recording_id: String,
-    /// "active" | "finalizing" | "salvaging" | "committed" | "partial_salvaged" | "aborted_empty" | "failed" | "unknown"
+    /// "active" | "finalizing" | "salvaging" | "committed" | "partial_salvaged" | "failed_recoverable" | "aborted_empty" | "failed" | "unknown"
     pub state: String,
     pub final_path: Option<String>,
     pub total_bytes: u64,
@@ -102,10 +103,49 @@ struct RecordingSlot {
 struct OutcomeStore {
     map: HashMap<String, RecordingStatusSnapshot>,
     order: VecDeque<String>,
+    persist_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedOutcomesFile {
+    outcomes: Vec<RecordingStatusSnapshot>,
 }
 
 impl OutcomeStore {
-    fn record(&mut self, snap: RecordingStatusSnapshot) {
+    fn load_from_path(path: PathBuf) -> Self {
+        let mut store = Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            persist_path: Some(path.clone()),
+        };
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<PersistedOutcomesFile>(&raw) {
+                for snap in parsed.outcomes {
+                    store.insert_in_memory(snap);
+                }
+            }
+        }
+        store
+    }
+
+    fn set_persist_dir_if_unset(&mut self, dir: &Path) {
+        if self.persist_path.is_some() {
+            return;
+        }
+        let path = dir.join(OUTCOMES_FILENAME);
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<PersistedOutcomesFile>(&raw) {
+                for snap in parsed.outcomes {
+                    if !self.map.contains_key(&snap.recording_id) {
+                        self.insert_in_memory(snap);
+                    }
+                }
+            }
+        }
+        self.persist_path = Some(path);
+    }
+
+    fn insert_in_memory(&mut self, snap: RecordingStatusSnapshot) {
         let id = snap.recording_id.clone();
         if !self.map.contains_key(&id) {
             while self.order.len() >= MAX_RECORDED_OUTCOMES {
@@ -116,6 +156,48 @@ impl OutcomeStore {
             self.order.push_back(id.clone());
         }
         self.map.insert(id, snap);
+    }
+
+    fn record(&mut self, snap: RecordingStatusSnapshot) {
+        self.insert_in_memory(snap);
+        self.flush_to_disk();
+    }
+
+    fn flush_to_disk(&self) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let ordered: Vec<RecordingStatusSnapshot> = self
+            .order
+            .iter()
+            .filter_map(|id| self.map.get(id).cloned())
+            .collect();
+        let payload = PersistedOutcomesFile { outcomes: ordered };
+        let Ok(json) = serde_json::to_string_pretty(&payload) else {
+            return;
+        };
+        let tmp_name = format!(
+            "{}.tmp.{}.{}",
+            OUTCOMES_FILENAME,
+            std::process::id(),
+            unix_now_millis()
+        );
+        let tmp_path = path
+            .parent()
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        if fs::write(&tmp_path, json).is_ok() {
+            if fs::rename(&tmp_path, path).is_err() {
+                // Windows fallback if destination exists and rename fails
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp_path, path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
+        }
     }
 }
 
@@ -309,6 +391,17 @@ fn finalize_aborted_recording(
 }
 
 impl RecorderManager {
+    /// P2-01 (v0.2.35): Creates a RecorderManager backed by `<storage_dir>/.recording_outcomes.json`
+    /// so recording outcomes survive full process restarts.
+    pub fn with_storage_dir(storage_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&storage_dir);
+        let store = OutcomeStore::load_from_path(storage_dir.join(OUTCOMES_FILENAME));
+        Self {
+            active: Arc::new(Mutex::new(HashMap::new())),
+            outcomes: Arc::new(Mutex::new(store)),
+        }
+    }
+
     pub fn start(
         &self,
         default_dir: &Path,
@@ -320,6 +413,9 @@ impl RecorderManager {
         };
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("Failed to create recordings dir: {e}"))?;
+        if let Ok(mut store) = self.outcomes.lock() {
+            store.set_persist_dir_if_unset(default_dir);
+        }
 
         let now_sec = unix_now_sec();
         let now_ms = unix_now_millis();
@@ -634,9 +730,11 @@ impl RecorderManager {
                 *phase_guard = SlotPhase::Aborted;
                 drop(phase_guard);
                 drop(inner_guard);
+                // P2-05 (v0.2.35): Distinguish recoverable commit failure (`.part` intact with >0 bytes)
+                // from a 0-byte empty failure so UI can show exact recoverable path & size!
                 self.record_outcome(RecordingStatusSnapshot {
                     recording_id: recording_id.to_string(),
-                    state: "failed".to_string(),
+                    state: "failed_recoverable".to_string(),
                     final_path: Some(rec.part_path.to_string_lossy().into_owned()),
                     total_bytes: actual_bytes,
                     error: Some(err_msg.clone()),
@@ -901,6 +999,9 @@ impl RecorderManager {
         if !dir.is_dir() {
             return Ok(Vec::new());
         }
+        if let Ok(mut store) = self.outcomes.lock() {
+            store.set_persist_dir_if_unset(dir);
+        }
 
         let active_ids: Vec<String> = match self.active.lock() {
             Ok(guard) => guard.keys().cloned().collect(),
@@ -955,9 +1056,17 @@ impl RecorderManager {
             let recovered_path = dir.join(&recovered_name);
             if fs::rename(&part_path, &recovered_path).is_ok() {
                 let _ = fs::remove_file(&path);
+                let recovered_str = recovered_path.to_string_lossy().into_owned();
+                self.record_outcome(RecordingStatusSnapshot {
+                    recording_id: meta.recording_id.clone(),
+                    state: "partial_salvaged".to_string(),
+                    final_path: Some(recovered_str.clone()),
+                    total_bytes: size,
+                    error: Some("Recovered incomplete recording on startup".to_string()),
+                });
                 recovered.push(RecoveredRecording {
                     original_part_path: part_path.to_string_lossy().into_owned(),
-                    recovered_path: recovered_path.to_string_lossy().into_owned(),
+                    recovered_path: recovered_str,
                     total_bytes: size,
                     room_id: meta.room_id,
                 });
@@ -1337,6 +1446,141 @@ mod tests {
         assert_eq!(st.state, "failed");
         assert_eq!(st.total_bytes, 0);
         assert!(st.final_path.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn ci_01_v0235_persisted_outcomes_survive_full_manager_restart_and_startup_recovery() {
+        let dir = make_temp_dir("persist_restart");
+
+        let committed_id: String;
+        let committed_path: String;
+        let salvaged_id: String;
+        let salvaged_path: String;
+        let crashed_id: String;
+
+        // --- Process Run #1 ---
+        {
+            let mgr1 = RecorderManager::with_storage_dir(dir.clone());
+
+            // 1. Committed recording
+            let h1 = mgr1
+                .start(
+                    &dir,
+                    RecordingStartRequest {
+                        room_id: "room-c".into(),
+                        mime_type: "video/webm".into(),
+                        custom_dir: None,
+                    },
+                )
+                .unwrap();
+            mgr1.append_chunk(&h1.recording_id, 1, b"committed-payload")
+                .unwrap();
+            let r1 = mgr1.stop(&h1.recording_id).unwrap();
+            committed_id = h1.recording_id;
+            committed_path = r1.final_path;
+
+            // 2. Salvaged partial recording
+            let h2 = mgr1
+                .start(
+                    &dir,
+                    RecordingStartRequest {
+                        room_id: "room-s".into(),
+                        mime_type: "video/webm".into(),
+                        custom_dir: None,
+                    },
+                )
+                .unwrap();
+            mgr1.append_chunk(&h2.recording_id, 1, b"partial-payload")
+                .unwrap();
+            let r2 = mgr1.abort(&h2.recording_id).unwrap().unwrap();
+            salvaged_id = h2.recording_id;
+            salvaged_path = r2.final_path;
+
+            // 3. Crashed recording (never stopped or aborted before process exit)
+            let h3 = mgr1
+                .start(
+                    &dir,
+                    RecordingStartRequest {
+                        room_id: "room-x".into(),
+                        mime_type: "video/webm".into(),
+                        custom_dir: None,
+                    },
+                )
+                .unwrap();
+            mgr1.append_chunk(&h3.recording_id, 1, b"crashed-payload")
+                .unwrap();
+            crashed_id = h3.recording_id;
+        } // mgr1 dropped -> simulates full process termination!
+
+        // --- Process Run #2 (brand-new RecorderManager reading persisted JSON from disk) ---
+        let mgr2 = RecorderManager::with_storage_dir(dir.clone());
+
+        let st1 = mgr2.status(&committed_id);
+        assert_eq!(st1.state, "committed");
+        assert_eq!(st1.final_path.as_deref(), Some(committed_path.as_str()));
+        assert_eq!(st1.total_bytes, 17);
+
+        let st2 = mgr2.status(&salvaged_id);
+        assert_eq!(st2.state, "partial_salvaged");
+        assert_eq!(st2.final_path.as_deref(), Some(salvaged_path.as_str()));
+        assert_eq!(st2.total_bytes, 15);
+
+        // Startup recovery recovers crashed recording AND persists its outcome under crashed_id!
+        let rec_list = mgr2.recover_incomplete(&dir).unwrap();
+        assert_eq!(rec_list.len(), 1);
+        let st3 = mgr2.status(&crashed_id);
+        assert_eq!(st3.state, "partial_salvaged");
+        assert_eq!(st3.total_bytes, 15);
+        assert_eq!(
+            st3.final_path.as_deref(),
+            Some(rec_list[0].recovered_path.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ci_03_v0235_finalize_rename_failure_preserves_part_file_and_reports_failed_recoverable() {
+        let dir = make_temp_dir("rename_fail");
+        let mgr = RecorderManager::with_storage_dir(dir.clone());
+
+        let h = mgr
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-renfail".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+        mgr.append_chunk(&h.recording_id, 1, b"salvageable-bytes-12345")
+            .unwrap();
+
+        // Block `fs::rename(&part_path, &final_path)` by placing a non-empty directory at `final_path`!
+        fs::create_dir_all(&h.final_path).unwrap();
+        fs::write(Path::new(&h.final_path).join("blocker.txt"), b"x").unwrap();
+
+        let err = mgr.stop(&h.recording_id).unwrap_err();
+        assert!(err.contains("Failed to finalize recording file"));
+
+        // .part file MUST remain intact with exact data and status() MUST report "failed_recoverable"!
+        assert!(Path::new(&h.part_path).is_file());
+        assert_eq!(fs::read(&h.part_path).unwrap(), b"salvageable-bytes-12345");
+
+        let st = mgr.status(&h.recording_id);
+        assert_eq!(st.state, "failed_recoverable");
+        assert_eq!(st.final_path.as_deref(), Some(h.part_path.as_str()));
+        assert_eq!(st.total_bytes, 23);
+        assert!(st.error.as_deref().unwrap_or("").contains("Failed to finalize"));
+
+        // Verify persisted across restart as well
+        let mgr2 = RecorderManager::with_storage_dir(dir.clone());
+        let st2 = mgr2.status(&h.recording_id);
+        assert_eq!(st2.state, "failed_recoverable");
+        assert_eq!(st2.final_path.as_deref(), Some(h.part_path.as_str()));
+        assert_eq!(st2.total_bytes, 23);
 
         let _ = fs::remove_dir_all(&dir);
     }

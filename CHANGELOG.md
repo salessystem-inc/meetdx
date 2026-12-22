@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.35 (2026-12-23)
+v0.2.34 徹底レビュー（3回連続 P0: 0件 / P1: 0件）の全 8 項目（P2 5件・CI 3件）をすべて実装・検証し、録画の「録画→保存→回収→永続追跡→利用者確認」ライフサイクルを完結させたリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 Rust 側の録画結果永続化・再起動後の結果取得・`unknown` の安全処理 (`src-tauri/src/media/recorder.rs`, `src-tauri/src/lib.rs`, `src/media/recordingController.ts`, `src/App.tsx`)**:
+  - Rust の `OutcomeStore` を `<recordings_dir>/.recording_outcomes.json` へ原子的に永続化（上限 256 件）し、`RecorderManager::with_storage_dir()` でアプリ再起動時に自動復元。`recover_incomplete()` で復旧した録画も元の `recording_id` へ紐づけて永続化。
+  - `recheckPendingSalvages()` が `unknown` を受信しても確認対象から無断削除せず、`statusUnknown: true` を保持して利用者が明示的に閉じるボタン（`dismiss-unknown-salvage-btn`）で解除できる安全仕様へ変更。
+- **P2-02 未保存の可能性がある Web 録画の無通知削除防止・解放時の確認 (`src/media/recordingController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**: `RecordingController` から古い保持録画の無通知自動削除を完全撤廃。保持件数上限または容量上限到達時は新規録画開始前に利用者へ既存録画の保存・解放を案内。解放ボタン押下時も `window.confirm(t("recordingReleaseConfirm"))` で保存完了確認を必須化。
+- **P2-03 録画中と保持済み録画データを含めた合計容量管理 (`src/media/recordingController.ts`)**: `maxTotalWebRecordingBytes`（既定 512 MiB）を保持済み Web 録画＋録画中データの**合算上限**として一元管理。新規 Web 録画開始時に残り予算（`remainingWebRecordingBudgetBytes`）を `maxWebRecordingBytes` へ自動反映し、合計容量の上限超過を防止。
+- **P2-04 自動ポーリング・手動再確認の競合防止と結果通知の一意化 (`src/media/recordingController.ts`)**: `PendingSalvageRecord` 単位で `inFlightQuery` による状態照会直列化／合流と `resolved` 終端フラグを導入。自動ポーリングと手動「保存状況を確認」が重複しても IPC の重複実行・完了通知の二重発火・削除済みレコードへのタイマー再登録を根絶。
+- **P2-05 保存確定失敗時の残存録画ファイルパス・容量・回収案内 (`src-tauri/src/media/recorder.rs`, `src/media/platformMedia.ts`, `src/media/recordingController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**: Rust で `fs::rename` 失敗時に `.part` へ 1 バイト以上残っている場合は `state: "failed_recoverable"` としてパス・容量を保持。TS／UI 側も `outcome: "failed_recoverable"` で残存ファイルパスと容量（MB）を明示した回収案内エラーを表示。
+
+### CI・回帰テスト拡充
+- **Rust Tauri 単体テスト（19 件）**: ① CI-01: `RecorderManager::with_storage_dir()` のインスタンス破棄→再生成（実プロセス再起動相当）で `committed`・`partial_salvaged`・起動時復旧後の `status()` が全件一致することを検証。② CI-03: `final_path` 位置に非空ディレクトリを置いて `fs::rename` を失敗させ、`.part` 残存・`status().state == "failed_recoverable"`・パス＆容量保持・再起動後永続化を検証。
+- **Vitest ユニットテスト（85 件）**: ① CI-02: 合算 512 MiB 予算（300 MiB 保持→2 回目は残り 212 MiB に自動制限→無通知削除ゼロ→予算 0 時は新規開始拒否）、自動ポーリング＋手動再確認の同時実行合流＆1 回限定通知、`unknown` 非削除＆明示解除を検証。② CI-03: `platformMedia.test.ts` で `"failed_recoverable"` 応答のパス・容量保持を検証。
+- **Playwright E2E（5 件）**: Test 5 で Web 録画解放ダイアログの「キャンセルで保持維持 → OK で解放」まで実ブラウザで検証。
+
 ## v0.2.34 (2026-12-23)
 v0.2.33 徹底レビュー（2回連続 P0: 0件 / P1: 0件）の録画結果管理・通知・UI 導線に関する全 8 項目（P2 5件・CI 3件）をすべて実装・検証し、v0.2 系の仕上げを完了したリリースです。
 

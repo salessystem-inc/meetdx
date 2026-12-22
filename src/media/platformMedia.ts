@@ -41,6 +41,7 @@ export type RecordingOutcomeKind =
   | "partial"
   | "partial_download_started"
   | "pending_salvage"
+  | "failed_recoverable"
   | "failed";
 
 export interface NativeRecordingStatus {
@@ -51,6 +52,7 @@ export interface NativeRecordingStatus {
     | "salvaging"
     | "committed"
     | "partial_salvaged"
+    | "failed_recoverable"
     | "aborted_empty"
     | "failed"
     | "unknown";
@@ -104,7 +106,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.34",
+      version: "0.2.35",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -525,7 +527,26 @@ export async function startPlatformRecording(
             error: errMsg,
           };
         }
-        if (snap.state === "failed" || snap.state === "aborted_empty") {
+        // P2-05 (v0.2.35): Preserve recoverable .part path & size if commit failed with >0 bytes on disk!
+        if (
+          (snap.state === "failed_recoverable" || snap.state === "failed") &&
+          snap.final_path &&
+          snap.total_bytes > 0
+        ) {
+          return {
+            outcome: "failed_recoverable",
+            recordingId: handle.recording_id,
+            location: snap.final_path,
+            totalBytes: snap.total_bytes,
+            partial: true,
+            error: snap.error ?? errMsg,
+          };
+        }
+        if (
+          snap.state === "failed" ||
+          snap.state === "failed_recoverable" ||
+          snap.state === "aborted_empty"
+        ) {
           return {
             outcome: "failed",
             recordingId: handle.recording_id,

@@ -675,4 +675,46 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     expect(res.location).toBe("");
     expect(res.error).toContain("0 bytes");
   });
+  it("P2-05 / CI-03 (v0.2.35): preserves recoverable .part location & totalBytes as outcome='failed_recoverable' when Rust rename fails", async () => {
+    installFakeRecorder(true);
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "recording_start") {
+        return {
+          recording_id: "rec_ren_fail",
+          part_path: "/rec/meetdx_room.webm.part",
+          final_path: "/rec/meetdx_room.webm",
+        };
+      }
+      if (cmd === "recording_append_chunk") {
+        return { recording_id: "rec_ren_fail", last_seq: 1, total_bytes: 4096 };
+      }
+      if (cmd === "recording_stop") {
+        throw new Error("Failed to finalize recording file: directory not empty");
+      }
+      if (cmd === "recording_abort") {
+        return null;
+      }
+      if (cmd === "recording_status") {
+        return {
+          recording_id: "rec_ren_fail",
+          state: "failed_recoverable",
+          final_path: "/rec/meetdx_room.webm.part",
+          total_bytes: 4096,
+          error: "Failed to finalize recording file: directory not empty",
+        };
+      }
+      return {};
+    });
+
+    const rec = await startPlatformRecording("room-ren-fail", dummyStream);
+    FakeMediaRecorder.instances[0].emitChunk(4096);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const res = await rec.stop();
+    expect(res.outcome).toBe("failed_recoverable");
+    expect(res.location).toBe("/rec/meetdx_room.webm.part");
+    expect(res.totalBytes).toBe(4096);
+    expect(res.error).toContain("Failed to finalize");
+  });
 });

@@ -89,11 +89,12 @@ pub fn run() {
             let initial_settings = load_settings_from_disk(&paths.settings_path);
             let _ = transfer::cleanup_stale_parts(&paths.data_dir.join("downloads"));
 
+            let recordings_dir = paths.data_dir.join("recordings");
             app.manage(AppState {
                 paths,
                 settings: Mutex::new(initial_settings),
                 media: media::MediaManager::default(),
-                recorder: media::recorder::RecorderManager::default(),
+                recorder: media::recorder::RecorderManager::with_storage_dir(recordings_dir),
                 transfer: transfer::TransferManager::default(),
             });
 

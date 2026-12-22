@@ -1,4 +1,4 @@
-# MeetDX v0.2.34
+# MeetDX v0.2.35
 
 Zoom のようにインストールして使えるデスクトップアプリと、Google Meet のようにブラウザから URL だけで参加できる Web アプリの両方に対応した、軽量・高耐久な OSS オンライン会議システムです。
 
@@ -38,8 +38,8 @@ Zoom のようにインストールして使えるデスクトップアプリと
 ```bat
 BUILD_MEETDX_RELEASE.bat
 ```
-完了後、`release_out\MeetDX_v0.2.34\` に以下が生成されます。
-- `MeetDX-Web-FTP-v0.2.34.zip`（解凍してそのまま FTP アップロード）
-- `MeetDX_0.2.34_x64-setup.exe`（Windows インストーラ）
-- `MeetDX-Windows-Portable-v0.2.34.zip`（`portable.flag` 同梱ポータブル版）
+完了後、`release_out\MeetDX_v0.2.35\` に以下が生成されます。
+- `MeetDX-Web-FTP-v0.2.35.zip`（解凍してそのまま FTP アップロード）
+- `MeetDX_0.2.35_x64-setup.exe`（Windows インストーラ）
+- `MeetDX-Windows-Portable-v0.2.35.zip`（`portable.flag` 同梱ポータブル版）
 - `SHA256SUMS.txt` / `README_FIRST.txt`
