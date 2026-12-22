@@ -1049,7 +1049,9 @@ run_test('P1-01 / CI (v0.2.19): Failure AFTER sentinel replacement preserves ver
         // 4. Admin recovery via meetdx_restore_sqlite_from_backup() restores into target and clears state file
         $restored = meetdx_restore_sqlite_from_backup((string) $mig['backup'], $dstDb, $statePath);
         assert_true($restored['restored'] === true, 'admin restore from backup succeeded');
-        assert_true(!is_file($statePath), 'migration state file cleared after admin restore');
+        $restoredState = meetdx_read_migration_state($statePath);
+        assert_same('valid', $restoredState['status'], 'completed state persisted after admin restore');
+        assert_same('completed', $restoredState['state']['state'] ?? null, 'state recorded as completed');
         $recPdo = meetdx_open_db($dstDb);
         $recSvc = new SignalingService($recPdo, $baseCfg);
         assert_same('Critical Zero-Loss Room', $recSvc->getRoomInfo('zero-loss-01', 1_700_000_010)['title'], 'restored target holds exact data');
@@ -1282,6 +1284,135 @@ run_test('P1-02 / CI (v0.2.20): Normal API request waits on LOCK_SH during activ
         $apiSvc = new SignalingService($apiPdo, $baseCfg);
         assert_same('Synchronized Cutover Room', $apiSvc->getRoomInfo('sync-cut-01', 1_700_000_010)['title'], 'concurrent API reads finalized migrated room');
         $apiPdo = null;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P1-01 / CI (v0.2.22): Missing migrated SQLite DB is rejected (503 MIGRATION_FAILED) when completed state OR retired sentinel exists', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_missing_db_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'prod';
+    mkdir($installDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        $legacyDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+        $pdo = meetdx_open_db($legacyDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Migrated Prod Room', null, 8, 'mig-miss-01', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        // 1. Perform normal migration -> permanent "completed" state written & legacy DB retired to sentinel
+        $res1 = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_true($res1['migration']['migrated'] === true, 'initial migration succeeded');
+        $targetPath = $res1['path'];
+        $statePath = dirname($targetPath) . DIRECTORY_SEPARATOR . '.migration.state.json';
+        assert_true(is_file($statePath), 'permanent .migration.state.json exists after completion');
+        $st = meetdx_read_migration_state($statePath);
+        assert_same('completed', $st['state']['state'] ?? null, 'permanent state is completed');
+
+        // 2. Delete migrated target DB while completed state remains -> MUST fail closed, NEVER create blank DB!
+        @unlink($targetPath);
+        foreach (['-wal', '-shm'] as $ext) {
+            if (is_file($targetPath . $ext)) {
+                @unlink($targetPath . $ext);
+            }
+        }
+
+        $resMissing1 = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('failed', $resMissing1['migration']['status'], 'completed state + missing target DB fails closed');
+        assert_api_error(
+            fn () => meetdx_open_db($targetPath),
+            'MIGRATION_FAILED',
+            503,
+            'meetdx_open_db refuses to create empty DB when completed state exists'
+        );
+        assert_true(!is_file($targetPath), 'blank SQLite file was NOT auto-created');
+
+        // 3. Even if .migration.state.json is ALSO deleted, retired legacy sentinel MUST still detect missing DB!
+        @unlink($statePath);
+        $resMissing2 = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('failed', $resMissing2['migration']['status'], 'retired legacy sentinel + missing target DB fails closed');
+        assert_true(!is_file($targetPath), 'blank SQLite file still NOT auto-created');
+
+        // 4. Corrupted non-SQLite bytes at target path with completed state -> MUST fail closed!
+        meetdx_write_migration_state($statePath, [
+            'state'  => 'completed',
+            'target' => $targetPath,
+        ]);
+        file_put_contents($targetPath, 'NOT_A_VALID_SQLITE_FILE');
+        $resCorrupt = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('failed', $resCorrupt['migration']['status'], 'corrupted target DB header fails closed');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P2-01 / CI (v0.2.22): Unopenable .migration.lock (directory at lock path) fails closed with 503 MIGRATION_FAILED', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_bad_lock_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'app';
+    mkdir($installDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        $instanceId = meetdx_resolve_instance_id(['db_path' => 'auto'], $installDir, $httpdocs);
+        $outsideRoot = $sandbox . DIRECTORY_SEPARATOR . 'meetdx-data';
+        $instanceDir = $outsideRoot . DIRECTORY_SEPARATOR . $instanceId;
+        $backupRoot = $outsideRoot . DIRECTORY_SEPARATOR . '_legacy_backups';
+        $badLockDir = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
+        mkdir($instanceDir, 0750, true);
+        mkdir($badLockDir, 0750, true); // Directory at .migration.lock -> fopen() cannot open lock!
+
+        $res = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('failed', $res['migration']['status'], 'resolve_db_path fails closed when .migration.lock is unopenable');
+
+        $cfg = [
+            'db_path'          => $res['path'],
+            'instance_id'      => $res['instance_id'],
+            '_db_migration'    => $res['migration'],
+            '_web_root'        => $installDir,
+            '_public_web_root' => $httpdocs,
+        ];
+        assert_api_error(
+            fn () => meetdx_enforce_storage_protection($cfg, 'Apache/2.4.58', $httpdocs, []),
+            'MIGRATION_FAILED',
+            503,
+            'storage protection rejects unopenable lock file with 503 MIGRATION_FAILED'
+        );
+        assert_api_error(
+            fn () => meetdx_open_db($res['path']),
+            'MIGRATION_FAILED',
+            503,
+            'meetdx_open_db rejects unopenable lock file with 503 MIGRATION_FAILED'
+        );
     } finally {
         $it = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),

@@ -1,0 +1,173 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ActiveScreenShare } from "./platformMedia";
+import {
+  ScreenShareController,
+  type ScreenShareClientAdapter,
+  type ScreenSharePhase,
+} from "./screenShareController";
+
+function makeShare(id: string): {
+  share: ActiveScreenShare;
+  videoStop: ReturnType<typeof vi.fn>;
+  audioStop: ReturnType<typeof vi.fn>;
+  handleStop: ReturnType<typeof vi.fn>;
+  triggerVideoEnded: () => void;
+} {
+  const endedListeners = new Set<() => void>();
+  const videoStop = vi.fn();
+  const audioStop = vi.fn();
+  const handleStop = vi.fn(async () => {});
+
+  const videoTrack = {
+    kind: "video",
+    id: `${id}-v`,
+    readyState: "live",
+    stop: videoStop,
+    addEventListener: vi.fn((ev: string, fn: () => void) => {
+      if (ev === "ended") endedListeners.add(fn);
+    }),
+    removeEventListener: vi.fn((ev: string, fn: () => void) => {
+      if (ev === "ended") endedListeners.delete(fn);
+    }),
+  } as unknown as MediaStreamTrack;
+
+  const audioTrack = {
+    kind: "audio",
+    id: `${id}-a`,
+    readyState: "live",
+    stop: audioStop,
+  } as unknown as MediaStreamTrack;
+
+  const stream = {
+    id,
+    getTracks: () => [videoTrack, audioTrack],
+    getVideoTracks: () => [videoTrack],
+    getAudioTracks: () => [audioTrack],
+  } as unknown as MediaStream;
+
+  return {
+    share: { stream, isNative: false, stop: handleStop },
+    videoStop,
+    audioStop,
+    handleStop,
+    triggerVideoEnded: () => {
+      for (const fn of Array.from(endedListeners)) {
+        endedListeners.delete(fn);
+        fn();
+      }
+    },
+  };
+}
+
+describe("ScreenShareController (P2-05 state machine & race protection)", () => {
+  it("ignores rapid double-start while starting and transitions cleanly through idle -> starting -> sharing -> stopping -> idle", async () => {
+    let resolveShare!: (s: ActiveScreenShare) => void;
+    const startSpy = vi.fn(
+      () =>
+        new Promise<ActiveScreenShare>((resolve) => {
+          resolveShare = resolve;
+        })
+    );
+    const client: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(),
+      detachLocalStream: vi.fn(),
+    };
+    const phases: ScreenSharePhase[] = [];
+
+    const ctrl = new ScreenShareController(
+      { onPhaseChange: (p) => phases.push(p) },
+      { startShare: startSpy }
+    );
+
+    const p1 = ctrl.start({
+      client,
+      getClient: () => client,
+      getCallEpoch: () => 1,
+    });
+    expect(ctrl.currentPhase).toBe("starting");
+
+    // Second concurrent start click -> ignored!
+    const r2 = await ctrl.start({
+      client,
+      getClient: () => client,
+      getCallEpoch: () => 1,
+    });
+    expect(r2).toEqual({ kind: "ignored" });
+    expect(startSpy).toHaveBeenCalledTimes(1);
+
+    const s1 = makeShare("scr-1");
+    resolveShare(s1.share);
+    const res1 = await p1;
+    expect(res1.kind).toBe("started");
+    expect(client.attachLocalStream).toHaveBeenCalledWith("screen", s1.share.stream);
+
+    await ctrl.stop(client);
+    expect(client.detachLocalStream).toHaveBeenCalledWith("screen");
+    expect(s1.videoStop).toHaveBeenCalled();
+    expect(s1.audioStop).toHaveBeenCalled();
+    expect(s1.handleStop).toHaveBeenCalled();
+    expect(phases).toEqual(["starting", "sharing", "stopping", "idle"]);
+  });
+
+  it("stops late-resolving share immediately if forceStop() ran during starting, and stale ended event never detaches a newer share", async () => {
+    let resolveFirst!: (s: ActiveScreenShare) => void;
+    let callIdx = 0;
+    const s1 = makeShare("scr-old");
+    const s2 = makeShare("scr-new");
+
+    const startSpy = vi.fn(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise<ActiveScreenShare>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve(s2.share);
+    });
+
+    const client: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(),
+      detachLocalStream: vi.fn(),
+    };
+
+    const ctrl = new ScreenShareController({}, { startShare: startSpy });
+
+    // 1. Start share A (pending), then forceStop() (e.g. leave/kick)
+    const p1 = ctrl.start({
+      client,
+      getClient: () => client,
+      getCallEpoch: () => 1,
+    });
+    ctrl.forceStop();
+    expect(ctrl.currentPhase).toBe("idle");
+
+    // 2. Start share B in new call epoch -> succeeds
+    const p2 = await ctrl.start({
+      client,
+      getClient: () => client,
+      getCallEpoch: () => 2,
+    });
+    expect(p2.kind).toBe("started");
+    expect(ctrl.currentShare).toBe(s2.share);
+
+    // 3. Delayed share A finally resolves -> MUST stop immediately and NEVER touch share B!
+    resolveFirst(s1.share);
+    expect(await p1).toEqual({ kind: "ignored" });
+    expect(s1.videoStop).toHaveBeenCalled();
+    expect(s1.audioStop).toHaveBeenCalled();
+    expect(ctrl.currentShare).toBe(s2.share);
+    expect(client.detachLocalStream).not.toHaveBeenCalled();
+
+    // 4. Even if stale share A fires ended later, share B stays active & attached!
+    s1.triggerVideoEnded();
+    expect(ctrl.currentShare).toBe(s2.share);
+    expect(client.detachLocalStream).not.toHaveBeenCalled();
+
+    // 5. When active share B's video track ends ("Stop sharing"), share B stops ALL tracks (including audio) & detaches
+    s2.triggerVideoEnded();
+    expect(s2.audioStop).toHaveBeenCalled();
+    expect(s2.handleStop).toHaveBeenCalled();
+    expect(client.detachLocalStream).toHaveBeenCalledTimes(1);
+    expect(ctrl.currentPhase).toBe("idle");
+  });
+});

@@ -131,6 +131,30 @@ export async function openCameraMicStream(
   return stream;
 }
 
+/**
+ * P2-04 (v0.2.22): Reads the actual hardware device IDs reported by the acquired tracks
+ * via `MediaStreamTrack.getSettings().deviceId`.
+ */
+export function extractStreamDeviceIds(stream: MediaStream | null): {
+  cameraId: string;
+  microphoneId: string;
+} {
+  if (!stream) {
+    return { cameraId: "", microphoneId: "" };
+  }
+  const videoTrack = stream.getVideoTracks().find((tr) => tr.readyState === "live") ?? stream.getVideoTracks()[0];
+  const audioTrack = stream.getAudioTracks().find((tr) => tr.readyState === "live") ?? stream.getAudioTracks()[0];
+  const cameraId =
+    typeof videoTrack?.getSettings === "function"
+      ? (videoTrack.getSettings().deviceId ?? "")
+      : "";
+  const microphoneId =
+    typeof audioTrack?.getSettings === "function"
+      ? (audioTrack.getSettings().deviceId ?? "")
+      : "";
+  return { cameraId, microphoneId };
+}
+
 export async function applySpeakerDevice(
   el: HTMLMediaElement | null,
   speakerId: string

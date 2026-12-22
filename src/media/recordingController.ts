@@ -1,36 +1,42 @@
 import {
   startPlatformRecording,
   type ActiveLocalRecording,
+  type RecordingStopOutput,
+  type StartRecordingOptions,
 } from "./platformMedia";
 
 export type RecordingPhase = "idle" | "starting" | "recording" | "stopping";
 
 export interface RecordingControllerCallbacks {
   onPhaseChange?: (phase: RecordingPhase) => void;
+  onAutoStop?: (reason: string, result: RecordingStopOutput) => void;
+  onError?: (err: Error) => void;
 }
 
 export interface RecordingControllerDeps {
   startRecording?: (
     roomId: string,
-    stream: MediaStream
+    stream: MediaStream,
+    options?: StartRecordingOptions
   ) => Promise<ActiveLocalRecording>;
 }
 
 export type ToggleRecordingResult =
   | { kind: "started" }
-  | { kind: "stopped"; location: string; totalBytes: number }
+  | { kind: "stopped"; location: string; totalBytes: number; partial?: boolean; error?: string }
   | { kind: "ignored" };
 
 /**
- * P2-03 (v0.2.20): Strict state machine (`idle -> starting -> recording -> stopping`)
- * preventing double-start on rapid clicks and guaranteeing late-resolving recording handles
- * are stopped cleanly when a user leaves or is kicked mid-start.
+ * Strict state machine (`idle -> starting -> recording -> stopping`)
+ * preventing double-start on rapid clicks, forwarding auto-stop/error events from
+ * `startPlatformRecording`, and guaranteeing late handles are stopped cleanly.
  */
 export class RecordingController {
   private readonly callbacks: RecordingControllerCallbacks;
   private readonly startFn: (
     roomId: string,
-    stream: MediaStream
+    stream: MediaStream,
+    options?: StartRecordingOptions
   ) => Promise<ActiveLocalRecording>;
 
   private phase: RecordingPhase = "idle";
@@ -61,10 +67,10 @@ export class RecordingController {
     roomId: string;
     targetStream: MediaStream | null;
     getCallEpoch: () => number;
+    options?: StartRecordingOptions;
   }): Promise<ToggleRecordingResult> {
     const phaseNow = this.getPhase();
     if (phaseNow === "starting" || phaseNow === "stopping") {
-      // Ignore concurrent double-clicks while IPC/MediaRecorder transition is in flight
       return { kind: "ignored" };
     }
 
@@ -79,7 +85,13 @@ export class RecordingController {
       const myRecEpoch = this.recordingEpoch;
       try {
         const res = await rec.stop();
-        return { kind: "stopped", location: res.location, totalBytes: res.totalBytes };
+        return {
+          kind: "stopped",
+          location: res.location,
+          totalBytes: res.totalBytes,
+          ...(res.partial ? { partial: true } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        };
       } finally {
         if (this.getRecordingEpoch() === myRecEpoch) {
           this.setPhase("idle");
@@ -87,7 +99,6 @@ export class RecordingController {
       }
     }
 
-    // phaseNow === "idle"
     if (!params.targetStream) {
       throw new Error("No active video or screen stream to record.");
     }
@@ -97,9 +108,29 @@ export class RecordingController {
     this.setPhase("starting");
 
     try {
-      const rec = await this.startFn(params.roomId || "room", params.targetStream);
+      const rec = await this.startFn(params.roomId || "room", params.targetStream, {
+        ...params.options,
+        onAutoStop: (reason, res) => {
+          if (this.getRecordingEpoch() === myRecEpoch) {
+            this.activeRec = null;
+            this.setPhase("idle");
+            if (params.getCallEpoch() === myCallEpoch) {
+              this.callbacks.onAutoStop?.(reason, res);
+            }
+          }
+          params.options?.onAutoStop?.(reason, res);
+        },
+        onError: (err) => {
+          if (
+            this.getRecordingEpoch() === myRecEpoch &&
+            params.getCallEpoch() === myCallEpoch
+          ) {
+            this.callbacks.onError?.(err);
+          }
+          params.options?.onError?.(err);
+        },
+      });
 
-      // If user left / was kicked / forceStopDetached ran while startRecording was pending -> stop immediately
       if (
         params.getCallEpoch() !== myCallEpoch ||
         this.getRecordingEpoch() !== myRecEpoch ||
@@ -120,10 +151,6 @@ export class RecordingController {
     }
   }
 
-  /**
-   * Synchronously detaches active recording and invalidates any in-flight `starting` promise
-   * so call teardown is never blocked by a slow or stalled `MediaRecorder.stop()`.
-   */
   public forceStopDetached(timeoutMs = 10_000): void {
     this.recordingEpoch += 1;
     const rec = this.activeRec;

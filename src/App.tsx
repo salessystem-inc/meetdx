@@ -20,7 +20,6 @@ import {
   fetchRuntimeInfo,
   getScreenShareSources,
   recoverIncompleteRecordings,
-  startPlatformScreenShare,
   type ActiveScreenShare,
   type RuntimeInfo,
 } from "./media/platformMedia";
@@ -28,6 +27,10 @@ import {
   RecordingController,
   type RecordingPhase,
 } from "./media/recordingController";
+import {
+  ScreenShareController,
+  type ScreenSharePhase,
+} from "./media/screenShareController";
 import {
   buildInviteUrl,
   loadPersistedSettings,
@@ -206,6 +209,7 @@ export const App: React.FC = () => {
   const [handRaised, setHandRaised] = useState(false);
 
   const [activeShare, setActiveShare] = useState<ActiveScreenShare | null>(null);
+  const [screenSharePhase, setScreenSharePhase] = useState<ScreenSharePhase>("idle");
   const [sharePickerOpen, setSharePickerOpen] = useState(false);
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
@@ -214,11 +218,30 @@ export const App: React.FC = () => {
 
   const clientRef = useRef<MeetClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const activeShareRef = useRef<ActiveScreenShare | null>(null);
+  const screenShareCtrlRef = useRef<ScreenShareController | null>(null);
+  if (!screenShareCtrlRef.current) {
+    screenShareCtrlRef.current = new ScreenShareController({
+      onPhaseChange: setScreenSharePhase,
+      onShareChange: setActiveShare,
+    });
+  }
   const recCtrlRef = useRef<RecordingController | null>(null);
   if (!recCtrlRef.current) {
     recCtrlRef.current = new RecordingController({
       onPhaseChange: setRecordingPhase,
+      onAutoStop: (reason, res) => {
+        if (res.location) {
+          setNotice(
+            translate(detectInitialLocale(), "recordingAutoStoppedNotice", {
+              reason,
+              location: res.location,
+            })
+          );
+        } else {
+          setError(reason);
+        }
+      },
+      onError: (err) => setError(err.message),
     });
   }
   const peerNameRef = useRef<Record<string, string>>({});
@@ -232,6 +255,17 @@ export const App: React.FC = () => {
         setVideoMuted(v);
       },
       onPhaseChange: setMediaPhase,
+      onDeviceResolved: (info) => {
+        if (info.cameraFallback) {
+          setSelectedCameraId(info.cameraId);
+        }
+        if (info.microphoneFallback) {
+          setSelectedMicId(info.microphoneId);
+        }
+        if (info.cameraFallback || info.microphoneFallback) {
+          setNotice(translate(detectInitialLocale(), "deviceFallbackNotice"));
+        }
+      },
       onDeviceRollback: (prevCam, prevMic) => {
         setSelectedCameraId(prevCam);
         setSelectedMicId(prevMic);
@@ -286,10 +320,6 @@ export const App: React.FC = () => {
     );
   }, []);
 
-  useEffect(() => {
-    activeShareRef.current = activeShare;
-  }, [activeShare]);
-
   const peerNameMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const p of peers) map[p.peer_id] = p.display_name;
@@ -315,14 +345,8 @@ export const App: React.FC = () => {
     // 2. Detach & finalize recording asynchronously (also cancels any in-flight 'starting' recording)
     recCtrlRef.current?.forceStopDetached(10_000);
 
-    // 3. Synchronously stop all screen-share tracks (video + system audio) then finish native cleanup
-    const activeShareNow = activeShareRef.current;
-    if (activeShareNow) {
-      activeShareRef.current = null;
-      setActiveShare(null);
-      activeShareNow.stream.getTracks().forEach((tr) => tr.stop());
-      void activeShareNow.stop().catch(() => {});
-    }
+    // 3. Synchronously stop all screen-share tracks & cancel any in-flight share permission
+    screenShareCtrlRef.current?.forceStop();
 
     // 4. Dispose file transfers
     fileTransferRef.current?.dispose();
@@ -744,17 +768,18 @@ export const App: React.FC = () => {
   };
 
   const openOrStopScreenShare = async () => {
-    const existingShare = activeShareRef.current;
-    if (existingShare) {
-      activeShareRef.current = null;
-      setActiveShare(null);
-      clientRef.current?.detachLocalStream("screen");
-      existingShare.stream.getTracks().forEach((tr) => tr.stop());
-      await existingShare.stop().catch(() => {});
+    const shareCtrl = screenShareCtrlRef.current;
+    if (!shareCtrl) return;
+
+    if (shareCtrl.currentPhase === "sharing") {
+      await shareCtrl.stop(clientRef.current);
+      return;
+    }
+    if (shareCtrl.isBusy) {
       return;
     }
 
-    const myEpoch = (mediaCtrlRef.current?.currentEpoch ?? 0);
+    const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
     const myClient = clientRef.current;
     if (!myClient) return;
 
@@ -775,40 +800,12 @@ export const App: React.FC = () => {
     }
 
     try {
-      const share = await startPlatformScreenShare({ includeSystemAudio });
-
-      // P1-01 (v0.2.16): If user left, was kicked, or joined another room while permission dialog was open,
-      // immediately stop ALL tracks (video + system audio) and NEVER attach to a different meeting!
-      if ((mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch || clientRef.current !== myClient) {
-        share.stream.getTracks().forEach((tr) => tr.stop());
-        await share.stop().catch(() => {});
-        return;
-      }
-
-      // If another share started concurrently, stop the previous one cleanly
-      const concurrentShare = activeShareRef.current;
-      if (concurrentShare) {
-        activeShareRef.current = null;
-        concurrentShare.stream.getTracks().forEach((tr) => tr.stop());
-        void concurrentShare.stop().catch(() => {});
-      }
-
-      share.stream.getVideoTracks()[0]?.addEventListener("ended", () => {
-        // Stop ALL remaining tracks (e.g. system audio) when browser "Stop sharing" is clicked
-        share.stream.getTracks().forEach((tr) => tr.stop());
-        void share.stop().catch(() => {});
-        if (activeShareRef.current === share) {
-          activeShareRef.current = null;
-          setActiveShare(null);
-        }
-        if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch && clientRef.current === myClient) {
-          myClient.detachLocalStream("screen");
-        }
+      await shareCtrl.start({
+        options: { includeSystemAudio },
+        client: myClient,
+        getClient: () => clientRef.current,
+        getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
       });
-
-      activeShareRef.current = share;
-      myClient.attachLocalStream("screen", share.stream);
-      setActiveShare(share);
     } catch (e) {
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
@@ -819,30 +816,22 @@ export const App: React.FC = () => {
   const startNativeSource = async (sourceId: string) => {
     setSharePickerOpen(false);
     setError("");
-    const myEpoch = (mediaCtrlRef.current?.currentEpoch ?? 0);
+    const shareCtrl = screenShareCtrlRef.current;
     const myClient = clientRef.current;
-    if (!myClient) return;
+    const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
+    if (!shareCtrl || !myClient) return;
 
     try {
-      const share = await startPlatformScreenShare({
-        sourceId,
-        includeSystemAudio,
-        isolateWindowAudio: sourceId.startsWith("window:"),
+      await shareCtrl.start({
+        options: {
+          sourceId,
+          includeSystemAudio,
+          isolateWindowAudio: sourceId.startsWith("window:"),
+        },
+        client: myClient,
+        getClient: () => clientRef.current,
+        getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
       });
-      if ((mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch || clientRef.current !== myClient) {
-        share.stream.getTracks().forEach((tr) => tr.stop());
-        await share.stop().catch(() => {});
-        return;
-      }
-      const prevShare = activeShareRef.current;
-      if (prevShare) {
-        activeShareRef.current = null;
-        prevShare.stream.getTracks().forEach((tr) => tr.stop());
-        void prevShare.stop().catch(() => {});
-      }
-      activeShareRef.current = share;
-      myClient.attachLocalStream("screen", share.stream);
-      setActiveShare(share);
     } catch (e) {
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
@@ -854,7 +843,7 @@ export const App: React.FC = () => {
     const recCtrl = recCtrlRef.current;
     if (!recCtrl) return;
     const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
-    const targetStream = activeShareRef.current?.stream ?? (mediaCtrlRef.current?.stream ?? null);
+    const targetStream = screenShareCtrlRef.current?.currentShare?.stream ?? (mediaCtrlRef.current?.stream ?? null);
     try {
       const res = await recCtrl.toggle({
         roomId: roomId || "room",
@@ -1374,8 +1363,13 @@ export const App: React.FC = () => {
         <button type="button" onClick={toggleVideo}>
           {videoMuted ? t("camOn") : t("camOff")}
         </button>
-        <button type="button" data-testid="screen-share-btn" onClick={openOrStopScreenShare}>
-          {activeShare ? t("shareStop") : t("shareStart")}
+        <button
+          type="button"
+          data-testid="screen-share-btn"
+          disabled={screenSharePhase === "starting" || screenSharePhase === "stopping"}
+          onClick={openOrStopScreenShare}
+        >
+          {screenSharePhase === "sharing" ? t("shareStop") : t("shareStart")}
         </button>
         <button
           type="button"

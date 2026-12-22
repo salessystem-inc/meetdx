@@ -234,6 +234,14 @@ pub fn recording_stop(
 }
 
 #[tauri::command]
+pub fn recording_abort(
+    state: State<'_, AppState>,
+    recording_id: String,
+) -> Result<Option<recorder::RecordingResult>, String> {
+    state.recorder.abort(&recording_id)
+}
+
+#[tauri::command]
 pub fn recording_recover_incomplete(
     state: State<'_, AppState>,
 ) -> Result<Vec<recorder::RecoveredRecording>, String> {

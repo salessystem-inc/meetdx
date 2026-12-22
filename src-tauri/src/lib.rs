@@ -104,6 +104,7 @@ pub fn run() {
                 if let Some(state) = window.try_state::<AppState>() {
                     state.media.stop_all();
                     state.transfer.abort_all();
+                    state.recorder.abort_all();
                 }
             }
         })
@@ -122,6 +123,7 @@ pub fn run() {
             media::recording_start,
             media::recording_append_chunk,
             media::recording_stop,
+            media::recording_abort,
             media::recording_recover_incomplete,
             transfer::transfer_receive_begin,
             transfer::transfer_receive_chunk,

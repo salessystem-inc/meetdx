@@ -10,13 +10,14 @@ interface FakeTrack extends MediaStreamTrack {
   triggerEnded: () => void;
 }
 
-function makeFakeTrack(kind: "audio" | "video", id: string): FakeTrack {
+function makeFakeTrack(kind: "audio" | "video", id: string, deviceId = ""): FakeTrack {
   const endedListeners = new Set<() => void>();
   const tr = {
     kind,
     id,
     enabled: true,
     readyState: "live" as MediaStreamTrackState,
+    getSettings: () => ({ deviceId }),
     stop: vi.fn(() => {
       tr.readyState = "ended";
     }),
@@ -49,7 +50,7 @@ function makeFakeStream(id: string, tracks: FakeTrack[]): MediaStream {
   } as unknown as MediaStream;
 }
 
-describe("CallMediaController (v0.2.21 full hardening suite)", () => {
+describe("CallMediaController (v0.2.22 full hardening suite)", () => {
   it("P1-02: muting mic & camera while getUserMedia is pending ensures new tracks are disabled BEFORE and AFTER replaceLocalStreamTracks", async () => {
     const initialA = makeFakeTrack("audio", "a0");
     const initialV = makeFakeTrack("video", "v0");
@@ -362,6 +363,64 @@ describe("CallMediaController (v0.2.21 full hardening suite)", () => {
     await hungPromise;
     expect(hungA.readyState).toBe("ended");
     expect(ctrl.stream).toBe(meetingBSwitched);
+
+    ctrl.dispose();
+  });
+  it("P2-04 (v0.2.22): records actual fallback deviceId from track.getSettings(), notifies UI, and does NOT falsely match failed deviceId", async () => {
+    const fallbackMicB = makeFakeTrack("audio", "a-fb", "micB");
+    const cam1 = makeFakeTrack("video", "v-1", "cam1");
+    const fallbackStream = makeFakeStream("s-fb", [fallbackMicB, cam1]);
+
+    const realMicA = makeFakeTrack("audio", "a-real", "micA");
+    const cam1b = makeFakeTrack("video", "v-1b", "cam1");
+    const realStreamA = makeFakeStream("s-realA", [realMicA, cam1b]);
+
+    let calls = 0;
+    const openStream = vi.fn(async () => (++calls === 1 ? fallbackStream : realStreamA));
+    const resolvedEvents: Array<{
+      cameraId: string;
+      microphoneId: string;
+      microphoneFallback: boolean;
+    }> = [];
+
+    const ctrl = new CallMediaController(
+      {
+        onDeviceResolved: (info) =>
+          resolvedEvents.push({
+            cameraId: info.cameraId,
+            microphoneId: info.microphoneId,
+            microphoneFallback: info.microphoneFallback,
+          }),
+      },
+      { openStream }
+    );
+
+    // 1. User requests micA in lobby, but hardware falls back to micB
+    await ctrl.requestLobbyPreview({
+      cameraId: "cam1",
+      microphoneId: "micA",
+      audioMuted: false,
+      videoMuted: false,
+    });
+
+    expect(ctrl.actualMicrophoneId).toBe("micB");
+    expect(ctrl.actualCameraId).toBe("cam1");
+    expect(resolvedEvents[0]).toEqual({
+      cameraId: "cam1",
+      microphoneId: "micB",
+      microphoneFallback: true,
+    });
+
+    // 2. If beginJoin still requests micA, controller MUST detect mismatch (actual is micB != micA) and re-acquire!
+    const joined = await ctrl.beginJoin({
+      cameraId: "cam1",
+      microphoneId: "micA",
+      audioMuted: false,
+      videoMuted: false,
+    });
+    expect(openStream).toHaveBeenCalledTimes(2);
+    expect(joined.stream).toBe(realStreamA);
+    expect(ctrl.actualMicrophoneId).toBe("micA");
 
     ctrl.dispose();
   });

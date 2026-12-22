@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.2.22 (2026-12-22)
+v0.2.21 徹底レビューの全 8 項目（P1 1件・P2 5件・CI 2件）をすべて実装し、SQLite の最終データ保護・録画エンジンの異常系＆長時間管理・画面共有専用コントローラーを完成させたリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 移行済み SQLite 欠落時の空 DB 自動作成防止・永続的な移行完了情報 (`server-php/api/bootstrap.php`)**:
+  - 移行成功後および管理者復元後に `.migration.state.json` へ永続的な完了レコード（`state: "completed"`, `target`, `backup`, `completed_at`）を保持。
+  - `completed` 状態、または本設置所有の移行済みセンチネルが存在するにもかかわらず移行先 DB が欠落・破損（16 バイト SQLite 3 ヘッダー異常）している場合、空 DB を自動作成せず `503 MIGRATION_FAILED` で fail-closed 停止しバックアップからの復旧を要求。
+
+### P2：重要な不具合の修正
+- **P2-01 SQLite 移行ロックのオープン・取得失敗時の fail-closed (`server-php/api/bootstrap.php`)**: `meetdx_check_pending_migration_state()` および `meetdx_resolve_db_path()` で、ロック不要なフォールバック経路を廃止。`.migration.lock` のオープン失敗（パスがディレクトリ化している等）や `flock(LOCK_SH)` 失敗時は無条件で `503 MIGRATION_FAILED` を返却。
+- **P2-02 録画開始・書き込み失敗時のネイティブリソース解放と部分録画復旧 (`src-tauri/src/media/recorder.rs`, `src-tauri/src/media/mod.rs`, `src-tauri/src/lib.rs`, `src/media/platformMedia.ts`)**:
+  - Rust に `RecorderManager::abort()` / `abort_all()` と Tauri コマンド `recording_abort` を新設（0 バイト時は一時ファイル掃除、1 バイト以上書き込み済みの場合は `partial_<filename>` として安全にサルベージ・保存）。アプリ終了時も `abort_all()` を呼び出し。
+  - `startPlatformRecording()` で `MediaRecorder.start()` 失敗時の即時 `recording_abort`、チャンク書込失敗時の即時停止・部分保存、および `stop()` の冪等化を実装。
+- **P2-03 長時間録画の容量・メモリ・書き込み待ち管理 (`src/media/platformMedia.ts`, `src/media/recordingController.ts`)**:
+  - Web 版は累計録画バイト数を監視し、`maxWebRecordingBytes`（既定 512 MiB）到達時に再生可能な `.webm` を自動保存・終了（`onAutoStop` 通知）。
+  - ネイティブ版は書き込み待ちキュー上限（`maxPendingNativeWriteBytes = 32 MiB` / `maxPendingNativeWriteChunks = 64`）を設け、低速ディスクで上限超過時に安全停止＋部分録画サルベージ。
+- **P2-04 実取得カメラ・マイク ID と選択表示の一致 (`src/media/deviceManager.ts`, `src/media/callMediaController.ts`, `src/App.tsx`)**: `extractStreamDeviceIds()` で `MediaStreamTrack.getSettings().deviceId` から実取得デバイスを把握。代替デバイスへのフォールバック発生時は UI のプルダウンを実デバイスへ同期して通知し、ロビープレビュー再利用判定も実取得 ID で照合。
+- **P2-05 画面共有の状態遷移・連続操作・終了イベント競合防止 (`src/media/screenShareController.ts`, `src/App.tsx`)**: 専用 `ScreenShareController`（`idle` → `starting` → `sharing` → `stopping`）を新設し、連打二重開始の抑止、開始中離脱の遅着ストリーム即時停止、および古い共有の `ended` イベントによる新共有誤解除を防止。
+
+### CI・回帰テスト拡充
+- **PHP SQLite 結合テスト（28 件）**: 移行済み DB 欠落（`completed` 状態・センチネル残存・ヘッダー破損）時の空 DB 非作成＆`503 MIGRATION_FAILED` テスト（Test 27）、および `.migration.lock` 位置へのディレクトリ配置によるロックオープン失敗時の fail-closed テスト（Test 28）を追加。
+- **Rust Tauri 単体テスト（11 件）**: `RecorderManager::abort()` の 0 バイト掃除と部分録画サルベージの単体テストを追加。
+- **Vitest ユニットテスト（55 件）**: 新設 `platformMedia.test.ts`（4 件：`MediaRecorder.start()` 失敗時解放、ディスク容量不足時の部分サルベージ、低速ディスク書込キュー上限、Web 録画メモリ上限自動保存）、新設 `screenShareController.test.ts`（2 件：連打防止・開始中離脱・旧 `ended` 非干渉）、および `callMediaController.test.ts`（代替デバイス実 ID 記録＆フォールバック通知）を追加。
+
 ## v0.2.21 (2026-12-22)
 - **TypeScript strict 型チェック修正 (`TS2540` / `TS2353`)**:
   - `src/media/callMediaController.test.ts` で読み取り専用プロパティ `MediaStreamTrack.readyState` へ直接代入していた 2 箇所を、`FakeTrack.setReadyState()` ヘルパー経由の更新へ修正。

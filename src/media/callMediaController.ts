@@ -1,6 +1,19 @@
-import { openCameraMicStream, type CameraMicSelection } from "./deviceManager";
+import {
+  extractStreamDeviceIds,
+  openCameraMicStream,
+  type CameraMicSelection,
+} from "./deviceManager";
 
 export type MediaLifecyclePhase = "lobby" | "joining" | "in_call" | "leaving";
+
+export interface ResolvedDeviceInfo {
+  cameraId: string;
+  microphoneId: string;
+  requestedCameraId: string;
+  requestedMicrophoneId: string;
+  cameraFallback: boolean;
+  microphoneFallback: boolean;
+}
 
 export interface MediaTrackClientAdapter {
   replaceLocalStreamTracks: (tag: string, newStream: MediaStream) => Promise<void>;
@@ -15,6 +28,7 @@ export interface CallMediaControllerCallbacks {
   onStreamChange?: (stream: MediaStream | null) => void;
   onMuteChange?: (state: { audioMuted: boolean; videoMuted: boolean }) => void;
   onPhaseChange?: (phase: MediaLifecyclePhase) => void;
+  onDeviceResolved?: (info: ResolvedDeviceInfo) => void;
   onDeviceRollback?: (prevCameraId: string, prevMicId: string) => void;
   onError?: (err: Error) => void;
 }
@@ -35,14 +49,12 @@ function stopAllTracks(stream: MediaStream | null | undefined): void {
 }
 
 /**
- * Unified Media Lifecycle Controller (v0.2.20):
+ * Unified Media Lifecycle Controller (v0.2.22):
  *  - P1-01: Tracks BOTH `activeStream` AND in-flight `pendingStreams` (during async replaceTrack).
- *    Mute operations immediately disable tracks across ALL managed streams, and leaveCall()/dispose()
- *    synchronously stop every track across BOTH `activeStream` and `pendingStreams`.
- *  - P2-01: Tracks the exact `(activeStreamCameraId, activeStreamMicId)` of the active preview stream;
- *    `beginJoin()` only reuses a lobby preview when BOTH camera & microphone selections match.
- *  - P2-02: Checks `readyState === "live"` (not array length) for ended/unplugged USB devices,
- *    listens to track `"ended"` events, and supports automatic recovery on `devicechange`.
+ *  - P2-04: Inspects `MediaStreamTrack.getSettings().deviceId` to record the ACTUAL acquired camera
+ *    and microphone IDs, detects fallback devices, notifies UI to synchronize selection, and compares
+ *    actual acquired IDs before reusing lobby preview streams on Join.
+ *  - Checks `readyState === "live"` and recovers ended/unplugged USB devices automatically.
  */
 export class CallMediaController {
   private readonly callbacks: CallMediaControllerCallbacks;
@@ -55,9 +67,13 @@ export class CallMediaController {
   private lobbySeq = 0;
 
   private activeStream: MediaStream | null = null;
-  private activeStreamCameraId: string | null = null;
-  private activeStreamMicId: string | null = null;
-  /** P1-01 (v0.2.20): Streams currently being attached/replaced via async WebRTC calls */
+  private activeStreamActualCameraId = "";
+  private activeStreamActualMicId = "";
+  private activeStreamRequestedCameraId: string | null = null;
+  private activeStreamRequestedMicId: string | null = null;
+  private activeStreamCameraFallback = false;
+  private activeStreamMicFallback = false;
+
   private pendingStreams = new Set<MediaStream>();
   private trackEndedCleanups: Array<() => void> = [];
 
@@ -67,7 +83,6 @@ export class CallMediaController {
   private selectedCameraId = "";
   private selectedMicId = "";
 
-  // Per-call-epoch isolated device switch queue (reset on every meeting boundary)
   private epochSwitchChain: Promise<void> = Promise.resolve();
   private epochSwitchSeq = 0;
 
@@ -103,6 +118,14 @@ export class CallMediaController {
     return this.pendingStreams.size;
   }
 
+  public get actualCameraId(): string {
+    return this.activeStreamActualCameraId;
+  }
+
+  public get actualMicrophoneId(): string {
+    return this.activeStreamActualMicId;
+  }
+
   public applyAuthoritativeMuteFlags(stream: MediaStream | null): void {
     if (!stream) return;
     for (const tr of stream.getAudioTracks()) {
@@ -121,6 +144,21 @@ export class CallMediaController {
     const tracks =
       kind === "audio" ? stream.getAudioTracks() : stream.getVideoTracks();
     return tracks.some((tr) => tr.readyState === "live");
+  }
+
+  private doesStreamMatchDevice(
+    reqId: string,
+    actualId: string,
+    requestedId: string | null,
+    wasFallback: boolean
+  ): boolean {
+    if (reqId === "") {
+      return !wasFallback && requestedId === "";
+    }
+    if (actualId !== "") {
+      return actualId === reqId;
+    }
+    return !wasFallback && requestedId === reqId;
   }
 
   private forEachManagedStream(fn: (stream: MediaStream) => void): void {
@@ -145,10 +183,6 @@ export class CallMediaController {
     this.trackEndedCleanups = [];
   }
 
-  /**
-   * P2-02: Watches active call tracks for unexpected hardware disconnect (`ended`) and triggers
-   * automatic device re-acquisition if the user has that media kind enabled.
-   */
   private bindTrackEndedListeners(stream: MediaStream | null): void {
     this.clearTrackEndedListeners();
     if (!stream) return;
@@ -174,16 +208,72 @@ export class CallMediaController {
     }
   }
 
+  /**
+   * P2-04: Records ACTUAL acquired device IDs from track.getSettings().deviceId and
+   * notifies UI if a fallback device was used.
+   */
   private setActiveStream(
     stream: MediaStream | null,
-    cameraId: string | null,
-    micId: string | null
+    reqCameraId: string | null,
+    reqMicId: string | null
   ): void {
     this.activeStream = stream;
-    this.activeStreamCameraId = stream ? cameraId : null;
-    this.activeStreamMicId = stream ? micId : null;
+    if (!stream) {
+      this.activeStreamActualCameraId = "";
+      this.activeStreamActualMicId = "";
+      this.activeStreamRequestedCameraId = null;
+      this.activeStreamRequestedMicId = null;
+      this.activeStreamCameraFallback = false;
+      this.activeStreamMicFallback = false;
+      this.bindTrackEndedListeners(null);
+      this.callbacks.onStreamChange?.(null);
+      return;
+    }
+
+    const reqCam = reqCameraId ?? "";
+    const reqMic = reqMicId ?? "";
+    const actual = extractStreamDeviceIds(stream);
+    const hasVideo = this.hasLiveTrackOfKind(stream, "video");
+    const hasAudio = this.hasLiveTrackOfKind(stream, "audio");
+
+    const cameraFallback = Boolean(
+      reqCam !== "" && (!hasVideo || (actual.cameraId !== "" && actual.cameraId !== reqCam))
+    );
+    const microphoneFallback = Boolean(
+      reqMic !== "" && (!hasAudio || (actual.microphoneId !== "" && actual.microphoneId !== reqMic))
+    );
+
+    this.activeStreamActualCameraId = hasVideo ? actual.cameraId : "";
+    this.activeStreamActualMicId = hasAudio ? actual.microphoneId : "";
+    this.activeStreamRequestedCameraId = reqCam;
+    this.activeStreamRequestedMicId = reqMic;
+    this.activeStreamCameraFallback = cameraFallback;
+    this.activeStreamMicFallback = microphoneFallback;
+
+    const resolvedCameraId = cameraFallback
+      ? (hasVideo ? actual.cameraId : "")
+      : (reqCam || actual.cameraId);
+    const resolvedMicId = microphoneFallback
+      ? (hasAudio ? actual.microphoneId : "")
+      : (reqMic || actual.microphoneId);
+
+    if (cameraFallback) {
+      this.selectedCameraId = resolvedCameraId;
+    }
+    if (microphoneFallback) {
+      this.selectedMicId = resolvedMicId;
+    }
+
     this.bindTrackEndedListeners(stream);
     this.callbacks.onStreamChange?.(stream);
+    this.callbacks.onDeviceResolved?.({
+      cameraId: resolvedCameraId,
+      microphoneId: resolvedMicId,
+      requestedCameraId: reqCam,
+      requestedMicrophoneId: reqMic,
+      cameraFallback,
+      microphoneFallback,
+    });
   }
 
   public async requestLobbyPreview(sel: {
@@ -228,10 +318,6 @@ export class CallMediaController {
     this.lobbySeq += 1;
   }
 
-  /**
-   * P2-01 (v0.2.20): Reuses existing lobby preview ONLY if it has live tracks AND its acquired
-   * `(activeStreamCameraId, activeStreamMicId)` match the user's current selection.
-   */
   public async beginJoin(opts: {
     cameraId?: string;
     microphoneId?: string;
@@ -260,12 +346,21 @@ export class CallMediaController {
     const hasLiveTrack = Boolean(
       stream && stream.getTracks().some((tr) => tr.readyState === "live")
     );
-    const deviceMatches =
-      this.activeStreamCameraId === reqCamId &&
-      this.activeStreamMicId === reqMicId;
+    const camMatches = this.doesStreamMatchDevice(
+      reqCamId,
+      this.activeStreamActualCameraId,
+      this.activeStreamRequestedCameraId,
+      this.activeStreamCameraFallback
+    );
+    const micMatches = this.doesStreamMatchDevice(
+      reqMicId,
+      this.activeStreamActualMicId,
+      this.activeStreamRequestedMicId,
+      this.activeStreamMicFallback
+    );
     let acquiredInJoin = false;
 
-    if (!stream || !hasLiveTrack || !deviceMatches) {
+    if (!stream || !hasLiveTrack || !camMatches || !micMatches) {
       const stalePreview = stream;
       this.setActiveStream(null, null, null);
       stopAllTracks(stalePreview);
@@ -321,10 +416,6 @@ export class CallMediaController {
     }
   }
 
-  /**
-   * P1-01 (v0.2.20): Synchronously stops ALL tracks on BOTH `activeStream` AND every in-flight
-   * `pendingStreams` entry the instant the user leaves or is kicked.
-   */
   public leaveCall(): number {
     this.setPhase("leaving");
     this.lobbySeq += 1;
@@ -334,7 +425,6 @@ export class CallMediaController {
     this.epochSwitchChain = Promise.resolve();
     this.epochSwitchSeq = 0;
 
-    // Immediately stop every pending (in-flight replaceTrack) stream synchronously!
     for (const pending of Array.from(this.pendingStreams)) {
       stopAllTracks(pending);
     }
@@ -348,10 +438,6 @@ export class CallMediaController {
     return nextEpoch;
   }
 
-  /**
-   * P1-01 + P2-02: Immediately applies audio mute across BOTH `activeStream` AND `pendingStreams`,
-   * and re-acquires a live microphone if unmuting when only ended/absent audio tracks exist.
-   */
   public setAudioMuted(muted: boolean): void {
     this.audioMuted = muted;
     this.callbacks.onMuteChange?.({
@@ -376,10 +462,6 @@ export class CallMediaController {
     }
   }
 
-  /**
-   * P1-01 + P2-02: Immediately applies video mute across BOTH `activeStream` AND `pendingStreams`,
-   * and re-acquires a live camera if enabling video when only ended/absent video tracks exist.
-   */
   public setVideoMuted(muted: boolean): void {
     this.videoMuted = muted;
     this.callbacks.onMuteChange?.({
@@ -404,10 +486,6 @@ export class CallMediaController {
     }
   }
 
-  /**
-   * P2-02: Invoked on `navigator.mediaDevices` `devicechange` event so re-connecting a USB
-   * microphone or camera automatically recovers ended/missing live tracks during a call.
-   */
   public handleDevicesChanged(): void {
     if (this.getPhase() !== "in_call" || !this.activeClient) {
       return;
@@ -471,8 +549,6 @@ export class CallMediaController {
           return;
         }
 
-        // P1-01: Register `newStream` into `pendingStreams` BEFORE async replaceLocalStreamTracks
-        // so any mute or leaveCall() occurring mid-replace controls it immediately!
         this.applyAuthoritativeMuteFlags(newStream);
         this.pendingStreams.add(newStream);
 
@@ -528,8 +604,12 @@ export class CallMediaController {
     this.pendingStreams.clear();
     stopAllTracks(this.activeStream);
     this.activeStream = null;
-    this.activeStreamCameraId = null;
-    this.activeStreamMicId = null;
+    this.activeStreamActualCameraId = "";
+    this.activeStreamActualMicId = "";
+    this.activeStreamRequestedCameraId = null;
+    this.activeStreamRequestedMicId = null;
+    this.activeStreamCameraFallback = false;
+    this.activeStreamMicFallback = false;
   }
 
   private getPhase(): MediaLifecyclePhase {

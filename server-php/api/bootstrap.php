@@ -200,9 +200,54 @@ function meetdx_is_migrated_sentinel(string $path): bool
  * Generates a >=4KiB non-SQLite sentinel payload so SQLite (even under privileged UIDs)
  * immediately rejects legacy opens/writes with SQLITE_NOTADB (26) instead of creating an empty DB.
  */
-function meetdx_build_migrated_sentinel_payload(): string
+function meetdx_build_migrated_sentinel_payload(?string $ownerInstanceId = null): string
 {
-    return str_repeat(MEETDX_MIGRATED_SENTINEL_PREFIX . "\n", 120);
+    $header = MEETDX_MIGRATED_SENTINEL_PREFIX . "\n";
+    if ($ownerInstanceId !== null && trim($ownerInstanceId) !== '') {
+        $header .= 'owner_instance_id=' . trim($ownerInstanceId) . "\n";
+    }
+    return $header . str_repeat(MEETDX_MIGRATED_SENTINEL_PREFIX . "\n", 120);
+}
+
+/**
+ * Reads the owning instance_id embedded in a retired sentinel file (null if absent/legacy sentinel).
+ */
+function meetdx_read_sentinel_owner_instance_id(string $path): ?string
+{
+    if (!meetdx_is_migrated_sentinel($path)) {
+        return null;
+    }
+    $fp = @fopen($path, 'rb');
+    if ($fp === false) {
+        return null;
+    }
+    $chunk = (string) @fread($fp, 256);
+    fclose($fp);
+    if (preg_match('/^owner_instance_id=([a-zA-Z0-9_-]{1,64})$/m', $chunk, $m) === 1) {
+        return $m[1];
+    }
+    return null;
+}
+
+/**
+ * Fast O(1) validation that an existing target SQLite file is a non-empty SQLite 3 database.
+ */
+function meetdx_has_valid_sqlite_header(string $path): bool
+{
+    if (!is_file($path)) {
+        return false;
+    }
+    $size = @filesize($path);
+    if (!is_int($size) || $size < 100) {
+        return false;
+    }
+    $fp = @fopen($path, 'rb');
+    if ($fp === false) {
+        return false;
+    }
+    $magic = (string) @fread($fp, 16);
+    fclose($fp);
+    return $magic === "SQLite format 3\0";
 }
 
 function meetdx_read_db_owner_instance_id(string $dbPath): ?string
@@ -411,8 +456,11 @@ function meetdx_read_migration_state(string $statePath): array
  * @param array{status: 'absent'|'valid'|'corrupt', state: array<string, mixed>|null, error: string|null} $read
  * @return array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error: string|null}|null
  */
-function meetdx_migration_error_from_state_read(array $read, ?string $defaultSource = null): ?array
-{
+function meetdx_migration_error_from_state_read(
+    array $read,
+    ?string $defaultSource = null,
+    ?string $expectedTargetPath = null
+): ?array {
     if ($read['status'] === 'absent') {
         return null;
     }
@@ -438,9 +486,46 @@ function meetdx_migration_error_from_state_read(array $read, ?string $defaultSou
             'error'           => 'Invalid migration state payload.',
         ];
     }
+
+    // P1-01 (v0.2.22): Permanent "completed" migration record MUST verify the migrated DB still exists & is valid!
     if (($state['state'] ?? '') === 'completed') {
+        $targetToCheck = $expectedTargetPath
+            ?? (isset($state['target']) && is_string($state['target']) && trim($state['target']) !== ''
+                ? $state['target']
+                : null);
+        if ($targetToCheck !== null) {
+            clearstatcache(true, $targetToCheck);
+            if (!is_file($targetToCheck)) {
+                return [
+                    'migrated'        => false,
+                    'status'          => 'failed',
+                    'from'            => isset($state['source']) ? (string) $state['source'] : $defaultSource,
+                    'backup'          => isset($state['backup']) ? (string) $state['backup'] : null,
+                    'source_restored' => false,
+                    'error'           => sprintf(
+                        'Migrated SQLite DB is missing at "%s". Refusing to create a blank DB; restore from backup (%s).',
+                        $targetToCheck,
+                        isset($state['backup']) ? (string) $state['backup'] : 'check _legacy_backups'
+                    ),
+                ];
+            }
+            if (!meetdx_has_valid_sqlite_header($targetToCheck)) {
+                return [
+                    'migrated'        => false,
+                    'status'          => 'failed',
+                    'from'            => isset($state['source']) ? (string) $state['source'] : $defaultSource,
+                    'backup'          => isset($state['backup']) ? (string) $state['backup'] : null,
+                    'source_restored' => false,
+                    'error'           => sprintf(
+                        'Migrated SQLite DB at "%s" is empty or corrupted. Refusing API startup; restore from backup.',
+                        $targetToCheck
+                    ),
+                ];
+            }
+        }
         return null;
     }
+
     return [
         'migrated'        => false,
         'status'          => 'failed',
@@ -513,9 +598,14 @@ function meetdx_restore_sqlite_from_backup(string $backupPath, string $destPath,
             throw new RuntimeException('Failed to promote restored SQLite file.');
         }
 
-        // Clear failed migration state file if requested after successful restoration
-        if ($statePath !== null && is_file($statePath)) {
-            @unlink($statePath);
+        // Record permanent completed migration state after verified admin restore
+        if ($statePath !== null) {
+            meetdx_write_migration_state($statePath, [
+                'state'       => 'completed',
+                'target'      => $destPath,
+                'backup'      => $backupPath,
+                'restored_at' => time(),
+            ]);
         }
 
         return ['restored' => true, 'path' => $destPath, 'error' => null];
@@ -631,10 +721,11 @@ function meetdx_migrate_legacy_sqlite(
     try {
         clearstatcache(true);
 
-        // Check persistent state file first under LOCK_EX: fail closed on ANY corrupt or incomplete state
+        // Check persistent state file first under LOCK_EX: fail closed on ANY corrupt, incomplete, or missing-target state
         $existingStateErr = meetdx_migration_error_from_state_read(
             meetdx_read_migration_state($statePath),
-            $sourcePath
+            $sourcePath,
+            $targetPath
         );
         if ($existingStateErr !== null) {
             return $existingStateErr;
@@ -800,7 +891,7 @@ function meetdx_migrate_legacy_sqlite(
             $beforeCommitHook($tmpTarget, $srcPdo);
         }
 
-        if (@file_put_contents($sentinelTmp, meetdx_build_migrated_sentinel_payload()) === false) {
+        if (@file_put_contents($sentinelTmp, meetdx_build_migrated_sentinel_payload($ownerInstanceId)) === false) {
             throw new RuntimeException('Failed to write legacy DB retirement sentinel file.');
         }
         @chmod($sentinelTmp, 0444);
@@ -857,10 +948,15 @@ function meetdx_migrate_legacy_sqlite(
             }
         }
 
-        // State: completed -> remove .migration.state.json to open $targetPath to normal API traffic
-        if (is_file($statePath)) {
-            @unlink($statePath);
-        }
+        // State: completed -> persist permanent completion record so missing migrated DB is ALWAYS detected (P1-01)
+        meetdx_write_migration_state($statePath, [
+            'state'        => 'completed',
+            'instance'     => $ownerInstanceId,
+            'source'       => $sourcePath,
+            'target'       => $targetPath,
+            'backup'       => $backupMain,
+            'completed_at' => time(),
+        ]);
 
         return [
             'migrated'        => true,
@@ -968,15 +1064,54 @@ function meetdx_migrate_legacy_sqlite(
  *
  * @return array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error: string|null}|null
  */
-function meetdx_check_pending_migration_state(string $instanceDir, string $backupRoot): ?array
-{
+function meetdx_check_pending_migration_state(
+    string $instanceDir,
+    string $backupRoot,
+    ?string $expectedTargetPath = null
+): ?array {
     $statePath = $instanceDir . DIRECTORY_SEPARATOR . '.migration.state.json';
     $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
+    $targetToCheck = $expectedTargetPath ?? ($instanceDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite');
 
-    // Always synchronize against .migration.lock (LOCK_SH) when backupRoot exists so concurrent
-    // requests wait for any active LOCK_EX migration worker rather than racing state inspection.
-    $lockFp = is_dir($backupRoot) ? @fopen($lockPath, 'c+') : false;
-    if ($lockFp !== false) {
+    clearstatcache(true);
+    $requiresLock = is_dir($backupRoot)
+        || file_exists($lockPath)
+        || is_link($lockPath)
+        || file_exists($statePath)
+        || is_link($statePath);
+
+    if ($requiresLock) {
+        if (!is_dir($backupRoot) && !@mkdir($backupRoot, 0750, true) && !is_dir($backupRoot)) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error'           => 'Failed to access migration backup/lock directory (fail-closed).',
+            ];
+        }
+        if (is_dir($lockPath)) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error'           => 'Migration lock path is a directory instead of a lock file (fail-closed).',
+            ];
+        }
+        $lockFp = @fopen($lockPath, 'c+');
+        if ($lockFp === false) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error'           => 'Failed to open migration lock file (fail-closed).',
+            ];
+        }
         if (!flock($lockFp, LOCK_SH)) {
             fclose($lockFp);
             return [
@@ -985,7 +1120,7 @@ function meetdx_check_pending_migration_state(string $instanceDir, string $backu
                 'from'            => null,
                 'backup'          => null,
                 'source_restored' => false,
-                'error'           => 'Failed to acquire shared migration lock.',
+                'error'           => 'Failed to acquire shared migration lock (fail-closed).',
             ];
         }
         try {
@@ -996,11 +1131,10 @@ function meetdx_check_pending_migration_state(string $instanceDir, string $backu
             fclose($lockFp);
         }
     } else {
-        clearstatcache(true);
         $read = meetdx_read_migration_state($statePath);
     }
 
-    return meetdx_migration_error_from_state_read($read);
+    return meetdx_migration_error_from_state_read($read, null, $targetToCheck);
 }
 
 /**
@@ -1067,17 +1201,32 @@ function meetdx_resolve_db_path(
             $statePath = $instanceDir . DIRECTORY_SEPARATOR . '.migration.state.json';
             $migration = $noMigration;
 
-            // P1-02 (v0.2.20): Acquire LOCK_SH around BOTH migration-state verification AND
-            // target-DB existence check so a concurrent worker cannot start migrating in between.
-            if (!is_dir($backupRoot)) {
-                @mkdir($backupRoot, 0750, true);
-            }
-            $pendingState = null;
-            $targetExists = false;
-            $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
-            $shLockFp = is_dir($backupRoot) ? @fopen($lockPath, 'c+') : false;
-            if ($shLockFp !== false) {
-                if (!flock($shLockFp, LOCK_SH)) {
+            // P1-01 / P2-01 (v0.2.22): Strict fail-closed LOCK_SH synchronization around state + target check.
+            if (!is_dir($backupRoot) && !@mkdir($backupRoot, 0750, true) && !is_dir($backupRoot)) {
+                $pendingState = [
+                    'migrated'        => false,
+                    'status'          => 'failed',
+                    'from'            => null,
+                    'backup'          => null,
+                    'source_restored' => false,
+                    'error'           => 'Failed to create/access migration lock directory (fail-closed).',
+                ];
+                $targetExists = false;
+            } else {
+                $pendingState = null;
+                $targetExists = false;
+                $lockPath = $backupRoot . DIRECTORY_SEPARATOR . '.migration.lock';
+                $shLockFp = is_dir($lockPath) ? false : @fopen($lockPath, 'c+');
+                if ($shLockFp === false) {
+                    $pendingState = [
+                        'migrated'        => false,
+                        'status'          => 'failed',
+                        'from'            => null,
+                        'backup'          => null,
+                        'source_restored' => false,
+                        'error'           => 'Failed to open migration lock file during DB resolution (fail-closed).',
+                    ];
+                } elseif (!flock($shLockFp, LOCK_SH)) {
                     fclose($shLockFp);
                     $pendingState = [
                         'migrated'        => false,
@@ -1085,13 +1234,15 @@ function meetdx_resolve_db_path(
                         'from'            => null,
                         'backup'          => null,
                         'source_restored' => false,
-                        'error'           => 'Failed to acquire shared migration lock during DB resolution.',
+                        'error'           => 'Failed to acquire shared migration lock during DB resolution (fail-closed).',
                     ];
                 } else {
                     try {
                         clearstatcache(true);
                         $pendingState = meetdx_migration_error_from_state_read(
-                            meetdx_read_migration_state($statePath)
+                            meetdx_read_migration_state($statePath),
+                            null,
+                            $targetPath
                         );
                         $targetExists = is_file($targetPath);
                     } finally {
@@ -1099,24 +1250,55 @@ function meetdx_resolve_db_path(
                         fclose($shLockFp);
                     }
                 }
-            } else {
-                $pendingState = meetdx_check_pending_migration_state($instanceDir, $backupRoot);
-                $targetExists = is_file($targetPath);
             }
 
             if ($pendingState !== null) {
                 $migration = $pendingState;
             } elseif (!$targetExists) {
                 $legacyPublicDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
-                if (is_file($legacyPublicDb) && !meetdx_is_migrated_sentinel($legacyPublicDb)) {
+                $legacySharedDb = $outsideRoot . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+
+                if (meetdx_is_migrated_sentinel($legacyPublicDb)) {
+                    // P1-01 (v0.2.22): Legacy DB for THIS install was already retired to a sentinel,
+                    // yet the migrated target DB is missing -> NEVER auto-create a blank DB!
+                    $migration = [
+                        'migrated'        => false,
+                        'status'          => 'failed',
+                        'from'            => $legacyPublicDb,
+                        'backup'          => null,
+                        'source_restored' => false,
+                        'error'           => sprintf(
+                            'Legacy DB (%s) was already migrated, but target SQLite DB (%s) is missing. Refusing to create an empty DB; restore from _legacy_backups.',
+                            $legacyPublicDb,
+                            $targetPath
+                        ),
+                    ];
+                } elseif (is_file($legacyPublicDb)) {
                     $migration = meetdx_migrate_legacy_sqlite(
                         $legacyPublicDb,
                         $targetPath,
                         $backupRoot,
                         $resolvedInstanceId
                     );
+                } elseif (meetdx_is_migrated_sentinel($legacySharedDb)) {
+                    $sentinelOwner = meetdx_read_sentinel_owner_instance_id($legacySharedDb);
+                    $explicitAdopt = (bool) ($config['adopt_legacy_shared_db'] ?? false);
+                    if ($sentinelOwner === $resolvedInstanceId || ($sentinelOwner === null && $explicitAdopt)) {
+                        $migration = [
+                            'migrated'        => false,
+                            'status'          => 'failed',
+                            'from'            => $legacySharedDb,
+                            'backup'          => null,
+                            'source_restored' => false,
+                            'error'           => sprintf(
+                                'Shared legacy DB (%s) was already migrated for instance "%s", but target SQLite DB (%s) is missing. Refusing to create an empty DB.',
+                                $legacySharedDb,
+                                $resolvedInstanceId,
+                                $targetPath
+                            ),
+                        ];
+                    }
                 } else {
-                    $legacySharedDb = $outsideRoot . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
                     if (is_file($legacySharedDb) && !meetdx_is_migrated_sentinel($legacySharedDb)) {
                         $dbOwner = meetdx_read_db_owner_instance_id($legacySharedDb);
                         $explicitAdopt = (bool) ($config['adopt_legacy_shared_db'] ?? false);
@@ -1712,7 +1894,7 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
 
     $dir = dirname($dbPath);
     $parentBackupRoot = dirname($dir) . DIRECTORY_SEPARATOR . '_legacy_backups';
-    $pendingErr = meetdx_check_pending_migration_state($dir, $parentBackupRoot);
+    $pendingErr = meetdx_check_pending_migration_state($dir, $parentBackupRoot, $dbPath);
     if ($pendingErr !== null) {
         throw new ApiException(
             'Refusing to open SQLite DB: ' . (string) ($pendingErr['error'] ?? 'incomplete/corrupt migration state'),

@@ -221,6 +221,76 @@ impl RecorderManager {
         })
     }
 
+    /// P2-02 (v0.2.22): Releases the active recording handle on start/write failure.
+    /// - If 0 bytes were written, cleans up the empty `.part` and `.meta.json` cleanly.
+    /// - If >0 bytes were written, flushes and preserves the salvaged data as `partial_<final>`
+    ///   (or retains `.part` + `.meta.json` for startup recovery if rename fails).
+    pub fn abort(&self, recording_id: &str) -> Result<Option<RecordingResult>, String> {
+        let mut rec = {
+            let mut guard = self
+                .active
+                .lock()
+                .map_err(|_| "RecorderManager lock poisoned".to_string())?;
+            match guard.remove(recording_id) {
+                Some(r) => r,
+                None => return Ok(None),
+            }
+        };
+
+        let _ = rec.file.flush();
+        let _ = rec.file.sync_all();
+        drop(rec.file);
+
+        let disk_bytes = fs::metadata(&rec.part_path)
+            .map(|m| m.len())
+            .unwrap_or(rec.total_bytes);
+        let salvaged_bytes = rec.total_bytes.max(disk_bytes);
+
+        if salvaged_bytes == 0 {
+            let _ = fs::remove_file(&rec.part_path);
+            let _ = fs::remove_file(&rec.meta_path);
+            return Ok(None);
+        }
+
+        let partial_name = rec
+            .final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("partial_{n}"))
+            .unwrap_or_else(|| format!("partial_{recording_id}.webm"));
+        let partial_path = rec
+            .final_path
+            .parent()
+            .map(|p| p.join(&partial_name))
+            .unwrap_or_else(|| PathBuf::from(&partial_name));
+
+        let final_location = if fs::rename(&rec.part_path, &partial_path).is_ok() {
+            let _ = fs::remove_file(&rec.meta_path);
+            partial_path
+        } else {
+            // Keep .part + .meta.json intact so startup recover_incomplete() can salvage it
+            rec.part_path.clone()
+        };
+
+        let duration_sec = unix_now_sec().saturating_sub(rec.started_at_sec);
+        Ok(Some(RecordingResult {
+            recording_id: recording_id.to_string(),
+            final_path: final_location.to_string_lossy().into_owned(),
+            total_bytes: salvaged_bytes,
+            duration_sec,
+        }))
+    }
+
+    pub fn abort_all(&self) {
+        let ids: Vec<String> = match self.active.lock() {
+            Ok(guard) => guard.keys().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for id in ids {
+            let _ = self.abort(&id);
+        }
+    }
+
     pub fn recover_incomplete(&self, dir: &Path) -> Result<Vec<RecoveredRecording>, String> {
         if !dir.is_dir() {
             return Ok(Vec::new());
@@ -348,6 +418,47 @@ mod tests {
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].room_id, "room-crash");
         assert_eq!(fs::read(&recovered[0].recovered_path).unwrap(), b"salvaged-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p2_02_abort_cleans_zero_byte_start_failure_and_salvages_partial_bytes() {
+        let dir = make_temp_dir("abort");
+        let mgr = RecorderManager::default();
+
+        // 1. Start failure (0 bytes written) -> abort cleans .part & .meta.json and returns None
+        let h_empty = mgr
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-empty".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+        let res_empty = mgr.abort(&h_empty.recording_id).unwrap();
+        assert!(res_empty.is_none());
+        assert!(!Path::new(&h_empty.part_path).exists());
+
+        // 2. Mid-recording write failure (>0 bytes already written) -> abort salvages partial file
+        let h_part = mgr
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-partial".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+        mgr.append_chunk(&h_part.recording_id, 1, b"salvaged-video-data")
+            .unwrap();
+        let salvaged = mgr.abort(&h_part.recording_id).unwrap().unwrap();
+        assert_eq!(salvaged.total_bytes, 19);
+        assert_eq!(fs::read(&salvaged.final_path).unwrap(), b"salvaged-video-data");
+        // Idempotent second abort returns Ok(None)
+        assert!(mgr.abort(&h_part.recording_id).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
