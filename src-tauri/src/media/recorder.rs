@@ -543,7 +543,7 @@ impl RecorderManager {
 
         slot.cancelled.store(true, Ordering::SeqCst);
 
-        match slot.inner.try_lock() {
+        let result = match slot.inner.try_lock() {
             Ok(mut inner_guard) => {
                 let rec_opt = inner_guard.take();
                 drop(inner_guard);
@@ -563,7 +563,8 @@ impl RecorderManager {
                 ))
             }
             Err(TryLockError::Poisoned(_)) => Err("RecordingSlot lock poisoned".to_string()),
-        }
+        };
+        result
     }
 
     pub fn abort_all(&self) {

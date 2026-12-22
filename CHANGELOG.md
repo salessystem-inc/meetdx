@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.2.28 (2026-12-22)
+- **Rust コンパイルエラー修正 (`E0597` in `src-tauri/src/media/recorder.rs`)**: `RecorderManager::abort()` 末尾の `match slot.inner.try_lock() { ... }` 式で一時値 `TryLockResult` のライフタイムがローカル変数 `slot` のドロップより後ろまで延長されていた問題を、`let result = match ...; result` へ束縛してセミコロン時点で一時値を確実に解放するよう修正。
+
 ## v0.2.27 (2026-12-22)
 v0.2.26 徹底レビューの全 8 項目（P1 1件・P2 5件・CI 2件）をすべて実装し、録画停止タイムアウト判定・部分デバイス取得の操作別分離・Rust 非同期録画 I/O・実再生 E2E 検証まで完成させたリリースです。
 
