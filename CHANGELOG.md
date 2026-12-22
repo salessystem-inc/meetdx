@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.32 (2026-12-22)
+- **SQLite 同時初期化時の `PRAGMA busy_timeout` 順序バグ修正・初期化排他強化 (`server-php/api/bootstrap.php`)**:
+  - `meetdx_open_db()` で `PRAGMA journal_mode = WAL;` が `PRAGMA busy_timeout = 5000;` より先に実行されていたため、新規 DB への同時接続時に `busy_timeout = 0` の状態で `SQLITE_BUSY`（`database is locked`）が発生していた不具合を修正。
+  - `PDO::ATTR_TIMEOUT => 5`・`PRAGMA busy_timeout = 5000;` 先行設定・WAL 切替リトライ・`CREATE TABLE IF NOT EXISTS meta` の `BEGIN IMMEDIATE` 内移設に加え、初回初期化時のみ一時ファイルロック（`LOCK_EX`）で直列化するよう補強。同時初期化で競り負けたインスタンスが確実に `503 DB_MISMATCH` を返すことを保証。
+
 ## v0.2.31 (2026-12-22)
 - **録画開始失敗時の冗長な `recording_status` 照会を抑止 (`src/media/platformMedia.ts`)**: `MediaRecorder.start()` 失敗時のようにチャンク未書き込み（`seq === 0`）・`recording_stop` 未実行かつ `recording_abort` が正常に `null` を返したケースでは不要な `recording_status` IPC を行わないよう条件を整理（`stopAttempted || seq > 0 || abortFailed` の場合のみ照会）。Vitest 全 74 件との整合を完了。
 

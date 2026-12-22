@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.31)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.32)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.31)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.31 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.32 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.31)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.2.31): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.2.32): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -408,7 +408,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.31)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.2.31): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.2.32): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({

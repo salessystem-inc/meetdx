@@ -1748,7 +1748,7 @@ run_test('P2-01 / CI (v0.2.30): Concurrent initialization of same explicit SQLit
 
         assert_same(1, count($winners), 'EXACTLY one instance won SQLite ownership');
         assert_same(1, count($losers), 'EXACTLY one instance was rejected');
-        assert_same('DB_MISMATCH', $losers[0]['code'] ?? null, 'losing instance got DB_MISMATCH');
+        assert_same('DB_MISMATCH', $losers[0]['code'] ?? null, 'losing instance got DB_MISMATCH (msg=' . (string) ($losers[0]['msg'] ?? '') . ')');
         assert_same(503, $losers[0]['status'] ?? null, 'losing instance got HTTP 503');
 
         $winnerInst = (string) $winners[0]['inst'];

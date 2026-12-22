@@ -2256,61 +2256,126 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
         }
     }
 
-    $pdo = new PDO('sqlite:' . $dbPath, null, null, [
-        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES   => false,
-    ]);
-
-    $pdo->exec('PRAGMA journal_mode = WAL;');
-    $pdo->exec('PRAGMA synchronous = NORMAL;');
-    $pdo->exec('PRAGMA busy_timeout = 5000;');
-    $pdo->exec('PRAGMA foreign_keys = ON;');
-    $pdo->exec('PRAGMA temp_store = MEMORY;');
-
-    if ($ownerInstanceId !== null && $ownerInstanceId !== '') {
-        // P2-01 (v0.2.30): Atomically claim OR verify `owner_instance_id` inside BEGIN IMMEDIATE
-        // and ALWAYS re-read the committed value before writing the initialized marker.
-        $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
-        $actualOwnerStr = '';
-        $pdo->exec('BEGIN IMMEDIATE;');
-        try {
-            $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
-            $stmt->execute([':owner' => $ownerInstanceId]);
-
-            $ownerStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
-            $actualOwner = $ownerStmt !== false ? $ownerStmt->fetchColumn() : false;
-            if ($ownerStmt !== false) {
-                $ownerStmt->closeCursor();
-            }
-            $actualOwnerStr = is_string($actualOwner) ? trim($actualOwner) : '';
-            $pdo->exec('COMMIT;');
-        } catch (Throwable $txErr) {
-            try {
-                $pdo->exec('ROLLBACK;');
-            } catch (Throwable) {
-                // ignore
-            }
-            $pdo = null;
-            throw $txErr;
+    // P2-01 (v0.2.32): Serialize first-time DB creation & owner claim across concurrent PHP workers
+    // while keeping normal already-initialized opens lock-free on the fast path.
+    $initLockFp = null;
+    $hasOwner = $ownerInstanceId !== null && $ownerInstanceId !== '';
+    $markerPath = $hasOwner ? meetdx_db_initialized_marker_path($dbPath) : null;
+    if ($hasOwner && $markerPath !== null && !is_file($markerPath)) {
+        $canonicalKey = meetdx_canonicalize_path($dbPath);
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $canonicalKey = strtolower($canonicalKey);
         }
-
-        if ($actualOwnerStr !== $ownerInstanceId) {
-            $pdo = null;
-            throw new ApiException(
-                sprintf(
-                    'Refusing to open SQLite DB: internal owner_instance_id "%s" does not match "%s".',
-                    $actualOwnerStr,
-                    $ownerInstanceId
-                ),
-                503,
-                'DB_MISMATCH'
-            );
+        $initLockPath = rtrim(sys_get_temp_dir(), '/\\')
+            . DIRECTORY_SEPARATOR
+            . 'meetdx_db_init_' . substr(hash('sha256', $canonicalKey), 0, 16) . '.lock';
+        $fp = @fopen($initLockPath, 'c+');
+        if ($fp !== false) {
+            if (flock($fp, LOCK_EX)) {
+                $initLockFp = $fp;
+            } else {
+                fclose($fp);
+            }
         }
-        meetdx_write_db_initialized_marker($dbPath, $ownerInstanceId);
     }
 
-    return $pdo;
+    try {
+        // Re-check marker under init lock in case another worker just completed initialization!
+        if ($initLockFp !== null) {
+            clearstatcache(true);
+            $recheckErr = meetdx_check_db_initialized_integrity($dbPath, $dir, $ownerInstanceId);
+            if ($recheckErr !== null) {
+                throw new ApiException(
+                    'Refusing to open SQLite DB: ' . $recheckErr['error'],
+                    503,
+                    $recheckErr['error_code']
+                );
+            }
+        }
+
+        $pdo = new PDO('sqlite:' . $dbPath, null, null, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES   => false,
+            PDO::ATTR_TIMEOUT            => 5,
+        ]);
+
+        // Set busy_timeout FIRST before WAL switch so concurrent opens never hit immediate SQLITE_BUSY!
+        $pdo->exec('PRAGMA busy_timeout = 5000;');
+
+        // Switch to WAL mode with retry if a sibling process is simultaneously initializing page 1
+        for ($walAttempt = 0; $walAttempt < 10; $walAttempt++) {
+            try {
+                $jmStmt = $pdo->query('PRAGMA journal_mode;');
+                $curMode = $jmStmt !== false ? strtolower((string) $jmStmt->fetchColumn()) : '';
+                if ($jmStmt !== false) {
+                    $jmStmt->closeCursor();
+                }
+                if ($curMode !== 'wal') {
+                    $pdo->exec('PRAGMA journal_mode = WAL;');
+                }
+                break;
+            } catch (PDOException $walErr) {
+                if ($walAttempt === 9 || stripos($walErr->getMessage(), 'locked') === false) {
+                    throw $walErr;
+                }
+                usleep(25_000);
+            }
+        }
+
+        $pdo->exec('PRAGMA synchronous = NORMAL;');
+        $pdo->exec('PRAGMA foreign_keys = ON;');
+        $pdo->exec('PRAGMA temp_store = MEMORY;');
+
+        if ($hasOwner) {
+            // Atomically create `meta`, claim OR verify `owner_instance_id` inside BEGIN IMMEDIATE,
+            // and ALWAYS re-read the committed value before writing the initialized marker.
+            $actualOwnerStr = '';
+            $pdo->exec('BEGIN IMMEDIATE;');
+            try {
+                $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+                $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
+                $stmt->execute([':owner' => $ownerInstanceId]);
+
+                $ownerStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
+                $actualOwner = $ownerStmt !== false ? $ownerStmt->fetchColumn() : false;
+                if ($ownerStmt !== false) {
+                    $ownerStmt->closeCursor();
+                }
+                $actualOwnerStr = is_string($actualOwner) ? trim($actualOwner) : '';
+                $pdo->exec('COMMIT;');
+            } catch (Throwable $txErr) {
+                try {
+                    $pdo->exec('ROLLBACK;');
+                } catch (Throwable) {
+                    // ignore
+                }
+                $pdo = null;
+                throw $txErr;
+            }
+
+            if ($actualOwnerStr !== $ownerInstanceId) {
+                $pdo = null;
+                throw new ApiException(
+                    sprintf(
+                        'Refusing to open SQLite DB: internal owner_instance_id "%s" does not match "%s".',
+                        $actualOwnerStr,
+                        $ownerInstanceId
+                    ),
+                    503,
+                    'DB_MISMATCH'
+                );
+            }
+            meetdx_write_db_initialized_marker($dbPath, $ownerInstanceId);
+        }
+
+        return $pdo;
+    } finally {
+        if ($initLockFp !== null) {
+            flock($initLockFp, LOCK_UN);
+            fclose($initLockFp);
+        }
+    }
 }
 
 /**
