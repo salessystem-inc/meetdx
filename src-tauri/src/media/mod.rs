@@ -255,6 +255,17 @@ pub async fn recording_abort(
 }
 
 #[tauri::command]
+pub async fn recording_status(
+    state: State<'_, AppState>,
+    recording_id: String,
+) -> Result<recorder::RecordingStatusSnapshot, String> {
+    let rec_mgr = state.recorder.clone();
+    tauri::async_runtime::spawn_blocking(move || rec_mgr.status(&recording_id))
+        .await
+        .map_err(|e| format!("Recording status task failed: {e}"))
+}
+
+#[tauri::command]
 pub async fn recording_recover_incomplete(
     state: State<'_, AppState>,
 ) -> Result<Vec<recorder::RecoveredRecording>, String> {

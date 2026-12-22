@@ -1,6 +1,7 @@
 import {
   startPlatformRecording,
   type ActiveLocalRecording,
+  type RecordingOutcomeKind,
   type RecordingStopOutput,
   type StartRecordingOptions,
 } from "./platformMedia";
@@ -23,7 +24,7 @@ export interface RecordingControllerDeps {
 
 export type ToggleRecordingResult =
   | { kind: "started" }
-  | { kind: "stopped"; location: string; totalBytes: number; partial?: boolean; error?: string }
+  | { kind: "stopped"; outcome: RecordingOutcomeKind; location: string; totalBytes: number; partial?: boolean; error?: string }
   | { kind: "ignored" };
 
 /**
@@ -85,8 +86,16 @@ export class RecordingController {
       const myRecEpoch = this.recordingEpoch;
       try {
         const res = await rec.stop();
+        const outcome: RecordingOutcomeKind =
+          res.outcome ??
+          (res.totalBytes <= 0 && !res.location
+            ? "failed"
+            : res.partial
+              ? "partial"
+              : "saved");
         return {
           kind: "stopped",
+          outcome,
           location: res.location,
           totalBytes: res.totalBytes,
           ...(res.partial ? { partial: true } : {}),

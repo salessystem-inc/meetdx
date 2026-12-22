@@ -36,6 +36,10 @@ export class NativeAudioBridge {
     this.track = audioTrack;
   }
 
+  /**
+   * P2-05 (v0.2.29): Guarantees AudioContext, intermediate nodes, and destination tracks are
+   * cleanly closed/stopped if ANY step during initialization (resume, addModule, worklet, etc.) fails.
+   */
   public static async create(
     options: NativeAudioBridgeOptions = {}
   ): Promise<NativeAudioBridge> {
@@ -48,41 +52,78 @@ export class NativeAudioBridge {
       latencyHint: "interactive",
     });
 
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-    }
-
-    await ctx.audioWorklet.addModule(workletUrl);
-
-    const workletNode = new AudioWorkletNode(ctx, "mdxa-pcm-processor", {
-      numberOfInputs: 0,
-      numberOfOutputs: 1,
-      outputChannelCount: [channels],
-      processorOptions: { channels },
-    });
-
-    const systemGainNode = ctx.createGain();
-    systemGainNode.gain.value = options.systemGain ?? 1.0;
-
-    const destination = ctx.createMediaStreamDestination();
-    workletNode.connect(systemGainNode);
-    systemGainNode.connect(destination);
-
+    let workletNode: AudioWorkletNode | null = null;
+    let systemGainNode: GainNode | null = null;
+    let destination: MediaStreamAudioDestinationNode | null = null;
     let micSource: MediaStreamAudioSourceNode | null = null;
-    if (options.mixMicrophoneTrack) {
-      micSource = ctx.createMediaStreamSource(
-        new MediaStream([options.mixMicrophoneTrack])
-      );
-      micSource.connect(destination);
-    }
 
-    return new NativeAudioBridge(
-      ctx,
-      workletNode,
-      systemGainNode,
-      destination,
-      micSource
-    );
+    try {
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+
+      await ctx.audioWorklet.addModule(workletUrl);
+
+      workletNode = new AudioWorkletNode(ctx, "mdxa-pcm-processor", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [channels],
+        processorOptions: { channels },
+      });
+
+      systemGainNode = ctx.createGain();
+      systemGainNode.gain.value = options.systemGain ?? 1.0;
+
+      destination = ctx.createMediaStreamDestination();
+      workletNode.connect(systemGainNode);
+      systemGainNode.connect(destination);
+
+      if (options.mixMicrophoneTrack) {
+        micSource = ctx.createMediaStreamSource(
+          new MediaStream([options.mixMicrophoneTrack])
+        );
+        micSource.connect(destination);
+      }
+
+      return new NativeAudioBridge(
+        ctx,
+        workletNode,
+        systemGainNode,
+        destination,
+        micSource
+      );
+    } catch (err) {
+      try {
+        workletNode?.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        systemGainNode?.disconnect();
+      } catch {
+        // ignore
+      }
+      try {
+        micSource?.disconnect();
+      } catch {
+        // ignore
+      }
+      if (destination) {
+        for (const tr of destination.stream.getTracks()) {
+          try {
+            tr.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      try {
+        await ctx.close();
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 
   public pushAudio(packet: AudioFramePacket): void {
@@ -104,15 +145,39 @@ export class NativeAudioBridge {
     if (this.disposed) return;
     this.disposed = true;
 
-    this.workletNode.port.postMessage({ type: "reset" });
-    this.workletNode.disconnect();
-    this.systemGainNode.disconnect();
+    try {
+      this.workletNode.port.postMessage({ type: "reset" });
+    } catch {
+      // ignore
+    }
+    try {
+      this.workletNode.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.systemGainNode.disconnect();
+    } catch {
+      // ignore
+    }
     if (this.micSource) {
-      this.micSource.disconnect();
+      try {
+        this.micSource.disconnect();
+      } catch {
+        // ignore
+      }
       this.micSource = null;
     }
 
-    this.track.stop();
-    await this.ctx.close();
+    try {
+      this.track.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      await this.ctx.close();
+    } catch {
+      // ignore
+    }
   }
 }

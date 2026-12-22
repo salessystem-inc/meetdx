@@ -7,7 +7,7 @@ const dummyStream = {} as unknown as MediaStream;
 describe("RecordingController (P2-03 state machine & double-start prevention)", () => {
   it("ignores rapid double-click while starting so only a single recording starts", async () => {
     let resolveStart!: (rec: ActiveLocalRecording) => void;
-    const stopSpy = vi.fn(async () => ({ location: "/rec/out.webm", totalBytes: 1024 }));
+    const stopSpy = vi.fn(async () => ({ outcome: "saved" as const, location: "/rec/out.webm", totalBytes: 1024 }));
     const startSpy = vi.fn(
       () =>
         new Promise<ActiveLocalRecording>((resolve) => {
@@ -34,7 +34,7 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.currentPhase).toBe("recording");
 
     const stopped = await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
-    expect(stopped).toEqual({ kind: "stopped", location: "/rec/out.webm", totalBytes: 1024 });
+    expect(stopped).toEqual({ kind: "stopped", outcome: "saved", location: "/rec/out.webm", totalBytes: 1024 });
     expect(stopSpy).toHaveBeenCalledTimes(1);
     expect(ctrl.currentPhase).toBe("idle");
     expect(phases).toEqual(["starting", "recording", "stopping", "idle"]);
@@ -42,7 +42,7 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
 
   it("stops a late-resolving recording immediately when forceStopDetached() runs during starting", async () => {
     let resolveStart!: (rec: ActiveLocalRecording) => void;
-    const lateStopSpy = vi.fn(async () => ({ location: "/rec/late.webm", totalBytes: 0 }));
+    const lateStopSpy = vi.fn(async () => ({ outcome: "failed" as const, location: "/rec/late.webm", totalBytes: 0 }));
     const startSpy = vi.fn(
       () =>
         new Promise<ActiveLocalRecording>((resolve) => {

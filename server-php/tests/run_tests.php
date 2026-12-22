@@ -1585,5 +1585,122 @@ run_test('P2-04 / CI (v0.2.27): Two explicit SQLite DBs in the same directory ge
     }
 }, $passed, $failed);
 
+run_test('P2-01 / CI (v0.2.29): Colliding sanitized DB filenames ("prod test.sqlite" vs "prod_test.sqlite") get unique hashed markers', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_hash_marker_' . bin2hex(random_bytes(5));
+    $sharedDir = $sandbox . DIRECTORY_SEPARATOR . 'private-data';
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $webA = $httpdocs . DIRECTORY_SEPARATOR . 'app-a';
+    $webB = $httpdocs . DIRECTORY_SEPARATOR . 'app-b';
+    mkdir($sharedDir, 0750, true);
+    mkdir($webA, 0750, true);
+    mkdir($webB, 0750, true);
+
+    try {
+        $dbA = $sharedDir . DIRECTORY_SEPARATOR . 'prod test.sqlite';
+        $dbB = $sharedDir . DIRECTORY_SEPARATOR . 'prod_test.sqlite';
+
+        $markerA = meetdx_db_initialized_marker_path($dbA);
+        $markerB = meetdx_db_initialized_marker_path($dbB);
+        assert_true($markerA !== $markerB, 'hashed marker filenames are distinct for space vs underscore');
+
+        $instA = meetdx_resolve_instance_id([], $webA, $httpdocs);
+        $instB = meetdx_resolve_instance_id([], $webB, $httpdocs);
+
+        $pdoA = meetdx_open_db($dbA, $instA);
+        $pdoA = null;
+        assert_true(is_file($markerA), 'marker A created');
+
+        // DB B ("prod_test.sqlite") must NOT collide with DB A ("prod test.sqlite")!
+        $resB = meetdx_resolve_db_path(['db_path' => $dbB], $webB, $httpdocs);
+        assert_same('none', $resB['migration']['status'], 'prod_test.sqlite resolves cleanly with zero collision');
+
+        $pdoB = meetdx_open_db($dbB, $instB);
+        $pdoB = null;
+        assert_true(is_file($markerB), 'marker B created');
+        assert_same('none', meetdx_resolve_db_path(['db_path' => $dbA], $webA, $httpdocs)['migration']['status'], 'prod test.sqlite still valid');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P2-02 / CI (v0.2.29): Missing owner instance in marker AND internal SQLite owner mismatch both fail closed (503 DB_MISMATCH)', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_owner_strict_' . bin2hex(random_bytes(5));
+    $dbDir = $sandbox . DIRECTORY_SEPARATOR . 'data';
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $webA = $httpdocs . DIRECTORY_SEPARATOR . 'site-a';
+    $webB = $httpdocs . DIRECTORY_SEPARATOR . 'site-b';
+    mkdir($dbDir, 0750, true);
+    mkdir($webA, 0750, true);
+    mkdir($webB, 0750, true);
+
+    try {
+        $dbPath = $dbDir . DIRECTORY_SEPARATOR . 'app.sqlite';
+        $instA = meetdx_resolve_instance_id([], $webA, $httpdocs);
+        $instB = meetdx_resolve_instance_id([], $webB, $httpdocs);
+
+        // 1. Initialize DB owned by instA (stamps meta.owner_instance_id = instA + marker)
+        $pdo = meetdx_open_db($dbPath, $instA);
+        $pdo = null;
+        $markerPath = meetdx_db_initialized_marker_path($dbPath);
+
+        // 2. Tamper marker by stripping `instance` field -> MUST fail closed (corrupt / DB_MISMATCH)!
+        file_put_contents($markerPath, json_encode([
+            'initialized' => true,
+            'target'      => meetdx_canonicalize_path($dbPath),
+        ]));
+        $read = meetdx_read_db_initialized_marker($markerPath);
+        assert_same('corrupt', $read['status'], 'marker without instance is rejected as corrupt');
+        $chkMissingOwner = meetdx_check_db_initialized_integrity($dbPath, $dbDir, $instB);
+        assert_true($chkMissingOwner !== null && $chkMissingOwner['error_code'] === 'DB_MISMATCH', 'check rejects ownerless marker');
+
+        // 3. Delete marker completely (simulating DB copied to site-b without marker) ->
+        //    internal SQLite meta.owner_instance_id ("instA") MUST still block site-b ("instB")!
+        @unlink($markerPath);
+        $resCopied = meetdx_resolve_db_path(['db_path' => $dbPath], $webB, $httpdocs);
+        assert_same('failed', $resCopied['migration']['status'], 'resolve_db_path rejects DB owned internally by instA');
+        assert_same('DB_MISMATCH', $resCopied['migration']['error_code'] ?? null, 'error_code is DB_MISMATCH');
+
+        assert_api_error(
+            fn () => meetdx_open_db($dbPath, $instB),
+            'DB_MISMATCH',
+            503,
+            'meetdx_open_db rejects mismatched internal SQLite owner_instance_id'
+        );
+
+        // 4. Original owner instA can still open its own DB and recreate marker cleanly
+        $pdoOk = meetdx_open_db($dbPath, $instA);
+        $pdoOk = null;
+        assert_true(is_file($markerPath), 'legitimate owner instA recreated valid marker');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

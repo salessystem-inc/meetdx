@@ -230,15 +230,35 @@ export const App: React.FC = () => {
     recCtrlRef.current = new RecordingController({
       onPhaseChange: setRecordingPhase,
       onAutoStop: (reason, res) => {
-        if (res.location) {
+        const sizeMb = (res.totalBytes / 1024 / 1024).toFixed(2);
+        const loc = detectInitialLocale();
+        if (res.outcome === "saved" && res.location) {
           setNotice(
-            translate(detectInitialLocale(), "recordingAutoStoppedNotice", {
+            translate(loc, "recordingAutoStoppedNotice", {
               reason,
               location: res.location,
             })
           );
+        } else if (res.outcome === "partial" && res.location) {
+          setNotice(
+            translate(loc, "recordingPartialNotice", {
+              reason: res.error ?? reason,
+              location: res.location,
+              sizeMb,
+            })
+          );
+        } else if (res.outcome === "pending_salvage") {
+          setNotice(
+            translate(loc, "recordingPendingSalvageNotice", {
+              reason: res.error ?? reason,
+            })
+          );
         } else {
-          setError(reason);
+          setError(
+            translate(loc, "recordingFailedError", {
+              reason: res.error ?? reason,
+            })
+          );
         }
       },
       onError: (err) => setError(err.message),
@@ -854,9 +874,35 @@ export const App: React.FC = () => {
         res.kind === "stopped" &&
         (mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch
       ) {
-        setNotice(
-          `${res.location} (${(res.totalBytes / 1024 / 1024).toFixed(2)} MB)`
-        );
+        const sizeMb = (res.totalBytes / 1024 / 1024).toFixed(2);
+        if (res.outcome === "saved") {
+          setNotice(
+            t("recordingSavedNotice", {
+              location: res.location,
+              sizeMb,
+            })
+          );
+        } else if (res.outcome === "partial") {
+          setNotice(
+            t("recordingPartialNotice", {
+              reason: res.error ?? "partial",
+              location: res.location,
+              sizeMb,
+            })
+          );
+        } else if (res.outcome === "pending_salvage") {
+          setNotice(
+            t("recordingPendingSalvageNotice", {
+              reason: res.error ?? "disk busy",
+            })
+          );
+        } else {
+          setError(
+            t("recordingFailedError", {
+              reason: res.error ?? "no data saved",
+            })
+          );
+        }
       }
     } catch (e) {
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {

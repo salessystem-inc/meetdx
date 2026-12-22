@@ -501,4 +501,39 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(abortedIds).toEqual(["rec_late_99"]);
   });
+  it("P2-04 (v0.2.29): classifies busy Rust disk abort as outcome='pending_salvage' when recording_status has not yet finished salvaging", async () => {
+    installFakeRecorder(true);
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "recording_start") {
+        return { recording_id: "rec_busy", part_path: "/busy.webm.part", final_path: "/busy.webm" };
+      }
+      if (cmd === "recording_append_chunk") {
+        return new Promise(() => {}); // Hung I/O
+      }
+      if (cmd === "recording_abort") {
+        throw new Error("Recording rec_busy abort signaled while disk I/O is busy");
+      }
+      if (cmd === "recording_status") {
+        return { recording_id: "rec_busy", state: "active", final_path: null, total_bytes: 0, error: null };
+      }
+      return {};
+    });
+
+    const autoOutcomes: string[] = [];
+    const rec = await startPlatformRecording("room-busy", dummyStream, {
+      chunkWriteTimeoutMs: 30,
+      finalizeTimeoutMs: 50,
+      onAutoStop: (_reason, res) => autoOutcomes.push(res.outcome),
+    });
+
+    FakeMediaRecorder.instances[0].emitChunk(256);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const res = await rec.stop();
+    expect(res.outcome).toBe("pending_salvage");
+    expect(res.partial).toBe(true);
+    expect(res.location).toBe("/busy.webm.part");
+    expect(autoOutcomes).toEqual(["pending_salvage"]);
+  });
 });

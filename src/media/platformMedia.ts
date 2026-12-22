@@ -35,7 +35,14 @@ export interface ActiveScreenShare {
   stop: () => Promise<void>;
 }
 
+export type RecordingOutcomeKind =
+  | "saved"
+  | "partial"
+  | "pending_salvage"
+  | "failed";
+
 export interface RecordingStopOutput {
+  outcome: RecordingOutcomeKind;
   location: string;
   totalBytes: number;
   partial?: boolean;
@@ -77,7 +84,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.28",
+      version: "0.2.29",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -367,7 +374,11 @@ export async function startPlatformRecording(
             finalizeTimeoutMs,
             "Recording finalize IPC timed out"
           );
-          return { location: result.final_path, totalBytes: result.total_bytes };
+          return {
+            outcome: "saved",
+            location: result.final_path,
+            totalBytes: result.total_bytes,
+          };
         } catch (stopErr) {
           writeError = stopErr instanceof Error ? stopErr : new Error(String(stopErr));
           aborted = true;
@@ -375,6 +386,7 @@ export async function startPlatformRecording(
       }
 
       let salvaged: { final_path: string; total_bytes: number } | null = null;
+      let pendingSalvage = false;
       try {
         const abortRes = await withTimeout(
           invoke<{ final_path: string; total_bytes: number } | null>("recording_abort", {
@@ -386,33 +398,75 @@ export async function startPlatformRecording(
         if (abortRes && typeof abortRes.final_path === "string") {
           salvaged = abortRes;
         }
-      } catch {
-        try {
-          const stopRes = await withTimeout(
-            invoke<{ final_path: string; total_bytes: number }>("recording_stop", {
-              recordingId: handle.recording_id,
-            }),
-            finalizeTimeoutMs,
-            "Recording fallback stop IPC timed out"
-          );
-          if (stopRes && typeof stopRes.final_path === "string") {
-            salvaged = stopRes;
+      } catch (abortErr) {
+        const abortMsg = abortErr instanceof Error ? abortErr.message : String(abortErr);
+        if (abortMsg.includes("abort signaled") || abortMsg.includes("timed out")) {
+          pendingSalvage = true;
+          // Query recording_status once in case the background I/O already finished salvaging
+          try {
+            const snap = await withTimeout(
+              invoke<{
+                state: string;
+                final_path?: string | null;
+                total_bytes?: number;
+              }>("recording_status", { recordingId: handle.recording_id }),
+              1000,
+              "Recording status query timed out"
+            );
+            if (
+              snap &&
+              (snap.state === "partial_salvaged" || snap.state === "committed") &&
+              snap.final_path &&
+              (snap.total_bytes ?? 0) > 0
+            ) {
+              salvaged = {
+                final_path: snap.final_path,
+                total_bytes: snap.total_bytes ?? 0,
+              };
+              pendingSalvage = false;
+            }
+          } catch {
+            // Keep pendingSalvage = true so UI informs user accurately
           }
-        } catch {
-          // ignore secondary cleanup failure
+        } else {
+          try {
+            const stopRes = await withTimeout(
+              invoke<{ final_path: string; total_bytes: number }>("recording_stop", {
+                recordingId: handle.recording_id,
+              }),
+              finalizeTimeoutMs,
+              "Recording fallback stop IPC timed out"
+            );
+            if (stopRes && typeof stopRes.final_path === "string") {
+              salvaged = stopRes;
+            }
+          } catch {
+            // ignore secondary cleanup failure
+          }
         }
       }
 
       const errMsg = writeError?.message ?? "Recording aborted due to write error";
       if (salvaged && salvaged.total_bytes > 0) {
         return {
+          outcome: "partial",
           location: salvaged.final_path,
           totalBytes: salvaged.total_bytes,
           partial: true,
           error: errMsg,
         };
       }
+      if (pendingSalvage) {
+        return {
+          outcome: "pending_salvage",
+          location: handle.part_path,
+          totalBytes: 0,
+          partial: true,
+          error: errMsg,
+        };
+      }
       return {
+        outcome: "failed",
         location: "",
         totalBytes: 0,
         partial: true,
@@ -634,10 +688,22 @@ export async function startPlatformRecording(
       }
 
       const combinedPartialReason = autoStopReason ?? webPartialReason;
+      const webOutcome: RecordingOutcomeKind =
+        blob.size === 0
+          ? "failed"
+          : combinedPartialReason
+            ? "partial"
+            : "saved";
       const out: RecordingStopOutput = {
+        outcome: webOutcome,
         location: filename,
         totalBytes: blob.size,
-        ...(combinedPartialReason ? { partial: true, error: combinedPartialReason } : {}),
+        ...(combinedPartialReason || blob.size === 0
+          ? {
+              partial: true,
+              error: combinedPartialReason ?? "No recording data was captured",
+            }
+          : {}),
       };
       if (autoStopReason && !webAutoStopNotified) {
         webAutoStopNotified = true;

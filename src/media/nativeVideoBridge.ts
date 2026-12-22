@@ -132,16 +132,23 @@ export class NativeVideoBridge {
     this.disposed = true;
     this.pendingPacket = null;
 
-    if (this.generatorWriter) {
+    // P2-05 (v0.2.29): Stop track synchronously FIRST so capture stops immediately even if writer.close() stalls
+    try {
+      this.track.stop();
+    } catch {
+      // ignore
+    }
+
+    const writer = this.generatorWriter;
+    this.generatorWriter = null;
+    if (writer) {
       try {
-        await this.generatorWriter.close();
+        await writer.close();
       } catch {
         // ignore
       }
-      this.generatorWriter = null;
     }
 
-    this.track.stop();
     this.sinkBitmapCtx = null;
     this.sinkCanvas = null;
   }

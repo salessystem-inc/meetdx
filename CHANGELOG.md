@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.2.29 (2026-12-22)
+v0.2.28 徹底レビューの全 8 項目（P1 1件・P2 5件・CI 2件）をすべて実装・検証し、旧操作から新操作への非干渉保証・SQLite 所有者厳密照合・録画結果 UI 分類・実録画完走＆音声デコード検証を完成させたリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 古い画面共有開始処理のエラーによる新共有の終了イベント解除を修正 (`src/media/screenShareController.ts`)**: `ended` リスナーを共有世代 ID 単位の `Map`（`endedCleanupsByEpoch`）へ分離。旧会議・旧共有操作が `NotAllowedError` 等の任意の例外で失敗しても、現在の共有世代と一致しない場合は自操作分の取得ハンドルのみ解放して即座に `{ kind: "ignored" }` で終了し、新しい共有の `ended` リスナー・`activeShare`・WebRTC 接続を一切変更しないよう修正。
+
+### P2：重要な不具合の修正
+- **P2-01 SQLite 初期設置マーカーのファイル名競合防止 (`server-php/api/bootstrap.php`)**: `meetdx_db_initialized_marker_path()` に正規化済み DB パスの SHA-256 短縮ハッシュ（12 hex）を組み込み、`prod test.sqlite` と `prod_test.sqlite` や日本語ファイル名でも絶対に競合しないマーカー名へ刷新（旧形式マーカーは `target` 完全一致時のみ後方互換参照）。
+- **P2-02 SQLite マーカーと DB 内部の所有者情報の厳密な照合 (`server-php/api/bootstrap.php`)**: `meetdx_read_db_initialized_marker()` で `instance` を必須スキーマ化（欠落時は `corrupt` で拒否）。さらに `meetdx_check_db_initialized_integrity()` および `meetdx_open_db()` の双方で SQLite 内部 `meta.owner_instance_id` を直接照合し、マーカーを紛失・削除した DB の他インスタンス流用も `503 DB_MISMATCH` で遮断。
+- **P2-03 Rust 録画中断中の書き込みエラー・保存確定競合の解消 (`src-tauri/src/media/recorder.rs`, `src-tauri/src/media/mod.rs`, `src-tauri/src/lib.rs`)**: `append_chunk_internal()` で `write_all` / `sync_data` の成功・失敗双方の経路で `cancelled` フラグを確認してスロット解放＋部分サルベージを実行するよう統一。`stop_internal()` では `slot.phase` ロック下でキャンセル確認と `fs::rename` → `Committed` 遷移を原子的に保護。あわせて録画結果を追跡する `recording_status` コマンドを追加。
+- **P2-04 録画の正常保存・部分保存・回収待ち・失敗の UI 反映 (`src/media/platformMedia.ts`, `src/media/recordingController.ts`, `src/i18n/messages.ts`, `src/App.tsx`)**: `RecordingStopOutput.outcome`（`"saved" | "partial" | "pending_salvage" | "failed"`）を導入し、手動停止・自動停止の両方で 4 状態を明確に区別した日英通知／エラーを画面へ表示。`recording_abort` がディスク I/O ビジーを返した場合は `recording_status` 照会と `pending_salvage` 案内を実施。
+- **P2-05 NativeAudioBridge 生成失敗時の AudioContext 解放＆NativeVideoBridge 即時停止 (`src/media/nativeAudioBridge.ts`, `src/media/nativeVideoBridge.ts`)**: `NativeAudioBridge.create()` 全体を `try/catch` で保護し、`addModule()` 等どの段階で失敗しても `AudioContext.close()`・ノード切断・トラック停止を確実に実行。`NativeVideoBridge.dispose()` でも `writer.close()` 待機前に `this.track.stop()` を同期実行。
+
+### CI・回帰テスト拡充
+- **PHP SQLite 結合テスト（32 件）**: `prod test.sqlite` vs `prod_test.sqlite` のハッシュ化マーカー非競合（Test 31）、所有者欠落マーカー拒否＆マーカー削除後の内部 `meta.owner_instance_id` 不一致拒否 `503 DB_MISMATCH`（Test 32）を追加。
+- **Rust Tauri 単体テスト（14 件）**: キャンセル済み `append_chunk` での書き込みエラー発生時にスロット解放＋既存チャンクサルベージ＋`status() == "partial_salvaged"` を検証するテストを追加。
+- **Vitest ユニットテスト（71 件）**: `screenShareController.test.ts`（旧共有 `NotAllowedError` が新共有の `ended`・音声停止・WebRTC 解除を壊さない検証）、新設 `nativeAudioBridge.test.ts`（`addModule` 失敗時の `AudioContext.close()` ＆ `NativeVideoBridge` トラック先停止）、`platformMedia.test.ts`（`pending_salvage` 分類検証）を追加。
+- **Playwright E2E（4 件）**: Test 4 を強化し、録画した ~2.4 秒の実 WebM を 2 倍速で末尾（`ended`）まで完走再生して再生時間（`>= 1.2s`）・最終フレーム・映像デコード・音声トラックデコードまで自動検証。
+
 ## v0.2.28 (2026-12-22)
 - **Rust コンパイルエラー修正 (`E0597` in `src-tauri/src/media/recorder.rs`)**: `RecorderManager::abort()` 末尾の `match slot.inner.try_lock() { ... }` 式で一時値 `TryLockResult` のライフタイムがローカル変数 `slot` のドロップより後ろまで延長されていた問題を、`let result = match ...; result` へ束縛してセミコロン時点で一時値を確実に解放するよう修正。
 

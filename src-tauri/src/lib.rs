@@ -124,6 +124,7 @@ pub fn run() {
             media::recording_append_chunk,
             media::recording_stop,
             media::recording_abort,
+            media::recording_status,
             media::recording_recover_incomplete,
             transfer::transfer_receive_begin,
             transfer::transfer_receive_chunk,

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.28)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.29)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.28)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.28 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.29 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.28)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.2.28): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.2.29): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -408,7 +408,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.28)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.2.28): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.2.29): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -489,14 +489,39 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.28)", () => {
             };
           });
 
+          // Play recorded WebM all the way to natural end (`ended`) at 2x speed to verify
+          // complete duration, final frame integrity, AND decoded audio track presence!
+          v.playbackRate = 2.0;
+          const reachedEnded = new Promise<boolean>((resolve) => {
+            const guard = setTimeout(() => resolve(false), 8000);
+            v.onended = () => {
+              clearTimeout(guard);
+              resolve(true);
+            };
+          });
+
           await v.play();
-          await new Promise((r) => setTimeout(r, 350));
+          const endedCleanly = await reachedEnded;
+          const extendedVideo = v as HTMLVideoElement & {
+            webkitAudioDecodedByteCount?: number;
+            webkitVideoDecodedByteCount?: number;
+            captureStream?: () => MediaStream;
+          };
+          const capturedAudioTracks =
+            typeof extendedVideo.captureStream === "function"
+              ? extendedVideo.captureStream().getAudioTracks().length
+              : 0;
+
           return {
             readyState: v.readyState,
             videoWidth: v.videoWidth,
             videoHeight: v.videoHeight,
             currentTime: v.currentTime,
-            paused: v.paused,
+            duration: Number.isFinite(v.duration) ? v.duration : v.currentTime,
+            endedCleanly,
+            audioDecodedBytes: extendedVideo.webkitAudioDecodedByteCount ?? 0,
+            videoDecodedBytes: extendedVideo.webkitVideoDecodedByteCount ?? 0,
+            capturedAudioTracks,
           };
         } finally {
           v.pause();
@@ -508,7 +533,13 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.28)", () => {
       expect(playback.readyState).toBeGreaterThanOrEqual(2);
       expect(playback.videoWidth).toBeGreaterThan(0);
       expect(playback.videoHeight).toBeGreaterThan(0);
-      expect(playback.currentTime).toBeGreaterThan(0);
+      expect(playback.endedCleanly).toBe(true);
+      // Recorded ~2.4s of fake camera+mic -> played through to end with >= 1.2s of real decoded timeline
+      expect(playback.currentTime).toBeGreaterThanOrEqual(1.2);
+      expect(playback.videoDecodedBytes).toBeGreaterThan(0);
+      expect(
+        playback.audioDecodedBytes > 0 || playback.capturedAudioTracks > 0
+      ).toBe(true);
 
       await page.getByTestId("leave-btn").click();
       await expect(page.getByTestId("lobby-screen")).toBeVisible();

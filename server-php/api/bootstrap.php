@@ -547,10 +547,25 @@ function meetdx_migration_error_from_state_read(
  * @return array{restored: bool, path: string, error: string|null}
  */
 /**
- * P2-04 (v0.2.27): Returns the per-DB initialized marker path so multiple explicit SQLite files
- * in the same directory (e.g. production.sqlite and staging.sqlite) never collide on one marker.
+ * P2-01 (v0.2.29): Returns a collision-free per-DB initialized marker path combining a readable
+ * filename prefix with a 12-hex SHA-256 hash of the canonicalized DB path so distinct filenames
+ * like `prod test.sqlite` vs `prod_test.sqlite` or non-ASCII names NEVER collide.
  */
 function meetdx_db_initialized_marker_path(string $dbPath): string
+{
+    $dir = dirname($dbPath);
+    $base = basename($dbPath);
+    $safeBase = preg_replace('/[^a-zA-Z0-9._-]/', '_', $base) ?: 'db';
+    $canonical = meetdx_canonicalize_path($dbPath);
+    $hashKey = DIRECTORY_SEPARATOR === '\\' ? strtolower($canonical) : $canonical;
+    $shortHash = substr(hash('sha256', $hashKey), 0, 12);
+    return $dir . DIRECTORY_SEPARATOR . '.' . substr($safeBase, 0, 48) . '.' . $shortHash . '.initialized.json';
+}
+
+/**
+ * Legacy v0.2.27 unhashed per-DB marker path (for backward-compatible target-matched lookup only).
+ */
+function meetdx_legacy_v0227_db_initialized_marker_path(string $dbPath): string
 {
     $dir = dirname($dbPath);
     $base = basename($dbPath);
@@ -559,7 +574,8 @@ function meetdx_db_initialized_marker_path(string $dbPath): string
 }
 
 /**
- * Reads a persistent initial-setup marker with strict 3-way status (`absent` | `valid` | `corrupt`).
+ * P2-02 (v0.2.29): Reads a persistent initial-setup marker with strict 3-way status
+ * (`absent` | `valid` | `corrupt`). Requires BOTH non-empty `target` AND non-empty `instance`.
  *
  * @return array{status: 'absent'|'valid'|'corrupt', data: array<string, mixed>|null, error: string|null}
  */
@@ -599,21 +615,29 @@ function meetdx_read_db_initialized_marker(string $markerPath): array
         || !isset($decoded['target'])
         || !is_string($decoded['target'])
         || trim($decoded['target']) === ''
+        || !isset($decoded['instance'])
+        || !is_string($decoded['instance'])
+        || trim($decoded['instance']) === ''
     ) {
         return [
             'status' => 'corrupt',
             'data'   => null,
-            'error'  => 'DB initialized marker schema is invalid.',
+            'error'  => 'DB initialized marker schema is invalid or missing required owner instance.',
         ];
     }
     return ['status' => 'valid', 'data' => $decoded, 'error' => null];
 }
 
 /**
- * Atomically persists the per-DB initialized marker (`.<db_filename>.initialized.json`).
+ * Atomically persists the collision-free per-DB initialized marker.
  */
 function meetdx_write_db_initialized_marker(string $dbPath, string $ownerInstanceId): void
 {
+    $owner = trim($ownerInstanceId);
+    if ($owner === '') {
+        throw new RuntimeException('Cannot write DB initialized marker without a non-empty owner instance ID.');
+    }
+
     $markerPath = meetdx_db_initialized_marker_path($dbPath);
     $canonicalTarget = meetdx_canonicalize_path($dbPath);
 
@@ -622,23 +646,25 @@ function meetdx_write_db_initialized_marker(string $dbPath, string $ownerInstanc
         $existing['status'] === 'valid'
         && is_array($existing['data'])
         && meetdx_canonicalize_path((string) ($existing['data']['target'] ?? '')) === $canonicalTarget
-        && (string) ($existing['data']['instance'] ?? '') === $ownerInstanceId
+        && trim((string) ($existing['data']['instance'] ?? '')) === $owner
     ) {
         return;
     }
 
     meetdx_write_migration_state($markerPath, [
         'initialized'    => true,
-        'instance'       => $ownerInstanceId,
+        'instance'       => $owner,
         'target'         => $canonicalTarget,
         'initialized_at' => time(),
     ]);
 }
 
 /**
- * P2-04 (v0.2.27): Verifies the per-DB initialized marker (and legacy `.db.initialized.json` ONLY
- * when its recorded target matches `$dbPath`), verifying BOTH `target` path AND `instance` ID match
- * before checking that `$dbPath` exists with a valid SQLite 3 header.
+ * P2-01 & P2-02 (v0.2.29): Verifies BOTH the per-DB initialized marker AND the SQLite internal
+ * `meta.owner_instance_id` against the expected instance ID.
+ * - Rejects missing/empty owner in marker (`corrupt` -> fail closed).
+ * - Rejects mismatched owner in marker OR inside SQLite `meta.owner_instance_id` (`DB_MISMATCH`),
+ *   even if the marker file was lost or copied alongside the DB.
  *
  * @return array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error_code: string, error: string}|null
  */
@@ -648,29 +674,40 @@ function meetdx_check_db_initialized_integrity(
     ?string $expectedInstanceId = null
 ): ?array {
     $canonicalTarget = meetdx_canonicalize_path($dbPath);
+    $expectedInst = $expectedInstanceId !== null ? trim($expectedInstanceId) : '';
+
     $perDbMarker = meetdx_db_initialized_marker_path($dbPath);
     $read = meetdx_read_db_initialized_marker($perDbMarker);
     $activeMarkerPath = $perDbMarker;
 
-    // Backward-compatible fallback to v0.2.24-v0.2.26 `.db.initialized.json` ONLY when it targets THIS DB
+    // Backward-compatible lookup of legacy markers ONLY when their recorded target matches $dbPath
     if ($read['status'] === 'absent') {
-        $legacyMarker = $instanceDir . DIRECTORY_SEPARATOR . '.db.initialized.json';
-        $legacyRead = meetdx_read_db_initialized_marker($legacyMarker);
-        if ($legacyRead['status'] === 'corrupt') {
-            $read = $legacyRead;
-            $activeMarkerPath = $legacyMarker;
-        } elseif ($legacyRead['status'] === 'valid' && is_array($legacyRead['data'])) {
-            $legacyTarget = meetdx_canonicalize_path((string) ($legacyRead['data']['target'] ?? ''));
-            if ($legacyTarget === $canonicalTarget) {
+        $legacyCandidates = [
+            meetdx_legacy_v0227_db_initialized_marker_path($dbPath),
+            $instanceDir . DIRECTORY_SEPARATOR . '.db.initialized.json',
+        ];
+        foreach ($legacyCandidates as $legacyMarker) {
+            if ($legacyMarker === $perDbMarker) {
+                continue;
+            }
+            $legacyRead = meetdx_read_db_initialized_marker($legacyMarker);
+            if ($legacyRead['status'] === 'corrupt') {
+                // Only treat a corrupt legacy marker as fatal if it belongs to this path (or shared legacy .db)
                 $read = $legacyRead;
                 $activeMarkerPath = $legacyMarker;
+                break;
+            }
+            if ($legacyRead['status'] === 'valid' && is_array($legacyRead['data'])) {
+                $legacyTarget = meetdx_canonicalize_path((string) ($legacyRead['data']['target'] ?? ''));
+                if ($legacyTarget === $canonicalTarget) {
+                    $read = $legacyRead;
+                    $activeMarkerPath = $legacyMarker;
+                    break;
+                }
             }
         }
     }
 
-    if ($read['status'] === 'absent') {
-        return null;
-    }
     if ($read['status'] === 'corrupt') {
         return [
             'migrated'        => false,
@@ -678,103 +715,137 @@ function meetdx_check_db_initialized_integrity(
             'from'            => null,
             'backup'          => null,
             'source_restored' => false,
-            'error_code'      => 'DB_MISSING',
+            'error_code'      => 'DB_MISMATCH',
             'error'           => sprintf(
-                'Corrupted or unreadable DB initialization marker (%s): %s',
+                'Corrupted or incomplete DB initialization marker (%s): %s',
                 basename($activeMarkerPath),
                 (string) ($read['error'] ?? 'manual recovery required')
             ),
         ];
     }
 
-    $data = $read['data'];
-    if (!is_array($data)) {
-        return [
-            'migrated'        => false,
-            'status'          => 'failed',
-            'from'            => null,
-            'backup'          => null,
-            'source_restored' => false,
-            'error_code'      => 'DB_MISSING',
-            'error'           => 'Invalid DB initialization marker payload.',
-        ];
+    if ($read['status'] === 'valid') {
+        $data = $read['data'];
+        if (!is_array($data)) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error_code'      => 'DB_MISSING',
+                'error'           => 'Invalid DB initialization marker payload.',
+            ];
+        }
+
+        $markerTarget = meetdx_canonicalize_path((string) ($data['target'] ?? ''));
+        if ($markerTarget !== $canonicalTarget) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error_code'      => 'DB_MISMATCH',
+                'error'           => sprintf(
+                    'DB initialization marker (%s) target mismatch: expected "%s", marker records "%s".',
+                    basename($activeMarkerPath),
+                    $canonicalTarget,
+                    $markerTarget
+                ),
+            ];
+        }
+
+        $markerInstance = trim((string) ($data['instance'] ?? ''));
+        if ($markerInstance === '') {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error_code'      => 'DB_MISMATCH',
+                'error'           => sprintf(
+                    'DB initialization marker (%s) is missing owner instance metadata.',
+                    basename($activeMarkerPath)
+                ),
+            ];
+        }
+
+        if ($expectedInst !== '' && $markerInstance !== $expectedInst) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error_code'      => 'DB_MISMATCH',
+                'error'           => sprintf(
+                    'DB initialization marker (%s) belongs to instance "%s", not "%s". Refusing shared DB startup.',
+                    basename($activeMarkerPath),
+                    $markerInstance,
+                    $expectedInst
+                ),
+            ];
+        }
+
+        clearstatcache(true, $dbPath);
+        if (!is_file($dbPath)) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error_code'      => 'DB_MISSING',
+                'error'           => sprintf(
+                    'Initialized SQLite DB is missing at "%s". Refusing to auto-create an empty DB; restore from backup or explicitly remove %s to re-initialize.',
+                    $dbPath,
+                    basename($activeMarkerPath)
+                ),
+            ];
+        }
+        if (!meetdx_has_valid_sqlite_header($dbPath)) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error_code'      => 'DB_MISSING',
+                'error'           => sprintf(
+                    'Initialized SQLite DB at "%s" is empty or corrupted. Refusing API startup; restore from backup.',
+                    $dbPath
+                ),
+            ];
+        }
     }
 
-    // Verify marker target path matches this exact DB path
-    $markerTarget = meetdx_canonicalize_path((string) ($data['target'] ?? ''));
-    if ($markerTarget !== $canonicalTarget) {
-        return [
-            'migrated'        => false,
-            'status'          => 'failed',
-            'from'            => null,
-            'backup'          => null,
-            'source_restored' => false,
-            'error_code'      => 'DB_MISMATCH',
-            'error'           => sprintf(
-                'DB initialization marker (%s) target mismatch: expected "%s", marker records "%s".',
-                basename($activeMarkerPath),
-                $canonicalTarget,
-                $markerTarget
-            ),
-        ];
-    }
-
-    // Verify marker instance ID matches expected instance ID when both are present
-    $markerInstance = trim((string) ($data['instance'] ?? ''));
-    $expectedInst = $expectedInstanceId !== null ? trim($expectedInstanceId) : '';
-    if ($expectedInst !== '' && $markerInstance !== '' && $markerInstance !== $expectedInst) {
-        return [
-            'migrated'        => false,
-            'status'          => 'failed',
-            'from'            => null,
-            'backup'          => null,
-            'source_restored' => false,
-            'error_code'      => 'DB_MISMATCH',
-            'error'           => sprintf(
-                'DB initialization marker (%s) belongs to instance "%s", not "%s". Refusing shared DB startup.',
-                basename($activeMarkerPath),
-                $markerInstance,
-                $expectedInst
-            ),
-        ];
-    }
-
-    clearstatcache(true, $dbPath);
-    if (!is_file($dbPath)) {
-        return [
-            'migrated'        => false,
-            'status'          => 'failed',
-            'from'            => null,
-            'backup'          => null,
-            'source_restored' => false,
-            'error_code'      => 'DB_MISSING',
-            'error'           => sprintf(
-                'Initialized SQLite DB is missing at "%s". Refusing to auto-create an empty DB; restore from backup or explicitly remove %s to re-initialize.',
-                $dbPath,
-                basename($activeMarkerPath)
-            ),
-        ];
-    }
-    if (!meetdx_has_valid_sqlite_header($dbPath)) {
-        return [
-            'migrated'        => false,
-            'status'          => 'failed',
-            'from'            => null,
-            'backup'          => null,
-            'source_restored' => false,
-            'error_code'      => 'DB_MISSING',
-            'error'           => sprintf(
-                'Initialized SQLite DB at "%s" is empty or corrupted. Refusing API startup; restore from backup.',
-                $dbPath
-            ),
-        ];
+    // P2-02: Always cross-check SQLite internal `meta.owner_instance_id` when DB exists (even if marker was lost!)
+    if ($expectedInst !== '' && is_file($dbPath) && meetdx_has_valid_sqlite_header($dbPath)) {
+        $internalOwner = meetdx_read_db_owner_instance_id($dbPath);
+        if ($internalOwner !== null && $internalOwner !== $expectedInst) {
+            return [
+                'migrated'        => false,
+                'status'          => 'failed',
+                'from'            => null,
+                'backup'          => null,
+                'source_restored' => false,
+                'error_code'      => 'DB_MISMATCH',
+                'error'           => sprintf(
+                    'SQLite internal owner_instance_id is "%s", which does not match current instance "%s". Refusing startup; perform an explicit migration or backup restore.',
+                    $internalOwner,
+                    $expectedInst
+                ),
+            ];
+        }
     }
 
     return null;
 }
 
 /**
- * Admin helper to explicitly clear the per-DB initialization marker (and matching legacy marker)
+ * Admin helper to explicitly clear the per-DB initialization marker (and matching legacy markers)
  * when intentionally re-initializing an installation.
  */
 function meetdx_reset_db_initialized_marker(string $dbPath): bool
@@ -786,16 +857,22 @@ function meetdx_reset_db_initialized_marker(string $dbPath): bool
         $ok = @unlink($perDb) && $ok;
     }
 
-    $legacy = dirname($dbPath) . DIRECTORY_SEPARATOR . '.db.initialized.json';
-    if (is_file($legacy)) {
-        $read = meetdx_read_db_initialized_marker($legacy);
-        if (
-            $read['status'] === 'valid'
-            && is_array($read['data'])
-            && meetdx_canonicalize_path((string) ($read['data']['target'] ?? '')) === meetdx_canonicalize_path($dbPath)
-        ) {
-            @chmod($legacy, 0644);
-            $ok = @unlink($legacy) && $ok;
+    $canonicalTarget = meetdx_canonicalize_path($dbPath);
+    $legacyCandidates = [
+        meetdx_legacy_v0227_db_initialized_marker_path($dbPath),
+        dirname($dbPath) . DIRECTORY_SEPARATOR . '.db.initialized.json',
+    ];
+    foreach ($legacyCandidates as $legacy) {
+        if ($legacy !== $perDb && is_file($legacy)) {
+            $read = meetdx_read_db_initialized_marker($legacy);
+            if (
+                $read['status'] === 'valid'
+                && is_array($read['data'])
+                && meetdx_canonicalize_path((string) ($read['data']['target'] ?? '')) === $canonicalTarget
+            ) {
+                @chmod($legacy, 0644);
+                $ok = @unlink($legacy) && $ok;
+            }
         }
     }
     return $ok;
@@ -2193,8 +2270,28 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
 
     if ($ownerInstanceId !== null && $ownerInstanceId !== '') {
         $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
-        $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
-        $stmt->execute([':owner' => $ownerInstanceId]);
+        $ownerStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
+        $existingOwner = $ownerStmt !== false ? $ownerStmt->fetchColumn() : false;
+        if ($ownerStmt !== false) {
+            $ownerStmt->closeCursor();
+        }
+        $existingOwnerStr = is_string($existingOwner) ? trim($existingOwner) : '';
+        if ($existingOwnerStr !== '' && $existingOwnerStr !== $ownerInstanceId) {
+            $pdo = null;
+            throw new ApiException(
+                sprintf(
+                    'Refusing to open SQLite DB: internal owner_instance_id "%s" does not match "%s".',
+                    $existingOwnerStr,
+                    $ownerInstanceId
+                ),
+                503,
+                'DB_MISMATCH'
+            );
+        }
+        if ($existingOwnerStr === '') {
+            $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
+            $stmt->execute([':owner' => $ownerInstanceId]);
+        }
         meetdx_write_db_initialized_marker($dbPath, $ownerInstanceId);
     }
 

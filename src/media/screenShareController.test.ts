@@ -226,4 +226,73 @@ describe("ScreenShareController (P2-05 state machine & race protection)", () => 
     expect(s.audioStop).toHaveBeenCalled();
     expect(s.handleStop).toHaveBeenCalled();
   });
+  it("P1-01 (v0.2.29): stale share start rejecting with NotAllowedError NEVER clears new share's ended listener or state", async () => {
+    let rejectOld!: (err: Error) => void;
+    let callIdx = 0;
+    const newShare = makeShare("scr-roomB");
+
+    const startSpy = vi.fn(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise<ActiveScreenShare>((_resolve, reject) => {
+          rejectOld = reject;
+        });
+      }
+      return Promise.resolve(newShare.share);
+    });
+
+    const clientA: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(),
+      detachLocalStream: vi.fn(),
+    };
+    const clientB: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(),
+      detachLocalStream: vi.fn(),
+    };
+    let currentClient: ScreenShareClientAdapter = clientA;
+    let currentEpoch = 1;
+
+    const ctrl = new ScreenShareController({}, { startShare: startSpy });
+
+    // 1. Meeting A starts screen share (permission dialog stays open)
+    const oldPromise = ctrl.start({
+      client: clientA,
+      getClient: () => currentClient,
+      getCallEpoch: () => currentEpoch,
+    });
+    expect(ctrl.currentPhase).toBe("starting");
+
+    // 2. Leave Meeting A -> join Meeting B -> start NEW screen share in Meeting B
+    ctrl.forceStop();
+    currentEpoch = 2;
+    currentClient = clientB;
+
+    const newRes = await ctrl.start({
+      client: clientB,
+      getClient: () => currentClient,
+      getCallEpoch: () => currentEpoch,
+    });
+    expect(newRes.kind).toBe("started");
+    expect(ctrl.currentPhase).toBe("sharing");
+    expect(ctrl.currentShare).toBe(newShare.share);
+
+    // 3. Old Meeting A permission dialog is cancelled -> rejects with NotAllowedError (NOT AbortError!)
+    const notAllowed = new DOMException("Permission denied", "NotAllowedError");
+    rejectOld(notAllowed);
+    const oldRes = await oldPromise;
+    expect(oldRes).toEqual({ kind: "ignored" });
+
+    // 4. Meeting B's share MUST still be active AND its `ended` listener MUST still fire cleanly!
+    expect(ctrl.currentPhase).toBe("sharing");
+    expect(ctrl.currentShare).toBe(newShare.share);
+    expect(clientB.detachLocalStream).not.toHaveBeenCalled();
+
+    // User clicks browser "Stop sharing" in Meeting B -> audio track, handle.stop, and WebRTC detach ALL execute!
+    newShare.triggerVideoEnded();
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.currentShare).toBeNull();
+    expect(newShare.audioStop).toHaveBeenCalledTimes(1);
+    expect(newShare.handleStop).toHaveBeenCalledTimes(1);
+    expect(clientB.detachLocalStream).toHaveBeenCalledWith("screen");
+  });
 });

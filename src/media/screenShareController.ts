@@ -43,10 +43,11 @@ function stopShareTracksAndHandle(share: ActiveScreenShare): Promise<void> {
 }
 
 /**
- * P1-02 & P2-05 (v0.2.24): Dedicated Screen Share State Machine (`idle -> starting -> sharing -> stopping`).
- * Guarantees full atomic rollback on WebRTC attach failure (stops all tracks, detaches any partially
- * attached peers, stops native capture, clears listeners & activeShare) and guarantees tracks always
- * stop during `stop()` even if WebRTC detach throws.
+ * P1-01 (v0.2.29): Dedicated Screen Share State Machine (`idle -> starting -> sharing -> stopping`).
+ * - Tracks `ended` listeners per share epoch (`endedCleanupsByEpoch`) so an old/stale start
+ *   rejection (e.g. `NotAllowedError` from a previous meeting) NEVER removes a newer share's
+ *   `ended` listener, NEVER detaches WebRTC, and NEVER mutates active controller state.
+ * - Guarantees full atomic rollback on WebRTC attach failure for the CURRENT share epoch.
  */
 export class ScreenShareController {
   private readonly callbacks: ScreenShareControllerCallbacks;
@@ -54,9 +55,10 @@ export class ScreenShareController {
 
   private phase: ScreenSharePhase = "idle";
   private activeShare: ActiveScreenShare | null = null;
+  private activeShareEpoch: number | null = null;
   private shareEpoch = 0;
   private startAbort: AbortController | null = null;
-  private endedListenerCleanup: (() => void) | null = null;
+  private endedCleanupsByEpoch = new Map<number, () => void>();
 
   constructor(
     callbacks: ScreenShareControllerCallbacks = {},
@@ -102,6 +104,7 @@ export class ScreenShareController {
     this.setPhase("starting");
 
     let acquiredShare: ActiveScreenShare | null = null;
+    let attachedToClient = false;
     let notifiedShare = false;
 
     try {
@@ -117,24 +120,30 @@ export class ScreenShareController {
         this.getShareEpoch() !== myShareEpoch ||
         this.getPhase() !== "starting"
       ) {
+        if (this.startAbort === myStartAbort) {
+          this.startAbort = null;
+        }
         await stopShareTracksAndHandle(share);
         return { kind: "ignored" };
       }
 
       // Attach to WebRTC peers FIRST; if any peer throws, rollback cleanly in catch()!
+      attachedToClient = true;
       params.client.attachLocalStream("screen", share.stream);
 
-      this.clearEndedListener();
+      this.clearEndedListenerForEpoch(myShareEpoch);
       const videoTrack = share.stream.getVideoTracks()[0];
       if (videoTrack && typeof videoTrack.addEventListener === "function") {
         const onEnded = () => {
           void stopShareTracksAndHandle(share);
           if (
             this.activeShare === share &&
+            this.activeShareEpoch === myShareEpoch &&
             this.getShareEpoch() === myShareEpoch
           ) {
-            this.clearEndedListener();
+            this.clearEndedListenerForEpoch(myShareEpoch);
             this.activeShare = null;
+            this.activeShareEpoch = null;
             this.setPhase("idle");
             this.callbacks.onShareChange?.(null);
             if (
@@ -150,17 +159,18 @@ export class ScreenShareController {
           }
         };
         videoTrack.addEventListener("ended", onEnded, { once: true });
-        this.endedListenerCleanup = () => {
+        this.endedCleanupsByEpoch.set(myShareEpoch, () => {
           if (typeof videoTrack.removeEventListener === "function") {
             videoTrack.removeEventListener("ended", onEnded);
           }
-        };
+        });
       }
 
       if (this.startAbort === myStartAbort) {
         this.startAbort = null;
       }
       this.activeShare = share;
+      this.activeShareEpoch = myShareEpoch;
       this.setPhase("sharing");
       notifiedShare = true;
       this.callbacks.onShareChange?.(share);
@@ -169,30 +179,38 @@ export class ScreenShareController {
       if (this.startAbort === myStartAbort) {
         this.startAbort = null;
       }
-      if (
-        this.getShareEpoch() !== myShareEpoch &&
-        err instanceof DOMException &&
-        err.name === "AbortError"
-      ) {
+
+      // Clean up ONLY the listener belonging to THIS exact epoch (never touching a newer share!)
+      this.clearEndedListenerForEpoch(myShareEpoch);
+
+      const isCurrentEpoch = this.getShareEpoch() === myShareEpoch;
+      if (!isCurrentEpoch) {
+        // P1-01 (v0.2.29): Stale operation failed (NotAllowedError, AbortError, etc.).
+        // Stop ONLY any handle acquired by THIS stale call; NEVER touch current activeShare/listeners/WebRTC!
+        if (acquiredShare && this.activeShare !== acquiredShare) {
+          await stopShareTracksAndHandle(acquiredShare);
+        }
         return { kind: "ignored" };
       }
-      // P1-02: Full atomic rollback so a failed attach NEVER leaks tracks or leaves partial peer sharing
-      this.clearEndedListener();
+
+      // Current epoch rollback (e.g. attachLocalStream failed)
       if (acquiredShare) {
         if (this.activeShare === acquiredShare) {
           this.activeShare = null;
+          this.activeShareEpoch = null;
         }
-        try {
-          params.client.detachLocalStream("screen");
-        } catch {
-          // ignore detach error during rollback
+        if (attachedToClient) {
+          try {
+            params.client.detachLocalStream("screen");
+          } catch {
+            // ignore detach error during rollback
+          }
         }
         await stopShareTracksAndHandle(acquiredShare);
       }
-      if (this.getShareEpoch() === myShareEpoch) {
-        this.activeShare = null;
-        this.setPhase("idle");
-      }
+      this.activeShare = null;
+      this.activeShareEpoch = null;
+      this.setPhase("idle");
       if (notifiedShare) {
         this.callbacks.onShareChange?.(null);
       }
@@ -207,13 +225,16 @@ export class ScreenShareController {
       return { kind: "ignored" };
     }
     const share = this.activeShare;
+    const prevEpoch = this.activeShareEpoch;
     const myShareEpoch = ++this.shareEpoch;
-    this.clearEndedListener();
+    if (prevEpoch !== null) {
+      this.clearEndedListenerForEpoch(prevEpoch);
+    }
     this.activeShare = null;
+    this.activeShareEpoch = null;
     this.setPhase("stopping");
     this.callbacks.onShareChange?.(null);
 
-    // P1-02: Even if WebRTC detach throws, ALWAYS stop tracks & native capture handle!
     try {
       client?.detachLocalStream("screen");
     } catch {
@@ -236,9 +257,10 @@ export class ScreenShareController {
     this.shareEpoch += 1;
     this.startAbort?.abort();
     this.startAbort = null;
-    this.clearEndedListener();
+    this.clearAllEndedListeners();
     const share = this.activeShare;
     this.activeShare = null;
+    this.activeShareEpoch = null;
     this.setPhase("idle");
     this.callbacks.onShareChange?.(null);
     if (share) {
@@ -246,14 +268,20 @@ export class ScreenShareController {
     }
   }
 
-  private clearEndedListener(): void {
-    if (this.endedListenerCleanup) {
-      try {
-        this.endedListenerCleanup();
-      } catch {
-        // ignore
-      }
-      this.endedListenerCleanup = null;
+  private clearEndedListenerForEpoch(epoch: number): void {
+    const fn = this.endedCleanupsByEpoch.get(epoch);
+    if (!fn) return;
+    this.endedCleanupsByEpoch.delete(epoch);
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearAllEndedListeners(): void {
+    for (const epoch of Array.from(this.endedCleanupsByEpoch.keys())) {
+      this.clearEndedListenerForEpoch(epoch);
     }
   }
 
