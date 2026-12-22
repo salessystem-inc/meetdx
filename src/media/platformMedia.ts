@@ -37,6 +37,7 @@ export interface ActiveScreenShare {
 
 export type RecordingOutcomeKind =
   | "saved"
+  | "download_started"
   | "partial"
   | "pending_salvage"
   | "failed";
@@ -46,6 +47,7 @@ export interface NativeRecordingStatus {
   state:
     | "active"
     | "finalizing"
+    | "salvaging"
     | "committed"
     | "partial_salvaged"
     | "aborted_empty"
@@ -100,7 +102,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.32",
+      version: "0.2.33",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -487,7 +489,7 @@ export async function startPlatformRecording(
             error: snap.error ?? errMsg,
           };
         }
-        if (snap.state === "active" || snap.state === "finalizing") {
+        if (snap.state === "active" || snap.state === "finalizing" || snap.state === "salvaging") {
           return {
             outcome: "pending_salvage",
             recordingId: handle.recording_id,
@@ -701,12 +703,16 @@ export async function startPlatformRecording(
   let cleanupWebTrackWatchers: () => void = () => {};
 
   const finalizeWeb = (
-    autoStopReason?: string
+    autoStopReason?: string,
+    isAbnormalAutoStop = false
   ): Promise<RecordingStopOutput> => {
     if (webFinalizePromise) return webFinalizePromise;
     webFinalizing = true;
     if (!autoStopReason) {
       webUserStopping = true;
+    }
+    if (isAbnormalAutoStop && autoStopReason && !webPartialReason) {
+      webPartialReason = autoStopReason;
     }
     cleanupWebTrackWatchers();
 
@@ -744,22 +750,24 @@ export async function startPlatformRecording(
         setTimeout(() => URL.revokeObjectURL(url), 5000);
       }
 
-      const combinedPartialReason = autoStopReason ?? webPartialReason;
+      // P2-05 (v0.2.33): Web browser cannot confirm OS disk save completion -> use "download_started"
+      // for clean completion (manual stop OR natural stream end), and "partial" ONLY on real truncation/error!
+      const abnormalReason = webPartialReason;
       const webOutcome: RecordingOutcomeKind =
         blob.size === 0
           ? "failed"
-          : combinedPartialReason
+          : abnormalReason
             ? "partial"
-            : "saved";
+            : "download_started";
       const out: RecordingStopOutput = {
         outcome: webOutcome,
         recordingId: webRecId,
         location: filename,
         totalBytes: blob.size,
-        ...(combinedPartialReason || blob.size === 0
+        ...(abnormalReason || blob.size === 0
           ? {
               partial: true,
-              error: combinedPartialReason ?? "No recording data was captured",
+              error: abnormalReason ?? "No recording data was captured",
             }
           : {}),
       };
@@ -782,7 +790,7 @@ export async function startPlatformRecording(
         "Web recording memory limit reached; final chunk truncated to stay within limit.";
       webPartialReason = limitMsg;
       if (!webFinalizing && !webFinalizePromise) {
-        void finalizeWeb(limitMsg);
+        void finalizeWeb(limitMsg, true);
       }
       return;
     }
@@ -793,10 +801,10 @@ export async function startPlatformRecording(
     if (accumulatedBytes >= maxWebBytes) {
       acceptingWebChunks = false;
       const limitMsg =
-        "Web recording memory limit reached; recording saved automatically.";
+        "Web recording memory limit reached; recording download started automatically.";
       webPartialReason = limitMsg;
       if (!webFinalizing && !webFinalizePromise) {
-        void finalizeWeb(limitMsg);
+        void finalizeWeb(limitMsg, true);
       }
     }
   };
@@ -804,7 +812,8 @@ export async function startPlatformRecording(
   recorder.onstop = () => {
     resolveStopWaiters("stopped");
     if (!webUserStopping && !webFinalizing && !webFinalizePromise) {
-      void finalizeWeb("Recording stopped automatically (media stream ended)");
+      // Natural stream end is a normal completion, NOT partial truncation!
+      void finalizeWeb("Recording stopped automatically (media stream ended)", false);
     }
   };
 
@@ -814,13 +823,13 @@ export async function startPlatformRecording(
     webPartialReason = err.message;
     options.onError?.(err);
     if (!webFinalizing && !webFinalizePromise) {
-      void finalizeWeb(err.message);
+      void finalizeWeb(err.message, true);
     }
   };
 
   cleanupWebTrackWatchers = bindStreamAllTracksEnded(stream, () => {
     if (!webUserStopping && !webFinalizing && !webFinalizePromise) {
-      void finalizeWeb("Recording stopped automatically (media stream ended)");
+      void finalizeWeb("Recording stopped automatically (media stream ended)", false);
     }
   });
 

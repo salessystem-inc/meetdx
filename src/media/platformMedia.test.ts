@@ -582,4 +582,36 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     expect(res.totalBytes).toBe(2048);
     expect(res.partial).toBeUndefined();
   });
+  it("P2-05 (v0.2.33): Web normal stop AND natural stream end report outcome='download_started' (NOT 'saved' and NOT 'partial')", async () => {
+    installFakeRecorder(false);
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:web-dl");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    // Case 1: Normal manual stop on Web -> outcome MUST be "download_started" (NOT "saved")
+    FakeMediaRecorder.nextFinalChunkSize = 500;
+    const rec1 = await startPlatformRecording("room-web-normal", dummyStream);
+    const res1 = await rec1.stop();
+    expect(res1.outcome).toBe("download_started");
+    expect(res1.totalBytes).toBe(500);
+    expect(res1.partial).toBeUndefined();
+    expect(res1.error).toBeUndefined();
+
+    // Case 2: Natural MediaRecorder stop on Web (e.g. screen share ended cleanly) -> "download_started", NOT "partial"!
+    const autoResults: Array<{ outcome: string; partial?: boolean; totalBytes: number }> = [];
+    const rec2 = await startPlatformRecording("room-web-natural", dummyStream, {
+      onAutoStop: (_reason, res) =>
+        autoResults.push({ outcome: res.outcome, partial: res.partial, totalBytes: res.totalBytes }),
+    });
+    const mr2 = FakeMediaRecorder.instances[1];
+    mr2.emitChunk(300);
+    mr2.simulateNaturalStop(200);
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(autoResults).toEqual([
+      { outcome: "download_started", partial: undefined, totalBytes: 500 },
+    ]);
+    const res2 = await rec2.stop();
+    expect(res2.outcome).toBe("download_started");
+    expect(res2.partial).toBeUndefined();
+  });
 });

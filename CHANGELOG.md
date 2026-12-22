@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.33 (2026-12-23)
+v0.2.32 徹底レビュー（P0: 0件 / P1: 0件）で残った全 5 件の P2 および 3 件の CI 項目をすべて解消し、v0.3 系実機 QA へ移行する準備を完了させたリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 Rust 録画データ取得と回収担当確定の原子化 (`src-tauri/src/media/recorder.rs`)**: `append_chunk_internal()`・`stop_internal()`・`abort()` の全中断経路を `execute_locked_salvage()` へ一本化。`inner_guard` ロック保持中に `salvage_claimed` 確定・`ActiveRecording` 所有権取得・`SlotPhase::Salvaging` 遷移を原子的に実行し、実データを持たない別スレッドが回収担当を奪う競合を根絶。
+- **P2-02 録画回収中・回収完了・失敗の厳密区別と追跡打ち切り時の誤判定防止 (`src-tauri/src/media/recorder.rs`, `src/media/platformMedia.ts`, `src/media/recordingController.ts`)**:
+  - Rust に `SlotPhase::Salvaging`（`recording_status` は `"salvaging"` を返却）を新設。回収実行中に `"aborted_empty"` と誤返却する問題を解消し、終了フェーズでは必ず `OutcomeStore` から確定結果を返却。
+  - `RecordingController::trackPendingSalvage()` で `"salvaging"` 中はポーリングを継続し、試行上限到達時も `"failed"` へ誤分類せず `"pending_salvage"` のまま保持。手動再照会用の `recheckPendingSalvages()` も追加。
+- **P2-03 手動録画停止中・開始中の退室でも最終結果を通知 (`src/media/recordingController.ts`, `src/App.tsx`)**: 手動停止の完了待機中に退室した場合、および録画開始待ち中に退室して遅着ハンドルを停止した場合でも、`onSalvageResolved` 経由でロビー画面へ最終結果（保存完了・ダウンロード開始・部分保存・回収待ち・失敗）を確実に通知。
+- **P2-04 SQLite 通常運用時の不要な書き込みロック削減 (`server-php/api/bootstrap.php`)**: `meetdx_open_db()` に読み取り専用の高速パス（`SELECT value FROM meta WHERE key = 'owner_instance_id'`）を導入。既に初期化済みの通常 API リクエストでは `BEGIN IMMEDIATE` 書き込みロックを一切取得せず WAL 並行読み取りで所有者を検証し、初回初期化時のみ `BEGIN IMMEDIATE`＋`INSERT OR IGNORE`＋再検証を実行。
+- **P2-05 Web 録画のダウンロード開始と保存完了・正常自然終了と部分保存の区別 (`src/media/platformMedia.ts`, `src/i18n/messages.ts`, `src/App.tsx`)**: `RecordingOutcomeKind` に `"download_started"` を追加。Web 版の正常停止および画面共有終了等による正常な自然終了は `"download_started"`（ブラウザ側で保存完了確認を案内）とし、容量超過・エラー・停止タイムアウトによる途中終了のみ `"partial"` と分類。
+
+### CI・回帰テスト拡充
+- **Rust Tauri 単体テスト（16 件）**: 回収処理中に `status() == "salvaging"` が返ること、および並行する競合 `abort()` が回収を奪わず最終 `"partial_salvaged"` を上書きしないことを検証。
+- **Vitest ユニットテスト（77 件）**: `platformMedia.test.ts`（Web 正常停止・自然終了が `"download_started"` かつ非 `partial`）、`recordingController.test.ts`（`"salvaging"` ポーリング継続・上限到達時 `"pending_salvage"` 維持＆`recheckPendingSalvages()` での回収確定・手動停止直後の退室時通知）を追加。
+- **PHP SQLite 結合テスト（34 件）**: 別接続が `BEGIN IMMEDIATE` 書き込みロックを保持中に通常 `meetdx_open_db()` および 50 回連続バーストオープンがロック待ちせず即完了することを検証（Test 34）。
+
 ## v0.2.32 (2026-12-22)
 - **SQLite 同時初期化時の `PRAGMA busy_timeout` 順序バグ修正・初期化排他強化 (`server-php/api/bootstrap.php`)**:
   - `meetdx_open_db()` で `PRAGMA journal_mode = WAL;` が `PRAGMA busy_timeout = 5000;` より先に実行されていたため、新規 DB への同時接続時に `busy_timeout = 0` の状態で `SQLITE_BUSY`（`database is locked`）が発生していた不具合を修正。

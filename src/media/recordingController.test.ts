@@ -153,4 +153,135 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
 
     ctrl.dispose();
   });
+  it("P2-02 (v0.2.33): keeps polling through 'salvaging', NEVER marks poll-limit as 'failed', and resolves via recheckPendingSalvages()", async () => {
+    let callNum = 0;
+    const queryStatus = vi.fn(async (id: string) => {
+      callNum += 1;
+      if (callNum <= 3) {
+        return {
+          recording_id: id,
+          state: "salvaging" as const,
+          final_path: null,
+          total_bytes: 0,
+          error: null,
+        };
+      }
+      return {
+        recording_id: id,
+        state: "partial_salvaged" as const,
+        final_path: "/rec/delayed_partial.webm",
+        total_bytes: 8192,
+        error: "Salvaged after slow disk finished",
+      };
+    });
+
+    const events: Array<{ outcome: string; location: string; totalBytes: number }> = [];
+    const ctrl = new RecordingController(
+      {
+        onSalvageResolved: (res) =>
+          events.push({
+            outcome: res.outcome,
+            location: res.location,
+            totalBytes: res.totalBytes,
+          }),
+      },
+      {
+        queryStatus,
+        salvagePollIntervalMs: 12,
+        salvagePollMaxAttempts: 3,
+      }
+    );
+
+    ctrl.trackPendingSalvage("rec-slow-salvage", "disk busy");
+    await new Promise((r) => setTimeout(r, 90));
+
+    // After 3 polls returning "salvaging", outcome MUST stay "pending_salvage" (NEVER "failed"!)
+    // and the recording ID MUST remain tracked for manual recheck!
+    expect(callNum).toBe(3);
+    expect(events).toEqual([
+      { outcome: "pending_salvage", location: "", totalBytes: 0 },
+    ]);
+    expect(ctrl.pendingSalvageCount).toBe(1);
+    expect(ctrl.pendingSalvageIds).toEqual(["rec-slow-salvage"]);
+
+    // Manual recheck on call #4 discovers "partial_salvaged" and emits final "partial" outcome!
+    const recheckOut = await ctrl.recheckPendingSalvages();
+    expect(callNum).toBe(4);
+    expect(ctrl.pendingSalvageCount).toBe(0);
+    expect(recheckOut[0].outcome).toBe("partial");
+    expect(recheckOut[0].location).toBe("/rec/delayed_partial.webm");
+    expect(events[1]).toEqual({
+      outcome: "partial",
+      location: "/rec/delayed_partial.webm",
+      totalBytes: 8192,
+    });
+
+    ctrl.dispose();
+  });
+
+  it("P2-03 (v0.2.33): manual stop followed immediately by leaving the call STILL delivers final outcome via onSalvageResolved", async () => {
+    let finishManualStop!: (res: { outcome: "saved"; recordingId: string; location: string; totalBytes: number }) => void;
+    const stopSpy = vi.fn(
+      () =>
+        new Promise<{ outcome: "saved"; recordingId: string; location: string; totalBytes: number }>((resolve) => {
+          finishManualStop = resolve;
+        })
+    );
+
+    const resolved: Array<{ outcome: string; location: string; totalBytes: number }> = [];
+    let currentEpoch = 1;
+
+    const ctrl = new RecordingController(
+      {
+        onSalvageResolved: (res) =>
+          resolved.push({
+            outcome: res.outcome,
+            location: res.location,
+            totalBytes: res.totalBytes,
+          }),
+      },
+      {
+        startRecording: async () => ({ id: "rec-manual-leave", stop: stopSpy }),
+      }
+    );
+
+    // 1. Start recording
+    await ctrl.toggle({
+      roomId: "r1",
+      targetStream: dummyStream,
+      getCallEpoch: () => currentEpoch,
+    });
+    expect(ctrl.currentPhase).toBe("recording");
+
+    // 2. User clicks Stop Recording (disk flush is pending)
+    const stopPromise = ctrl.toggle({
+      roomId: "r1",
+      targetStream: dummyStream,
+      getCallEpoch: () => currentEpoch,
+    });
+    expect(ctrl.currentPhase).toBe("stopping");
+
+    // 3. User immediately clicks Leave BEFORE manual stop completes!
+    currentEpoch = 2;
+    ctrl.forceStopDetached(1000);
+    expect(ctrl.currentPhase).toBe("idle");
+
+    // 4. Manual stop finishes saving -> onSalvageResolved MUST fire with "saved" & location!
+    finishManualStop({
+      outcome: "saved",
+      recordingId: "rec-manual-leave",
+      location: "/rec/ok.webm",
+      totalBytes: 2048,
+    });
+    const toggleRes = await stopPromise;
+    expect(toggleRes.kind).toBe("stopped");
+    if (toggleRes.kind === "stopped") {
+      expect(toggleRes.detachedNotified).toBe(true);
+    }
+    expect(resolved).toEqual([
+      { outcome: "saved", location: "/rec/ok.webm", totalBytes: 2048 },
+    ]);
+
+    ctrl.dispose();
+  });
 });

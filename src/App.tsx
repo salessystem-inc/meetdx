@@ -225,68 +225,68 @@ export const App: React.FC = () => {
       onShareChange: setActiveShare,
     });
   }
+  const presentRecordingOutcome = useCallback(
+    (
+      res: {
+        outcome: string;
+        location: string;
+        totalBytes: number;
+        error?: string;
+      },
+      reason?: string
+    ) => {
+      const sizeMb = (res.totalBytes / 1024 / 1024).toFixed(2);
+      const loc = detectInitialLocale();
+      if (res.outcome === "saved" && res.location) {
+        setNotice(
+          reason
+            ? translate(loc, "recordingAutoStoppedNotice", {
+                reason,
+                location: res.location,
+              })
+            : translate(loc, "recordingSavedNotice", {
+                location: res.location,
+                sizeMb,
+              })
+        );
+      } else if (res.outcome === "download_started" && res.location) {
+        setNotice(
+          translate(loc, "recordingDownloadStartedNotice", {
+            location: res.location,
+            sizeMb,
+          })
+        );
+      } else if (res.outcome === "partial" && res.location) {
+        setNotice(
+          translate(loc, "recordingPartialNotice", {
+            reason: res.error ?? reason ?? "partial",
+            location: res.location,
+            sizeMb,
+          })
+        );
+      } else if (res.outcome === "pending_salvage") {
+        setNotice(
+          translate(loc, "recordingPendingSalvageNotice", {
+            reason: res.error ?? reason ?? "disk busy",
+          })
+        );
+      } else {
+        setError(
+          translate(loc, "recordingFailedError", {
+            reason: res.error ?? reason ?? "no data saved",
+          })
+        );
+      }
+    },
+    []
+  );
+
   const recCtrlRef = useRef<RecordingController | null>(null);
   if (!recCtrlRef.current) {
     recCtrlRef.current = new RecordingController({
       onPhaseChange: setRecordingPhase,
-      onAutoStop: (reason, res) => {
-        const sizeMb = (res.totalBytes / 1024 / 1024).toFixed(2);
-        const loc = detectInitialLocale();
-        if (res.outcome === "saved" && res.location) {
-          setNotice(
-            translate(loc, "recordingAutoStoppedNotice", {
-              reason,
-              location: res.location,
-            })
-          );
-        } else if (res.outcome === "partial" && res.location) {
-          setNotice(
-            translate(loc, "recordingPartialNotice", {
-              reason: res.error ?? reason,
-              location: res.location,
-              sizeMb,
-            })
-          );
-        } else if (res.outcome === "pending_salvage") {
-          setNotice(
-            translate(loc, "recordingPendingSalvageNotice", {
-              reason: res.error ?? reason,
-            })
-          );
-        } else {
-          setError(
-            translate(loc, "recordingFailedError", {
-              reason: res.error ?? reason,
-            })
-          );
-        }
-      },
-      onSalvageResolved: (res) => {
-        const sizeMb = (res.totalBytes / 1024 / 1024).toFixed(2);
-        const loc = detectInitialLocale();
-        if (res.outcome === "saved" && res.location) {
-          setNotice(
-            translate(loc, "recordingSavedNotice", {
-              location: res.location,
-              sizeMb,
-            })
-          );
-        } else if (res.outcome === "partial" && res.location) {
-          setNotice(
-            translate(loc, "recordingPartialNotice", {
-              reason: res.error ?? "partial",
-              location: res.location,
-              sizeMb,
-            })
-          );
-        } else {
-          setError(
-            translate(loc, "recordingFailedError", {
-              reason: res.error ?? "no data saved",
-            })
-          );
-        }
-      },
+      onAutoStop: (reason, res) => presentRecordingOutcome(res, reason),
+      onSalvageResolved: (res) => presentRecordingOutcome(res),
       onError: (err) => setError(err.message),
     });
   }
@@ -897,39 +897,8 @@ export const App: React.FC = () => {
         targetStream,
         getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
       });
-      if (
-        res.kind === "stopped" &&
-        (mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch
-      ) {
-        const sizeMb = (res.totalBytes / 1024 / 1024).toFixed(2);
-        if (res.outcome === "saved") {
-          setNotice(
-            t("recordingSavedNotice", {
-              location: res.location,
-              sizeMb,
-            })
-          );
-        } else if (res.outcome === "partial") {
-          setNotice(
-            t("recordingPartialNotice", {
-              reason: res.error ?? "partial",
-              location: res.location,
-              sizeMb,
-            })
-          );
-        } else if (res.outcome === "pending_salvage") {
-          setNotice(
-            t("recordingPendingSalvageNotice", {
-              reason: res.error ?? "disk busy",
-            })
-          );
-        } else {
-          setError(
-            t("recordingFailedError", {
-              reason: res.error ?? "no data saved",
-            })
-          );
-        }
+      if (res.kind === "stopped" && !res.detachedNotified) {
+        presentRecordingOutcome(res);
       }
     } catch (e) {
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {

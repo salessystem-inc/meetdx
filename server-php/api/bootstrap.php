@@ -2328,30 +2328,45 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
         $pdo->exec('PRAGMA temp_store = MEMORY;');
 
         if ($hasOwner) {
-            // Atomically create `meta`, claim OR verify `owner_instance_id` inside BEGIN IMMEDIATE,
-            // and ALWAYS re-read the committed value before writing the initialized marker.
+            // P2-04 (v0.2.33): Read-only fast path for already-initialized DBs (ZERO write lock!).
+            // In SQLite WAL mode, SELECT runs concurrently even while another worker holds BEGIN IMMEDIATE.
             $actualOwnerStr = '';
-            $pdo->exec('BEGIN IMMEDIATE;');
             try {
-                $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
-                $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
-                $stmt->execute([':owner' => $ownerInstanceId]);
+                $fastStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
+                $fastOwner = $fastStmt !== false ? $fastStmt->fetchColumn() : false;
+                if ($fastStmt !== false) {
+                    $fastStmt->closeCursor();
+                }
+                $actualOwnerStr = is_string($fastOwner) ? trim($fastOwner) : '';
+            } catch (PDOException) {
+                // `meta` table does not exist yet on a brand-new DB -> fall through to atomic init
+                $actualOwnerStr = '';
+            }
 
-                $ownerStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
-                $actualOwner = $ownerStmt !== false ? $ownerStmt->fetchColumn() : false;
-                if ($ownerStmt !== false) {
-                    $ownerStmt->closeCursor();
-                }
-                $actualOwnerStr = is_string($actualOwner) ? trim($actualOwner) : '';
-                $pdo->exec('COMMIT;');
-            } catch (Throwable $txErr) {
+            if ($actualOwnerStr === '') {
+                // First-time initialization only: atomically create `meta`, claim owner, and re-verify
+                $pdo->exec('BEGIN IMMEDIATE;');
                 try {
-                    $pdo->exec('ROLLBACK;');
-                } catch (Throwable) {
-                    // ignore
+                    $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+                    $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
+                    $stmt->execute([':owner' => $ownerInstanceId]);
+
+                    $ownerStmt = $pdo->query("SELECT value FROM meta WHERE key = 'owner_instance_id'");
+                    $actualOwner = $ownerStmt !== false ? $ownerStmt->fetchColumn() : false;
+                    if ($ownerStmt !== false) {
+                        $ownerStmt->closeCursor();
+                    }
+                    $actualOwnerStr = is_string($actualOwner) ? trim($actualOwner) : '';
+                    $pdo->exec('COMMIT;');
+                } catch (Throwable $txErr) {
+                    try {
+                        $pdo->exec('ROLLBACK;');
+                    } catch (Throwable) {
+                        // ignore
+                    }
+                    $pdo = null;
+                    throw $txErr;
                 }
-                $pdo = null;
-                throw $txErr;
             }
 
             if ($actualOwnerStr !== $ownerInstanceId) {
@@ -2366,7 +2381,9 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
                     'DB_MISMATCH'
                 );
             }
-            meetdx_write_db_initialized_marker($dbPath, $ownerInstanceId);
+            if ($markerPath === null || !is_file($markerPath)) {
+                meetdx_write_db_initialized_marker($dbPath, $ownerInstanceId);
+            }
         }
 
         return $pdo;

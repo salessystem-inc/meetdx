@@ -1776,5 +1776,60 @@ run_test('P2-01 / CI (v0.2.30): Concurrent initialization of same explicit SQLit
     }
 }, $passed, $failed);
 
+run_test('P2-04 / CI (v0.2.33): Steady-state meetdx_open_db() uses read-only owner verification and succeeds without blocking while another writer holds BEGIN IMMEDIATE', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_ro_fastpath_' . bin2hex(random_bytes(5));
+    mkdir($sandbox, 0750, true);
+
+    try {
+        $dbPath = $sandbox . DIRECTORY_SEPARATOR . 'fastpath.sqlite';
+        $instId = 'inst-fastpath';
+
+        // 1. Initial open creates DB, claims owner, and persists initialized marker
+        $seed = meetdx_open_db($dbPath, $instId);
+        $seed = null;
+
+        // 2. Hold an active BEGIN IMMEDIATE write transaction on Connection A!
+        $writer = new PDO('sqlite:' . $dbPath, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+        $writer->exec('PRAGMA busy_timeout = 200;');
+        $writer->exec('BEGIN IMMEDIATE;');
+        $writer->exec("INSERT INTO meta (key, value) VALUES ('write_lock_active', '1') ON CONFLICT(key) DO UPDATE SET value='1'");
+
+        // 3. While Connection A holds the SQLite write lock, Connection B calls meetdx_open_db()!
+        //    If meetdx_open_db() issued BEGIN IMMEDIATE, this would block for 5000ms and throw SQLITE_BUSY!
+        $t0 = microtime(true);
+        $reader = meetdx_open_db($dbPath, $instId);
+        $elapsedMs = (microtime(true) - $t0) * 1000.0;
+        assert_true($elapsedMs < 1000.0, sprintf('steady-state open succeeded immediately under active writer lock (%.1f ms)', $elapsedMs));
+
+        // 4. Rapid steady-state burst (50 consecutive opens under active write lock) stays fast & lock-free
+        $reader = null;
+        $burstStart = microtime(true);
+        for ($i = 0; $i < 50; $i++) {
+            $r = meetdx_open_db($dbPath, $instId);
+            $r = null;
+        }
+        $burstMs = (microtime(true) - $burstStart) * 1000.0;
+        assert_true($burstMs < 3000.0, sprintf('50 steady-state opens completed rapidly under active write lock (%.1f ms)', $burstMs));
+
+        $writer->exec('ROLLBACK;');
+        $writer = null;
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);
