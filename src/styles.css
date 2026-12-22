@@ -553,3 +553,36 @@ select {
   align-items: center;
   gap: 8px;
 }
+
+.banner-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.banner-retained {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.banner-retained-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.banner-retained-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.link-btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}

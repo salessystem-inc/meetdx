@@ -39,6 +39,7 @@ export type RecordingOutcomeKind =
   | "saved"
   | "download_started"
   | "partial"
+  | "partial_download_started"
   | "pending_salvage"
   | "failed";
 
@@ -63,6 +64,7 @@ export interface RecordingStopOutput {
   recordingId?: string;
   location: string;
   totalBytes: number;
+  downloadUrl?: string;
   partial?: boolean;
   error?: string;
 }
@@ -102,7 +104,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.33",
+      version: "0.2.34",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -413,6 +415,17 @@ export async function startPlatformRecording(
             finalizeTimeoutMs,
             "Recording finalize IPC timed out"
           );
+          // P2-04 (v0.2.34): NEVER classify a 0-byte native recording as "saved"
+          if (!result || !result.final_path || result.total_bytes <= 0) {
+            return {
+              outcome: "failed",
+              recordingId: handle.recording_id,
+              location: "",
+              totalBytes: 0,
+              partial: true,
+              error: "No recording data was captured (0 bytes)",
+            };
+          }
           return {
             outcome: "saved",
             recordingId: handle.recording_id,
@@ -460,23 +473,32 @@ export async function startPlatformRecording(
         };
       }
 
-      // P2-03 (v0.2.31): Query `recording_status` whenever stop was attempted, chunks were written,
-      // or abort failed/was busy (skipping redundant status IPC on clean 0-byte start failure abort).
-      const snap =
-        stopAttempted || seq > 0 || abortFailed
-          ? await queryNativeRecordingStatus(
-              handle.recording_id,
-              Math.min(2000, finalizeTimeoutMs)
-            )
-          : null;
+      const shouldQueryStatus = stopAttempted || seq > 0 || abortFailed;
+      const snap = shouldQueryStatus
+        ? await queryNativeRecordingStatus(
+            handle.recording_id,
+            Math.min(2000, finalizeTimeoutMs)
+          )
+        : null;
 
       if (snap) {
-        if (snap.state === "committed" && snap.final_path) {
+        if (snap.state === "committed") {
+          // P2-04: Committed snapshot MUST have > 0 bytes to be classified as "saved"
+          if (snap.final_path && snap.total_bytes > 0) {
+            return {
+              outcome: "saved",
+              recordingId: handle.recording_id,
+              location: snap.final_path,
+              totalBytes: snap.total_bytes,
+            };
+          }
           return {
-            outcome: "saved",
+            outcome: "failed",
             recordingId: handle.recording_id,
-            location: snap.final_path,
-            totalBytes: snap.total_bytes,
+            location: "",
+            totalBytes: 0,
+            partial: true,
+            error: "No recording data was captured (0 bytes)",
           };
         }
         if (snap.state === "partial_salvaged" && snap.final_path && snap.total_bytes > 0) {
@@ -489,7 +511,11 @@ export async function startPlatformRecording(
             error: snap.error ?? errMsg,
           };
         }
-        if (snap.state === "active" || snap.state === "finalizing" || snap.state === "salvaging") {
+        if (
+          snap.state === "active" ||
+          snap.state === "finalizing" ||
+          snap.state === "salvaging"
+        ) {
           return {
             outcome: "pending_salvage",
             recordingId: handle.recording_id,
@@ -511,7 +537,10 @@ export async function startPlatformRecording(
         }
       }
 
-      if (abortIndicatedBusy) {
+      // P2-03 (v0.2.34): If stop was attempted or chunks were written and we could NOT confirm
+      // a definitive failure from Rust (e.g. `recording_status` timed out or returned "unknown"),
+      // NEVER falsely declare "failed" — keep as "pending_salvage" so polling / user recheck resolves it!
+      if (abortIndicatedBusy || shouldQueryStatus) {
         return {
           outcome: "pending_salvage",
           recordingId: handle.recording_id,
@@ -737,33 +766,33 @@ export async function startPlatformRecording(
           ? `meetdx_${roomId}_${Math.floor(Date.now() / 1000)}.webm`
           : "";
 
-      if (
-        blob.size > 0 &&
-        typeof document !== "undefined" &&
-        typeof URL.createObjectURL === "function"
-      ) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      let downloadUrl: string | undefined;
+      if (blob.size > 0 && typeof URL.createObjectURL === "function") {
+        downloadUrl = URL.createObjectURL(blob);
+        if (typeof document !== "undefined") {
+          const a = document.createElement("a");
+          a.href = downloadUrl;
+          a.download = filename;
+          a.click();
+        }
       }
 
-      // P2-05 (v0.2.33): Web browser cannot confirm OS disk save completion -> use "download_started"
-      // for clean completion (manual stop OR natural stream end), and "partial" ONLY on real truncation/error!
+      // P2-05 (v0.2.34): Web browser cannot confirm OS disk save completion ->
+      // use "download_started" for clean completion and "partial_download_started" for partial recordings,
+      // retaining `downloadUrl` so the user can re-download if they cancelled the browser dialog!
       const abnormalReason = webPartialReason;
       const webOutcome: RecordingOutcomeKind =
         blob.size === 0
           ? "failed"
           : abnormalReason
-            ? "partial"
+            ? "partial_download_started"
             : "download_started";
       const out: RecordingStopOutput = {
         outcome: webOutcome,
         recordingId: webRecId,
         location: filename,
         totalBytes: blob.size,
+        ...(downloadUrl ? { downloadUrl } : {}),
         ...(abnormalReason || blob.size === 0
           ? {
               partial: true,

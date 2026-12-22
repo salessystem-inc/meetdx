@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.33)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.34)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.33)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.33 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.34 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.33)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.2.33): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.2.34): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -408,7 +408,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.33)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.2.33): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.2.34): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -545,6 +545,184 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.33)", () => {
       await expect(page.getByTestId("lobby-screen")).toBeVisible();
     } finally {
       await ctx.close();
+    }
+  });
+  test("CI-01 & CI-03 (v0.2.34): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+    browser,
+  }) => {
+    // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
+    const webCtx = await browser.newContext({
+      permissions: ["camera", "microphone"],
+      acceptDownloads: true,
+    });
+    const webPage = await webCtx.newPage();
+
+    try {
+      await webPage.goto("/");
+      await webPage.getByTestId("display-name-input").fill("WebRecUser");
+      await webPage.getByTestId("create-room-btn").click();
+      const webRoomInput = webPage.getByTestId("room-id-input");
+      await expect(webRoomInput).not.toHaveValue("");
+      await webPage.getByTestId("join-room-btn").click();
+      await expect(webPage.getByTestId("call-screen")).toBeVisible();
+
+      await webPage.getByTestId("record-btn").click();
+      await expect(webPage.locator(".status-chip.rec")).toBeVisible({ timeout: 10_000 });
+      await webPage.waitForTimeout(1200);
+
+      // Stop recording -> initial download triggers AND retained re-download banner appears
+      const [firstDownload] = await Promise.all([
+        webPage.waitForEvent("download", { timeout: 15_000 }),
+        webPage.getByTestId("record-btn").click(),
+      ]);
+      expect(firstDownload.suggestedFilename()).toMatch(/^meetdx_.*\.webm$/);
+      await expect(webPage.getByTestId("retained-recordings-banner")).toBeVisible();
+
+      // User clicks "Download Again" button -> second download succeeds from retained Blob URL
+      const [secondDownload] = await Promise.all([
+        webPage.waitForEvent("download", { timeout: 15_000 }),
+        webPage.getByTestId("recording-redownload-btn").click(),
+      ]);
+      expect(secondDownload.suggestedFilename()).toBe(firstDownload.suggestedFilename());
+
+      // User clicks "Clear / Release" -> banner disappears cleanly
+      await webPage.getByTestId("recording-release-btn").click();
+      await expect(webPage.getByTestId("retained-recordings-banner")).toHaveCount(0);
+
+      await webPage.getByTestId("leave-btn").click();
+    } finally {
+      await webCtx.close();
+    }
+
+    // --- Part B: Native pending_salvage -> UI banner appears -> user clicks Check Save Status -> resolves to partial saved ---
+    const tauriCtx = await browser.newContext({
+      permissions: ["camera", "microphone"],
+    });
+    const tauriPage = await tauriCtx.newPage();
+
+    await tauriPage.addInitScript(() => {
+      const state = {
+        salvageResolved: false,
+        statusQueries: 0,
+      };
+      (window as unknown as { __meetdxSetSalvageReady?: () => void }).__meetdxSetSalvageReady =
+        () => {
+          state.salvageResolved = true;
+        };
+
+      (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+        {
+          transformCallback: () => 0,
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === "get_runtime_info") {
+              return {
+                version: "0.2.34",
+                is_portable: true,
+                data_dir: "/tmp/meetdx-e2e",
+                os: "linux",
+                arch: "x86_64",
+              };
+            }
+            if (cmd === "media_check_permissions") {
+              return { screen_capture: "granted", system_audio: "granted", backend: "webview_standard" };
+            }
+            if (cmd === "load_settings") {
+              return {
+                display_name: "NativeRecUser",
+                server_url: "http://127.0.0.1:4173/api",
+                theme: "light",
+                locale: "en",
+                default_audio_muted: false,
+                default_video_muted: false,
+                preferred_audio_device_id: null,
+                preferred_video_device_id: null,
+                preferred_speaker_device_id: null,
+              };
+            }
+            if (cmd === "save_settings") return null;
+            if (cmd === "recording_recover_incomplete") return [];
+            if (cmd === "recording_start") {
+              return {
+                recording_id: "rec_e2e_salvage_1",
+                part_path: "/tmp/meetdx-e2e/rec_e2e_salvage_1.webm.part",
+                final_path: "/tmp/meetdx-e2e/rec_e2e_salvage_1.webm",
+              };
+            }
+            if (cmd === "recording_append_chunk") {
+              return { recording_id: "rec_e2e_salvage_1", last_seq: 1, total_bytes: 4096 };
+            }
+            if (cmd === "recording_stop") {
+              throw new Error("Simulated slow disk flush error");
+            }
+            if (cmd === "recording_abort") {
+              throw new Error("Recording rec_e2e_salvage_1 abort signaled while disk I/O is busy");
+            }
+            if (cmd === "recording_status") {
+              state.statusQueries += 1;
+              const recId = String(args?.recordingId ?? "rec_e2e_salvage_1");
+              if (!state.salvageResolved) {
+                return {
+                  recording_id: recId,
+                  state: "salvaging",
+                  final_path: null,
+                  total_bytes: 0,
+                  error: null,
+                };
+              }
+              return {
+                recording_id: recId,
+                state: "partial_salvaged",
+                final_path: "/tmp/meetdx-e2e/partial_rec_e2e_salvage_1.webm",
+                total_bytes: 4096,
+                error: "Salvaged after slow disk completed",
+              };
+            }
+            return null;
+          },
+        };
+    });
+
+    try {
+      await tauriPage.goto("/");
+      await expect(tauriPage.getByTestId("api-url-input")).toHaveValue(
+        "http://127.0.0.1:4173/api"
+      );
+      await tauriPage.getByTestId("create-room-btn").click();
+      const nativeRoomInput = tauriPage.getByTestId("room-id-input");
+      await expect(nativeRoomInput).not.toHaveValue("");
+      await tauriPage.getByTestId("join-room-btn").click();
+      await expect(tauriPage.getByTestId("call-screen")).toBeVisible();
+
+      // Start & stop recording -> enters pending_salvage -> UI salvage banner & recheck button appear!
+      await tauriPage.getByTestId("record-btn").click();
+      await expect(tauriPage.locator(".status-chip.rec")).toBeVisible({ timeout: 10_000 });
+      await tauriPage.waitForTimeout(800);
+      await tauriPage.getByTestId("record-btn").click();
+
+      await expect(tauriPage.getByTestId("recording-salvage-banner")).toBeVisible({
+        timeout: 10_000,
+      });
+      await expect(tauriPage.getByTestId("recheck-salvage-btn")).toBeVisible();
+
+      // Even after leaving the call back to the lobby, the salvage banner MUST remain visible!
+      await tauriPage.getByTestId("leave-btn").click();
+      await expect(tauriPage.getByTestId("lobby-screen")).toBeVisible();
+      await expect(tauriPage.getByTestId("recording-salvage-banner")).toBeVisible();
+
+      // Now disk salvage completes in Rust -> user clicks "Check Save Status" -> banner clears & saved path shown!
+      await tauriPage.evaluate(() => {
+        (window as unknown as { __meetdxSetSalvageReady?: () => void }).__meetdxSetSalvageReady?.();
+      });
+      await tauriPage.getByTestId("recheck-salvage-btn").click();
+
+      await expect(tauriPage.getByTestId("recording-salvage-banner")).toHaveCount(0, {
+        timeout: 10_000,
+      });
+      await expect(tauriPage.getByTestId("notice-banner")).toContainText(
+        "/tmp/meetdx-e2e/partial_rec_e2e_salvage_1.webm"
+      );
+    } finally {
+      await tauriCtx.close();
     }
   });
 });

@@ -389,6 +389,8 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     expect(autoStops2.length).toBe(1);
     expect(autoStops2[0].totalBytes).toBe(1200);
     const stopRes2 = await rec2.stop();
+    expect(stopRes2.outcome).toBe("partial_download_started");
+    expect(stopRes2.downloadUrl).toBe("blob:web-rec");
     expect(stopRes2.totalBytes).toBe(1200);
     expect(stopRes2.partial).toBe(true);
   });
@@ -441,6 +443,8 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     const mrW = FakeMediaRecorder.instances[1];
     mrW.emitChunk(100);
     const resW = await recWeb.stop();
+    expect(resW.outcome).toBe("partial_download_started");
+    expect(resW.downloadUrl).toBe("blob:web-to");
     expect(resW.partial).toBe(true);
     expect(resW.error).toContain("timed out");
     expect(resW.totalBytes).toBe(100);
@@ -458,6 +462,8 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     });
     FakeMediaRecorder.instances[0].emitChunk(800);
     const resAsync = await recAsync.stop();
+    expect(resAsync.outcome).toBe("partial_download_started");
+    expect(resAsync.downloadUrl).toBe("blob:web-trunc");
     expect(resAsync.totalBytes).toBe(800);
     expect(resAsync.partial).toBe(true);
     expect(resAsync.error).toContain("memory limit");
@@ -469,6 +475,8 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     });
     FakeMediaRecorder.instances[1].emitChunk(800);
     const resSync = await recSync.stop();
+    expect(resSync.outcome).toBe("partial_download_started");
+    expect(resSync.downloadUrl).toBe("blob:web-trunc");
     expect(resSync.totalBytes).toBe(800);
     expect(resSync.partial).toBe(true);
     expect(resSync.error).toContain("memory limit");
@@ -613,5 +621,58 @@ describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
     const res2 = await rec2.stop();
     expect(res2.outcome).toBe("download_started");
     expect(res2.partial).toBeUndefined();
+  });
+  it("P2-03 / CI (v0.2.34): keeps outcome='pending_salvage' (NEVER 'failed') when recording_stop times out, recording_abort returns null, AND recording_status times out", async () => {
+    installFakeRecorder(true);
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "recording_start") {
+        return { recording_id: "rec_unknown_st", part_path: "/u.part", final_path: "/u.webm" };
+      }
+      if (cmd === "recording_append_chunk") {
+        return { recording_id: "rec_unknown_st", last_seq: 1, total_bytes: 1024 };
+      }
+      if (cmd === "recording_stop") {
+        return new Promise(() => {}); // Times out
+      }
+      if (cmd === "recording_abort") {
+        return null; // Already removed or unknown to abort
+      }
+      if (cmd === "recording_status") {
+        return new Promise(() => {}); // Status query ALSO times out!
+      }
+      return {};
+    });
+
+    const rec = await startPlatformRecording("room-status-to", dummyStream, {
+      finalizeTimeoutMs: 40,
+    });
+    FakeMediaRecorder.instances[0].emitChunk(1024);
+    await new Promise((r) => setTimeout(r, 15));
+
+    const res = await rec.stop();
+    expect(res.outcome).toBe("pending_salvage");
+    expect(res.recordingId).toBe("rec_unknown_st");
+  });
+
+  it("P2-04 / CI (v0.2.34): rejects 0-byte native recording_stop response as outcome='failed' (NEVER 'saved')", async () => {
+    installFakeRecorder(true);
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "recording_start") {
+        return { recording_id: "rec_zero_native", part_path: "/z.part", final_path: "/z.webm" };
+      }
+      if (cmd === "recording_stop") {
+        return { final_path: "/z.webm", total_bytes: 0 };
+      }
+      return {};
+    });
+
+    const rec = await startPlatformRecording("room-zero-native", dummyStream);
+    const res = await rec.stop();
+    expect(res.outcome).toBe("failed");
+    expect(res.totalBytes).toBe(0);
+    expect(res.location).toBe("");
+    expect(res.error).toContain("0 bytes");
   });
 });

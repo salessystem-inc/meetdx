@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.2.34 (2026-12-23)
+v0.2.33 徹底レビュー（2回連続 P0: 0件 / P1: 0件）の録画結果管理・通知・UI 導線に関する全 8 項目（P2 5件・CI 3件）をすべて実装・検証し、v0.2 系の仕上げを完了したリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 録画回収待ちの再確認 UI と永続管理 (`src/media/recordingController.ts`, `src/App.tsx`, `src/i18n/messages.ts`, `src/styles.css`)**:
+  - `RecordingController` に `localStorage`（`meetdx.pendingRecordingSalvages.v1`）による回収待ち録画 ID の永続化・起動時復元（24 時間 TTL・上限 20 件）を追加。アプリ再起動後も未確定だった回収状況を自動再照会。
+  - `App.tsx` の通話画面・ロビー画面の双方に回収待ちバナー（`recording-salvage-banner`）と「保存状況を確認 / Check Save Status」ボタン（`recheck-salvage-btn`）を実装し、`recheckPendingSalvages()` への利用者導線を確立。
+- **P2-02 退室後の録画停止・開始失敗時の通知保証 (`src/media/recordingController.ts`)**: `forceStopDetached()` の `.catch()`、録画開始待ち中退室時の遅着 `rec.stop()` の全終了経路（成功・部分・回収待ち・0バイト失敗・例外）、開始処理自体の退室後例外、および手動停止中退室時の `rec.stop()` 例外すべてで `onSalvageResolved` 経由の通知を保証。
+- **P2-03 録画保存結果が不明な場合の失敗誤判定防止 (`src/media/platformMedia.ts`)**: `recording_stop` 実行後またはチャンク書き込み後に `recording_abort` が `null` を返し、`recording_status` 照会自体もタイムアウト／`"unknown"` となった場合は、確定失敗を受信していないため `outcome: "failed"` とせず `outcome: "pending_salvage"` として維持。
+- **P2-04 ネイティブ版の 0 バイト録画の正常保存防止 (`src-tauri/src/media/recorder.rs`, `src/media/platformMedia.ts`, `src/media/recordingController.ts`)**: Rust の `stop_internal()` で実書き込みバイト数が 0 の場合は正式ファイルへ昇格せず `.part`/`.meta.json` を削除して `state: "failed"` を記録・エラー返却。TS 側でも `total_bytes <= 0` の `recording_stop` / `committed` を `"saved"` にせず `"failed"` へ正規化。
+- **P2-05 Web 部分録画のダウンロード開始と保存完了の区別・再ダウンロード対応 (`src/media/platformMedia.ts`, `src/media/recordingController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - `RecordingOutcomeKind` に `"partial_download_started"` を追加し、Web 部分録画では「部分録画データのダウンロードを開始しました（ブラウザ側で保存完了をご確認ください）」と明示表示。
+  - Web 録画の Blob URL（`downloadUrl`）を 5 秒で自動破棄せず、`RecordingController` の容量・件数制限付き保持リスト（最大 3 件 / 512 MiB）で管理。画面上のバナー（`retained-recordings-banner`）から「再ダウンロード」および明示「解放」（`URL.revokeObjectURL`）が可能に。
+
+### CI・回帰テスト拡充
+- **Rust Tauri 単体テスト（17 件）**: 0 バイト録画の `stop()` が正式ファイルを作らずエラー＋`status().state == "failed"` になるテストを追加。
+- **Vitest ユニットテスト（82 件）**: `platformMedia.test.ts`（`recording_status` タイムアウト時の `pending_salvage` 維持、ネイティブ 0 バイトの `failed` 判定、Web 部分録画の `partial_download_started`＋`downloadUrl`）、`recordingController.test.ts`（ストレージ永続化＆再起動復元、`forceStopDetached` / 遅着開始の例外通知、Web 保持録画の再ダウンロード＆解放時の `revokeObjectURL`）を追加。
+- **Playwright E2E（5 件）**: Test 5 を新設し、① 実 Web 録画後の再ダウンロードバナー表示→「再ダウンロード」クリック→実ダウンロード成功→「解放」クリック、② 模擬 Tauri IPC での録画回収待ちバナー表示→退室後もロビーで維持→ユーザーが「保存状況を確認」ボタンクリック→部分保存結果表示＆バナー消去を一貫検証。
+
 ## v0.2.33 (2026-12-23)
 v0.2.32 徹底レビュー（P0: 0件 / P1: 0件）で残った全 5 件の P2 および 3 件の CI 項目をすべて解消し、v0.3 系実機 QA へ移行する準備を完了させたリリースです。
 

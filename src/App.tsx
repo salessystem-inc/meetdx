@@ -26,6 +26,7 @@ import {
 import {
   RecordingController,
   type RecordingPhase,
+  type RetainedWebRecording,
 } from "./media/recordingController";
 import {
   ScreenShareController,
@@ -215,6 +216,8 @@ export const App: React.FC = () => {
   const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
   const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
   const [recordingPhase, setRecordingPhase] = useState<RecordingPhase>("idle");
+  const [pendingSalvageIds, setPendingSalvageIds] = useState<string[]>([]);
+  const [retainedRecordings, setRetainedRecordings] = useState<RetainedWebRecording[]>([]);
 
   const clientRef = useRef<MeetClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -256,6 +259,14 @@ export const App: React.FC = () => {
             sizeMb,
           })
         );
+      } else if (res.outcome === "partial_download_started" && res.location) {
+        setNotice(
+          translate(loc, "recordingPartialDownloadStartedNotice", {
+            reason: res.error ?? reason ?? "partial",
+            location: res.location,
+            sizeMb,
+          })
+        );
       } else if (res.outcome === "partial" && res.location) {
         setNotice(
           translate(loc, "recordingPartialNotice", {
@@ -287,6 +298,8 @@ export const App: React.FC = () => {
       onPhaseChange: setRecordingPhase,
       onAutoStop: (reason, res) => presentRecordingOutcome(res, reason),
       onSalvageResolved: (res) => presentRecordingOutcome(res),
+      onPendingSalvageChange: setPendingSalvageIds,
+      onRetainedRecordingsChange: setRetainedRecordings,
       onError: (err) => setError(err.message),
     });
   }
@@ -470,6 +483,10 @@ export const App: React.FC = () => {
         );
       }
     });
+    if (recCtrlRef.current && recCtrlRef.current.pendingSalvageCount > 0) {
+      setPendingSalvageIds(recCtrlRef.current.pendingSalvageIds);
+      void recCtrlRef.current.recheckPendingSalvages();
+    }
 
     const onBeforeUnload = () => {
       fileTransferRef.current?.dispose();
@@ -937,6 +954,61 @@ export const App: React.FC = () => {
       }`
     : t("editionWeb");
 
+  const renderRecordingActionBanners = () => (
+    <>
+      {pendingSalvageIds.length > 0 && (
+        <div className="banner info banner-actions" data-testid="recording-salvage-banner">
+          <span>
+            {t("recordingSalvageBanner", { count: String(pendingSalvageIds.length) })}
+          </span>
+          <button
+            type="button"
+            className="small-btn"
+            data-testid="recheck-salvage-btn"
+            onClick={() => {
+              void recCtrlRef.current?.recheckPendingSalvages();
+            }}
+          >
+            {t("recordingRecheckBtn")}
+          </button>
+        </div>
+      )}
+      {retainedRecordings.length > 0 && (
+        <div className="banner info banner-retained" data-testid="retained-recordings-banner">
+          {retainedRecordings.map((rec) => (
+            <div key={rec.id} className="banner-retained-row">
+              <span>
+                {t("recordingRetainedLabel", {
+                  kind: rec.partial ? t("recordingKindPartial") : t("recordingKindFull"),
+                  filename: rec.filename,
+                  sizeMb: (rec.totalBytes / 1024 / 1024).toFixed(2),
+                })}
+              </span>
+              <span className="banner-retained-actions">
+                <a
+                  href={rec.downloadUrl}
+                  download={rec.filename}
+                  className="small-btn link-btn"
+                  data-testid="recording-redownload-btn"
+                >
+                  {t("recordingRedownloadBtn")}
+                </a>
+                <button
+                  type="button"
+                  className="small-btn"
+                  data-testid="recording-release-btn"
+                  onClick={() => recCtrlRef.current?.releaseRetainedRecording(rec.id)}
+                >
+                  {t("recordingDismissBtn")}
+                </button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+
   if (!inCall) {
     return (
       <div className="lobby-shell" data-testid="lobby-screen" data-core-wasm={coreIsWasm ? "true" : "false"}>
@@ -1050,8 +1122,9 @@ export const App: React.FC = () => {
                 {terminationNotice}
               </div>
             )}
-            {notice && <div className="banner info">{notice}</div>}
-            {error && <div className="banner error">{error}</div>}
+            {notice && <div className="banner info" data-testid="notice-banner">{notice}</div>}
+            {error && <div className="banner error" data-testid="error-banner">{error}</div>}
+            {renderRecordingActionBanners()}
 
             <label className="field">
               <span>{t("apiUrlLabel")}</span>
@@ -1188,8 +1261,9 @@ export const App: React.FC = () => {
           {t("enableAudioPrompt")}
         </button>
       )}
-      {notice && <div className="banner info">{notice}</div>}
-      {error && <div className="banner error">{error}</div>}
+      {notice && <div className="banner info" data-testid="notice-banner">{notice}</div>}
+      {error && <div className="banner error" data-testid="error-banner">{error}</div>}
+      {renderRecordingActionBanners()}
 
       <div className="call-body">
         <main className="stage-grid">

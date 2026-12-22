@@ -284,4 +284,167 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
 
     ctrl.dispose();
   });
+  it("P2-01 / CI (v0.2.34): persists pending salvage IDs to storage and restores + rechecks them cleanly after app restart", async () => {
+    const storeMap = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => storeMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storeMap.set(k, v);
+      },
+    };
+
+    // Session 1: recording enters pending_salvage, then app closes (dispose)
+    const ctrl1 = new RecordingController(
+      {},
+      {
+        persistStorage: fakeStorage,
+        queryStatus: async (id) => ({
+          recording_id: id,
+          state: "salvaging",
+          final_path: null,
+          total_bytes: 0,
+          error: null,
+        }),
+        salvagePollIntervalMs: 500,
+      }
+    );
+    ctrl1.trackPendingSalvage("rec-persist-42", "disk slow");
+    expect(ctrl1.pendingSalvageIds).toEqual(["rec-persist-42"]);
+    ctrl1.dispose();
+
+    // Session 2 (simulated app restart): restores "rec-persist-42" and recheck resolves it!
+    const resolved: Array<{ outcome: string; location: string; totalBytes: number }> = [];
+    const ctrl2 = new RecordingController(
+      {
+        onSalvageResolved: (r) =>
+          resolved.push({
+            outcome: r.outcome,
+            location: r.location,
+            totalBytes: r.totalBytes,
+          }),
+      },
+      {
+        persistStorage: fakeStorage,
+        queryStatus: async (id) => ({
+          recording_id: id,
+          state: "committed",
+          final_path: "/rec/finished_42.webm",
+          total_bytes: 9000,
+          error: null,
+        }),
+      }
+    );
+    expect(ctrl2.pendingSalvageIds).toEqual(["rec-persist-42"]);
+    await ctrl2.recheckPendingSalvages();
+    expect(ctrl2.pendingSalvageCount).toBe(0);
+    expect(resolved).toEqual([
+      { outcome: "saved", location: "/rec/finished_42.webm", totalBytes: 9000 },
+    ]);
+    ctrl2.dispose();
+  });
+
+  it("P2-02 / CI (v0.2.34): guarantees onSalvageResolved(failed) when detached stop throws OR late-start stop fails after leave", async () => {
+    const resolved: Array<{ outcome: string; error?: string }> = [];
+    const ctrl = new RecordingController(
+      {
+        onSalvageResolved: (r) => resolved.push({ outcome: r.outcome, error: r.error }),
+      },
+      {
+        persistStorage: null,
+        startRecording: async () => ({
+          id: "rec-throw-detached",
+          stop: async () => {
+            throw new Error("I/O error on detached stop");
+          },
+        }),
+      }
+    );
+
+    // Case 1: Active recording -> user leaves -> detached rec.stop() rejects -> MUST notify failed!
+    await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+    ctrl.forceStopDetached(1000);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(resolved).toEqual([
+      { outcome: "failed", error: "I/O error on detached stop" },
+    ]);
+
+    // Case 2: Recording starting -> user leaves -> start resolves late & rec.stop() returns 0-byte failure -> MUST notify!
+    resolved.length = 0;
+    let resolveLateStart!: (r: ActiveLocalRecording) => void;
+    const ctrl2 = new RecordingController(
+      {
+        onSalvageResolved: (r) => resolved.push({ outcome: r.outcome, error: r.error }),
+      },
+      {
+        persistStorage: null,
+        startRecording: () =>
+          new Promise<ActiveLocalRecording>((resolve) => {
+            resolveLateStart = resolve;
+          }),
+      }
+    );
+    const pStart = ctrl2.toggle({ roomId: "r2", targetStream: dummyStream, getCallEpoch: () => 1 });
+    ctrl2.forceStopDetached(1000);
+    resolveLateStart({
+      id: "rec-late-zero",
+      stop: async () => ({ outcome: "saved", location: "/empty.webm", totalBytes: 0 }),
+    });
+    await pStart;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(resolved.length).toBe(1);
+    expect(resolved[0].outcome).toBe("failed");
+
+    ctrl.dispose();
+    ctrl2.dispose();
+  });
+
+  it("P2-05 / CI (v0.2.34): retains Web partial_download_started URL for re-download and revokes ObjectURL on explicit release", async () => {
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    try {
+      const retainedLists: number[] = [];
+      const ctrl = new RecordingController(
+        {
+          onRetainedRecordingsChange: (list) => retainedLists.push(list.length),
+        },
+        {
+          persistStorage: null,
+          startRecording: async () => ({
+            id: "web-partial-1",
+            stop: async () => ({
+              outcome: "partial_download_started" as const,
+              recordingId: "web-partial-1",
+              location: "meetdx_room_partial.webm",
+              downloadUrl: "blob:web-partial-1",
+              totalBytes: 4096,
+              partial: true,
+              error: "Web recording memory limit reached",
+            }),
+          }),
+        }
+      );
+
+      await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+      const stopped = await ctrl.toggle({
+        roomId: "r1",
+        targetStream: dummyStream,
+        getCallEpoch: () => 1,
+      });
+      expect(stopped.kind).toBe("stopped");
+      if (stopped.kind === "stopped") {
+        expect(stopped.outcome).toBe("partial_download_started");
+        expect(stopped.downloadUrl).toBe("blob:web-partial-1");
+      }
+      expect(ctrl.retainedRecordings.length).toBe(1);
+      expect(ctrl.retainedRecordings[0].partial).toBe(true);
+      expect(revokeSpy).not.toHaveBeenCalled();
+
+      ctrl.releaseRetainedRecording("web-partial-1");
+      expect(ctrl.retainedRecordings.length).toBe(0);
+      expect(revokeSpy).toHaveBeenCalledWith("blob:web-partial-1");
+      expect(retainedLists).toEqual([1, 0]);
+      ctrl.dispose();
+    } finally {
+      revokeSpy.mockRestore();
+    }
+  });
 });

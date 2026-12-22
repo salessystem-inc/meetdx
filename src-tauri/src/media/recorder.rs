@@ -606,6 +606,29 @@ impl RecorderManager {
 
             drop(rec.file);
 
+            // P2-04 (v0.2.34): NEVER promote a 0-byte recording as a committed final file!
+            let disk_bytes = fs::metadata(&rec.part_path)
+                .map(|m| m.len())
+                .unwrap_or(rec.total_bytes);
+            let actual_bytes = rec.total_bytes.max(disk_bytes);
+            if actual_bytes == 0 {
+                let _ = fs::remove_file(&rec.part_path);
+                let _ = fs::remove_file(&rec.meta_path);
+                *phase_guard = SlotPhase::Aborted;
+                drop(phase_guard);
+                drop(inner_guard);
+                let err_msg = "No recording data was captured (0 bytes)".to_string();
+                self.record_outcome(RecordingStatusSnapshot {
+                    recording_id: recording_id.to_string(),
+                    state: "failed".to_string(),
+                    final_path: None,
+                    total_bytes: 0,
+                    error: Some(err_msg.clone()),
+                });
+                self.remove_slot(recording_id);
+                return Err(err_msg);
+            }
+
             if let Err(e) = fs::rename(&rec.part_path, &rec.final_path) {
                 let err_msg = format!("Failed to finalize recording file: {e}");
                 *phase_guard = SlotPhase::Aborted;
@@ -615,7 +638,7 @@ impl RecorderManager {
                     recording_id: recording_id.to_string(),
                     state: "failed".to_string(),
                     final_path: Some(rec.part_path.to_string_lossy().into_owned()),
-                    total_bytes: rec.total_bytes,
+                    total_bytes: actual_bytes,
                     error: Some(err_msg.clone()),
                 });
                 self.remove_slot(recording_id);
@@ -629,14 +652,14 @@ impl RecorderManager {
             let res = RecordingResult {
                 recording_id: recording_id.to_string(),
                 final_path: final_path_str.clone(),
-                total_bytes: rec.total_bytes,
+                total_bytes: actual_bytes,
                 duration_sec,
             };
             self.record_outcome(RecordingStatusSnapshot {
                 recording_id: recording_id.to_string(),
                 state: "committed".to_string(),
                 final_path: Some(final_path_str),
-                total_bytes: rec.total_bytes,
+                total_bytes: actual_bytes,
                 error: None,
             });
             Ok(res)
@@ -1285,6 +1308,35 @@ mod tests {
         assert_eq!(final_st.state, "partial_salvaged");
         assert_eq!(final_st.total_bytes, 20);
         assert_eq!(final_st.final_path.as_deref(), Some(res.final_path.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p2_04_v0234_stop_rejects_zero_byte_recording_and_cleans_temp_files() {
+        let dir = make_temp_dir("zero_byte");
+        let mgr = RecorderManager::default();
+
+        let h = mgr
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-zero".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+
+        // Stop immediately with 0 bytes written -> MUST fail, NOT promote an empty final file
+        let err = mgr.stop(&h.recording_id).unwrap_err();
+        assert!(err.contains("0 bytes"));
+        assert!(!Path::new(&h.final_path).exists());
+        assert!(!Path::new(&h.part_path).exists());
+
+        let st = mgr.status(&h.recording_id);
+        assert_eq!(st.state, "failed");
+        assert_eq!(st.total_bytes, 0);
+        assert!(st.final_path.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

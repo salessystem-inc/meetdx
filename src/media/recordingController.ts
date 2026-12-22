@@ -10,16 +10,31 @@ import {
 
 export type RecordingPhase = "idle" | "starting" | "recording" | "stopping";
 
+export interface RetainedWebRecording {
+  id: string;
+  filename: string;
+  downloadUrl: string;
+  totalBytes: number;
+  partial: boolean;
+  error?: string;
+}
+
 export interface RecordingControllerCallbacks {
   onPhaseChange?: (phase: RecordingPhase) => void;
   onAutoStop?: (reason: string, result: RecordingStopOutput) => void;
   /**
-   * Fires when a detached stop (manual stop followed by leave, direct leave while recording,
-   * late start aborted on leave) or a `pending_salvage` recording produces an outcome update.
+   * Fires on every detached termination (leaving during start/recording/manual-stop,
+   * start/stop errors after leave) and whenever a pending salvage resolves or rechecks.
    */
   onSalvageResolved?: (result: RecordingStopOutput) => void;
   onPendingSalvageChange?: (recordingIds: string[]) => void;
+  onRetainedRecordingsChange?: (recordings: RetainedWebRecording[]) => void;
   onError?: (err: Error) => void;
+}
+
+export interface StorageLike {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
 }
 
 export interface RecordingControllerDeps {
@@ -31,6 +46,10 @@ export interface RecordingControllerDeps {
   queryStatus?: (recordingId: string) => Promise<NativeRecordingStatus | null>;
   salvagePollIntervalMs?: number;
   salvagePollMaxAttempts?: number;
+  /** Storage backend for persisting pending salvage IDs across reloads/restarts */
+  persistStorage?: StorageLike | null;
+  maxRetainedWebRecordings?: number;
+  maxRetainedWebRecordingBytes?: number;
 }
 
 export type ToggleRecordingResult =
@@ -41,9 +60,9 @@ export type ToggleRecordingResult =
       recordingId?: string;
       location: string;
       totalBytes: number;
+      downloadUrl?: string;
       partial?: boolean;
       error?: string;
-      /** True if the call epoch changed while stopping and `onSalvageResolved` already notified the UI */
       detachedNotified?: boolean;
     }
   | { kind: "ignored" };
@@ -51,40 +70,81 @@ export type ToggleRecordingResult =
 interface PendingSalvageRecord {
   recordingId: string;
   fallbackError?: string;
+  createdAtMs: number;
   timer: ReturnType<typeof setTimeout> | null;
   timedOut: boolean;
 }
 
+interface PersistedPendingEntry {
+  recordingId: string;
+  fallbackError?: string;
+  createdAtMs: number;
+}
+
+export const PENDING_SALVAGES_STORAGE_KEY = "meetdx.pendingRecordingSalvages.v1";
 const DEFAULT_SALVAGE_POLL_INTERVAL_MS = 1000;
 const DEFAULT_SALVAGE_POLL_MAX_ATTEMPTS = 30;
+const DEFAULT_MAX_RETAINED_WEB_RECORDINGS = 3;
+const DEFAULT_MAX_RETAINED_WEB_RECORDING_BYTES = 512 * 1024 * 1024; // 512 MiB
+const MAX_PERSISTED_PENDING_SALVAGES = 20;
+const PERSISTED_PENDING_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 
 function normalizeOutput(
   res: RecordingStopOutput,
   fallbackId?: string
 ): RecordingStopOutput {
-  const outcome: RecordingOutcomeKind =
+  let outcome: RecordingOutcomeKind =
     res.outcome ??
     (res.totalBytes <= 0 && !res.location
       ? "failed"
       : res.partial
         ? "partial"
         : "saved");
+
+  // P2-04 (v0.2.34): Never treat a 0-byte recording as saved/downloaded/partial
+  if (
+    (outcome === "saved" ||
+      outcome === "download_started" ||
+      outcome === "partial" ||
+      outcome === "partial_download_started") &&
+    res.totalBytes <= 0
+  ) {
+    outcome = "failed";
+  }
+
   return {
     outcome,
     recordingId: res.recordingId ?? fallbackId,
-    location: res.location,
-    totalBytes: res.totalBytes,
-    ...(res.partial ? { partial: true } : {}),
-    ...(res.error ? { error: res.error } : {}),
+    location: outcome === "failed" ? "" : res.location,
+    totalBytes: outcome === "failed" ? 0 : res.totalBytes,
+    ...(res.downloadUrl && outcome !== "failed" ? { downloadUrl: res.downloadUrl } : {}),
+    ...(res.partial || outcome === "failed" ? { partial: true } : {}),
+    ...(res.error
+      ? { error: res.error }
+      : outcome === "failed"
+        ? { error: "No recording data was captured (0 bytes)" }
+        : {}),
   };
 }
 
+function getDefaultStorage(): StorageLike | null {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage !== null) {
+      return localStorage;
+    }
+  } catch {
+    // ignore restricted storage environments
+  }
+  return null;
+}
+
 /**
- * P2-02 & P2-03 (v0.2.33): Strict recording state machine (`idle -> starting -> recording -> stopping`)
- * with:
- *  - Accurate `"salvaging"` handling (never mistaking active salvage for `aborted_empty` or `failed`)
- *  - Non-destructive poll timeout (keeps `pending_salvage` + exposes `recheckPendingSalvages()`)
- *  - Guaranteed outcome delivery even if user leaves mid-manual-stop or mid-start!
+ * P2-01..P2-05 (v0.2.34): Recording State Machine with:
+ *  - Persistent `pendingSalvages` across app reloads/restarts + UI recheck support (P2-01)
+ *  - Guaranteed outcome notifications across ALL post-leave error/cancel/stop paths (P2-02)
+ *  - Accurate `"salvaging"` polling & non-destructive timeout handling
+ *  - Strict 0-byte rejection (P2-04)
+ *  - Bounded Web recording `downloadUrl` retention for safe re-download & explicit release (P2-05)
  */
 export class RecordingController {
   private readonly callbacks: RecordingControllerCallbacks;
@@ -98,11 +158,15 @@ export class RecordingController {
   ) => Promise<NativeRecordingStatus | null>;
   private readonly salvagePollIntervalMs: number;
   private readonly salvagePollMaxAttempts: number;
+  private readonly storage: StorageLike | null;
+  private readonly maxRetainedWebRecordings: number;
+  private readonly maxRetainedWebRecordingBytes: number;
 
   private phase: RecordingPhase = "idle";
   private activeRec: ActiveLocalRecording | null = null;
   private recordingEpoch = 0;
   private pendingSalvages = new Map<string, PendingSalvageRecord>();
+  private retainedWebRecordings: RetainedWebRecording[] = [];
   private disposed = false;
 
   constructor(
@@ -120,6 +184,18 @@ export class RecordingController {
       1,
       deps.salvagePollMaxAttempts ?? DEFAULT_SALVAGE_POLL_MAX_ATTEMPTS
     );
+    this.storage =
+      deps.persistStorage !== undefined ? deps.persistStorage : getDefaultStorage();
+    this.maxRetainedWebRecordings = Math.max(
+      1,
+      deps.maxRetainedWebRecordings ?? DEFAULT_MAX_RETAINED_WEB_RECORDINGS
+    );
+    this.maxRetainedWebRecordingBytes = Math.max(
+      1024,
+      deps.maxRetainedWebRecordingBytes ?? DEFAULT_MAX_RETAINED_WEB_RECORDING_BYTES
+    );
+
+    this.restorePersistedPendingSalvages();
   }
 
   public get currentPhase(): RecordingPhase {
@@ -140,6 +216,10 @@ export class RecordingController {
 
   public get pendingSalvageIds(): string[] {
     return Array.from(this.pendingSalvages.keys());
+  }
+
+  public get retainedRecordings(): RetainedWebRecording[] {
+    return [...this.retainedWebRecordings];
   }
 
   public async toggle(params: {
@@ -166,12 +246,11 @@ export class RecordingController {
       try {
         const rawRes = await rec.stop();
         const res = normalizeOutput(rawRes, rec.id);
+        this.retainWebDownloadIfPresent(res);
         if (res.outcome === "pending_salvage" && res.recordingId) {
           this.trackPendingSalvage(res.recordingId, res.error);
         }
 
-        // P2-03 (v0.2.33): If user left the call while manual stop was still flushing to disk,
-        // emit the final outcome via `onSalvageResolved` so the notification is NEVER lost!
         const leftDuringStop =
           params.getCallEpoch() !== myCallEpoch ||
           this.getRecordingEpoch() !== myRecEpoch;
@@ -185,10 +264,37 @@ export class RecordingController {
           ...(res.recordingId ? { recordingId: res.recordingId } : {}),
           location: res.location,
           totalBytes: res.totalBytes,
+          ...(res.downloadUrl ? { downloadUrl: res.downloadUrl } : {}),
           ...(res.partial ? { partial: true } : {}),
           ...(res.error ? { error: res.error } : {}),
           ...(leftDuringStop ? { detachedNotified: true } : {}),
         };
+      } catch (stopErr) {
+        // P2-02 (v0.2.34): If user left during manual stop and stop() throws, NEVER lose the error notification!
+        const leftDuringStop =
+          params.getCallEpoch() !== myCallEpoch ||
+          this.getRecordingEpoch() !== myRecEpoch;
+        if (leftDuringStop && !this.disposed) {
+          this.callbacks.onSalvageResolved?.({
+            outcome: "failed",
+            recordingId: rec.id,
+            location: "",
+            totalBytes: 0,
+            partial: true,
+            error: stopErr instanceof Error ? stopErr.message : String(stopErr),
+          });
+          return {
+            kind: "stopped",
+            outcome: "failed",
+            recordingId: rec.id,
+            location: "",
+            totalBytes: 0,
+            partial: true,
+            error: stopErr instanceof Error ? stopErr.message : String(stopErr),
+            detachedNotified: true,
+          };
+        }
+        throw stopErr;
       } finally {
         if (this.getRecordingEpoch() === myRecEpoch) {
           this.setPhase("idle");
@@ -209,6 +315,7 @@ export class RecordingController {
         ...params.options,
         onAutoStop: (reason, rawRes) => {
           const res = normalizeOutput(rawRes);
+          this.retainWebDownloadIfPresent(res);
           if (res.outcome === "pending_salvage" && res.recordingId) {
             this.trackPendingSalvage(res.recordingId, res.error ?? reason);
           }
@@ -239,20 +346,29 @@ export class RecordingController {
         this.getRecordingEpoch() !== myRecEpoch ||
         this.getPhase() !== "starting"
       ) {
-        // P2-03: Late recording handle resolved after user left -> stop cleanly AND report/track result!
+        // P2-02 (v0.2.34): Late recording handle resolved after leave -> stop AND notify ALL outcomes (including failure/exception)!
         void rec
           .stop()
           .then((rawRes) => {
             if (this.disposed) return;
             const res = normalizeOutput(rawRes, rec.id);
+            this.retainWebDownloadIfPresent(res);
             if (res.outcome === "pending_salvage" && res.recordingId) {
               this.trackPendingSalvage(res.recordingId, res.error);
-              this.callbacks.onSalvageResolved?.(res);
-            } else if (res.totalBytes > 0) {
-              this.callbacks.onSalvageResolved?.(res);
             }
+            this.callbacks.onSalvageResolved?.(res);
           })
-          .catch(() => {});
+          .catch((stopErr) => {
+            if (this.disposed) return;
+            this.callbacks.onSalvageResolved?.({
+              outcome: "failed",
+              recordingId: rec.id,
+              location: "",
+              totalBytes: 0,
+              partial: true,
+              error: stopErr instanceof Error ? stopErr.message : String(stopErr),
+            });
+          });
         return { kind: "ignored" };
       }
 
@@ -260,8 +376,22 @@ export class RecordingController {
       this.setPhase("recording");
       return { kind: "started" };
     } catch (err) {
+      const leftDuringStart =
+        params.getCallEpoch() !== myCallEpoch ||
+        this.getRecordingEpoch() !== myRecEpoch;
       if (this.getRecordingEpoch() === myRecEpoch) {
         this.setPhase("idle");
+      }
+      // P2-02 (v0.2.34): If user already left when startRecording() rejected, still notify via onSalvageResolved!
+      if (leftDuringStart && !this.disposed) {
+        this.callbacks.onSalvageResolved?.({
+          outcome: "failed",
+          location: "",
+          totalBytes: 0,
+          partial: true,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return { kind: "ignored" };
       }
       throw err;
     }
@@ -272,12 +402,22 @@ export class RecordingController {
     snap: NativeRecordingStatus,
     fallbackError?: string
   ): RecordingStopOutput | null {
-    if (snap.state === "committed" && snap.final_path) {
+    if (snap.state === "committed") {
+      if (snap.final_path && snap.total_bytes > 0) {
+        return {
+          outcome: "saved",
+          recordingId,
+          location: snap.final_path,
+          totalBytes: snap.total_bytes,
+        };
+      }
       return {
-        outcome: "saved",
+        outcome: "failed",
         recordingId,
-        location: snap.final_path,
-        totalBytes: snap.total_bytes,
+        location: "",
+        totalBytes: 0,
+        partial: true,
+        error: "No recording data was captured (0 bytes)",
       };
     }
     if (snap.state === "partial_salvaged" && snap.final_path && snap.total_bytes > 0) {
@@ -300,16 +440,9 @@ export class RecordingController {
         error: snap.error ?? fallbackError ?? "Recording salvage failed",
       };
     }
-    // "active" | "finalizing" | "salvaging" | "unknown" -> still in progress / unresolved
     return null;
   }
 
-  /**
-   * P2-02 (v0.2.33): Polls `recording_status` while Rust is `"active" | "finalizing" | "salvaging"`.
-   * If `salvagePollMaxAttempts` is reached without a terminal result, NEVER misclassifies as `"failed"`!
-   * Instead keeps the entry in `pendingSalvages` (`timedOut: true`) and emits `outcome: "pending_salvage"`
-   * so the user can trigger `recheckPendingSalvages()` or wait for next startup recovery.
-   */
   public trackPendingSalvage(recordingId: string, fallbackError?: string): void {
     if (this.disposed || !recordingId) {
       return;
@@ -322,24 +455,26 @@ export class RecordingController {
     const record: PendingSalvageRecord = existing ?? {
       recordingId,
       fallbackError,
+      createdAtMs: Date.now(),
       timer: null,
       timedOut: false,
     };
     record.timedOut = false;
     this.pendingSalvages.set(recordingId, record);
+    this.persistPendingSalvages();
     this.emitPendingSalvageList();
 
     let attempt = 0;
     const pollOnce = async () => {
       if (this.disposed) {
-        this.removePendingSalvage(recordingId);
+        this.stopSalvageTimerOnly(recordingId);
         return;
       }
       record.timer = null;
       attempt += 1;
       const snap = await this.queryStatusFn(recordingId).catch(() => null);
       if (this.disposed) {
-        this.removePendingSalvage(recordingId);
+        this.stopSalvageTimerOnly(recordingId);
         return;
       }
 
@@ -357,9 +492,9 @@ export class RecordingController {
       }
 
       if (attempt >= this.salvagePollMaxAttempts) {
-        // P2-02: Do NOT declare `"failed"` on poll limit! Keep pending for manual recheck / restart recovery.
         record.timedOut = true;
         record.timer = null;
+        this.persistPendingSalvages();
         this.emitPendingSalvageList();
         this.callbacks.onSalvageResolved?.({
           outcome: "pending_salvage",
@@ -369,7 +504,7 @@ export class RecordingController {
           partial: true,
           error:
             record.fallbackError ??
-            "Recording salvage is still in progress; re-check status or restart app once disk completes.",
+            "Recording salvage is still in progress; click Check Save Status or restart app once disk completes.",
         });
         return;
       }
@@ -384,9 +519,6 @@ export class RecordingController {
     }, this.salvagePollIntervalMs);
   }
 
-  /**
-   * P2-02 (v0.2.33): Manually re-queries `recording_status` for all pending/timed-out salvage IDs.
-   */
   public async recheckPendingSalvages(): Promise<RecordingStopOutput[]> {
     if (this.disposed) return [];
     const results: RecordingStopOutput[] = [];
@@ -401,17 +533,45 @@ export class RecordingController {
           results.push(terminal);
           continue;
         }
+        // If Rust no longer knows this ID (e.g. after app restart where startup recovery already ran),
+        // clear the stale entry without falsely claiming failure if it was older than restart.
+        if (snap.state === "unknown") {
+          this.removePendingSalvage(id);
+          continue;
+        }
       }
-      results.push({
+      const stillPending: RecordingStopOutput = {
         outcome: "pending_salvage",
         recordingId: id,
         location: "",
         totalBytes: 0,
         partial: true,
         error: record.fallbackError ?? "Recording salvage is still in progress",
-      });
+      };
+      this.callbacks.onSalvageResolved?.(stillPending);
+      results.push(stillPending);
     }
     return results;
+  }
+
+  /**
+   * P2-05 (v0.2.34): Releases a retained Web recording Blob URL explicitly when the user dismisses it.
+   */
+  public releaseRetainedRecording(id: string): void {
+    const idx = this.retainedWebRecordings.findIndex((r) => r.id === id);
+    if (idx < 0) return;
+    const [removed] = this.retainedWebRecordings.splice(idx, 1);
+    this.revokeUrlSafe(removed.downloadUrl);
+    this.callbacks.onRetainedRecordingsChange?.([...this.retainedWebRecordings]);
+  }
+
+  public releaseAllRetainedRecordings(): void {
+    if (this.retainedWebRecordings.length === 0) return;
+    for (const item of this.retainedWebRecordings) {
+      this.revokeUrlSafe(item.downloadUrl);
+    }
+    this.retainedWebRecordings = [];
+    this.callbacks.onRetainedRecordingsChange?.([]);
   }
 
   public forceStopDetached(timeoutMs = 10_000): void {
@@ -426,12 +586,24 @@ export class RecordingController {
         .then((rawRes) => {
           if (this.disposed) return;
           const res = normalizeOutput(rawRes, rec.id);
+          this.retainWebDownloadIfPresent(res);
           if (res.outcome === "pending_salvage" && res.recordingId) {
             this.trackPendingSalvage(res.recordingId, res.error);
           }
           this.callbacks.onSalvageResolved?.(res);
         })
-        .catch(() => {});
+        .catch((stopErr) => {
+          // P2-02 (v0.2.34): NEVER swallow stop errors after leaving a call!
+          if (this.disposed) return;
+          this.callbacks.onSalvageResolved?.({
+            outcome: "failed",
+            recordingId: rec.id,
+            location: "",
+            totalBytes: 0,
+            partial: true,
+            error: stopErr instanceof Error ? stopErr.message : String(stopErr),
+          });
+        });
       void Promise.race([
         stopPromise,
         new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
@@ -442,12 +614,130 @@ export class RecordingController {
   public dispose(): void {
     this.disposed = true;
     this.forceStopDetached(1000);
+    // Keep persisted pending salvage IDs in storage so next app launch can recheck them; only clear timers!
     for (const rec of this.pendingSalvages.values()) {
       if (rec.timer !== null) {
         clearTimeout(rec.timer);
+        rec.timer = null;
       }
     }
     this.pendingSalvages.clear();
+    this.releaseAllRetainedRecordings();
+  }
+
+  private retainWebDownloadIfPresent(res: RecordingStopOutput): void {
+    if (
+      this.disposed ||
+      !res.downloadUrl ||
+      !res.location ||
+      res.totalBytes <= 0 ||
+      (res.outcome !== "download_started" &&
+        res.outcome !== "partial_download_started")
+    ) {
+      return;
+    }
+    const id = res.recordingId ?? `web_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    // Avoid duplicates
+    const existingIdx = this.retainedWebRecordings.findIndex((r) => r.id === id);
+    if (existingIdx >= 0) {
+      this.revokeUrlSafe(this.retainedWebRecordings[existingIdx].downloadUrl);
+      this.retainedWebRecordings.splice(existingIdx, 1);
+    }
+
+    this.retainedWebRecordings.push({
+      id,
+      filename: res.location,
+      downloadUrl: res.downloadUrl,
+      totalBytes: res.totalBytes,
+      partial: res.outcome === "partial_download_started" || Boolean(res.partial),
+      ...(res.error ? { error: res.error } : {}),
+    });
+
+    // Enforce count and total byte budgets by evicting oldest retained recordings first
+    let totalBytes = this.retainedWebRecordings.reduce((acc, r) => acc + r.totalBytes, 0);
+    while (
+      this.retainedWebRecordings.length > 1 &&
+      (this.retainedWebRecordings.length > this.maxRetainedWebRecordings ||
+        totalBytes > this.maxRetainedWebRecordingBytes)
+    ) {
+      const evicted = this.retainedWebRecordings.shift();
+      if (evicted) {
+        totalBytes -= evicted.totalBytes;
+        this.revokeUrlSafe(evicted.downloadUrl);
+      }
+    }
+
+    this.callbacks.onRetainedRecordingsChange?.([...this.retainedWebRecordings]);
+  }
+
+  private revokeUrlSafe(url: string): void {
+    try {
+      if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private restorePersistedPendingSalvages(): void {
+    if (!this.storage) return;
+    try {
+      const raw = this.storage.getItem(PENDING_SALVAGES_STORAGE_KEY);
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const now = Date.now();
+      for (const entry of parsed) {
+        if (
+          entry &&
+          typeof entry === "object" &&
+          typeof (entry as PersistedPendingEntry).recordingId === "string"
+        ) {
+          const item = entry as PersistedPendingEntry;
+          const created =
+            typeof item.createdAtMs === "number" && Number.isFinite(item.createdAtMs)
+              ? item.createdAtMs
+              : now;
+          if (now - created <= PERSISTED_PENDING_TTL_MS && item.recordingId.trim() !== "") {
+            this.pendingSalvages.set(item.recordingId, {
+              recordingId: item.recordingId,
+              fallbackError:
+                typeof item.fallbackError === "string" ? item.fallbackError : undefined,
+              createdAtMs: created,
+              timer: null,
+              timedOut: true,
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore malformed storage
+    }
+  }
+
+  private persistPendingSalvages(): void {
+    if (!this.storage) return;
+    try {
+      const entries: PersistedPendingEntry[] = Array.from(this.pendingSalvages.values())
+        .slice(-MAX_PERSISTED_PENDING_SALVAGES)
+        .map((r) => ({
+          recordingId: r.recordingId,
+          ...(r.fallbackError ? { fallbackError: r.fallbackError } : {}),
+          createdAtMs: r.createdAtMs,
+        }));
+      this.storage.setItem(PENDING_SALVAGES_STORAGE_KEY, JSON.stringify(entries));
+    } catch {
+      // ignore quota/private-mode storage errors
+    }
+  }
+
+  private stopSalvageTimerOnly(recordingId: string): void {
+    const rec = this.pendingSalvages.get(recordingId);
+    if (rec && rec.timer !== null) {
+      clearTimeout(rec.timer);
+      rec.timer = null;
+    }
   }
 
   private removePendingSalvage(recordingId: string): void {
@@ -457,6 +747,7 @@ export class RecordingController {
       clearTimeout(rec.timer);
     }
     this.pendingSalvages.delete(recordingId);
+    this.persistPendingSalvages();
     this.emitPendingSalvageList();
   }
 
