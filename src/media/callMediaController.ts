@@ -500,14 +500,6 @@ export class CallMediaController {
     }
     this.partialAcquireStreams.clear();
 
-    this.lobbyAbort?.abort();
-    this.lobbyAbort = null;
-    this.epochMediaAbort?.abort();
-    this.epochMediaAbort = null;
-    for (const partial of Array.from(this.partialAcquireStreams)) {
-      stopAllTracks(partial);
-    }
-    this.partialAcquireStreams.clear();
     for (const pending of Array.from(this.pendingStreams)) {
       stopAllTracks(pending);
     }
@@ -693,6 +685,14 @@ export class CallMediaController {
     this.activeClient = null;
     this.epochSwitchChain = Promise.resolve();
     this.clearTrackEndedListeners();
+    this.lobbyAbort?.abort();
+    this.lobbyAbort = null;
+    this.epochMediaAbort?.abort();
+    this.epochMediaAbort = null;
+    for (const partial of Array.from(this.partialAcquireStreams)) {
+      stopAllTracks(partial);
+    }
+    this.partialAcquireStreams.clear();
     for (const pending of Array.from(this.pendingStreams)) {
       stopAllTracks(pending);
     }

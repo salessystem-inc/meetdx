@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.2.25 (2026-12-22)
+- **TypeScript strict 型チェック修正 (`TS2339`) および `dispose()` 解放漏れ修正 (`src/media/callMediaController.ts`)**: v0.2.24 適用時に `leaveCall()` 内で `lobbyAbort`・`epochMediaAbort`・`partialAcquireStreams` の解放ブロックが二重挿入され（`null` 代入後の再参照で `never` 型エラー）、一方 `dispose()` 側への解放処理が抜けていた箇所を正しく分離・配置。
+
 ## v0.2.24 (2026-12-22)
 v0.2.23 徹底レビューの全 10 項目（P1 2件・P2 6件・CI 2件）をすべて実装・検証した、録画エンジン正常系回復＆画面共有ロールバック＆初期設置保護の完成リリースです。
 
