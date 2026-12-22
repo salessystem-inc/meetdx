@@ -177,6 +177,34 @@ function meetdx_resolve_instance_id(
     return 'inst_' . $slug . '_' . $shortHash;
 }
 
+const MEETDX_MIGRATED_SENTINEL_PREFIX = 'MEETDX_DB_MIGRATED_READONLY_SENTINEL';
+
+/**
+ * Checks whether a path is a MeetDX retired-DB read-only sentinel (>=4KiB non-SQLite marker).
+ */
+function meetdx_is_migrated_sentinel(string $path): bool
+{
+    if (!is_file($path)) {
+        return false;
+    }
+    $fp = @fopen($path, 'rb');
+    if ($fp === false) {
+        return false;
+    }
+    $head = (string) @fread($fp, strlen(MEETDX_MIGRATED_SENTINEL_PREFIX));
+    fclose($fp);
+    return $head === MEETDX_MIGRATED_SENTINEL_PREFIX;
+}
+
+/**
+ * Generates a >=4KiB non-SQLite sentinel payload so SQLite (even under privileged UIDs)
+ * immediately rejects legacy opens/writes with SQLITE_NOTADB (26) instead of creating an empty DB.
+ */
+function meetdx_build_migrated_sentinel_payload(): string
+{
+    return str_repeat(MEETDX_MIGRATED_SENTINEL_PREFIX . "\n", 120);
+}
+
 function meetdx_read_db_owner_instance_id(string $dbPath): ?string
 {
     if (!is_file($dbPath) || !extension_loaded('pdo_sqlite')) {
@@ -315,7 +343,7 @@ function meetdx_migrate_legacy_sqlite(
         'error'    => null,
     ];
 
-    if (!is_file($sourcePath) || is_file($targetPath)) {
+    if (!is_file($sourcePath) || meetdx_is_migrated_sentinel($sourcePath) || is_file($targetPath)) {
         return $resultBase;
     }
 
@@ -375,8 +403,10 @@ function meetdx_migrate_legacy_sqlite(
     }
 
     $tmpTarget = $targetPath . '.migrating.' . bin2hex(random_bytes(6));
+    $sentinelTmp = dirname($sourcePath) . DIRECTORY_SEPARATOR . '.meetdx_sentinel_' . bin2hex(random_bytes(6)) . '.tmp';
     $backupDir = null;
     $srcPdo = null;
+    $promotedTarget = false;
 
     try {
         clearstatcache(true);
@@ -389,7 +419,7 @@ function meetdx_migrate_legacy_sqlite(
                 'error'    => null,
             ];
         }
-        if (!is_file($sourcePath)) {
+        if (!is_file($sourcePath) || meetdx_is_migrated_sentinel($sourcePath)) {
             return $resultBase;
         }
 
@@ -523,28 +553,45 @@ function meetdx_migrate_legacy_sqlite(
             $beforeCommitHook($tmpTarget, $srcPdo);
         }
 
+        // Prepare >=4KiB read-only non-SQLite sentinel file in the same directory as $sourcePath
+        // so rename($sentinelTmp, $sourcePath) is an atomic POSIX replace with ZERO gap!
+        if (@file_put_contents($sentinelTmp, meetdx_build_migrated_sentinel_payload()) === false) {
+            throw new RuntimeException('Failed to write legacy DB retirement sentinel file.');
+        }
+        @chmod($sentinelTmp, 0444);
+
         // Step 5: Atomically promote verified snapshot to targetPath (while source EXCLUSIVE lock is STILL held!)
         if (!@rename($tmpTarget, $targetPath)) {
             throw new RuntimeException('Failed to atomically commit migrated SQLite file.');
         }
+        $promotedTarget = true;
 
-        // Step 6: Remove original source DB. On Unix, unlink BEFORE releasing $srcPdo so zero
-        // window exists for a legacy writer; on Windows, release $srcPdo right before unlink.
+        // Step 6: Retire original source DB atomically into the read-only non-SQLite sentinel so NO
+        // legacy PHP process can re-create an empty SQLite DB or split-brain write at $sourcePath.
         if (DIRECTORY_SEPARATOR === '/') {
-            foreach (['', '-wal', '-shm'] as $suffix) {
-                $orig = $sourcePath . $suffix;
-                if (is_file($orig) && !@unlink($orig)) {
-                    @rename($orig, $orig . '.migrated.' . time());
+            if (!@rename($sentinelTmp, $sourcePath)) {
+                throw new RuntimeException('Failed to retire legacy SQLite DB into read-only sentinel.');
+            }
+            foreach (['-wal', '-shm'] as $suffix) {
+                $side = $sourcePath . $suffix;
+                if (is_file($side) && !@unlink($side)) {
+                    throw new RuntimeException('Failed to remove legacy SQLite sidecar: ' . $suffix);
                 }
             }
             $srcPdo = null;
         } else {
             $srcPdo = null;
-            foreach (['', '-wal', '-shm'] as $suffix) {
-                $orig = $sourcePath . $suffix;
-                if (is_file($orig) && !@unlink($orig)) {
-                    @rename($orig, $orig . '.migrated.' . time());
+            foreach (['-wal', '-shm'] as $suffix) {
+                $side = $sourcePath . $suffix;
+                if (is_file($side) && !@unlink($side)) {
+                    throw new RuntimeException('Failed to remove legacy SQLite sidecar: ' . $suffix);
                 }
+            }
+            if (is_file($sourcePath) && !@unlink($sourcePath)) {
+                throw new RuntimeException('Failed to remove legacy SQLite DB prior to sentinel placement.');
+            }
+            if (!@rename($sentinelTmp, $sourcePath)) {
+                throw new RuntimeException('Failed to place legacy DB retirement sentinel.');
             }
         }
 
@@ -566,6 +613,13 @@ function meetdx_migrate_legacy_sqlite(
             $srcPdo = null;
         }
 
+        if ($promotedTarget && is_file($targetPath)) {
+            @unlink($targetPath);
+        }
+        if (is_file($sentinelTmp)) {
+            @chmod($sentinelTmp, 0644);
+            @unlink($sentinelTmp);
+        }
         foreach (['', '-wal', '-shm'] as $suffix) {
             if (is_file($tmpTarget . $suffix)) {
                 @unlink($tmpTarget . $suffix);
@@ -651,7 +705,7 @@ function meetdx_resolve_db_path(
 
             if (!is_file($targetPath)) {
                 $legacyPublicDb = $installDir . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
-                if (is_file($legacyPublicDb)) {
+                if (is_file($legacyPublicDb) && !meetdx_is_migrated_sentinel($legacyPublicDb)) {
                     $migration = meetdx_migrate_legacy_sqlite(
                         $legacyPublicDb,
                         $targetPath,
@@ -660,7 +714,7 @@ function meetdx_resolve_db_path(
                     );
                 } else {
                     $legacySharedDb = $outsideRoot . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
-                    if (is_file($legacySharedDb)) {
+                    if (is_file($legacySharedDb) && !meetdx_is_migrated_sentinel($legacySharedDb)) {
                         $dbOwner = meetdx_read_db_owner_instance_id($legacySharedDb);
                         $explicitAdopt = (bool) ($config['adopt_legacy_shared_db'] ?? false);
                         $ignoreShared = (bool) ($config['ignore_legacy_shared_db'] ?? false);
@@ -1244,6 +1298,14 @@ function meetdx_enforce_storage_protection(
 
 function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
 {
+    if (meetdx_is_migrated_sentinel($dbPath)) {
+        throw new ApiException(
+            'This legacy SQLite path has been migrated to isolated storage and retired.',
+            503,
+            'DB_MIGRATED'
+        );
+    }
+
     $dir = dirname($dbPath);
     if (!is_dir($dir)) {
         if (!mkdir($dir, 0750, true) && !is_dir($dir)) {

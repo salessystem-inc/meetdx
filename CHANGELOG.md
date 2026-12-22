@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.2.16 (2026-12-22)
+v0.2.15 徹底レビューの全 8 項目（P1 2件・P2 4件・CI 2件）をすべて実装・検証した、退室時メディア終了保証＆DB 移行完結リリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 全メディア・画面共有・録画への会議世代管理適用と即時停止**:
+  - `src/App.tsx` の `openOrStopScreenShare()`・`startNativeSource()`・`toggleRecording()`・`handleJoin()`・`handleSwitchInCallDevices()` すべてに `callEpochRef` 世代検証を適用。許可待ち中に退室・強制退室・別会議再入室が発生した場合、遅れて取得された `MediaStream` や録画ハンドルを即時停止し、別会議へ一切混入させない構造を確立。
+  - Web 版のブラウザ側「共有を停止」押下時にも `share.stop()` を確実に呼び、残存システム音声トラックを解放。
+  - `cleanupCallResources()` を同期即時実行へ刷新し、`callEpochRef` 更新・カメラ／マイク／画面共有トラック停止・ファイル転送破棄・ロビー復帰を録画保存（`rec.stop()` 完了待ち）にブロックされず即座に完了。
+- **P1-02 SQLite 移行完了後の旧 DB 再作成防止と退避失敗時の fail-closed**:
+  - `server-php/api/bootstrap.php` の `meetdx_migrate_legacy_sqlite()` で、移行コミット直後に旧 DB パスを 4 KiB 以上の読み取り専用・非 SQLite センチネル（`MEETDX_DB_MIGRATED_READONLY_SENTINEL`、`chmod 0444`）へ原子的に置換（Unix では `EXCLUSIVE` ロック保持中に隙間ゼロで置換）。旧 PHP プロセスが旧パスを開こうとしても空 DB を再作成できず即 `SQLITE_NOTADB` で拒否され、`meetdx_open_db()` も `503 DB_MIGRATED` を返却。
+  - センチネル置換や `-wal`/`-shm` 削除に失敗した場合は成功扱いせず、昇格先ターゲットをロールバックして `503 MIGRATION_FAILED` で安全停止。
+
+### P2：重要な不具合の修正
+- **P2-01 ネイティブ受信開始とキャンセルの順序逆転対策**:
+  - TypeScript（`src/rtc/fileTransfer.ts`）で `transfer_receive_begin` の `.then()` 完了時に `aborted`/`disposed` を再確認し、既に中断済みなら補償 `transfer_receive_abort` を即時送信。
+  - Rust（`src-tauri/src/transfer.rs`）にも `pre_aborted` トゥームストーン（上限 256 件 FIFO）を導入し、`abort()` が `begin()` より先に到着しても遅着 `begin()` を `.part` 作成前に拒否。
+- **P2-02 ファイル最終保存処理のタイムアウト・キャンセル**: `FileTransferController` に `finalizeTimeoutMs`（既定 60 秒）と `finalizeTimer`・`committed` フラグを追加。低速ディスクや外付けストレージ異常で `transfer_receive_finish` が応答停止しても、タイムアウトで同時受信枠を解放し送信側へ失敗 ACK を返信（コミット済みファイルは絶対に削除しない）。
+- **P2-03 カメラのみ・マイクのみのデバイス取得対応**: `src/media/deviceManager.ts` の `openCameraMicStream()` を 4 パターン（両方・マイクのみ・カメラのみ・両方なし）＋保存済み `deviceId` 切断時の既定デバイスフォールバックへ拡張。`App.tsx` に `devicechange` 監視と、入室後にマイク／カメラを後から ON にした際の自動取得を追加。
+- **P2-04 デバイス切り替えの直列化・失敗時復旧・トラック解放**: `PeerLink` で送信者ごとの `kind`（`audio` / `video`）を明示管理し、`MeetClient::replaceLocalStreamTracks()` で新ストリームに無い種別の既存送信者を `replaceTrack(null)` で明示解除（`replaceTrack` 失敗時は `attachStream` へ自動フォールバック）。`App.tsx` では `deviceSwitchChainRef`＋`deviceSwitchSeqRef`＋`callEpochRef` で直列化・最新優先・失敗時ロールバックを実装。
+
+### CI・回帰テスト拡充
+- **Playwright E2E（3 件）**: Test 3 として「画面共有の許可待ち＋録画 stop() 応答停止中に強制退室→全カメラ/マイク即時終了→別ルーム再入室→遅着 `getDisplayMedia` 解決時に旧画面共有が即時終了され新ルームへ一切漏洩しない」異常系 E2E を追加。
+- **PHP SQLite 結合テスト（22 件）**: 移行後の旧パス PDO 再接続拒否（`SQLITE_NOTADB`＋`503 DB_MIGRATED`）検証と、退避失敗時のターゲットロールバック検証を追加。
+- **Rust Tauri 単体テスト（10 件）**: `abort()` → `begin()` 順序逆転時の孤立 `.part` ゼロ検証を追加。
+- **Vitest ユニットテスト（39 件）**: `deviceManager.test.ts`（4 件・カメラのみ含む全 4 組合せ）、`fileTransfer.test.ts`（遅延 `begin` 補償 `abort`、最終保存タイムアウト、低速ディスクでの `transfer_credit` ペーシング）、`meetClient.test.ts`（`replaceTrack(null)` による不要音声トラック解放）を追加。
+
 ## v0.2.15 (2026-12-22)
 - **TypeScript strict 型チェック修正 (`TS2580`)**: `src/rtc/fileTransfer.test.ts` の `process.on` / `process.off` 直接参照を `@types/node` 不要な型付き `globalThis` 参照へ変更し、合わせて `vi.hoisted()` で `@tauri-apps/api/core` モック初期化順を整理。
 - **ネイティブ受信側ペース制御 (`transfer_credit` フロー制御)**: `src/rtc/fileTransfer.ts` で Tauri ディスク受信時に `transfer_accept.windowBytes` と `transfer_credit` による受信側駆動のスライドウィンドウ制御を追加。高速回線や 512 MiB 連続送信でも受信側の書き込み速度に合わせて自動ペーシングし、低速ディスクでの書き込みキュー溢れを防止。

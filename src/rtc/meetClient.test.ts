@@ -82,8 +82,16 @@ class FakePeerConnection {
   async getStats(): Promise<Map<string, unknown>> {
     return new Map();
   }
-  addTrack(): RTCRtpSender {
-    return {} as RTCRtpSender;
+  public senders: Array<{ track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> }> = [];
+  addTrack(track: MediaStreamTrack): RTCRtpSender {
+    const sender = {
+      track,
+      replaceTrack: vi.fn(async (next: MediaStreamTrack | null) => {
+        sender.track = next;
+      }),
+    };
+    this.senders.push(sender);
+    return sender as unknown as RTCRtpSender;
   }
   removeTrack(): void {}
   close(): void {
@@ -667,6 +675,92 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     expect(seenIds.length).toBeGreaterThanOrEqual(2);
     expect(seenIds[0].length).toBeGreaterThan(0);
     expect(seenIds[0]).toBe(seenIds[1]);
+
+    await client.leave();
+  });
+  it("P2-04 (v0.2.16): replaceLocalStreamTracks explicitly clears removed audio sender with replaceTrack(null)", async () => {
+    vi.useFakeTimers();
+    const pcs: FakePeerConnection[] = [];
+
+    const mockSignaling = {
+      joinRoom: vi.fn().mockResolvedValue({
+        ok: true,
+        room_id: "room-dev",
+        title: "Dev",
+        peer_id: "peer_a",
+        token: "tok_a",
+        role: "host",
+        mode: "p2p",
+        locked: false,
+        peers: [
+          { peer_id: "peer_a", display_name: "A", role: "host" },
+          { peer_id: "peer_b", display_name: "B", role: "participant" },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 400,
+        heartbeat_interval_ms: 5000,
+        server_time: 1000,
+      }),
+      pollSignals: vi.fn().mockResolvedValue({
+        ok: true,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer_a", display_name: "A", role: "host" },
+          { peer_id: "peer_b", display_name: "B", role: "participant" },
+        ],
+        locked: false,
+        server_time: 1000,
+      }),
+      heartbeat: vi.fn(),
+      sendSignal: vi.fn().mockResolvedValue({ ok: true, signal_id: 1, server_time: 1000 }),
+      leaveRoom: vi.fn().mockResolvedValue(undefined),
+    } as unknown as SignalingClient;
+
+    const audioTrack1 = { kind: "audio", id: "a1", enabled: true, readyState: "live", stop: vi.fn() } as unknown as MediaStreamTrack;
+    const videoTrack1 = { kind: "video", id: "v1", enabled: true, readyState: "live", stop: vi.fn() } as unknown as MediaStreamTrack;
+    const videoTrack2 = { kind: "video", id: "v2", enabled: true, readyState: "live", stop: vi.fn() } as unknown as MediaStreamTrack;
+
+    const initialStream = {
+      id: "stream-av",
+      getTracks: () => [audioTrack1, videoTrack1],
+      getAudioTracks: () => [audioTrack1],
+      getVideoTracks: () => [videoTrack1],
+    } as unknown as MediaStream;
+
+    const camOnlyStream = {
+      id: "stream-v-only",
+      getTracks: () => [videoTrack2],
+      getAudioTracks: () => [],
+      getVideoTracks: () => [videoTrack2],
+    } as unknown as MediaStream;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({
+      roomId: "room-dev",
+      displayName: "A",
+      initialStreams: { camera: initialStream },
+    });
+
+    expect(pcs[0].senders.length).toBe(2);
+    await client.replaceLocalStreamTracks("camera", camOnlyStream);
+
+    // Audio sender MUST have received replaceTrack(null); video sender MUST have received videoTrack2
+    expect(pcs[0].senders[0].replaceTrack).toHaveBeenCalledWith(null);
+    expect(pcs[0].senders[0].track).toBeNull();
+    expect(pcs[0].senders[1].replaceTrack).toHaveBeenCalledWith(videoTrack2);
+    expect(pcs[0].senders[1].track).toBe(videoTrack2);
 
     await client.leave();
   });

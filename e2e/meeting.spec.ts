@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.15)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.16)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.15)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.2.15 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.2.16 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -262,6 +262,146 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.2.15)", () => {
       await hostCtx.close();
       await peerBCtx.close();
       await peerCCtx.close();
+    }
+  });
+  test("P1-01 / CI (v0.2.16): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+    browser,
+  }) => {
+    const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const guestCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
+
+    const hostPage = await hostCtx.newPage();
+    const guestPage = await guestCtx.newPage();
+
+    // Instrument Guest with controllable delayed getDisplayMedia AND stalled MediaRecorder.stop
+    await guestPage.addInitScript(() => {
+      const w = window as unknown as {
+        __meetdxScreenTracks?: MediaStreamTrack[];
+        __meetdxCamTracks?: MediaStreamTrack[];
+        __resolvePendingDisplayMedia?: () => void;
+      };
+      w.__meetdxScreenTracks = [];
+      w.__meetdxCamTracks = [];
+
+      const origGum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = async (constraints?: MediaStreamConstraints) => {
+        const s = await origGum(constraints);
+        for (const tr of s.getTracks()) w.__meetdxCamTracks!.push(tr);
+        return s;
+      };
+
+      // Mock getDisplayMedia that waits until __resolvePendingDisplayMedia() is invoked
+      navigator.mediaDevices.getDisplayMedia = () => {
+        return new Promise<MediaStream>((resolve) => {
+          w.__resolvePendingDisplayMedia = () => {
+            const canvas = document.createElement("canvas");
+            canvas.width = 320;
+            canvas.height = 180;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.fillStyle = "#1d5fd1";
+              ctx.fillRect(0, 0, 320, 180);
+            }
+            const stream = canvas.captureStream(5);
+            for (const tr of stream.getTracks()) {
+              w.__meetdxScreenTracks!.push(tr);
+            }
+            resolve(stream);
+          };
+        });
+      };
+
+      // Make MediaRecorder.stop hang (never fire onstop) to prove Leave does NOT block media teardown
+      const OrigMR = window.MediaRecorder;
+      if (typeof OrigMR === "function") {
+        const origStop = OrigMR.prototype.stop;
+        OrigMR.prototype.stop = function () {
+          // Intentionally stall onstop for this test while still detaching recording
+          void origStop;
+        };
+      }
+    });
+
+    try {
+      await Promise.all([hostPage.goto("/"), guestPage.goto("/")]);
+
+      // Room 1: Host creates & joins, Guest joins
+      await hostPage.getByTestId("display-name-input").fill("HostRoom1");
+      await hostPage.getByTestId("create-room-btn").click();
+      const room1Id = await hostPage.getByTestId("room-id-input").inputValue();
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible();
+
+      await guestPage.getByTestId("display-name-input").fill("GuestA");
+      await guestPage.getByTestId("room-id-input").fill(room1Id);
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible();
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", {
+        timeout: 20_000,
+      });
+
+      // Guest starts recording (whose stop() will stall) AND clicks Screen Share (permission held pending)
+      await guestPage.getByTestId("record-btn").click();
+      await guestPage.getByTestId("screen-share-btn").click();
+
+      // Wait until getDisplayMedia hook is registered and pending
+      await expect(async () => {
+        const pending = await guestPage.evaluate(
+          () => typeof (window as unknown as { __resolvePendingDisplayMedia?: unknown }).__resolvePendingDisplayMedia === "function"
+        );
+        expect(pending).toBe(true);
+      }).toPass({ timeout: 5_000 });
+
+      // Host kicks Guest WHILE screen-share dialog is pending AND recording is active
+      await hostPage.getByTestId("kick-btn-GuestA").click();
+
+      // Guest MUST return to lobby immediately (not blocked by stalled MediaRecorder.stop) with all cam/mic tracks ended
+      await expect(guestPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(guestPage.getByTestId("termination-banner")).toBeVisible();
+
+      const camTracksAfterKick = await guestPage.evaluate(() => {
+        const w = window as unknown as { __meetdxCamTracks?: MediaStreamTrack[] };
+        const tracks = w.__meetdxCamTracks ?? [];
+        return {
+          total: tracks.length,
+          live: tracks.filter((tr) => tr.readyState === "live").length,
+        };
+      });
+      expect(camTracksAfterKick.total).toBeGreaterThanOrEqual(2);
+      expect(camTracksAfterKick.live).toBe(0);
+
+      // Guest now creates & joins a COMPLETELY NEW Room 2
+      await guestPage.getByTestId("room-id-input").fill("");
+      await guestPage.getByTestId("create-room-btn").click();
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible();
+
+      // Now the delayed Room 1 getDisplayMedia permission resolves!
+      await guestPage.evaluate(() => {
+        (window as unknown as { __resolvePendingDisplayMedia?: () => void }).__resolvePendingDisplayMedia?.();
+      });
+
+      // The stale Room 1 screen-share track MUST be stopped immediately and NEVER shown in Room 2!
+      await expect(async () => {
+        const screenState = await guestPage.evaluate(() => {
+          const w = window as unknown as { __meetdxScreenTracks?: MediaStreamTrack[] };
+          const tracks = w.__meetdxScreenTracks ?? [];
+          return {
+            total: tracks.length,
+            live: tracks.filter((tr) => tr.readyState === "live").length,
+          };
+        });
+        expect(screenState.total).toBeGreaterThanOrEqual(1);
+        expect(screenState.live).toBe(0);
+      }).toPass({ timeout: 5_000 });
+
+      await expect(guestPage.getByTestId("local-screen-tile")).toHaveCount(0);
+
+      await hostPage.getByTestId("leave-btn").click();
+      await guestPage.getByTestId("leave-btn").click();
+    } finally {
+      await hostCtx.close();
+      await guestCtx.close();
     }
   });
 });

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ pub const MAX_TRANSFER_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const TEMP_SUBDIR_NAME: &str = ".meetdx_tmp";
 pub const DEFAULT_STALE_PART_MIN_AGE_SEC: u64 = 600;
 const META_APP_TAG: &str = "meetdx";
+const MAX_PRE_ABORTED_TOMBSTONES: usize = 256;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TransferBeginRequest {
@@ -72,6 +73,8 @@ enum TransferEntry {
 #[derive(Default)]
 pub struct TransferManager {
     active: Mutex<HashMap<String, TransferEntry>>,
+    /// P2-01: Bounded FIFO tombstones for transfer IDs aborted before `begin()` arrived.
+    pre_aborted: Mutex<VecDeque<String>>,
     /// Lock ordering invariant: ALWAYS acquire `commit_lock` before `active` (if both needed).
     commit_lock: Mutex<()>,
 }
@@ -331,6 +334,17 @@ impl TransferManager {
         downloads_dir: &Path,
         req: TransferBeginRequest,
     ) -> Result<TransferBeginResponse, String> {
+        // P2-01: Check if abort() arrived before begin() due to async IPC ordering
+        if let Ok(mut tombstones) = self.pre_aborted.lock() {
+            if let Some(pos) = tombstones.iter().position(|id| id == &req.transfer_id) {
+                tombstones.remove(pos);
+                return Err(format!(
+                    "Transfer {} was already aborted before begin",
+                    req.transfer_id
+                ));
+            }
+        }
+
         if req.expected_size > MAX_TRANSFER_FILE_BYTES {
             return Err("File exceeds 512 MiB safety limit".to_string());
         }
@@ -569,7 +583,17 @@ impl TransferManager {
                         let _ = fs::remove_file(&tx.meta_path);
                     }
                 }
-                None => {}
+                None => {
+                    // P2-01: Record tombstone so an in-flight begin() arriving later is rejected cleanly
+                    if let Ok(mut tombstones) = self.pre_aborted.lock() {
+                        if !tombstones.iter().any(|id| id == transfer_id) {
+                            while tombstones.len() >= MAX_PRE_ABORTED_TOMBSTONES {
+                                tombstones.pop_front();
+                            }
+                            tombstones.push_back(transfer_id.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -921,6 +945,36 @@ mod tests {
 
         let saved_meta = fs::metadata(&done.saved_path).unwrap();
         assert_eq!(saved_meta.len(), total_size);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p2_01_abort_before_begin_rejects_late_begin_with_zero_orphan_parts() {
+        let dir = make_temp_dir("abort_before_begin");
+        let mgr = TransferManager::default();
+        let sha = format!("{:x}", Sha256::digest(b"hello"));
+
+        // Abort arrives BEFORE begin() due to async IPC race
+        mgr.abort("race_tx_1");
+
+        let res = mgr.begin(
+            &dir,
+            TransferBeginRequest {
+                transfer_id: "race_tx_1".into(),
+                file_name: "orphan.bin".into(),
+                expected_size: 5,
+                expected_sha256: sha,
+            },
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("aborted before begin"));
+
+        // Ensure .meetdx_tmp contains zero .part files
+        let tmp_dir = dir.join(TEMP_SUBDIR_NAME);
+        if tmp_dir.is_dir() {
+            let count = fs::read_dir(&tmp_dir).unwrap().count();
+            assert_eq!(count, 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

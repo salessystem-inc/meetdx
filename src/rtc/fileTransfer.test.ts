@@ -85,7 +85,7 @@ afterEach(() => {
   }
 });
 
-describe("FileTransferController (v0.2.15 full hardening suite)", () => {
+describe("FileTransferController (v0.2.16 full hardening suite)", () => {
   it("completes transfer_accept -> chunks -> SHA-256 ACK and serializes multiple files without mixing", async () => {
     let urlSeq = 0;
     vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:mock-${++urlSeq}`);
@@ -914,4 +914,190 @@ describe("FileTransferController (v0.2.15 full hardening suite)", () => {
     sender.dispose();
     receiver.dispose();
   }, 60_000);
+  it("P2-01 (v0.2.16): delayed native transfer_receive_begin after dispose() fires compensating abort leaving 0 Rust orphans", async () => {
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+
+    const rustActive = new Set<string>();
+    const rustPreAborted = new Set<string>();
+    let releaseBegin!: () => void;
+    const beginGate = new Promise<void>((resolve) => {
+      releaseBegin = resolve;
+    });
+
+    mockTauriInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "transfer_receive_begin") {
+        const id = (payload as { req: { transfer_id: string } }).req.transfer_id;
+        await beginGate;
+        // Simulate Rust WITHOUT pre_aborted (testing TS compensating abort) AND verify zero orphans
+        rustActive.add(id);
+        return { transfer_id: id };
+      }
+      if (cmd === "transfer_receive_abort") {
+        const id = (payload as { transferId: string }).transferId;
+        if (rustActive.has(id)) {
+          rustActive.delete(id);
+        } else {
+          rustPreAborted.add(id);
+        }
+        return;
+      }
+      return {};
+    });
+
+    const receiver = new FileTransferController(() => {});
+    receiver.handleIncoming(
+      "peer_a",
+      JSON.stringify({
+        type: "transfer_begin",
+        id: "late_begin_tx",
+        name: "race.bin",
+        size: 100,
+        sha256: "a".repeat(64),
+        mime: "application/octet-stream",
+      })
+    );
+
+    // User leaves BEFORE transfer_receive_begin resolves
+    receiver.dispose();
+    expect(receiver.activeIncomingCount).toBe(0);
+    expect(rustPreAborted.has("peer_a:late_begin_tx")).toBe(true);
+
+    // Now the delayed begin resolves -> TS MUST send compensating transfer_receive_abort!
+    releaseBegin();
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(rustActive.size).toBe(0);
+  });
+
+  it("P2-02 (v0.2.16): stalled transfer_receive_finish times out, frees concurrency slot, and sends failure ACK", async () => {
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+
+    const abortedIds: string[] = [];
+    mockTauriInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "transfer_receive_begin") return { transfer_id: "ok" };
+      if (cmd === "transfer_receive_chunk") return 4;
+      if (cmd === "transfer_receive_finish") return new Promise(() => {}); // Hung forever!
+      if (cmd === "transfer_receive_abort") {
+        abortedIds.push(String((payload as { transferId?: string })?.transferId ?? ""));
+        return;
+      }
+      return {};
+    });
+
+    const pair = new LinkedChannelPair();
+    const acks: Array<{ type: string; status?: string; error?: string }> = [];
+    pair.a.onDeliver = (data) => {
+      if (typeof data === "string") acks.push(JSON.parse(data));
+    };
+
+    const receiverItems = new Map<string, FileTransferItem>();
+    const receiver = new FileTransferController((i) => receiverItems.set(i.id, i), {
+      finalizeTimeoutMs: 50,
+      getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+    });
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    pair.a.send(
+      JSON.stringify({
+        type: "transfer_begin",
+        id: "hung_fin",
+        name: "stuck.bin",
+        size: 4,
+        sha256: "b".repeat(64),
+        mime: "application/octet-stream",
+      })
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    pair.a.send(encodeTransferChunk("hung_fin", 0, new Uint8Array([1, 2, 3, 4]).buffer));
+    pair.a.send(JSON.stringify({ type: "transfer_end", id: "hung_fin" }));
+
+    // Wait past finalizeTimeoutMs (50ms)
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(receiver.activeIncomingCount).toBe(0); // Concurrency slot freed!
+    expect(receiverItems.get("receive:peer_a:hung_fin")?.status).toBe("failed");
+    expect(receiverItems.get("receive:peer_a:hung_fin")?.error).toContain("finalization timed out");
+    expect(abortedIds).toContain("peer_a:hung_fin");
+    expect(acks.some((a) => a.type === "transfer_ack" && a.status === "failed")).toBe(true);
+
+    receiver.dispose();
+  });
+
+  it("CI-02 (v0.2.16): transfer_credit paces sender cleanly against a slow native disk without overflowing queue", async () => {
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      __TAURI_INTERNALS__: {},
+    };
+
+    const { StreamingSha256 } = await import("./sha256");
+    let hasher: InstanceType<typeof StreamingSha256> | null = null;
+    let written = 0;
+
+    mockTauriInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "transfer_receive_begin") {
+        hasher = new StreamingSha256();
+        written = 0;
+        return { transfer_id: "ok" };
+      }
+      if (cmd === "transfer_receive_chunk") {
+        // Simulate slow disk write (4ms per 32KiB chunk)
+        await new Promise((r) => setTimeout(r, 4));
+        const buf = payload as ArrayBuffer;
+        hasher?.update(buf);
+        written += buf.byteLength;
+        return written;
+      }
+      if (cmd === "transfer_receive_finish") {
+        return {
+          saved_path: "/slow_drive/paced.bin",
+          bytes_written: written,
+          sha256: hasher!.digestHex(),
+        };
+      }
+      return {};
+    });
+
+    const pair = new LinkedChannelPair();
+    const senderItems = new Map<string, FileTransferItem>();
+    const receiverItems = new Map<string, FileTransferItem>();
+    let creditMessagesSeen = 0;
+
+    const sender = new FileTransferController((i) => senderItems.set(i.id, i), {
+      acceptTimeoutMs: 5000,
+      ackTimeoutMs: 10_000,
+      sendDrainTimeoutMs: 5000,
+    });
+    // Small disk buffer (128 KiB -> windowBytes = 64 KiB) with 256 KiB file (8 chunks > 2x buffer)
+    const receiver = new FileTransferController((i) => receiverItems.set(i.id, i), {
+      maxPendingDiskBytes: 128 * 1024,
+      maxPendingDiskChunks: 8,
+      getChannelForPeer: () => pair.b as unknown as RTCDataChannel,
+    });
+
+    pair.a.onDeliver = (data) => {
+      if (typeof data === "string" && data.includes('"transfer_credit"')) {
+        creditMessagesSeen += 1;
+      }
+      sender.handleIncoming("peer_b", data);
+    };
+    pair.b.onDeliver = (data) =>
+      receiver.handleIncoming("peer_a", data, pair.b as unknown as RTCDataChannel);
+
+    const channels = new Map<string, RTCDataChannel>([
+      ["peer_b", pair.a as unknown as RTCDataChannel],
+    ]);
+
+    await sender.sendFileToPeers(makeFakeFile("paced.bin", "P".repeat(256 * 1024)), channels);
+
+    expect(creditMessagesSeen).toBeGreaterThanOrEqual(2);
+    expect(Array.from(senderItems.values())[0].status).toBe("verified");
+    expect(Array.from(receiverItems.values())[0].status).toBe("saved");
+
+    sender.dispose();
+    receiver.dispose();
+  });
 });

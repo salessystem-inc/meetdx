@@ -51,7 +51,7 @@ export class PeerLink {
   private pc: RTCPeerConnection | null = null;
   private controlChannel: RTCDataChannel | null = null;
   private transferChannel: RTCDataChannel | null = null;
-  private sendersByTag = new Map<string, RTCRtpSender[]>();
+  private sendersByTag = new Map<string, Array<{ kind: "audio" | "video"; sender: RTCRtpSender }>>();
 
   private generation = 0;
   private recoveryAttempts = 0;
@@ -117,22 +117,23 @@ export class PeerLink {
     if (this.disposed || !this.pc) return;
     this.detachStream(tag);
 
-    const senders: RTCRtpSender[] = [];
+    const entries: Array<{ kind: "audio" | "video"; sender: RTCRtpSender }> = [];
     for (const track of stream.getTracks()) {
-      senders.push(this.pc.addTrack(track, stream));
+      const kind: "audio" | "video" = track.kind === "audio" ? "audio" : "video";
+      entries.push({ kind, sender: this.pc.addTrack(track, stream) });
     }
-    this.sendersByTag.set(tag, senders);
+    this.sendersByTag.set(tag, entries);
   }
 
   public detachStream(tag: string): void {
-    const senders = this.sendersByTag.get(tag);
-    if (!senders || !this.pc) {
+    const entries = this.sendersByTag.get(tag);
+    if (!entries || !this.pc) {
       this.sendersByTag.delete(tag);
       return;
     }
-    for (const sender of senders) {
+    for (const entry of entries) {
       try {
-        this.pc.removeTrack(sender);
+        this.pc.removeTrack(entry.sender);
       } catch {
         // ignore
       }
@@ -140,16 +141,22 @@ export class PeerLink {
     this.sendersByTag.delete(tag);
   }
 
+  public hasSenderForTag(tag: string, kind: "audio" | "video"): boolean {
+    const entries = this.sendersByTag.get(tag);
+    if (!entries) return false;
+    return entries.some((e) => e.kind === kind);
+  }
+
   public async replaceTrackForTag(
     tag: string,
     kind: "audio" | "video",
     newTrack: MediaStreamTrack | null
   ): Promise<boolean> {
-    const senders = this.sendersByTag.get(tag);
-    if (!senders) return false;
-    const target = senders.find((s) => s.track?.kind === kind);
+    const entries = this.sendersByTag.get(tag);
+    if (!entries) return false;
+    const target = entries.find((e) => e.kind === kind);
     if (!target) return false;
-    await target.replaceTrack(newTrack);
+    await target.sender.replaceTrack(newTrack);
     return true;
   }
 

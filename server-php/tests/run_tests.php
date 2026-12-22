@@ -518,6 +518,7 @@ run_test('P1-01: Subdirectory install under DOCUMENT_ROOT resolves outside DOCUM
             if ($entry->isDir()) {
                 @rmdir($entry->getPathname());
             } else {
+                @chmod($entry->getPathname(), 0644);
                 @unlink($entry->getPathname());
             }
         }
@@ -552,7 +553,7 @@ run_test('P1-02: Multiple installs under same DOCUMENT_ROOT get isolated SQLite 
         assert_true($resA['path'] !== $resB['path'], 'prod and staging use distinct SQLite DB files');
         assert_true($resA['instance_id'] !== $resB['instance_id'], 'distinct instance IDs');
         assert_true($resA['migration']['migrated'] === true, 'legacy v0.2.7 DB was migrated to isolated prod instance');
-        assert_true(!is_file($legacyDbA), 'legacy public data DB removed after migration');
+        assert_true(meetdx_is_migrated_sentinel($legacyDbA), 'legacy public data DB atomically retired to non-SQLite sentinel');
 
         // Verify migrated prod DB still holds the legacy room, while staging DB is isolated
         $pdoA = meetdx_open_db($resA['path']);
@@ -579,6 +580,7 @@ run_test('P1-02: Multiple installs under same DOCUMENT_ROOT get isolated SQLite 
             if ($entry->isDir()) {
                 @rmdir($entry->getPathname());
             } else {
+                @chmod($entry->getPathname(), 0644);
                 @unlink($entry->getPathname());
             }
         }
@@ -657,7 +659,7 @@ run_test('P1-01: Legacy shared v0.2.8 DB is NEVER stolen by staging on first acc
         $resProd = meetdx_resolve_db_path(['db_path' => 'auto', 'adopt_legacy_shared_db' => true], $prodDir, $httpdocs);
         assert_true($resProd['migration']['migrated'] === true, 'prod explicitly adopted shared DB');
         assert_true(is_string($resProd['migration']['backup']) && is_file($resProd['migration']['backup']), 'non-public backup preserved');
-        assert_true(!is_file($sharedDb), 'shared DB moved out after verified migration + backup');
+        assert_true(meetdx_is_migrated_sentinel($sharedDb), 'shared DB atomically retired to non-SQLite sentinel');
 
         // Verify prod has the room and owner_instance_id stamped
         $prodPdo = meetdx_open_db($resProd['path']);
@@ -680,6 +682,7 @@ run_test('P1-01: Legacy shared v0.2.8 DB is NEVER stolen by staging on first acc
             if ($entry->isDir()) {
                 @rmdir($entry->getPathname());
             } else {
+                @chmod($entry->getPathname(), 0644);
                 @unlink($entry->getPathname());
             }
         }
@@ -752,6 +755,7 @@ run_test('P1-02: Failed SQLite migration rolls back cleanly, preserves original 
             if ($entry->isDir()) {
                 @rmdir($entry->getPathname());
             } else {
+                @chmod($entry->getPathname(), 0644);
                 @unlink($entry->getPathname());
             }
         }
@@ -830,6 +834,7 @@ run_test('P1-02 / CI: Concurrent PHP processes migrating the same legacy DB seri
             if ($entry->isDir()) {
                 @rmdir($entry->getPathname());
             } else {
+                @chmod($entry->getPathname(), 0644);
                 @unlink($entry->getPathname());
             }
         }
@@ -897,6 +902,24 @@ run_test('P1-01 (v0.2.14): Migration holds SQLite EXCLUSIVE lock blocking concur
         $bakSvc = new SignalingService($bakPdo, $baseCfg);
         assert_same('Before Update', $bakSvc->getRoomInfo('excl-room-01', 1_700_000_010)['title'], 'backup DB is restorable and identical');
         $bakPdo = null;
+
+        // P1-02 (v0.2.16): Verify post-migration legacy PDO open/write at old path is REJECTED (no split-brain empty DB!)
+        assert_true(meetdx_is_migrated_sentinel($srcDb), 'old path replaced by read-only non-SQLite sentinel');
+        $reopenRejected = false;
+        try {
+            $postLegacy = new PDO('sqlite:' . $srcDb, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+            $postLegacy->exec('PRAGMA journal_mode = WAL;');
+            $postLegacy->exec("CREATE TABLE IF NOT EXISTS rooms (room_id TEXT PRIMARY KEY);");
+        } catch (PDOException) {
+            $reopenRejected = true;
+        }
+        assert_true($reopenRejected === true, 'post-migration legacy SQLite open at old path rejected with SQLITE_NOTADB');
+        assert_api_error(
+            fn () => meetdx_open_db($srcDb),
+            'DB_MIGRATED',
+            503,
+            'meetdx_open_db rejects retired sentinel with 503 DB_MIGRATED'
+        );
     } finally {
         $it = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
@@ -906,6 +929,64 @@ run_test('P1-01 (v0.2.14): Migration holds SQLite EXCLUSIVE lock blocking concur
             if ($entry->isDir()) {
                 @rmdir($entry->getPathname());
             } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('P1-02 (v0.2.16): Migration fails closed and rolls back target if legacy DB cannot be retired', function (SignalingService $_svc): void {
+    if (DIRECTORY_SEPARATOR === '\\' || (function_exists('posix_geteuid') && posix_geteuid() === 0)) {
+        // chmod 0555 directory write restriction is ignored by root / Windows ACLs; skip OS-permission-specific test
+        return;
+    }
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_retire_fail_' . bin2hex(random_bytes(5));
+    $srcDir = $sandbox . DIRECTORY_SEPARATOR . 'readonly_legacy';
+    $dstDir = $sandbox . DIRECTORY_SEPARATOR . 'target';
+    $bakRoot = $sandbox . DIRECTORY_SEPARATOR . '_legacy_backups';
+    mkdir($srcDir, 0750, true);
+
+    try {
+        $srcDb = $srcDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $dstDb = $dstDir . DIRECTORY_SEPARATOR . 'meetdx.sqlite';
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+
+        $pdo = meetdx_open_db($srcDb);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('ReadOnlyDir Room', null, 8, 'ro-room-1', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+
+        // Remove write permission on $srcDir BEFORE commit so sentinel placement fails
+        $mig = meetdx_migrate_legacy_sqlite(
+            $srcDb,
+            $dstDb,
+            $bakRoot,
+            'inst_ro_fail',
+            static function () use ($srcDir): void {
+                @chmod($srcDir, 0555);
+            }
+        );
+        @chmod($srcDir, 0755);
+
+        assert_true($mig['migrated'] === false, 'migration fails closed when retirement cannot write sentinel');
+        assert_same('failed', $mig['status'], 'status is failed');
+        assert_true(!is_file($dstDb), 'promoted target rolled back on retirement failure');
+        assert_true(is_file($srcDb) && !meetdx_is_migrated_sentinel($srcDb), 'original source DB preserved intact');
+    } finally {
+        @chmod($srcDir, 0755);
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
                 @unlink($entry->getPathname());
             }
         }

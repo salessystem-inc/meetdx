@@ -274,6 +274,11 @@ export class MeetClient {
     }
   }
 
+  /**
+   * P2-04 (v0.2.16): Replaces or clears BOTH audio and video senders across all peers.
+   * - If newStream lacks a kind that was previously sent, explicitly clears that sender via replaceTrack(null).
+   * - If a peer lacks a sender for a newly added kind OR replaceTrack fails, re-attaches cleanly with renegotiation.
+   */
   public async replaceLocalStreamTracks(
     tag: StreamKind | string,
     newStream: MediaStream
@@ -283,13 +288,26 @@ export class MeetClient {
     const videoTrack = newStream.getVideoTracks()[0] ?? null;
 
     for (const link of this.peerLinks.values()) {
-      const replacedAudio = audioTrack
-        ? await link.replaceTrackForTag(tag, "audio", audioTrack)
-        : false;
-      const replacedVideo = videoTrack
-        ? await link.replaceTrackForTag(tag, "video", videoTrack)
-        : false;
-      if ((audioTrack && !replacedAudio) || (videoTrack && !replacedVideo)) {
+      let needsReattach = false;
+      try {
+        if (audioTrack) {
+          const ok = await link.replaceTrackForTag(tag, "audio", audioTrack);
+          if (!ok) needsReattach = true;
+        } else if (link.hasSenderForTag(tag, "audio")) {
+          await link.replaceTrackForTag(tag, "audio", null);
+        }
+
+        if (videoTrack) {
+          const ok = await link.replaceTrackForTag(tag, "video", videoTrack);
+          if (!ok) needsReattach = true;
+        } else if (link.hasSenderForTag(tag, "video")) {
+          await link.replaceTrackForTag(tag, "video", null);
+        }
+      } catch {
+        needsReattach = true;
+      }
+
+      if (needsReattach) {
         this.wakeFastSignaling();
         link.attachStream(tag, newStream);
       }

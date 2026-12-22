@@ -214,6 +214,8 @@ export const App: React.FC = () => {
   const peerNameRef = useRef<Record<string, string>>({});
   const fileTransferRef = useRef<FileTransferController | null>(null);
   const callEpochRef = useRef<number>(0);
+  const deviceSwitchSeqRef = useRef<number>(0);
+  const deviceSwitchChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const createFileTransferController = useCallback(() => {
     fileTransferRef.current?.dispose();
@@ -288,26 +290,45 @@ export const App: React.FC = () => {
   /**
    * Shared full cleanup for normal leave AND forced session termination (P1-04 / P2-04).
    */
-  const cleanupCallResources = useCallback(async () => {
+  /**
+   * P1-01 (v0.2.16): Instantaneous synchronous teardown of all active call media & epoch invalidation.
+   * Recording finalization runs detached with a bounded timeout so camera, mic, screen share,
+   * and WebRTC connections stop on the exact tick the user leaves or is kicked.
+   */
+  const cleanupCallResources = useCallback(() => {
+    // 1. Invalidate call epoch FIRST so every in-flight async media/share/recording/device op discards its result
+    callEpochRef.current += 1;
+    deviceSwitchSeqRef.current += 1;
+
+    // 2. Detach & finalize recording asynchronously without ever blocking media shutdown
     if (activeRecRef.current) {
       const rec = activeRecRef.current;
       activeRecRef.current = null;
-      await rec.stop().catch(() => {});
       setActiveRec(null);
+      const stopPromise = rec.stop().catch(() => {});
+      void Promise.race([
+        stopPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
+      ]);
     }
+
+    // 3. Synchronously stop all screen-share tracks (video + system audio) then finish native cleanup
     if (activeShareRef.current) {
       const share = activeShareRef.current;
       activeShareRef.current = null;
-      await share.stop().catch(() => {});
       setActiveShare(null);
+      share.stream.getTracks().forEach((tr) => tr.stop());
+      void share.stop().catch(() => {});
     }
+
+    // 4. Synchronously stop all camera & microphone tracks
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((tr) => tr.stop());
       localStreamRef.current = null;
     }
     setLocalCameraStream(null);
 
-    callEpochRef.current += 1;
+    // 5. Dispose file transfers
     fileTransferRef.current?.dispose();
     fileTransferRef.current = null;
 
@@ -388,9 +409,14 @@ export const App: React.FC = () => {
       fileTransferRef.current?.dispose();
       clientRef.current?.leaveOnUnload();
     };
+    const onDeviceChange = () => {
+      void enumerateAvDevices().then(setDevices).catch(() => {});
+    };
     window.addEventListener("beforeunload", onBeforeUnload);
+    navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
     return () => {
       window.removeEventListener("beforeunload", onBeforeUnload);
+      navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
       fileTransferRef.current?.dispose();
       localStreamRef.current?.getTracks().forEach((tr) => tr.stop());
     };
@@ -517,11 +543,10 @@ export const App: React.FC = () => {
             ? "terminatedRoomClosed"
             : "terminatedUnauthorized";
       const displayMsg = `${t(msgKey)}${serverMsg ? ` (${serverMsg})` : ""}`;
-      void cleanupCallResources().then(() => {
-        setTerminationNotice(displayMsg);
-        setError("");
-        setNotice("");
-      });
+      cleanupCallResources();
+      setTerminationNotice(displayMsg);
+      setError("");
+      setNotice("");
     },
     [cleanupCallResources, t]
   );
@@ -535,8 +560,9 @@ export const App: React.FC = () => {
     setTerminationNotice("");
     setBusy(true);
 
-    // P2-05: Track ownership of any MediaStream acquired during join so failure releases it
-    // without touching an existing lobby preview stream.
+    // P1-01 / P2-05: Track call epoch & ownership of any MediaStream acquired during join
+    const joinEpoch = callEpochRef.current + 1;
+    callEpochRef.current = joinEpoch;
     let camStream = localCameraStream;
     let acquiredInJoin = false;
 
@@ -639,6 +665,14 @@ export const App: React.FC = () => {
         },
       });
 
+      if (callEpochRef.current !== joinEpoch) {
+        if (acquiredInJoin && camStream) {
+          camStream.getTracks().forEach((tr) => tr.stop());
+        }
+        await client.leave().catch(() => {});
+        return;
+      }
+
       clientRef.current = client;
       setCoreIsWasm(client.isCoreWasm);
       setLocalCameraStream(camStream);
@@ -664,43 +698,106 @@ export const App: React.FC = () => {
   const handleLeave = async () => {
     const client = clientRef.current;
     clientRef.current = null;
-    await cleanupCallResources();
+    // Immediately stop camera/mic/screen/transfers & return to lobby without waiting for recording flush
+    cleanupCallResources();
     await client?.leave();
   };
 
-  const handleSwitchInCallDevices = async (nextCamId: string, nextMicId: string) => {
+  /**
+   * P2-04 (v0.2.16): Serialized, latest-wins, call-epoch-guarded device switching with clean rollback.
+   */
+  const handleSwitchInCallDevices = (
+    nextCamId: string,
+    nextMicId: string,
+    overrideFlags?: { audioMuted?: boolean; videoMuted?: boolean }
+  ) => {
+    const prevCamId = selectedCameraId;
+    const prevMicId = selectedMicId;
     setSelectedCameraId(nextCamId);
     setSelectedMicId(nextMicId);
     if (!inCall || !clientRef.current) return;
 
-    const newStream = await openCameraMicStream({
-      cameraId: nextCamId || undefined,
-      microphoneId: nextMicId || undefined,
-      audioEnabled: !audioMuted,
-      videoEnabled: !videoMuted,
-    });
-    if (!newStream) return;
+    const myEpoch = callEpochRef.current;
+    const mySeq = ++deviceSwitchSeqRef.current;
+    const targetAudioMuted = overrideFlags?.audioMuted ?? audioMuted;
+    const targetVideoMuted = overrideFlags?.videoMuted ?? videoMuted;
 
-    await clientRef.current.replaceLocalStreamTracks("camera", newStream);
-    localCameraStream?.getTracks().forEach((tr) => tr.stop());
-    setLocalCameraStream(newStream);
+    deviceSwitchChainRef.current = deviceSwitchChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (callEpochRef.current !== myEpoch || deviceSwitchSeqRef.current !== mySeq) {
+          return;
+        }
+        const client = clientRef.current;
+        if (!client) return;
+
+        const newStream = await openCameraMicStream({
+          cameraId: nextCamId || undefined,
+          microphoneId: nextMicId || undefined,
+          audioEnabled: !targetAudioMuted,
+          videoEnabled: !targetVideoMuted,
+        });
+
+        // If user left or triggered a newer switch while getUserMedia was pending, dispose immediately
+        if (callEpochRef.current !== myEpoch || deviceSwitchSeqRef.current !== mySeq || clientRef.current !== client) {
+          newStream?.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
+
+        if (!newStream) {
+          setSelectedCameraId(prevCamId);
+          setSelectedMicId(prevMicId);
+          return;
+        }
+
+        try {
+          await client.replaceLocalStreamTracks("camera", newStream);
+          if (callEpochRef.current !== myEpoch || clientRef.current !== client) {
+            newStream.getTracks().forEach((tr) => tr.stop());
+            return;
+          }
+          const oldStream = localStreamRef.current;
+          localStreamRef.current = newStream;
+          setLocalCameraStream(newStream);
+          oldStream?.getTracks().forEach((tr) => tr.stop());
+        } catch (err) {
+          newStream.getTracks().forEach((tr) => tr.stop());
+          setSelectedCameraId(prevCamId);
+          setSelectedMicId(prevMicId);
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      });
   };
 
   const toggleAudio = () => {
     const next = !audioMuted;
-    localCameraStream?.getAudioTracks().forEach((tr) => {
+    setAudioMuted(next);
+    const stream = localStreamRef.current;
+    if (!next && (!stream || stream.getAudioTracks().length === 0)) {
+      // P2-03: User enabled mic mid-call when no audio track was acquired at join
+      handleSwitchInCallDevices(selectedCameraId, selectedMicId, { audioMuted: false });
+      clientRef.current?.updateLocalMediaState({ audioMuted: false });
+      return;
+    }
+    stream?.getAudioTracks().forEach((tr) => {
       tr.enabled = !next;
     });
-    setAudioMuted(next);
     clientRef.current?.updateLocalMediaState({ audioMuted: next });
   };
 
   const toggleVideo = () => {
     const next = !videoMuted;
-    localCameraStream?.getVideoTracks().forEach((tr) => {
+    setVideoMuted(next);
+    const stream = localStreamRef.current;
+    if (!next && (!stream || stream.getVideoTracks().length === 0)) {
+      // P2-03: User enabled camera mid-call when no video track was acquired at join
+      handleSwitchInCallDevices(selectedCameraId, selectedMicId, { videoMuted: false });
+      clientRef.current?.updateLocalMediaState({ videoMuted: false });
+      return;
+    }
+    stream?.getVideoTracks().forEach((tr) => {
       tr.enabled = !next;
     });
-    setVideoMuted(next);
     clientRef.current?.updateLocalMediaState({ videoMuted: next });
   };
 
@@ -727,16 +824,26 @@ export const App: React.FC = () => {
   };
 
   const openOrStopScreenShare = async () => {
-    if (activeShare) {
-      clientRef.current?.detachLocalStream("screen");
-      await activeShare.stop();
+    if (activeShareRef.current) {
+      const current = activeShareRef.current;
+      activeShareRef.current = null;
       setActiveShare(null);
+      clientRef.current?.detachLocalStream("screen");
+      current.stream.getTracks().forEach((tr) => tr.stop());
+      await current.stop().catch(() => {});
       return;
     }
+
+    const myEpoch = callEpochRef.current;
+    const myClient = clientRef.current;
+    if (!myClient) return;
 
     if (runtime?.isTauri && runtime.captureBackend !== "webview_standard") {
       try {
         const sources = await getScreenShareSources();
+        if (callEpochRef.current !== myEpoch || clientRef.current !== myClient) {
+          return;
+        }
         if (sources.length > 0) {
           setCaptureSources(sources);
           setSharePickerOpen(true);
@@ -749,53 +856,118 @@ export const App: React.FC = () => {
 
     try {
       const share = await startPlatformScreenShare({ includeSystemAudio });
+
+      // P1-01 (v0.2.16): If user left, was kicked, or joined another room while permission dialog was open,
+      // immediately stop ALL tracks (video + system audio) and NEVER attach to a different meeting!
+      if (callEpochRef.current !== myEpoch || clientRef.current !== myClient) {
+        share.stream.getTracks().forEach((tr) => tr.stop());
+        await share.stop().catch(() => {});
+        return;
+      }
+
+      // If another share started concurrently, stop the previous one cleanly
+      if (activeShareRef.current) {
+        const prev = activeShareRef.current;
+        activeShareRef.current = null;
+        prev.stream.getTracks().forEach((tr) => tr.stop());
+        void prev.stop().catch(() => {});
+      }
+
       share.stream.getVideoTracks()[0]?.addEventListener("ended", () => {
-        clientRef.current?.detachLocalStream("screen");
-        setActiveShare(null);
+        // Stop ALL remaining tracks (e.g. system audio) when browser "Stop sharing" is clicked
+        share.stream.getTracks().forEach((tr) => tr.stop());
+        void share.stop().catch(() => {});
+        if (activeShareRef.current === share) {
+          activeShareRef.current = null;
+          setActiveShare(null);
+        }
+        if (callEpochRef.current === myEpoch && clientRef.current === myClient) {
+          myClient.detachLocalStream("screen");
+        }
       });
-      clientRef.current?.attachLocalStream("screen", share.stream);
+
+      activeShareRef.current = share;
+      myClient.attachLocalStream("screen", share.stream);
       setActiveShare(share);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (callEpochRef.current === myEpoch) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
   const startNativeSource = async (sourceId: string) => {
     setSharePickerOpen(false);
     setError("");
+    const myEpoch = callEpochRef.current;
+    const myClient = clientRef.current;
+    if (!myClient) return;
+
     try {
       const share = await startPlatformScreenShare({
         sourceId,
         includeSystemAudio,
         isolateWindowAudio: sourceId.startsWith("window:"),
       });
-      clientRef.current?.attachLocalStream("screen", share.stream);
+      if (callEpochRef.current !== myEpoch || clientRef.current !== myClient) {
+        share.stream.getTracks().forEach((tr) => tr.stop());
+        await share.stop().catch(() => {});
+        return;
+      }
+      if (activeShareRef.current) {
+        const prev = activeShareRef.current;
+        activeShareRef.current = null;
+        prev.stream.getTracks().forEach((tr) => tr.stop());
+        void prev.stop().catch(() => {});
+      }
+      activeShareRef.current = share;
+      myClient.attachLocalStream("screen", share.stream);
       setActiveShare(share);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (callEpochRef.current === myEpoch) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
   const toggleRecording = async () => {
-    if (activeRec) {
-      const res = await activeRec.stop();
+    const myEpoch = callEpochRef.current;
+    if (activeRecRef.current) {
+      const rec = activeRecRef.current;
+      activeRecRef.current = null;
       setActiveRec(null);
-      setNotice(
-        `${res.location} (${(res.totalBytes / 1024 / 1024).toFixed(2)} MB)`
-      );
+      try {
+        const res = await rec.stop();
+        if (callEpochRef.current === myEpoch) {
+          setNotice(
+            `${res.location} (${(res.totalBytes / 1024 / 1024).toFixed(2)} MB)`
+          );
+        }
+      } catch (e) {
+        if (callEpochRef.current === myEpoch) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      }
       return;
     }
 
-    const targetStream = activeShare?.stream ?? localCameraStream;
+    const targetStream = activeShareRef.current?.stream ?? localStreamRef.current;
     if (!targetStream) {
       setError("No active video or screen stream to record.");
       return;
     }
     try {
       const rec = await startPlatformRecording(roomId || "room", targetStream);
+      if (callEpochRef.current !== myEpoch) {
+        void rec.stop().catch(() => {});
+        return;
+      }
+      activeRecRef.current = rec;
       setActiveRec(rec);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (callEpochRef.current === myEpoch) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
@@ -1297,10 +1469,10 @@ export const App: React.FC = () => {
         <button type="button" onClick={toggleVideo}>
           {videoMuted ? t("camOn") : t("camOff")}
         </button>
-        <button type="button" onClick={openOrStopScreenShare}>
+        <button type="button" data-testid="screen-share-btn" onClick={openOrStopScreenShare}>
           {activeShare ? t("shareStop") : t("shareStart")}
         </button>
-        <button type="button" onClick={toggleRecording}>
+        <button type="button" data-testid="record-btn" onClick={toggleRecording}>
           {activeRec ? t("recStop") : t("recStart")}
         </button>
         <button type="button" onClick={() => fileInputRef.current?.click()}>
@@ -1386,7 +1558,7 @@ export const App: React.FC = () => {
               <select
                 value={selectedCameraId}
                 onChange={(e) =>
-                  void handleSwitchInCallDevices(e.target.value, selectedMicId)
+                  handleSwitchInCallDevices(e.target.value, selectedMicId)
                 }
               >
                 <option value="">{t("defaultDevice")}</option>
@@ -1402,7 +1574,7 @@ export const App: React.FC = () => {
               <select
                 value={selectedMicId}
                 onChange={(e) =>
-                  void handleSwitchInCallDevices(selectedCameraId, e.target.value)
+                  handleSwitchInCallDevices(selectedCameraId, e.target.value)
                 }
               >
                 <option value="">{t("defaultDevice")}</option>

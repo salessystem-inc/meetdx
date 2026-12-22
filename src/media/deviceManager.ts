@@ -24,6 +24,71 @@ export async function enumerateAvDevices(): Promise<MediaDeviceList> {
   };
 }
 
+function buildAudioConstraint(microphoneId?: string): MediaTrackConstraints {
+  return microphoneId
+    ? {
+        deviceId: { exact: microphoneId },
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      }
+    : {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      };
+}
+
+function buildVideoConstraint(cameraId?: string): MediaTrackConstraints {
+  return cameraId
+    ? {
+        deviceId: { exact: cameraId },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30 },
+      }
+    : {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30 },
+      };
+}
+
+async function tryAcquireSingleKind(
+  kind: "audio" | "video",
+  specificDeviceId?: string
+): Promise<MediaStream | null> {
+  const gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  const primaryConstraint =
+    kind === "audio"
+      ? { audio: buildAudioConstraint(specificDeviceId), video: false }
+      : { audio: false, video: buildVideoConstraint(specificDeviceId) };
+  try {
+    return await gum(primaryConstraint);
+  } catch {
+    if (!specificDeviceId) {
+      return null;
+    }
+    // If an exact saved deviceId was unplugged, fall back to system default for that kind
+    const defaultConstraint =
+      kind === "audio"
+        ? { audio: buildAudioConstraint(undefined), video: false }
+        : { audio: false, video: buildVideoConstraint(undefined) };
+    try {
+      return await gum(defaultConstraint);
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * P2-03 (v0.2.16): Full fallback matrix supporting:
+ *   1) Camera + Microphone (single combined request)
+ *   2) Microphone only (camera missing/busy/denied)
+ *   3) Camera only (microphone missing/busy/denied)
+ *   4) Neither (returns null for listen-only mode)
+ */
 export async function openCameraMicStream(
   sel: Partial<CameraMicSelection>
 ): Promise<MediaStream | null> {
@@ -31,45 +96,24 @@ export async function openCameraMicStream(
     return null;
   }
 
-  const audioConstraint: boolean | MediaTrackConstraints = sel.microphoneId
-    ? {
-        deviceId: { exact: sel.microphoneId },
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      }
-    : {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      };
-
-  const videoConstraint: boolean | MediaTrackConstraints = sel.cameraId
-    ? {
-        deviceId: { exact: sel.cameraId },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 },
-      }
-    : {
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 },
-      };
-
   let stream: MediaStream | null = null;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: audioConstraint,
-      video: videoConstraint,
+      audio: buildAudioConstraint(sel.microphoneId),
+      video: buildVideoConstraint(sel.cameraId),
     });
   } catch {
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraint,
-        video: false,
-      });
-    } catch {
+    const audioStream = await tryAcquireSingleKind("audio", sel.microphoneId);
+    const videoStream = await tryAcquireSingleKind("video", sel.cameraId);
+
+    if (audioStream && videoStream) {
+      const tracks = [...audioStream.getAudioTracks(), ...videoStream.getVideoTracks()];
+      stream = new MediaStream(tracks);
+    } else if (audioStream) {
+      stream = audioStream;
+    } else if (videoStream) {
+      stream = videoStream;
+    } else {
       return null;
     }
   }

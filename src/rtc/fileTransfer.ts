@@ -28,6 +28,7 @@ export const DEFAULT_MAX_HISTORY_ITEMS = 50;
 export const DEFAULT_ACCEPT_TIMEOUT_MS = 15_000;
 export const DEFAULT_ACK_TIMEOUT_MS = 30_000;
 export const DEFAULT_INCOMING_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_FINALIZE_TIMEOUT_MS = 60_000;
 export const DEFAULT_SEND_DRAIN_TIMEOUT_MS = 15_000;
 
 const HIGH_WATER_MARK = 512 * 1024;
@@ -359,7 +360,9 @@ interface IncomingSession {
   unreportedDiskBytes: number;
   replyChannel: RTCDataChannel | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  finalizeTimer: ReturnType<typeof setTimeout> | null;
   finalizing: boolean;
+  committed: boolean;
   aborted: boolean;
 }
 
@@ -399,6 +402,7 @@ export interface FileTransferControllerOptions {
   acceptTimeoutMs?: number;
   ackTimeoutMs?: number;
   incomingIdleTimeoutMs?: number;
+  finalizeTimeoutMs?: number;
   sendDrainTimeoutMs?: number;
   maxFileBytes?: number;
   maxChunksPerFile?: number;
@@ -427,6 +431,7 @@ export class FileTransferController {
   private readonly acceptTimeoutMs: number;
   private readonly ackTimeoutMs: number;
   private readonly incomingIdleTimeoutMs: number;
+  private readonly finalizeTimeoutMs: number;
   private readonly sendDrainTimeoutMs: number;
   private readonly maxFileBytes: number;
   private readonly maxChunksPerFile: number;
@@ -482,6 +487,8 @@ export class FileTransferController {
     this.ackTimeoutMs = options.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
     this.incomingIdleTimeoutMs =
       options.incomingIdleTimeoutMs ?? DEFAULT_INCOMING_IDLE_TIMEOUT_MS;
+    this.finalizeTimeoutMs =
+      options.finalizeTimeoutMs ?? DEFAULT_FINALIZE_TIMEOUT_MS;
     this.sendDrainTimeoutMs =
       options.sendDrainTimeoutMs ?? DEFAULT_SEND_DRAIN_TIMEOUT_MS;
     this.maxFileBytes = options.maxFileBytes ?? MAX_TRANSFER_FILE_BYTES;
@@ -1187,6 +1194,13 @@ export class FileTransferController {
     }
   }
 
+  private clearIncomingFinalizeTimer(session: IncomingSession): void {
+    if (session.finalizeTimer) {
+      clearTimeout(session.finalizeTimer);
+      session.finalizeTimer = null;
+    }
+  }
+
   private notePeerFailure(peerId: string): void {
     const nextFail = (this.consecutiveFailuresByPeer.get(peerId) ?? 0) + 1;
     this.consecutiveFailuresByPeer.set(peerId, nextFail);
@@ -1376,7 +1390,9 @@ export class FileTransferController {
       unreportedDiskBytes: 0,
       replyChannel,
       idleTimer: null,
+      finalizeTimer: null,
       finalizing: false,
+      committed: false,
       aborted: false,
     };
 
@@ -1393,9 +1409,12 @@ export class FileTransferController {
         },
       })
         .then(() => {
-          if (!session.aborted && !this.disposed) {
-            this.sendAccept(replyChannel, begin.id, true, undefined, session.windowBytes);
+          if (session.aborted || this.disposed) {
+            // P2-01 (v0.2.16): Compensating abort so late-completing Rust begin never leaves an orphan .part
+            void invoke("transfer_receive_abort", { transferId: session.key }).catch(() => {});
+            return;
           }
+          this.sendAccept(replyChannel, begin.id, true, undefined, session.windowBytes);
         })
         .catch((err) => {
           const reason = err instanceof Error ? err.message : String(err);
@@ -1434,6 +1453,14 @@ export class FileTransferController {
     const dc =
       replyChannel ?? session.replyChannel ?? this.getChannelForPeer?.(peerId) ?? null;
 
+    // P2-02 (v0.2.16): Bounded finalization timeout so a hung disk/IPC save never leaks concurrency slots
+    session.finalizeTimer = setTimeout(() => {
+      session.finalizeTimer = null;
+      if (!session.aborted && !session.committed && !this.disposed) {
+        this.abortSession(session, "File finalization timed out", dc, false);
+      }
+    }, this.finalizeTimeoutMs);
+
     void session.writeChain
       .then(async () => {
         if (session.aborted || this.disposed) return;
@@ -1445,6 +1472,8 @@ export class FileTransferController {
             sha256: string;
           }>("transfer_receive_finish", { transferId: session.key });
 
+          session.committed = true;
+          this.clearIncomingFinalizeTimer(session);
           if (session.aborted || this.disposed) return;
 
           this.recordCompletedTransfer(peerId, res.bytes_written);
@@ -1490,6 +1519,8 @@ export class FileTransferController {
           throw new Error("Receiver browser memory retention limit exceeded");
         }
 
+        session.committed = true;
+        this.clearIncomingFinalizeTimer(session);
         const downloadUrl = URL.createObjectURL(blob);
         this.recordCompletedTransfer(peerId, blob.size);
 
@@ -1541,6 +1572,7 @@ export class FileTransferController {
         });
       })
       .finally(() => {
+        this.clearIncomingFinalizeTimer(session);
         if (this.incomingByKey.get(key) === session) {
           this.incomingByKey.delete(key);
         }
@@ -1570,6 +1602,7 @@ export class FileTransferController {
     if (session.aborted) return;
     session.aborted = true;
     this.clearIncomingIdleTimer(session);
+    this.clearIncomingFinalizeTimer(session);
     if (this.incomingByKey.get(session.key) === session) {
       this.incomingByKey.delete(session.key);
     }
@@ -1580,7 +1613,7 @@ export class FileTransferController {
       this.notePeerFailure(session.peerId);
     }
 
-    if (session.useTauriDisk) {
+    if (session.useTauriDisk && !session.committed) {
       void invoke("transfer_receive_abort", { transferId: session.key }).catch(() => {});
     }
     const dc =
