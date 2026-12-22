@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ struct RecordingMeta {
     room_id: String,
     mime_type: String,
     started_at_sec: u64,
+    #[serde(default)]
+    pid: u32,
     part_filename: String,
     final_filename: String,
 }
@@ -64,9 +67,154 @@ struct ActiveRecording {
     total_bytes: u64,
 }
 
+/// P2-01 (v0.2.24): Per-recording slot with atomic cancellation flag so abort/stop on one
+/// recording never blocks on or gets wedged by another recording's I/O.
+struct RecordingSlot {
+    cancelled: AtomicBool,
+    inner: Mutex<Option<ActiveRecording>>,
+}
+
 #[derive(Default)]
 pub struct RecorderManager {
-    active: Mutex<HashMap<String, ActiveRecording>>,
+    active: Mutex<HashMap<String, Arc<RecordingSlot>>>,
+}
+
+#[cfg(unix)]
+fn open_recording_part_exclusive(part_path: &Path) -> Result<File, String> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(part_path)
+        .map_err(|e| format!("Failed to create part file: {e}"))?;
+
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc != 0 {
+        drop(file);
+        let _ = fs::remove_file(part_path);
+        return Err("Failed to acquire exclusive flock on recording .part file".to_string());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_recording_part_exclusive(part_path: &Path) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(part_path)
+        .map_err(|e| format!("Failed to create exclusive part file: {e}"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_recording_part_exclusive(part_path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(part_path)
+        .map_err(|e| format!("Failed to create part file: {e}"))
+}
+
+/// P2-04 (v0.2.24): Non-blocking probe checking whether `part_path` is currently locked/held open
+/// by an active recording (either another MeetDX process or another active RecorderManager).
+#[cfg(unix)]
+fn is_part_file_actively_locked(part_path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(part_path) else {
+        return true;
+    };
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc != 0 {
+        return true;
+    }
+    unsafe {
+        let _ = flock(file.as_raw_fd(), LOCK_UN);
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_part_file_actively_locked(part_path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(part_path)
+        .is_err()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_part_file_actively_locked(_part_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_other_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    !matches!(std::io::Error::last_os_error().raw_os_error(), Some(3))
+}
+
+#[cfg(windows)]
+fn is_other_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(handle: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return matches!(std::io::Error::last_os_error().raw_os_error(), Some(5));
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_other_process_alive(_pid: u32) -> bool {
+    false
 }
 
 impl RecorderManager {
@@ -105,24 +253,24 @@ impl RecorderManager {
         let final_path = target_dir.join(&final_filename);
         let meta_path = target_dir.join(&meta_filename);
 
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&part_path)
-            .map_err(|e| format!("Failed to create part file: {e}"))?;
+        let file = open_recording_part_exclusive(&part_path)?;
 
         let meta = RecordingMeta {
             recording_id: recording_id.clone(),
             room_id: req.room_id,
             mime_type: req.mime_type,
             started_at_sec: now_sec,
+            pid: std::process::id(),
             part_filename,
             final_filename,
         };
         let meta_json = serde_json::to_string_pretty(&meta)
             .map_err(|e| format!("Failed to serialize recording meta: {e}"))?;
-        fs::write(&meta_path, meta_json)
-            .map_err(|e| format!("Failed to write recording meta: {e}"))?;
+        if let Err(e) = fs::write(&meta_path, meta_json) {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("Failed to write recording meta: {e}"));
+        }
 
         let handle = RecordingHandle {
             recording_id: recording_id.clone(),
@@ -130,13 +278,9 @@ impl RecorderManager {
             final_path: final_path.to_string_lossy().into_owned(),
         };
 
-        let mut guard = self
-            .active
-            .lock()
-            .map_err(|_| "RecorderManager lock poisoned".to_string())?;
-        guard.insert(
-            recording_id,
-            ActiveRecording {
+        let slot = Arc::new(RecordingSlot {
+            cancelled: AtomicBool::new(false),
+            inner: Mutex::new(Some(ActiveRecording {
                 file,
                 part_path,
                 final_path,
@@ -144,8 +288,14 @@ impl RecorderManager {
                 started_at_sec: now_sec,
                 last_seq: 0,
                 total_bytes: 0,
-            },
-        );
+            })),
+        });
+
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| "RecorderManager lock poisoned".to_string())?;
+        guard.insert(recording_id, slot);
 
         Ok(handle)
     }
@@ -156,13 +306,31 @@ impl RecorderManager {
         seq: u64,
         bytes: &[u8],
     ) -> Result<RecordingProgress, String> {
-        let mut guard = self
-            .active
+        let slot = {
+            let guard = self
+                .active
+                .lock()
+                .map_err(|_| "RecorderManager lock poisoned".to_string())?;
+            guard
+                .get(recording_id)
+                .cloned()
+                .ok_or_else(|| format!("Unknown recording_id: {recording_id}"))?
+        };
+
+        if slot.cancelled.load(Ordering::SeqCst) {
+            return Err(format!("Recording {recording_id} was cancelled"));
+        }
+
+        let mut inner_guard = slot
+            .inner
             .lock()
-            .map_err(|_| "RecorderManager lock poisoned".to_string())?;
-        let rec = guard
-            .get_mut(recording_id)
-            .ok_or_else(|| format!("Unknown recording_id: {recording_id}"))?;
+            .map_err(|_| "RecordingSlot lock poisoned".to_string())?;
+        if slot.cancelled.load(Ordering::SeqCst) {
+            return Err(format!("Recording {recording_id} was cancelled"));
+        }
+        let rec = inner_guard
+            .as_mut()
+            .ok_or_else(|| format!("Recording {recording_id} already finalized"))?;
 
         if seq == 0 || seq <= rec.last_seq {
             return Err(format!(
@@ -192,13 +360,23 @@ impl RecorderManager {
     }
 
     pub fn stop(&self, recording_id: &str) -> Result<RecordingResult, String> {
-        let mut rec = {
+        let slot = {
             let mut guard = self
                 .active
                 .lock()
                 .map_err(|_| "RecorderManager lock poisoned".to_string())?;
             guard
                 .remove(recording_id)
+                .ok_or_else(|| format!("Unknown recording_id: {recording_id}"))?
+        };
+
+        let mut rec = {
+            let mut inner_guard = slot
+                .inner
+                .lock()
+                .map_err(|_| "RecordingSlot lock poisoned".to_string())?;
+            inner_guard
+                .take()
                 .ok_or_else(|| format!("Unknown recording_id: {recording_id}"))?
         };
 
@@ -221,17 +399,28 @@ impl RecorderManager {
         })
     }
 
-    /// P2-02 (v0.2.22): Releases the active recording handle on start/write failure.
-    /// - If 0 bytes were written, cleans up the empty `.part` and `.meta.json` cleanly.
-    /// - If >0 bytes were written, flushes and preserves the salvaged data as `partial_<final>`
-    ///   (or retains `.part` + `.meta.json` for startup recovery if rename fails).
+    /// P2-01 & P2-02: Marks recording cancelled immediately, removes from active registry,
+    /// cleans up 0-byte failures, or salvages >0-byte partial recordings as `partial_<final>`.
     pub fn abort(&self, recording_id: &str) -> Result<Option<RecordingResult>, String> {
-        let mut rec = {
+        let slot = {
             let mut guard = self
                 .active
                 .lock()
                 .map_err(|_| "RecorderManager lock poisoned".to_string())?;
             match guard.remove(recording_id) {
+                Some(s) => s,
+                None => return Ok(None),
+            }
+        };
+
+        slot.cancelled.store(true, Ordering::SeqCst);
+
+        let mut rec = {
+            let mut inner_guard = slot
+                .inner
+                .lock()
+                .map_err(|_| "RecordingSlot lock poisoned".to_string())?;
+            match inner_guard.take() {
                 Some(r) => r,
                 None => return Ok(None),
             }
@@ -268,7 +457,6 @@ impl RecorderManager {
             let _ = fs::remove_file(&rec.meta_path);
             partial_path
         } else {
-            // Keep .part + .meta.json intact so startup recover_incomplete() can salvage it
             rec.part_path.clone()
         };
 
@@ -291,10 +479,17 @@ impl RecorderManager {
         }
     }
 
+    /// P2-04 (v0.2.24): Safely recovers incomplete recordings while EXCLUDING any recording
+    /// actively held by this manager, another live MeetDX PID, or an active OS file lock.
     pub fn recover_incomplete(&self, dir: &Path) -> Result<Vec<RecoveredRecording>, String> {
         if !dir.is_dir() {
             return Ok(Vec::new());
         }
+
+        let active_ids: Vec<String> = match self.active.lock() {
+            Ok(guard) => guard.keys().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
 
         let mut recovered = Vec::new();
         let entries =
@@ -316,9 +511,22 @@ impl RecorderManager {
                 continue;
             };
 
+            // Never touch recordings owned by this manager or another live process
+            if active_ids.iter().any(|id| id == &meta.recording_id) {
+                continue;
+            }
+            if is_other_process_alive(meta.pid) {
+                continue;
+            }
+
             let part_path = dir.join(&meta.part_filename);
             if !part_path.is_file() {
                 let _ = fs::remove_file(&path);
+                continue;
+            }
+
+            // Never touch a .part file currently locked open by an active recorder instance
+            if is_part_file_actively_locked(&part_path) {
                 continue;
             }
 
@@ -396,7 +604,7 @@ mod tests {
         let res = mgr.stop(&h1.recording_id).unwrap();
         assert_eq!(fs::read(&res.final_path).unwrap(), b"chunk-1chunk-2");
 
-        // 2. Simulated crash (drop manager without calling stop)
+        // 2. Simulated crash (drop manager without calling stop -> OS lock released!)
         {
             let crashed = RecorderManager::default();
             let h2 = crashed
@@ -421,12 +629,12 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
     #[test]
     fn p2_02_abort_cleans_zero_byte_start_failure_and_salvages_partial_bytes() {
         let dir = make_temp_dir("abort");
         let mgr = RecorderManager::default();
 
-        // 1. Start failure (0 bytes written) -> abort cleans .part & .meta.json and returns None
         let h_empty = mgr
             .start(
                 &dir,
@@ -441,7 +649,6 @@ mod tests {
         assert!(res_empty.is_none());
         assert!(!Path::new(&h_empty.part_path).exists());
 
-        // 2. Mid-recording write failure (>0 bytes already written) -> abort salvages partial file
         let h_part = mgr
             .start(
                 &dir,
@@ -457,8 +664,46 @@ mod tests {
         let salvaged = mgr.abort(&h_part.recording_id).unwrap().unwrap();
         assert_eq!(salvaged.total_bytes, 19);
         assert_eq!(fs::read(&salvaged.final_path).unwrap(), b"salvaged-video-data");
-        // Idempotent second abort returns Ok(None)
         assert!(mgr.abort(&h_part.recording_id).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_04_recover_incomplete_excludes_actively_locked_recording_from_second_instance() {
+        let dir = make_temp_dir("active_lock");
+        let live_instance = RecorderManager::default();
+        let second_instance = RecorderManager::default();
+
+        // Instance 1 starts recording and writes live data (holds OS exclusive lock on .part)
+        let h = live_instance
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-live".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+        live_instance
+            .append_chunk(&h.recording_id, 1, b"live-recording-frame-1")
+            .unwrap();
+
+        // Instance 2 starts up in the same recordings dir and runs recovery -> MUST skip live .part!
+        let recovered = second_instance.recover_incomplete(&dir).unwrap();
+        assert_eq!(recovered.len(), 0);
+        assert!(Path::new(&h.part_path).is_file());
+
+        // Instance 1 continues writing and finishes normally without interference
+        live_instance
+            .append_chunk(&h.recording_id, 2, b"-frame-2")
+            .unwrap();
+        let done = live_instance.stop(&h.recording_id).unwrap();
+        assert_eq!(
+            fs::read(&done.final_path).unwrap(),
+            b"live-recording-frame-1-frame-2"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

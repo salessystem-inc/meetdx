@@ -546,6 +546,158 @@ function meetdx_migration_error_from_state_read(
  *
  * @return array{restored: bool, path: string, error: string|null}
  */
+/**
+ * P2-05 (v0.2.24): Reads the persistent initial-setup marker (`.db.initialized.json`)
+ * with strict 3-way status (`absent` | `valid` | `corrupt`) to distinguish a genuinely
+ * fresh installation from an already-initialized installation whose SQLite DB disappeared.
+ *
+ * @return array{status: 'absent'|'valid'|'corrupt', data: array<string, mixed>|null, error: string|null}
+ */
+function meetdx_read_db_initialized_marker(string $markerPath): array
+{
+    clearstatcache(true, $markerPath);
+    if (!file_exists($markerPath) && !is_link($markerPath)) {
+        return ['status' => 'absent', 'data' => null, 'error' => null];
+    }
+    if (!is_file($markerPath)) {
+        return [
+            'status' => 'corrupt',
+            'data'   => null,
+            'error'  => 'DB initialized marker path exists but is not a regular file.',
+        ];
+    }
+    $raw = @file_get_contents($markerPath);
+    if (!is_string($raw) || trim($raw) === '') {
+        return [
+            'status' => 'corrupt',
+            'data'   => null,
+            'error'  => 'DB initialized marker file is empty or unreadable.',
+        ];
+    }
+    try {
+        $decoded = json_decode($raw, true, 16, JSON_THROW_ON_ERROR);
+    } catch (JsonException) {
+        return [
+            'status' => 'corrupt',
+            'data'   => null,
+            'error'  => 'DB initialized marker contains corrupted JSON.',
+        ];
+    }
+    if (
+        !is_array($decoded)
+        || ($decoded['initialized'] ?? false) !== true
+        || !isset($decoded['target'])
+        || !is_string($decoded['target'])
+        || trim($decoded['target']) === ''
+    ) {
+        return [
+            'status' => 'corrupt',
+            'data'   => null,
+            'error'  => 'DB initialized marker schema is invalid.',
+        ];
+    }
+    return ['status' => 'valid', 'data' => $decoded, 'error' => null];
+}
+
+/**
+ * Atomically persists `.db.initialized.json` once a DB has been initialized or migrated.
+ */
+function meetdx_write_db_initialized_marker(string $dbPath, string $ownerInstanceId): void
+{
+    $dir = dirname($dbPath);
+    $markerPath = $dir . DIRECTORY_SEPARATOR . '.db.initialized.json';
+    $canonicalTarget = meetdx_canonicalize_path($dbPath);
+
+    $existing = meetdx_read_db_initialized_marker($markerPath);
+    if (
+        $existing['status'] === 'valid'
+        && is_array($existing['data'])
+        && meetdx_canonicalize_path((string) ($existing['data']['target'] ?? '')) === $canonicalTarget
+        && (string) ($existing['data']['instance'] ?? '') === $ownerInstanceId
+    ) {
+        return;
+    }
+
+    meetdx_write_migration_state($markerPath, [
+        'initialized'    => true,
+        'instance'       => $ownerInstanceId,
+        'target'         => $canonicalTarget,
+        'initialized_at' => time(),
+    ]);
+}
+
+/**
+ * Verifies that if `.db.initialized.json` exists in `$instanceDir`, the target SQLite DB
+ * still exists and has a valid SQLite 3 header (never silently recreating a blank DB).
+ *
+ * @return array{migrated: bool, status: string, from: string|null, backup: string|null, source_restored: bool, error_code: string, error: string}|null
+ */
+function meetdx_check_db_initialized_integrity(string $dbPath, string $instanceDir): ?array
+{
+    $markerPath = $instanceDir . DIRECTORY_SEPARATOR . '.db.initialized.json';
+    $read = meetdx_read_db_initialized_marker($markerPath);
+    if ($read['status'] === 'absent') {
+        return null;
+    }
+    if ($read['status'] === 'corrupt') {
+        return [
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => null,
+            'backup'          => null,
+            'source_restored' => false,
+            'error_code'      => 'DB_MISSING',
+            'error'           => 'Corrupted or unreadable DB initialization marker (.db.initialized.json): '
+                . (string) ($read['error'] ?? 'manual recovery required'),
+        ];
+    }
+
+    clearstatcache(true, $dbPath);
+    if (!is_file($dbPath)) {
+        return [
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => null,
+            'backup'          => null,
+            'source_restored' => false,
+            'error_code'      => 'DB_MISSING',
+            'error'           => sprintf(
+                'Initialized SQLite DB is missing at "%s". Refusing to auto-create an empty DB; restore from backup or explicitly remove .db.initialized.json to re-initialize.',
+                $dbPath
+            ),
+        ];
+    }
+    if (!meetdx_has_valid_sqlite_header($dbPath)) {
+        return [
+            'migrated'        => false,
+            'status'          => 'failed',
+            'from'            => null,
+            'backup'          => null,
+            'source_restored' => false,
+            'error_code'      => 'DB_MISSING',
+            'error'           => sprintf(
+                'Initialized SQLite DB at "%s" is empty or corrupted. Refusing API startup; restore from backup.',
+                $dbPath
+            ),
+        ];
+    }
+
+    return null;
+}
+
+/**
+ * Admin helper to explicitly clear `.db.initialized.json` when intentionally re-initializing an installation.
+ */
+function meetdx_reset_db_initialized_marker(string $dbPath): bool
+{
+    $markerPath = dirname($dbPath) . DIRECTORY_SEPARATOR . '.db.initialized.json';
+    if (!file_exists($markerPath) && !is_link($markerPath)) {
+        return true;
+    }
+    @chmod($markerPath, 0644);
+    return @unlink($markerPath);
+}
+
 function meetdx_restore_sqlite_from_backup(string $backupPath, string $destPath, ?string $statePath = null): array
 {
     if (!is_file($backupPath)) {
@@ -957,6 +1109,7 @@ function meetdx_migrate_legacy_sqlite(
             'backup'       => $backupMain,
             'completed_at' => time(),
         ]);
+        meetdx_write_db_initialized_marker($targetPath, $ownerInstanceId);
 
         return [
             'migrated'        => true,
@@ -1164,12 +1317,13 @@ function meetdx_resolve_db_path(
         $normConfigured = meetdx_canonicalize_path($configured);
         $outside = !meetdx_is_path_inside($normConfigured, $publicRoot)
             && !meetdx_is_path_inside($normConfigured, $installDir);
+        $initErr = meetdx_check_db_initialized_integrity($normConfigured, dirname($normConfigured));
         return [
             'path'            => $normConfigured,
             'outside_webroot' => $outside,
             'mode'            => 'explicit',
             'instance_id'     => $resolvedInstanceId,
-            'migration'       => $noMigration,
+            'migration'       => $initErr ?? $noMigration,
         ];
     }
 
@@ -1244,6 +1398,9 @@ function meetdx_resolve_db_path(
                             null,
                             $targetPath
                         );
+                        if ($pendingState === null) {
+                            $pendingState = meetdx_check_db_initialized_integrity($targetPath, $instanceDir);
+                        }
                         $targetExists = is_file($targetPath);
                     } finally {
                         flock($shLockFp, LOCK_UN);
@@ -1698,6 +1855,9 @@ function meetdx_check_storage_protection(
     $migration = is_array($config['_db_migration'] ?? null) ? $config['_db_migration'] : [];
     if (!empty($migration['error'])) {
         $status = (string) ($migration['status'] ?? 'failed');
+        $errCode = isset($migration['error_code']) && is_string($migration['error_code']) && $migration['error_code'] !== ''
+            ? $migration['error_code']
+            : ($status === 'ambiguous_shared_db' ? 'MIGRATION_REQUIRED' : 'MIGRATION_FAILED');
         return [
             'ok'                  => false,
             'outside_webroot'     => !meetdx_is_path_inside($dbPath, $publicRoot),
@@ -1705,7 +1865,7 @@ function meetdx_check_storage_protection(
             'instance_id'         => (string) ($config['instance_id'] ?? ''),
             'mode'                => (string) ($config['_db_storage_mode'] ?? 'outside_webroot'),
             'migration_status'    => $status,
-            'error_code'          => $status === 'ambiguous_shared_db' ? 'MIGRATION_REQUIRED' : 'MIGRATION_FAILED',
+            'error_code'          => $errCode,
             'note'                => (string) $migration['error'],
         ];
     }
@@ -1902,6 +2062,14 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
             'MIGRATION_FAILED'
         );
     }
+    $initErr = meetdx_check_db_initialized_integrity($dbPath, $dir);
+    if ($initErr !== null) {
+        throw new ApiException(
+            'Refusing to open SQLite DB: ' . $initErr['error'],
+            503,
+            $initErr['error_code']
+        );
+    }
     if (!is_dir($dir)) {
         if (!mkdir($dir, 0750, true) && !is_dir($dir)) {
             throw new RuntimeException('Failed to create data directory: ' . $dir);
@@ -1924,6 +2092,7 @@ function meetdx_open_db(string $dbPath, ?string $ownerInstanceId = null): PDO
         $pdo->exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
         $stmt = $pdo->prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('owner_instance_id', :owner)");
         $stmt->execute([':owner' => $ownerInstanceId]);
+        meetdx_write_db_initialized_marker($dbPath, $ownerInstanceId);
     }
 
     return $pdo;

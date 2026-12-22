@@ -258,7 +258,11 @@ export class MeetClient {
     this.localStreams.delete(tag);
     this.wakeFastSignaling();
     for (const link of this.peerLinks.values()) {
-      link.detachStream(tag);
+      try {
+        link.detachStream(tag);
+      } catch {
+        // continue detaching remaining peers
+      }
     }
     if (existing && (tag === "camera" || tag === "screen")) {
       this.broadcastDcMessage({

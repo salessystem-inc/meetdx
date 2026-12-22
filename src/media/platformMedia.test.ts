@@ -9,6 +9,7 @@ import { startPlatformRecording } from "./platformMedia";
 
 class FakeMediaRecorder {
   public static nextStartError: Error | null = null;
+  public static nextFinalChunkSize = 0;
   public static instances: FakeMediaRecorder[] = [];
   public static isTypeSupported = () => true;
 
@@ -16,8 +17,11 @@ class FakeMediaRecorder {
   public ondataavailable: ((ev: { data: Blob }) => void) | null = null;
   public onstop: (() => void) | null = null;
   public onerror: (() => void) | null = null;
+  private finalChunkSize: number;
 
   constructor(_stream: MediaStream, _opts?: MediaRecorderOptions) {
+    this.finalChunkSize = FakeMediaRecorder.nextFinalChunkSize;
+    FakeMediaRecorder.nextFinalChunkSize = 0;
     FakeMediaRecorder.instances.push(this);
   }
 
@@ -35,9 +39,27 @@ class FakeMediaRecorder {
     this.ondataavailable?.({ data });
   }
 
+  /**
+   * Simulates real browser MediaRecorder.stop() order: emits final `dataavailable` BEFORE `onstop`.
+   */
   stop(): void {
     if (this.state === "inactive") return;
     this.state = "inactive";
+    if (this.finalChunkSize > 0) {
+      this.emitChunk(this.finalChunkSize);
+    }
+    this.onstop?.();
+  }
+
+  /**
+   * Simulates MediaRecorder naturally stopping when the underlying MediaStream ends.
+   */
+  simulateNaturalStop(finalBytes = 0): void {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    if (finalBytes > 0) {
+      this.emitChunk(finalBytes);
+    }
     this.onstop?.();
   }
 }
@@ -46,6 +68,7 @@ const origMediaRecorder = globalThis.MediaRecorder;
 
 afterEach(() => {
   FakeMediaRecorder.nextStartError = null;
+  FakeMediaRecorder.nextFinalChunkSize = 0;
   FakeMediaRecorder.instances = [];
   mockInvoke.mockReset();
   Object.defineProperty(globalThis, "MediaRecorder", {
@@ -72,9 +95,125 @@ function installFakeRecorder(tauri: boolean): void {
   }
 }
 
-const dummyStream = {} as unknown as MediaStream;
+const dummyStream = {
+  getTracks: () => [],
+} as unknown as MediaStream;
 
-describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/queue limits)", () => {
+describe("startPlatformRecording (v0.2.24 P1-01, P2-01, P2-02, P2-03)", () => {
+  it("P1-01 / CI: preserves final dataavailable chunk on normal stop (100B + 60B = 160B) AND short recording (0B + 60B = 60B)", async () => {
+    installFakeRecorder(true);
+
+    let totalWritten = 0;
+    const setupMock = () => {
+      totalWritten = 0;
+      mockInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+        if (cmd === "recording_start") {
+          return { recording_id: "rec_ok", part_path: "/ok.part", final_path: "/ok.webm" };
+        }
+        if (cmd === "recording_append_chunk") {
+          const buf = payload as ArrayBuffer;
+          totalWritten += buf.byteLength;
+          return { recording_id: "rec_ok", last_seq: 1, total_bytes: totalWritten };
+        }
+        if (cmd === "recording_stop") {
+          return { final_path: "/ok.webm", total_bytes: totalWritten };
+        }
+        return {};
+      });
+    };
+
+    // Case A: Normal recording (100B periodic chunk + 60B final chunk emitted inside stop() before onstop)
+    setupMock();
+    FakeMediaRecorder.nextFinalChunkSize = 60;
+    const rec1 = await startPlatformRecording("room-normal", dummyStream);
+    const mr1 = FakeMediaRecorder.instances[0];
+    mr1.emitChunk(100);
+    const res1 = await rec1.stop();
+    expect(res1.totalBytes).toBe(160);
+    expect(res1.partial).toBeUndefined();
+
+    // Case B: Short recording (<2s, zero periodic chunks, ONLY 60B final chunk on stop())
+    setupMock();
+    FakeMediaRecorder.nextFinalChunkSize = 60;
+    const rec2 = await startPlatformRecording("room-short", dummyStream);
+    const res2 = await rec2.stop();
+    expect(res2.totalBytes).toBe(60);
+    expect(res2.partial).toBeUndefined();
+  });
+
+  it("P2-01: breaks out of completely hung recording_append_chunk IPC via timeout and invokes recording_abort", async () => {
+    installFakeRecorder(true);
+    const calls: string[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === "recording_start") {
+        return { recording_id: "rec_hung", part_path: "/h.part", final_path: "/h.webm" };
+      }
+      if (cmd === "recording_append_chunk") {
+        return new Promise(() => {}); // Hung forever!
+      }
+      if (cmd === "recording_abort") {
+        return { recording_id: "rec_hung", final_path: "/partial_h.webm", total_bytes: 512, duration_sec: 1 };
+      }
+      return {};
+    });
+
+    const autoStops: Array<{ reason: string; location: string }> = [];
+    const rec = await startPlatformRecording("room-hung", dummyStream, {
+      chunkWriteTimeoutMs: 40,
+      finalizeTimeoutMs: 80,
+      onAutoStop: (reason, res) => autoStops.push({ reason, location: res.location }),
+    });
+
+    const mr = FakeMediaRecorder.instances[0];
+    mr.emitChunk(512);
+    await new Promise((r) => setTimeout(r, 180));
+
+    expect(mr.state).toBe("inactive");
+    expect(calls).toContain("recording_abort");
+    expect(autoStops.length).toBe(1);
+    expect(autoStops[0].location).toBe("/partial_h.webm");
+
+    const stopRes = await rec.stop();
+    expect(stopRes.location).toBe("/partial_h.webm");
+    expect(stopRes.partial).toBe(true);
+  });
+
+  it("P2-02: natural MediaRecorder stop (e.g. screen share ended) auto-saves and fires onAutoStop", async () => {
+    installFakeRecorder(true);
+    let written = 0;
+    mockInvoke.mockImplementation(async (cmd: string, payload?: unknown) => {
+      if (cmd === "recording_start") {
+        return { recording_id: "rec_nat", part_path: "/n.part", final_path: "/n.webm" };
+      }
+      if (cmd === "recording_append_chunk") {
+        written += (payload as ArrayBuffer).byteLength;
+        return { recording_id: "rec_nat", last_seq: 1, total_bytes: written };
+      }
+      if (cmd === "recording_stop") {
+        return { final_path: "/n.webm", total_bytes: written };
+      }
+      return {};
+    });
+
+    const autoStops: Array<{ reason: string; totalBytes: number; location: string }> = [];
+    await startPlatformRecording("room-nat", dummyStream, {
+      onAutoStop: (reason, res) =>
+        autoStops.push({ reason, totalBytes: res.totalBytes, location: res.location }),
+    });
+
+    const mr = FakeMediaRecorder.instances[0];
+    mr.emitChunk(80);
+    // Underlying screen share ends -> MediaRecorder emits final 40B and naturally fires onstop
+    mr.simulateNaturalStop(40);
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(autoStops.length).toBe(1);
+    expect(autoStops[0].location).toBe("/n.webm");
+    expect(autoStops[0].totalBytes).toBe(120);
+  });
+
   it("P2-02: calls recording_abort immediately if MediaRecorder.start() throws after recording_start succeeded", async () => {
     installFakeRecorder(true);
     FakeMediaRecorder.nextStartError = new Error("Codec unsupported");
@@ -129,7 +268,7 @@ describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/que
 
     const mr = FakeMediaRecorder.instances[0];
     mr.emitChunk(100);
-    mr.emitChunk(100); // Triggers "disk full"
+    mr.emitChunk(100);
     await new Promise((r) => setTimeout(r, 30));
 
     expect(mr.state).toBe("inactive");
@@ -139,7 +278,6 @@ describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/que
     expect(autoStops[0].location).toBe("/partial_p.webm");
     expect(autoStops[0].partial).toBe(true);
 
-    // Explicit stop() after auto-stop returns the same salvaged result cleanly without throwing
     const stopRes = await rec.stop();
     expect(stopRes.location).toBe("/partial_p.webm");
     expect(stopRes.partial).toBe(true);
@@ -180,9 +318,9 @@ describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/que
     });
 
     const mr = FakeMediaRecorder.instances[0];
-    mr.emitChunk(1024); // Queued & enters slow disk write
-    await firstWriteStarted; // Confirmed blocked inside recording_append_chunk
-    mr.emitChunk(1024); // 2048 > 1500 -> triggers queue overflow!
+    mr.emitChunk(1024);
+    await firstWriteStarted;
+    mr.emitChunk(1024);
 
     expect(errors.length).toBe(1);
     expect(errors[0]).toContain("queue limit exceeded");
@@ -194,29 +332,41 @@ describe("startPlatformRecording (P2-02 native error recovery & P2-03 memory/que
     expect(res.location).toBe("/partial_s.webm");
   });
 
-  it("P2-03: Web recording auto-stops and saves cleanly when accumulated bytes reach maxWebRecordingBytes", async () => {
+  it("P2-03 (v0.2.24): Web recording NEVER exceeds maxWebRecordingBytes ceiling even on oversized chunks", async () => {
     installFakeRecorder(false);
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:web-rec");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
 
-    const autoStops: Array<{ reason: string; totalBytes: number }> = [];
-    const rec = await startPlatformRecording("room-web", dummyStream, {
-      maxWebRecordingBytes: 2048,
-      onAutoStop: (reason, res) => autoStops.push({ reason, totalBytes: res.totalBytes }),
+    // Case 1: 1,024 B strict ceiling with single 5,000 B chunk -> chunk NOT retained (0 B <= 1,024 B)
+    const autoStops1: Array<{ totalBytes: number }> = [];
+    const rec1 = await startPlatformRecording("room-web-over", dummyStream, {
+      maxWebRecordingBytes: 1024,
+      onAutoStop: (_r, res) => autoStops1.push({ totalBytes: res.totalBytes }),
     });
+    const mr1 = FakeMediaRecorder.instances[0];
+    mr1.emitChunk(5000);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mr1.state).toBe("inactive");
+    expect(autoStops1[0].totalBytes).toBe(0);
+    expect((await rec1.stop()).totalBytes).toBeLessThanOrEqual(1024);
 
-    const mr = FakeMediaRecorder.instances[0];
-    mr.emitChunk(1200);
-    expect(mr.state).toBe("recording");
-    mr.emitChunk(1200); // 2400 >= 2048 -> triggers auto-stop!
+    // Case 2: 2,048 B ceiling with 1,200 B + 1,200 B -> keeps 1,200 B (<= 2,048 B) and auto-saves!
+    const autoStops2: Array<{ totalBytes: number }> = [];
+    const rec2 = await startPlatformRecording("room-web-cap", dummyStream, {
+      maxWebRecordingBytes: 2048,
+      onAutoStop: (_r, res) => autoStops2.push({ totalBytes: res.totalBytes }),
+    });
+    const mr2 = FakeMediaRecorder.instances[1];
+    mr2.emitChunk(1200);
+    expect(mr2.state).toBe("recording");
+    mr2.emitChunk(1200); // 1200 + 1200 = 2400 > 2048 -> rejected before push!
     await new Promise((r) => setTimeout(r, 20));
 
-    expect(mr.state).toBe("inactive");
-    expect(autoStops.length).toBe(1);
-    expect(autoStops[0].totalBytes).toBe(2400);
-
-    const stopRes = await rec.stop();
-    expect(stopRes.totalBytes).toBe(2400);
-    expect(stopRes.partial).toBe(true);
+    expect(mr2.state).toBe("inactive");
+    expect(autoStops2.length).toBe(1);
+    expect(autoStops2[0].totalBytes).toBe(1200);
+    const stopRes2 = await rec2.stop();
+    expect(stopRes2.totalBytes).toBe(1200);
+    expect(stopRes2.partial).toBe(true);
   });
 });

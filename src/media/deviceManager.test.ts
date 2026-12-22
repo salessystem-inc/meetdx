@@ -117,4 +117,46 @@ describe("openCameraMicStream (P2-03 all 4 device combinations)", () => {
     const stream = await openCameraMicStream({});
     expect(stream).toBeNull();
   });
+  it("P2-06 (v0.2.24): aborting AbortSignal while video fallback is pending immediately stops the already-acquired audio track", async () => {
+    const audioTrack = makeTrack("audio");
+    const videoTrack = makeTrack("video");
+    let resolveVideo!: (s: MediaStream) => void;
+
+    setMockGetUserMedia((c) => {
+      if (c?.audio && c?.video) {
+        return Promise.reject(new Error("Combined failed"));
+      }
+      if (c?.audio) {
+        return Promise.resolve(makeStream([audioTrack]));
+      }
+      return new Promise<MediaStream>((resolve) => {
+        resolveVideo = resolve;
+      });
+    });
+
+    const abortCtrl = new AbortController();
+    const partials: MediaStream[] = [];
+    const acquirePromise = openCameraMicStream(
+      { audioEnabled: true, videoEnabled: true },
+      {
+        signal: abortCtrl.signal,
+        onPartialStream: (st) => partials.push(st),
+      }
+    );
+
+    // Wait for audio to be acquired while video is still pending
+    await new Promise((r) => setTimeout(r, 15));
+    expect(partials.length).toBe(1);
+    expect(audioTrack.stop).not.toHaveBeenCalled();
+
+    // User leaves while video permission is STILL pending -> audioTrack MUST stop IMMEDIATELY!
+    abortCtrl.abort();
+    expect(audioTrack.stop).toHaveBeenCalledTimes(1);
+
+    // Late video resolves -> also stopped immediately, returns null
+    resolveVideo(makeStream([videoTrack]));
+    const result = await acquirePromise;
+    expect(result).toBeNull();
+    expect(videoTrack.stop).toHaveBeenCalledTimes(1);
+  });
 });

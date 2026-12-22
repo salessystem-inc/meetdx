@@ -42,9 +42,10 @@ function stopShareTracksAndHandle(share: ActiveScreenShare): Promise<void> {
 }
 
 /**
- * P2-05 (v0.2.22): Dedicated Screen Share State Machine (`idle -> starting -> sharing -> stopping`)
- * preventing double-start races, stopping late-resolving shares on call exit, and ensuring a stale
- * share's `ended` event NEVER detaches a newer active screen share.
+ * P1-02 & P2-05 (v0.2.24): Dedicated Screen Share State Machine (`idle -> starting -> sharing -> stopping`).
+ * Guarantees full atomic rollback on WebRTC attach failure (stops all tracks, detaches any partially
+ * attached peers, stops native capture, clears listeners & activeShare) and guarantees tracks always
+ * stop during `stop()` even if WebRTC detach throws.
  */
 export class ScreenShareController {
   private readonly callbacks: ScreenShareControllerCallbacks;
@@ -95,8 +96,12 @@ export class ScreenShareController {
     const myShareEpoch = ++this.shareEpoch;
     this.setPhase("starting");
 
+    let acquiredShare: ActiveScreenShare | null = null;
+    let notifiedShare = false;
+
     try {
       const share = await this.startFn(params.options);
+      acquiredShare = share;
 
       if (
         params.getCallEpoch() !== myCallEpoch ||
@@ -108,12 +113,14 @@ export class ScreenShareController {
         return { kind: "ignored" };
       }
 
+      // Attach to WebRTC peers FIRST; if any peer throws, rollback cleanly in catch()!
+      params.client.attachLocalStream("screen", share.stream);
+
       this.clearEndedListener();
       const videoTrack = share.stream.getVideoTracks()[0];
       if (videoTrack && typeof videoTrack.addEventListener === "function") {
         const onEnded = () => {
           void stopShareTracksAndHandle(share);
-          // Only mutate state & detach WebRTC if THIS exact share handle & epoch are still active!
           if (
             this.activeShare === share &&
             this.getShareEpoch() === myShareEpoch
@@ -126,7 +133,11 @@ export class ScreenShareController {
               params.getCallEpoch() === myCallEpoch &&
               params.getClient() === params.client
             ) {
-              params.client.detachLocalStream("screen");
+              try {
+                params.client.detachLocalStream("screen");
+              } catch {
+                // ignore
+              }
             }
           }
         };
@@ -140,12 +151,29 @@ export class ScreenShareController {
 
       this.activeShare = share;
       this.setPhase("sharing");
+      notifiedShare = true;
       this.callbacks.onShareChange?.(share);
-      params.client.attachLocalStream("screen", share.stream);
       return { kind: "started", share };
     } catch (err) {
+      // P1-02: Full atomic rollback so a failed attach NEVER leaks tracks or leaves partial peer sharing
+      this.clearEndedListener();
+      if (acquiredShare) {
+        if (this.activeShare === acquiredShare) {
+          this.activeShare = null;
+        }
+        try {
+          params.client.detachLocalStream("screen");
+        } catch {
+          // ignore detach error during rollback
+        }
+        await stopShareTracksAndHandle(acquiredShare);
+      }
       if (this.getShareEpoch() === myShareEpoch) {
+        this.activeShare = null;
         this.setPhase("idle");
+      }
+      if (notifiedShare) {
+        this.callbacks.onShareChange?.(null);
       }
       throw err;
     }
@@ -164,7 +192,13 @@ export class ScreenShareController {
     this.setPhase("stopping");
     this.callbacks.onShareChange?.(null);
 
-    client?.detachLocalStream("screen");
+    // P1-02: Even if WebRTC detach throws, ALWAYS stop tracks & native capture handle!
+    try {
+      client?.detachLocalStream("screen");
+    } catch {
+      // ignore detach failure so track stop is guaranteed
+    }
+
     try {
       if (share) {
         await stopShareTracksAndHandle(share);

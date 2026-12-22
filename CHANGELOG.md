@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.24 (2026-12-22)
+v0.2.23 徹底レビューの全 10 項目（P1 2件・P2 6件・CI 2件）をすべて実装・検証した、録画エンジン正常系回復＆画面共有ロールバック＆初期設置保護の完成リリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 ネイティブ録画正常停止時の最終チャンク保存・短時間録画のデータ消失防止 (`src/media/platformMedia.ts`)**: 正常停止と異常中断のフラグを完全分離（`acceptingChunks` vs `aborted`/`writeError`）。正常停止時は `MediaRecorder.stop()` が `onstop` 直前に発火する最終 `dataavailable` チャンクを確実に受け付けて `writeChain` へ投入し、完了待機後に `recording_stop` で正式保存するよう修正。短時間録画や末尾データの消失を根絶。
+- **P1-02 画面共有接続失敗時の全トラック停止・WebRTC 解除・リソース解放 (`src/media/screenShareController.ts`, `src/rtc/meetClient.ts`)**: `attachLocalStream("screen", ...)` を `sharing` 確定前に実行し、一部ピア接続失敗等の例外発生時は `detachLocalStream("screen")`・全トラック停止・ネイティブキャプチャ停止・リスナー解除・`activeShare = null`・`idle` 復帰を原子的にロールバック。`stop()` でも `detachLocalStream` 失敗に関わらずトラック停止を必ず実行。
+
+### P2：重要な不具合の修正
+- **P2-01 録画 IPC 応答停止時のタイムアウト・中断・部分録画復旧 (`src/media/platformMedia.ts`, `src-tauri/src/media/recorder.rs`)**: チャンク書込 IPC（`chunkWriteTimeoutMs = 15s`）と終了ドレイン／確定 IPC（`finalizeTimeoutMs = 15s`）へ明示的タイムアウトを導入し、応答停止時も永久待機せず `recording_abort` へ進んで部分録画を回収。Rust 側も録画ごとの `RecordingSlot`（`AtomicBool` キャンセルフラグ＋個別ロック）へ細粒度化。
+- **P2-02 MediaRecorder 自然終了時の自動保存・UI 状態更新 (`src/media/platformMedia.ts`)**: 画面共有終了やデバイス切断による `MediaRecorder.onstop` 自然終了および全トラック `ended` を自動検知し、録画データ保存＋`onAutoStop` 経由で `RecordingController` と UI 状態を自動的に `idle` へ同期。
+- **P2-03 Web 録画容量上限の厳格化・安全な保存処理 (`src/media/platformMedia.ts`)**: `chunks.push()` の**前**に `accumulatedBytes + ev.data.size > maxWebBytes` を判定することで保持バイト数が上限を 1 バイトも超過しないよう厳格化（0 バイト時は壊れた空ダウンロードを抑止）。
+- **P2-04 別プロセス録画中ファイルの自動復旧除外 (`src-tauri/src/media/recorder.rs`)**: `RecordingMeta` へ `pid` を記録し、録画中の `.part` へ OS 排他ロック（Unix `flock(LOCK_EX | LOCK_NB)` / Windows `share_mode(0)`）を保持。`recover_incomplete()` はアクティブ ID・生存別 PID・排他ロック中のファイルをすべて除外。
+- **P2-05 初期設置完了情報の永続化・通常運用 DB 欠落時の起動拒否 (`server-php/api/bootstrap.php`)**: 初期 DB 作成時に `.db.initialized.json` を永続化。移行歴のない新規設置環境でも、運用中に SQLite DB が消失・破損した場合は空 DB を自動作成せず `503 DB_MISSING` で fail-closed 停止（明示的な管理者リセット関数 `meetdx_reset_db_initialized_marker()` を併設）。
+- **P2-06 部分取得済みカメラ・マイクのキャンセル・リソース解放 (`src/media/deviceManager.ts`, `src/media/callMediaController.ts`)**: `openCameraMicStream()` へ `AbortSignal` と `onPartialStream` を導入し、音声取得済み・映像許可待ち中に退室した場合も即座に取得済み音声トラックを停止。
+
+### CI・回帰テスト拡充
+- **PHP SQLite 結合テスト（29 件）**: 移行歴のない新規設置での `.db.initialized.json` 永続化・通常運用 DB 消失時の `503 DB_MISSING`・破損マーカー拒否・管理者リセットテスト（Test 29）を追加。
+- **Rust Tauri 単体テスト（12 件）**: 2 つ目の `RecorderManager` インスタンスが別インスタンスで録画中のロック済み `.part` を誤回収しないことを検証するテストを追加。
+- **Vitest ユニットテスト（61 件）**: 実ブラウザ準拠の `dataavailable → onstop` 順序を再現する `FakeMediaRecorder` で通常録画（100B+60B=160B）・短時間録画（0B+60B=60B）・録画 IPC 永久停止タイムアウト・`MediaRecorder` 自然終了・Web 上限厳格境界（1024B vs 5000B）・画面共有接続失敗ロールバック・`detach` 失敗時トラック停止・部分音声取得中キャンセルの各回帰テストを追加。
+
 ## v0.2.23 (2026-12-22)
 - **Vitest テスト同期修正 (`src/media/platformMedia.test.ts`)**: `P2-03` 低速ディスク書き込みキュー上限テストで 1 チャンク目がマイクロタスク経由で `recording_append_chunk` へ到達する前に 2 チャンク目を同期投入していたため、`writeError` により 1 チャンク目のモックがスキップされ `releaseFirstWrite` が未代入になっていた競合を解消。`firstWriteStarted` と事前初期化済みの `firstWriteGate` で 1 チャンク目が書き込み中で停止している状態を確定してから 2 チャンク目を投入するよう修正。
 

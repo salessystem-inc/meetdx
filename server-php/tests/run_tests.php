@@ -1431,5 +1431,91 @@ run_test('P2-01 / CI (v0.2.22): Unopenable .migration.lock (directory at lock pa
     }
 }, $passed, $failed);
 
+run_test('P2-05 / CI (v0.2.24): Fresh install persists .db.initialized.json and refuses blank DB creation (503 DB_MISSING) if DB disappears during normal operation', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_init_guard_' . bin2hex(random_bytes(5));
+    $httpdocs = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    $installDir = $httpdocs . DIRECTORY_SEPARATOR . 'fresh';
+    mkdir($installDir . DIRECTORY_SEPARATOR . 'data', 0750, true);
+
+    try {
+        // 1. Genuinely fresh install (no migration history, no .db.initialized.json) -> allowed!
+        $res1 = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('none', $res1['migration']['status'], 'brand-new install resolves cleanly');
+        $dbPath = $res1['path'];
+        $instanceId = $res1['instance_id'];
+        $markerPath = dirname($dbPath) . DIRECTORY_SEPARATOR . '.db.initialized.json';
+        assert_true(!is_file($markerPath), 'marker does not exist before first DB open');
+
+        // 2. First API startup opens DB with instance_id -> creates DB AND persists .db.initialized.json
+        $baseCfg = require dirname(__DIR__) . '/config.example.php';
+        $pdo = meetdx_open_db($dbPath, $instanceId);
+        $svc = new SignalingService($pdo, $baseCfg);
+        $svc->createRoom('Normal Operation Room', null, 8, 'normal-op-01', 1_700_000_000);
+        $svc = null;
+        $pdo = null;
+        assert_true(is_file($markerPath), '.db.initialized.json persisted after initial setup');
+
+        // 3. Simulate accidental deletion of the live SQLite DB during normal operation (zero migration history!)
+        @unlink($dbPath);
+        foreach (['-wal', '-shm'] as $ext) {
+            if (is_file($dbPath . $ext)) {
+                @unlink($dbPath . $ext);
+            }
+        }
+        assert_true(!is_file($dbPath), 'DB file removed');
+
+        // 4. Subsequent resolution & API startup MUST fail closed (503 DB_MISSING) and NEVER create a blank DB!
+        $resMissing = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('failed', $resMissing['migration']['status'], 'resolve_db_path detects missing initialized DB');
+        assert_same('DB_MISSING', $resMissing['migration']['error_code'] ?? null, 'error_code is DB_MISSING');
+
+        $cfgMissing = [
+            'db_path'          => $resMissing['path'],
+            'instance_id'      => $resMissing['instance_id'],
+            '_db_migration'    => $resMissing['migration'],
+            '_web_root'        => $installDir,
+            '_public_web_root' => $httpdocs,
+        ];
+        assert_api_error(
+            fn () => meetdx_enforce_storage_protection($cfgMissing, 'Apache/2.4.58', $httpdocs, []),
+            'DB_MISSING',
+            503,
+            'storage protection rejects missing normal-op DB with 503 DB_MISSING'
+        );
+        assert_api_error(
+            fn () => meetdx_open_db($dbPath, $instanceId),
+            'DB_MISSING',
+            503,
+            'meetdx_open_db refuses to auto-create blank DB when initialized marker exists'
+        );
+        assert_true(!is_file($dbPath), 'blank DB was NOT created');
+
+        // 5. Corrupted .db.initialized.json also fails closed
+        file_put_contents($markerPath, '{corrupt');
+        $resCorrupt = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('failed', $resCorrupt['migration']['status'], 'corrupt .db.initialized.json fails closed');
+
+        // 6. Explicit admin reset allows intentional re-initialization
+        assert_true(meetdx_reset_db_initialized_marker($dbPath) === true, 'admin marker reset succeeds');
+        $resReset = meetdx_resolve_db_path(['db_path' => 'auto'], $installDir, $httpdocs);
+        assert_same('none', $resReset['migration']['status'], 're-initialization allowed after explicit admin reset');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

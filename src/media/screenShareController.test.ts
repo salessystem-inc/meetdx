@@ -170,4 +170,60 @@ describe("ScreenShareController (P2-05 state machine & race protection)", () => 
     expect(client.detachLocalStream).toHaveBeenCalledTimes(1);
     expect(ctrl.currentPhase).toBe("idle");
   });
+  it("P1-02 (v0.2.24): rolls back completely (stops all tracks, detaches WebRTC, stops handle, resets state) when attachLocalStream throws", async () => {
+    const s = makeShare("scr-fail-attach");
+    const client: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(() => {
+        throw new Error("Peer #2 addTrack failed");
+      }),
+      detachLocalStream: vi.fn(),
+    };
+
+    const shareChanges: Array<ActiveScreenShare | null> = [];
+    const ctrl = new ScreenShareController(
+      { onShareChange: (sh) => shareChanges.push(sh) },
+      { startShare: async () => s.share }
+    );
+
+    await expect(
+      ctrl.start({
+        client,
+        getClient: () => client,
+        getCallEpoch: () => 1,
+      })
+    ).rejects.toThrow("Peer #2 addTrack failed");
+
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.currentShare).toBeNull();
+    expect(s.videoStop).toHaveBeenCalledTimes(1);
+    expect(s.audioStop).toHaveBeenCalledTimes(1);
+    expect(s.handleStop).toHaveBeenCalledTimes(1);
+    expect(client.detachLocalStream).toHaveBeenCalledWith("screen");
+    expect(shareChanges).toEqual([]);
+  });
+
+  it("P1-02 (v0.2.24): stop() still stops all screen-share tracks and returns to idle even if client.detachLocalStream throws", async () => {
+    const s = makeShare("scr-fail-detach");
+    const client: ScreenShareClientAdapter = {
+      attachLocalStream: vi.fn(),
+      detachLocalStream: vi.fn(() => {
+        throw new Error("PeerConnection closed unexpectedly");
+      }),
+    };
+
+    const ctrl = new ScreenShareController({}, { startShare: async () => s.share });
+    await ctrl.start({
+      client,
+      getClient: () => client,
+      getCallEpoch: () => 1,
+    });
+
+    const res = await ctrl.stop(client);
+    expect(res).toEqual({ kind: "stopped" });
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.currentShare).toBeNull();
+    expect(s.videoStop).toHaveBeenCalled();
+    expect(s.audioStop).toHaveBeenCalled();
+    expect(s.handleStop).toHaveBeenCalled();
+  });
 });

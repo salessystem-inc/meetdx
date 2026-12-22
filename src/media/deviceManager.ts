@@ -12,6 +12,11 @@ export interface CameraMicSelection {
   videoEnabled: boolean;
 }
 
+export interface OpenMediaOptions {
+  signal?: AbortSignal;
+  onPartialStream?: (stream: MediaStream) => void;
+}
+
 export async function enumerateAvDevices(): Promise<MediaDeviceList> {
   if (!navigator.mediaDevices?.enumerateDevices) {
     return { cameras: [], microphones: [], speakers: [] };
@@ -54,19 +59,39 @@ function buildVideoConstraint(cameraId?: string): MediaTrackConstraints {
       };
 }
 
+function stopStreamQuietly(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  for (const tr of stream.getTracks()) {
+    try {
+      tr.stop();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 async function tryAcquireSingleKind(
   kind: "audio" | "video",
-  specificDeviceId?: string
+  specificDeviceId?: string,
+  signal?: AbortSignal
 ): Promise<MediaStream | null> {
+  if (signal?.aborted) {
+    return null;
+  }
   const gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   const primaryConstraint =
     kind === "audio"
       ? { audio: buildAudioConstraint(specificDeviceId), video: false }
       : { audio: false, video: buildVideoConstraint(specificDeviceId) };
   try {
-    return await gum(primaryConstraint);
+    const st = await gum(primaryConstraint);
+    if (signal?.aborted) {
+      stopStreamQuietly(st);
+      return null;
+    }
+    return st;
   } catch {
-    if (!specificDeviceId) {
+    if (!specificDeviceId || signal?.aborted) {
       return null;
     }
     // If an exact saved deviceId was unplugged, fall back to system default for that kind
@@ -75,7 +100,12 @@ async function tryAcquireSingleKind(
         ? { audio: buildAudioConstraint(undefined), video: false }
         : { audio: false, video: buildVideoConstraint(undefined) };
     try {
-      return await gum(defaultConstraint);
+      const st = await gum(defaultConstraint);
+      if (signal?.aborted) {
+        stopStreamQuietly(st);
+        return null;
+      }
+      return st;
     } catch {
       return null;
     }
@@ -83,16 +113,20 @@ async function tryAcquireSingleKind(
 }
 
 /**
- * P2-03 (v0.2.16): Full fallback matrix supporting:
+ * P2-03 & P2-06 (v0.2.24): Full fallback matrix with AbortSignal cancellation:
  *   1) Camera + Microphone (single combined request)
  *   2) Microphone only (camera missing/busy/denied)
  *   3) Camera only (microphone missing/busy/denied)
  *   4) Neither (returns null for listen-only mode)
+ * If cancelled mid-fallback (e.g. audio acquired while video permission is pending),
+ * the already-acquired partial stream is stopped immediately on abort.
  */
 export async function openCameraMicStream(
-  sel: Partial<CameraMicSelection>
+  sel: Partial<CameraMicSelection>,
+  options?: OpenMediaOptions
 ): Promise<MediaStream | null> {
-  if (!navigator.mediaDevices?.getUserMedia) {
+  const signal = options?.signal;
+  if (!navigator.mediaDevices?.getUserMedia || signal?.aborted) {
     return null;
   }
 
@@ -102,9 +136,49 @@ export async function openCameraMicStream(
       audio: buildAudioConstraint(sel.microphoneId),
       video: buildVideoConstraint(sel.cameraId),
     });
+    if (signal?.aborted) {
+      stopStreamQuietly(stream);
+      return null;
+    }
   } catch {
-    const audioStream = await tryAcquireSingleKind("audio", sel.microphoneId);
-    const videoStream = await tryAcquireSingleKind("video", sel.cameraId);
+    if (signal?.aborted) {
+      return null;
+    }
+    const audioStream = await tryAcquireSingleKind("audio", sel.microphoneId, signal);
+    if (signal?.aborted) {
+      stopStreamQuietly(audioStream);
+      return null;
+    }
+
+    // Immediately register partial audio stream & wire abort handler while video acquisition runs
+    let onAbortPartial: (() => void) | null = null;
+    if (audioStream) {
+      if (sel.audioEnabled === false) {
+        audioStream.getAudioTracks().forEach((t) => {
+          t.enabled = false;
+        });
+      }
+      options?.onPartialStream?.(audioStream);
+      if (signal) {
+        onAbortPartial = () => stopStreamQuietly(audioStream);
+        signal.addEventListener("abort", onAbortPartial, { once: true });
+      }
+    }
+
+    let videoStream: MediaStream | null = null;
+    try {
+      videoStream = await tryAcquireSingleKind("video", sel.cameraId, signal);
+    } finally {
+      if (signal && onAbortPartial) {
+        signal.removeEventListener("abort", onAbortPartial);
+      }
+    }
+
+    if (signal?.aborted) {
+      stopStreamQuietly(audioStream);
+      stopStreamQuietly(videoStream);
+      return null;
+    }
 
     if (audioStream && videoStream) {
       const tracks = [...audioStream.getAudioTracks(), ...videoStream.getVideoTracks()];
@@ -116,6 +190,11 @@ export async function openCameraMicStream(
     } else {
       return null;
     }
+  }
+
+  if (signal?.aborted) {
+    stopStreamQuietly(stream);
+    return null;
   }
 
   if (sel.audioEnabled === false) {
