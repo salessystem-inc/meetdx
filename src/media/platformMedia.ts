@@ -74,7 +74,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.2.25",
+      version: "0.2.26",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -305,6 +305,8 @@ export async function startPlatformRecording(
     let acceptingChunks = true;
     let aborted = false;
     let userStopping = false;
+    let finalizing = false;
+    let autoStopNotified = false;
     let finalizePromise: Promise<RecordingStopOutput> | null = null;
     let cleanupTrackWatchers: () => void = () => {};
 
@@ -378,6 +380,8 @@ export async function startPlatformRecording(
       autoStopReason?: string
     ): Promise<RecordingStopOutput> => {
       if (finalizePromise) return finalizePromise;
+      // Guard synchronously BEFORE entering async IIFE so synchronous recorder.onstop cannot re-enter!
+      finalizing = true;
       if (!autoStopReason) {
         userStopping = true;
       }
@@ -413,7 +417,8 @@ export async function startPlatformRecording(
         }
 
         const out = await releaseRustRecording(Boolean(writeError || aborted));
-        if (autoStopReason) {
+        if (autoStopReason && !autoStopNotified) {
+          autoStopNotified = true;
           options.onAutoStop?.(autoStopReason, out);
         }
         return out;
@@ -477,7 +482,7 @@ export async function startPlatformRecording(
     // P2-02: Handle natural MediaRecorder stop (e.g. screen share or camera ended)
     recorder.onstop = () => {
       resolveStopWaiters();
-      if (!userStopping && !finalizePromise) {
+      if (!userStopping && !finalizing && !finalizePromise) {
         void finalizeNative("Recording stopped automatically (media stream ended)");
       }
     };
@@ -487,7 +492,7 @@ export async function startPlatformRecording(
     };
 
     cleanupTrackWatchers = bindStreamAllTracksEnded(stream, () => {
-      if (!userStopping && !finalizePromise) {
+      if (!userStopping && !finalizing && !finalizePromise) {
         void finalizeNative("Recording stopped automatically (media stream ended)");
       }
     });
@@ -518,6 +523,8 @@ export async function startPlatformRecording(
   let accumulatedBytes = 0;
   let acceptingWebChunks = true;
   let webUserStopping = false;
+  let webFinalizing = false;
+  let webAutoStopNotified = false;
   let webFinalizePromise: Promise<RecordingStopOutput> | null = null;
   let cleanupWebTrackWatchers: () => void = () => {};
 
@@ -525,6 +532,8 @@ export async function startPlatformRecording(
     autoStopReason?: string
   ): Promise<RecordingStopOutput> => {
     if (webFinalizePromise) return webFinalizePromise;
+    // Guard synchronously BEFORE entering async IIFE so synchronous recorder.onstop cannot re-enter!
+    webFinalizing = true;
     if (!autoStopReason) {
       webUserStopping = true;
     }
@@ -559,7 +568,8 @@ export async function startPlatformRecording(
         totalBytes: blob.size,
         ...(autoStopReason ? { partial: true, error: autoStopReason } : {}),
       };
-      if (autoStopReason) {
+      if (autoStopReason && !webAutoStopNotified) {
+        webAutoStopNotified = true;
         options.onAutoStop?.(autoStopReason, out);
       }
       return out;
@@ -592,7 +602,7 @@ export async function startPlatformRecording(
 
   recorder.onstop = () => {
     resolveStopWaiters();
-    if (!webUserStopping && !webFinalizePromise) {
+    if (!webUserStopping && !webFinalizing && !webFinalizePromise) {
       void finalizeWeb("Recording stopped automatically (media stream ended)");
     }
   };
@@ -605,7 +615,7 @@ export async function startPlatformRecording(
   };
 
   cleanupWebTrackWatchers = bindStreamAllTracksEnded(stream, () => {
-    if (!webUserStopping && !webFinalizePromise) {
+    if (!webUserStopping && !webFinalizing && !webFinalizePromise) {
       void finalizeWeb("Recording stopped automatically (media stream ended)");
     }
   });

@@ -1,5 +1,8 @@
 # Changelog
 
+## v0.2.26 (2026-12-22)
+- **録画終了処理の同期再入バグ修正 (`src/media/platformMedia.ts`)**: `finalizeNative()` / `finalizeWeb()` で `finalizePromise = (async () => { await stopRecorderWithTimeout(); ... })()` の代入完了前に `recorder.stop()` → `recorder.onstop()` が同期発火した際、`!finalizePromise` が真のまま再入して `onAutoStop` が 2 回呼ばれていた問題を修正。`finalizing` / `webFinalizing` ガードを非同期 IIFE 開始前に同期セットし、`autoStopNotified` による 1 回限定保証を追加。
+
 ## v0.2.25 (2026-12-22)
 - **TypeScript strict 型チェック修正 (`TS2339`) および `dispose()` 解放漏れ修正 (`src/media/callMediaController.ts`)**: v0.2.24 適用時に `leaveCall()` 内で `lobbyAbort`・`epochMediaAbort`・`partialAcquireStreams` の解放ブロックが二重挿入され（`null` 代入後の再参照で `never` 型エラー）、一方 `dispose()` 側への解放処理が抜けていた箇所を正しく分離・配置。
 
