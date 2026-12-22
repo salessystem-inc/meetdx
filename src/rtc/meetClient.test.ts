@@ -84,7 +84,10 @@ class FakePeerConnection {
   }
   public senders: Array<{ track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> }> = [];
   addTrack(track: MediaStreamTrack): RTCRtpSender {
-    const sender = {
+    const sender: {
+      track: MediaStreamTrack | null;
+      replaceTrack: ReturnType<typeof vi.fn>;
+    } = {
       track,
       replaceTrack: vi.fn(async (next: MediaStreamTrack | null) => {
         sender.track = next;

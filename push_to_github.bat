@@ -78,8 +78,8 @@ if "%MSG%"=="" goto :do_push
 goto :do_commit
 
 :prompt_initial_commit
-set /p "MSG=Initial commit message (blank for MeetDX v0.2.16): "
-if "%MSG%"=="" set "MSG=Initial commit: MeetDX v0.2.16"
+set /p "MSG=Initial commit message (blank for MeetDX v0.2.17): "
+if "%MSG%"=="" set "MSG=Initial commit: MeetDX v0.2.17"
 
 :do_commit
 git add -A || goto :fail
@@ -135,8 +135,8 @@ goto :fail
 
 :soft_sync
 set "SYNC_MSG=%MSG%"
-if not defined SYNC_MSG set /p "SYNC_MSG=Commit message on top of origin/%BRANCH% (blank for Update MeetDX v0.2.16): "
-if "%SYNC_MSG%"=="" set "SYNC_MSG=Update MeetDX v0.2.16"
+if not defined SYNC_MSG set /p "SYNC_MSG=Commit message on top of origin/%BRANCH% (blank for Update MeetDX v0.2.17): "
+if "%SYNC_MSG%"=="" set "SYNC_MSG=Update MeetDX v0.2.17"
 git reset --soft origin/%BRANCH% || goto :fail
 git diff --cached --quiet
 if not errorlevel 1 goto :already_synced
@@ -155,11 +155,11 @@ git push -u origin %BRANCH% || goto :fail
 :tag_prompt
 echo.
 set "RELTAG="
-set /p "RELTAG=Create and push release tag? e.g. v0.2.16 (blank to skip): "
+set /p "RELTAG=Create and push release tag? e.g. v0.2.17 (blank to skip): "
 if "%RELTAG%"=="" goto :done
 
 if /i not "%RELTAG:~0,1%"=="v" (
-    echo [ERROR] Tag must start with v (e.g. v0.2.16).
+    echo [ERROR] Tag must start with v (e.g. v0.2.17).
     goto :fail
 )
 

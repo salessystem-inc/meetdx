@@ -824,13 +824,13 @@ export const App: React.FC = () => {
   };
 
   const openOrStopScreenShare = async () => {
-    if (activeShareRef.current) {
-      const current = activeShareRef.current;
+    const existingShare = activeShareRef.current;
+    if (existingShare) {
       activeShareRef.current = null;
       setActiveShare(null);
       clientRef.current?.detachLocalStream("screen");
-      current.stream.getTracks().forEach((tr) => tr.stop());
-      await current.stop().catch(() => {});
+      existingShare.stream.getTracks().forEach((tr) => tr.stop());
+      await existingShare.stop().catch(() => {});
       return;
     }
 
@@ -866,11 +866,11 @@ export const App: React.FC = () => {
       }
 
       // If another share started concurrently, stop the previous one cleanly
-      if (activeShareRef.current) {
-        const prev = activeShareRef.current;
+      const concurrentShare = activeShareRef.current;
+      if (concurrentShare) {
         activeShareRef.current = null;
-        prev.stream.getTracks().forEach((tr) => tr.stop());
-        void prev.stop().catch(() => {});
+        concurrentShare.stream.getTracks().forEach((tr) => tr.stop());
+        void concurrentShare.stop().catch(() => {});
       }
 
       share.stream.getVideoTracks()[0]?.addEventListener("ended", () => {
@@ -932,8 +932,9 @@ export const App: React.FC = () => {
 
   const toggleRecording = async () => {
     const myEpoch = callEpochRef.current;
-    if (activeRecRef.current) {
-      const rec = activeRecRef.current;
+    const existingRec = activeRecRef.current;
+    if (existingRec) {
+      const rec = existingRec;
       activeRecRef.current = null;
       setActiveRec(null);
       try {

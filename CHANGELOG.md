@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.17 (2026-12-22)
+- **TypeScript strict 型チェック修正 (`TS2339` / `TS7006` / `TS2322`)**:
+  - `src/App.tsx` の `openOrStopScreenShare()`（および `toggleRecording()`）で `activeShareRef.current` を直接 `if` 判定したことで `await` 後の `activeShareRef.current` が `never` 型へ絞り込まれていた問題を、ローカル変数（`existingShare` / `concurrentShare`）経由の参照へ変更して解消。
+  - `src/rtc/meetClient.test.ts` の `FakePeerConnection.addTrack()` 内で `sender` 変数へ明示型 `{ track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> }` を付与し、`replaceTrack(null)` 時の `TS2322` を解消。
+
 ## v0.2.16 (2026-12-22)
 v0.2.15 徹底レビューの全 8 項目（P1 2件・P2 4件・CI 2件）をすべて実装・検証した、退室時メディア終了保証＆DB 移行完結リリースです。
 
