@@ -5,6 +5,7 @@
 # MeetDX
 
 [![CI](https://github.com/salessystem-inc/meetdx/actions/workflows/ci.yml/badge.svg)](https://github.com/salessystem-inc/meetdx/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/salessystem-inc/meetdx?include_prereleases&label=Release)](https://github.com/salessystem-inc/meetdx/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-WASM-orange.svg)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB.svg)](https://v2.tauri.app/)
@@ -15,14 +16,14 @@
 
 ブラウザから URL だけで参加できる Web アプリと、Tauri v2 + Rust で動作するデスクトップアプリの両方に対応した、セルフホスト型のオープンソースオンライン会議システムです。PHP 8.2 以上と SQLite（WAL モード）による常駐プロセス不要の基本構成で、HTTPS 対応サーバーへ FTP アップロードするだけで導入できます。
 
-- **Version:** `v0.2.38`
+- **Version:** `v0.2.39`
 - **Author:** [salessystem-inc](https://github.com/salessystem-inc)
 - **Repository:** https://github.com/salessystem-inc/meetdx
 - **License:** [MIT License](./LICENSE)
 
 > [!NOTE]
-> **コード署名・配布ステータスについて**
-> 現時点の MeetDX デスクトップ版ビルド（CI 検証成果物・ローカルビルド成果物）は**未署名（Unsigned）**です。Windows の SmartScreen や macOS の Gatekeeper による警告が表示される場合があります。また、GitHub Actions の `ci.yml` で全 10 ジョブの自動ビルド・検証を実施しており、正式バイナリの公開は `v*` タグ発行時の `release.yml` ワークフローで行われます。
+> **コード署名・リリースチャネルについて**
+> 現時点の MeetDX デスクトップ版ビルド（Windows / macOS / Linux）は**未署名（Unsigned）**です（証明書・GitHub Secrets を設定した場合に自動署名・公証を有効化できるフックを備えています）。初回起動時に Windows SmartScreen や macOS Gatekeeper の警告が表示される場合があります。また、`v0.x` 系は検証・テスト段階のため GitHub Releases では **Pre-release** として公開され、`v1.0.0` 以降が安定版リリースとなります。
 
 ---
 
@@ -43,23 +44,37 @@
 | **自動再接続・TURN（coturn）対応** | 回線瞬断時はルーム退室せず世代番号（`generation + 1`）で `RTCPeerConnection` を再構築。`config.php` で STUN および coturn REST 準拠の短命 HMAC-SHA1 TURN 認証（UDP → TCP → TLS 順）を構成できます。 |
 | **SQLite 非公開保存・データ保護** | 既定で `DOCUMENT_ROOT` 外のインスタンス別ディレクトリへ SQLite を自動隔離し、公開ディレクトリへのフォールバックは fail-closed（既定拒否）。移行時の排他ロック・整合性検査・バックアップ保護・所有者照合（`DB_MISMATCH` / `DB_MISSING`）を実装しています。 |
 | **日英 UI 切替（JA / EN）** | ロビー画面右上のボタンで日本語・English を即座に切り替え可能。設定は自動保存されます。 |
-| **3 OS 自動テスト・配布パイプライン** | GitHub Actions 上で Rust Core（3 OS）、Tauri 単体テスト（3 OS）、PHP 8.2 / SQLite 結合テスト、WASM・TypeScript・Web FTP ZIP 検証、Playwright WebRTC E2E、Windows NSIS/MSI/Portable ビルドの計 10 ジョブ（代表 OS 計 159 テスト）を自動検証します。 |
+| **3 OS 自動テスト・配布パイプライン** | GitHub Actions 上で Rust Core（3 OS）、Tauri 単体テスト（3 OS）、PHP 8.2 / SQLite 結合テスト、WASM・TypeScript・Web FTP ZIP 検証、Playwright WebRTC E2E、Windows NSIS/MSI/Portable ビルドの計 10 ジョブ（代表 OS 計 164 テスト）を自動検証します。 |
 
 ---
 
 ## ダウンロード・インストール
 
-`release.yml`（タグ発行時）で生成される配布物は [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) に公開されます（ローカル環境では `BUILD_MEETDX_RELEASE.bat` で一括生成可能）。CI では毎コミット時に Windows インストーラ（NSIS / MSI）・ポータブル ZIP・Web FTP ZIP の生成と内容検証を行っています。
+最新の配布ファイル（`v0.x` 系は Pre-release として公開）は **[GitHub Releases](https://github.com/salessystem-inc/meetdx/releases)** からダウンロードできます（ローカル環境では `BUILD_MEETDX_RELEASE.bat` で Windows / Web 配布物を一括生成可能）。
 
 | OS | 配布ファイル | 特徴・動作要件 |
 | :--- | :--- | :--- |
-| **Windows（インストーラ）** | `MeetDX_0.2.38_x64-setup.exe`<br>`MeetDX_0.2.38_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
-| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.2.38.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag` により設定・録画・ダウンロードデータを同階層へ保存。 |
-| **macOS** | `MeetDX_0.2.38_universal.dmg`（タグリリース時） | Apple Silicon / Intel 両対応（Universal Binary、`--target universal-apple-darwin`）。`release.yml` によるタグ発行時に生成。 |
-| **Linux** | `MeetDX_0.2.38_amd64.AppImage` / `.deb`（タグリリース時） | Ubuntu 22.04 以降（WebKitGTK 4.1 ベース）。`release.yml` によるタグ発行時に生成。 |
-| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.2.38.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
+| **Windows（インストーラ）** | `MeetDX_0.2.39_x64-setup.exe`<br>`MeetDX_0.2.39_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
+| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.2.39.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag`・日英マニュアル・`LICENSE` により設定・録画・ダウンロードデータを同階層へ保存。 |
+| **macOS** | `MeetDX_0.2.39_universal.dmg` | Apple Silicon (arm64) / Intel (x86_64) 両対応 Universal Binary（`lipo -archs` で両アーキテクチャ検証済み）。 |
+| **Linux** | `MeetDX_0.2.39_amd64.deb`<br>`MeetDX_0.2.39_amd64.AppImage` | Ubuntu 22.04 以降 (x64, WebKitGTK 4.1 ベース)。DEB パッケージおよび単一実行ファイル形式 AppImage を提供。 |
+| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.2.39.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
+| **チェックサム** | `SHA256SUMS.txt` | 上記全 7 配布ファイルを対象とした共通 SHA-256 チェックサム一覧（Web 単体互換の `SHA256SUMS-web-v0.2.39.txt` も併設）。 |
 
-チェックサムは `release.yml` の Web FTP ビルドで `SHA256SUMS-web-v0.2.38.txt`、ローカルの `BUILD_MEETDX_RELEASE.bat` では全配布物対象の `SHA256SUMS.txt` が生成されます。
+### チェックサムの検証方法
+
+ダウンロード後、`SHA256SUMS.txt` と比較してファイル改ざんや破損がないことを確認できます。
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\MeetDX_0.2.39_x64-setup.exe -Algorithm SHA256
+```
+
+```bash
+# macOS / Linux
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # macOS
+sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
+```
 
 ---
 
@@ -116,7 +131,7 @@
 
 ### Web 版の FTP 設置（Plesk / レンタルサーバー）
 
-1. `MeetDX-Web-FTP-v0.2.38.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
+1. `MeetDX-Web-FTP-v0.2.39.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
 2. 必要に応じて `config.example.php` を `config.php` にコピーして設定します。
    - **SQLite 保存先:** 既定（`'db_path' => 'auto'`）では `DOCUMENT_ROOT` の 1 階層上の `meetdx-data/<instance_id>/meetdx.sqlite` へ自動隔離されます。共有レンタルサーバー等で親ディレクトリへ書き込めない場合は、非公開ディレクトリの絶対パスを `db_path` に明示指定してください。
    - **Nginx / Plesk Nginx プロキシ:** `.htaccess` が効かない構成では `nginx.meetdx.conf.example` の拒否ルールを適用してください。
@@ -126,7 +141,7 @@
 
 ### GitHub Actions リリース
 
-`v0.2.38` などのバージョンタグをプッシュすると、`.github/workflows/release.yml` が `package.json`・`src-tauri/tauri.conf.json`・`src-tauri/Cargo.toml` のバージョン一致を検証したうえで、Windows / macOS / Linux デスクトップ配布物と Web FTP ZIP をドラフトリリースへ自動生成します。詳しい運用手順や管理者向けスクリプト（`push_to_github.bat` / `pull_from_github.bat`）は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+Windows 環境では `push_to_github.bat` を実行するだけで、4 マニフェスト整合検証 → `main` プッシュ → CI 全 10 ジョブ成功確認 → `v0.2.39` 注釈付きタグ発行 → `release.yml` による全 OS ビルド・共通 `SHA256SUMS.txt` 生成 → [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) への自動公開（`v0.x` 系は Pre-release）まで一気通貫で完了します。詳細は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 

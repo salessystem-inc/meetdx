@@ -51,6 +51,8 @@ jobs:
         run: npm install
       - name: Build WASM core (release)
         run: npm run build:wasm:release
+      - name: Verify 4-manifest & documentation version consistency
+        run: node scripts/verify-release-metadata.mjs
       - name: TypeScript typecheck
         run: npm run typecheck
       - name: Run frontend unit tests

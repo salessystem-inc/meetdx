@@ -39,7 +39,8 @@ MeetDX is built with the following toolchain:
    # Rust Desktop (src-tauri)
    cargo test --manifest-path src-tauri/Cargo.toml --lib
 
-   # WASM + TypeScript + Vitest
+   # Manifest & docs consistency + WASM + TypeScript + Vitest
+   node scripts/verify-release-metadata.mjs
    npm run build:wasm:release
    npm run typecheck
    npm test

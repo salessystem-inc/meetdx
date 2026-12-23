@@ -4,6 +4,33 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.2.39 (2026-12-23)
+v0.2.38 徹底レビュー（6 回連続 P0: 0 件 / P1: 0 件・GitHub ドキュメント統一合格）で残った録画復旧エンジンの P2 全 3 件を根本修正し、v0.2 系のコード品質仕上げを完結させたリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 複数プロセスによる同時録画復旧の競合防止 (`src-tauri/src/media/recorder.rs`)**:
+  - 録画 ID 単位のクロスプラットフォーム排他ロック（`ExclusiveFileLock`、`.recovery_locks/<id>.lock`）を導入。`recover_incomplete()` 内のファイル存在確認・サイズ確認・リネーム・結果永続化・`.meta.json` 削除を 1 つの排他処理として保護し、ロック取得後にファイルおよび永続状態を再確認する構造へ刷新。
+  - `fs::metadata()` 失敗を 0 バイトとみなす `.unwrap_or(0)` を廃止し、サイズ取得エラー時は `aborted_empty` を記録せずスキップするよう修正。
+  - `is_valid_outcome_transition()` を導入し、既に確定した有効な録画結果（`committed` またはデータありの `partial_salvaged`）を別プロセスの `aborted_empty` / `failed` / `failed_recoverable` で決してダウングレードできない状態遷移保証を確立。
+- **P2-02 録画結果永続ファイルの破損・読み込み失敗時の保護 (`src-tauri/src/media/recorder.rs`)**:
+  - `.recording_outcomes.json` の読み込みを `OutcomesReadState` の 4 状態（`Absent` / `Valid` / `Corrupt` / `IoError`）へ厳密分類。
+  - JSON 破損（`Corrupt`）や一時的な読み込み失敗（`IoError`）を初回起動の `Absent` と同一視せず、既存の永続ファイルを無条件上書きしない fail-closed 保護を実装。永続化失敗時も録画動画本体と `.meta.json` を完全に保持し、原因解消後の再起動で確実に照合可能。
+- **P2-03 0 バイト録画終了時の永続化順序の統一 (`src-tauri/src/media/recorder.rs`)**:
+  - 共通ヘルパー `persist_outcome_and_cleanup_meta()` を新設し、通常停止（正常・0 バイト・リネーム失敗）、異常中断（部分・0 バイト）、起動時復旧（`.part` / `final` / `partial_` / `recovered_` / 0 バイト / 欠損）の全終了経路を「結果確定 → 永続化 → 成功確認 → `.meta.json`（および 0 バイト `.part`）削除」の単一順序へ統一。
+
+### GitHub Actions 自動リリース体制の構築
+- **ワンクリック自動リリース (`push_to_github.bat`, `scripts/verify-release-metadata.mjs`, `scripts/verify-ci-for-commit.mjs`)**:
+  - `package.json` からバージョン自動取得・4 マニフェスト＆日英ドキュメント＆配布ファイル名整合検証・秘密情報／SQLite／録画データ混入検査・新規解凍 ZIP からの履歴保持プッシュ（`--force` 不使用）・対象コミット SHA の CI 全 10 ジョブ成功確認・注釈付きタグ自動発行・Release Actions 監視まで自動化。
+  - `[1]` リリース公開（Enter 既定）／`[2]` プッシュ＆CI のみ／`[3]` 中止、および非対話オプション（`--release` / `--push-only` / `--no-pause`）に対応。既存公開済みリリースや既存タグの上書き・削除を拒否する安全制御を搭載。
+- **全 OS 自動ビルド・共通チェックサム・自動公開 (`.github/workflows/release.yml`, `scripts/generate-release-notes.mjs`)**:
+  - タグ発行時に同一コミット SHA の `ci.yml` 全 10 ジョブ成功を API で再検証（手動タグによる CI 迂回を防止）。同一タグの競合防止（`cancel-in-progress: false`）を設定。
+  - Windows（NSIS `.exe` / MSI / Portable ZIP）、macOS（`lipo -archs` で `arm64` + `x86_64` 検証済み Universal DMG）、Linux（DEB / AppImage）、Web FTP ZIP の全 7 配布物をビルド・検証し、全 7 バイナリ対象の共通 `SHA256SUMS.txt` と日英 CHANGELOG 抽出リリースノートを添付して全ジョブ成功後に自動公開（`v0.x` 系は自動で Pre-release、`v1.0.0+` は安定版、`workflow_dispatch` で明示切替可能）。
+  - Windows / macOS コード署名・公証用 GitHub Secrets フックを用意（未設定時は未署名であることを README とリリースノートへ明記）。
+- **ドキュメント更新**: 日英 `README` へ Pre-release 対応 Release バッジ・Releases 導線・`SHA256SUMS.txt` 検証手順を反映し、`docs/04_BUILD_AND_RELEASE_GUIDE.md`（日英）・`README.txt`（日英）・`CONTRIBUTING.md`（日英）を更新。
+
+### CI・回帰テスト拡充
+- **Rust Tauri 単体テスト（29 件 / +5 件）**: ① 2 つの `RecorderManager` が `Barrier` で同時復旧を競合しても 1 件のみ復旧し双方が `partial_salvaged` を維持するテスト、② `.part` サイズ取得失敗を 0 バイトとみなさず既存 `partial_salvaged` への `aborted_empty` ダウングレードを拒否するテスト、③ 破損 `.recording_outcomes.json` 上で新規録画を保存しても動画保護・破損ファイル非上書き・`.meta.json` 保持・修正後の再照合が通るテスト、④ 一時的読み込み I/O 失敗時に既存履歴が上書きされず解消後に両方が照合されるテスト、⑤ 0 バイト `stop()` の永続化失敗時に `.meta.json`・`.part` が保持され再起動復旧で `aborted_empty` 確定後に削除されるテストを追加。
+
 ## v0.2.38 (2026-12-23)
 - **Rust コンパイルエラー修正 (`E0063` / 構文修正 in `src-tauri/src/media/recorder.rs`)**: `RecorderManager::status()` 内の 4 箇所の `RecordingStatusSnapshot` 構造体リテラルへ `updated_at_ms: 0`・`revision: 0` を正しく設定し、関数末尾へ誤挿入されていた余剰フィールド行を削除。
 

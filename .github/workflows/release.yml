@@ -5,119 +5,229 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.2.39). Blank uses current tag ref."
+        required: false
+        default: ""
+      release_channel:
+        description: "Release channel (auto: v0.x -> Pre-release, v1.0.0+ -> Stable)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - prerelease
+          - stable
+
+# Prevent concurrent release runs on the same tag without cancelling an active build
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
-  prepare-release:
-    name: Verify Version & Prepare Draft Release
+  verify-and-prepare:
+    name: Verify CI Gate & Prepare Draft Release
     runs-on: ubuntu-22.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     steps:
       - uses: actions/checkout@v4
-      - name: Verify version consistency across 3 manifests
-        id: meta
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$TAG" != v* ]]; then
-            echo "Manual dispatch requires running on a vX.Y.Z tag."
-            exit 1
-          fi
-          VER="${TAG#v}"
-
-          PKG_VER=$(node -p "require('./package.json').version")
-          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          CARGO_VER=$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/version\s*=\s*"([^"]+)"/\1/')
-
-          echo "Tag: $VER | package.json: $PKG_VER | tauri.conf.json: $TAURI_VER | Cargo.toml: $CARGO_VER"
-          if [ "$VER" != "$PKG_VER" ] || [ "$VER" != "$TAURI_VER" ] || [ "$VER" != "$CARGO_VER" ]; then
-            echo "::error::Version mismatch detected across manifest files."
-            exit 1
-          fi
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-
-      - name: Create draft release if not exists
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --draft \
-              --title "MeetDX $TAG" \
-              --notes "MeetDX $TAG リリース成果物（Windows インストーラ / Windows ポータブルZIP / macOS / Linux / Web FTP配布ZIP）"
-          fi
-
-  build-desktop:
-    name: Build Desktop (${{ matrix.platform }})
-    needs: prepare-release
-    runs-on: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            args: ""
-          - platform: macos-latest
-            args: "--target universal-apple-darwin"
-          - platform: ubuntu-22.04
-            args: ""
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux Tauri v2 dependencies
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
-
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin,wasm32-unknown-unknown' || 'wasm32-unknown-unknown' }}
-
-      - uses: swatinem/rust-cache@v2
-
-      - name: Install wasm-pack (Unix)
-        if: runner.os != 'Windows'
-        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-
-      - name: Install wasm-pack (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: cargo install wasm-pack --locked
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Install Node dependencies & Build WASM + UI
+      - name: Validate tag, 4 manifests, docs & release channel
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RELEASE_CHANNEL: ${{ github.event.inputs.release_channel || 'auto' }}
         run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG'. Expected SemVer tag like v0.2.39 or v1.0.0."
+            exit 1
+          fi
+          VER="${TAG#v}"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+
+          node scripts/verify-release-metadata.mjs --tag "$TAG"
+
+          IS_PRERELEASE="true"
+          if [ "$RELEASE_CHANNEL" = "stable" ]; then
+            IS_PRERELEASE="false"
+          elif [ "$RELEASE_CHANNEL" = "prerelease" ]; then
+            IS_PRERELEASE="true"
+          else
+            # auto: v0.x or hyphenated suffixes (-alpha, -beta, -rc) -> Pre-release; v1.0.0+ -> Stable
+            if [[ "$VER" == 0.* ]] || [[ "$VER" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          fi
+
+          echo "Tag: $TAG | Version: $VER | Commit: $COMMIT_SHA | Pre-release: $IS_PRERELEASE"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Guard against overwriting an already-published release
+        id: check_existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          MATCH_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | {id: .id, draft: .draft, html_url: .html_url}" | head -n 1 || true)
+
+          if [ -n "$MATCH_JSON" ]; then
+            REL_ID=$(node -e 'const o = JSON.parse(process.argv[1]); console.log(o.id);' "$MATCH_JSON")
+            IS_DRAFT=$(node -e 'const o = JSON.parse(process.argv[1]); console.log(String(o.draft));' "$MATCH_JSON")
+            REL_URL=$(node -e 'const o = JSON.parse(process.argv[1]); console.log(o.html_url);' "$MATCH_JSON")
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "::error::Release ${TAG} is already published (${REL_URL}). Refusing to overwrite published assets."
+              exit 1
+            fi
+            echo "[INFO] Reusing existing draft release ID=${REL_ID} for ${TAG}"
+            echo "existing_draft_id=${REL_ID}" >> "$GITHUB_OUTPUT"
+          else
+            echo "existing_draft_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mandatory CI Gate — Verify ALL ci.yml jobs succeeded on exact commit SHA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+        run: |
+          node scripts/verify-ci-for-commit.mjs \
+            --mode wait-ci \
+            --repo "${GITHUB_REPOSITORY}" \
+            --sha "${COMMIT_SHA}" \
+            --workflow "ci.yml" \
+            --min-jobs 10 \
+            --appear-timeout 90 \
+            --complete-timeout 2400
+
+      - name: Create or update Draft GitHub Release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          EXISTING_ID: ${{ steps.check_existing.outputs.existing_draft_id }}
+        run: |
+          set -euo pipefail
+          node scripts/generate-release-notes.mjs \
+            --version "$VER" \
+            --prerelease "$IS_PRERELEASE" \
+            --windows-signed "false" \
+            --macos-signed "false" \
+            --out release_notes_draft.md
+
+          if [ -n "$EXISTING_ID" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${EXISTING_ID}" \
+              -f tag_name="$TAG" \
+              -f target_commitish="$COMMIT_SHA" \
+              -f name="MeetDX $TAG" \
+              -F draft=true \
+              -F prerelease="$IS_PRERELEASE" \
+              -F body=@release_notes_draft.md >/dev/null
+            echo "release_id=${EXISTING_ID}" >> "$GITHUB_OUTPUT"
+          else
+            CREATED_ID=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="$COMMIT_SHA" \
+              -f name="MeetDX $TAG" \
+              -F draft=true \
+              -F prerelease="$IS_PRERELEASE" \
+              -F body=@release_notes_draft.md \
+              --jq '.id')
+            echo "release_id=${CREATED_ID}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    name: Build Windows (NSIS + MSI + Portable ZIP)
+    needs: [verify-and-prepare]
+    runs-on: windows-latest
+    outputs:
+      signed: ${{ steps.sign_check.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        shell: pwsh
+        run: |
+          if (-not (Get-Command wasm-pack -ErrorAction SilentlyContinue)) {
+            cargo install wasm-pack --locked
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Node dependencies & build WASM + Web UI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           npm install
           npm run build:wasm:release
           npm run build
+          $wasmFiles = @(Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue)
+          if ($wasmFiles.Count -lt 1) {
+            throw 'Production dist\assets\*.wasm missing before Windows Tauri build!'
+          }
 
-      - name: Build & Upload Tauri Installers
-        uses: tauri-apps/tauri-action@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ needs.prepare-release.outputs.tag }}
-          releaseName: "MeetDX ${{ needs.prepare-release.outputs.tag }}"
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
-
-      - name: Package & Upload Windows Portable ZIP (via cargo metadata target_directory)
-        if: matrix.platform == 'windows-latest'
+      - name: Check optional Windows code signing secrets
+        id: sign_check
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            Write-Host '[INFO] Windows code signing secrets detected; will sign release binaries.'
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=true'
+          } else {
+            Write-Host '[INFO] Windows code signing secrets not configured; building unsigned binaries.'
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=false'
+          }
+
+      - name: Build Windows Tauri installers (NSIS & MSI)
+        run: npx tauri build
+
+      - name: Stage, optionally sign, and verify Windows release artifacts
+        shell: pwsh
+        env:
+          VER: ${{ needs.verify-and-prepare.outputs.version }}
+          TAG: ${{ needs.verify-and-prepare.outputs.tag }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -129,49 +239,285 @@ jobs:
             throw "Built meetdx.exe not found at: $exePath"
           }
 
+          $outDir = Join-Path (Get-Location) 'release_out_windows'
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsis = @(Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\nsis\*.exe') -ErrorAction SilentlyContinue)
+          $msi  = @(Get-ChildItem -Path (Join-Path $targetDir 'release\bundle\msi\*.msi')  -ErrorAction SilentlyContinue)
+          if ($nsis.Count -lt 1) { throw 'NSIS installer (.exe) not found!' }
+          if ($msi.Count -lt 1)  { throw 'MSI installer (.msi) not found!' }
+
+          $nsisDest = Join-Path $outDir "MeetDX_$($env:VER)_x64-setup.exe"
+          $msiDest  = Join-Path $outDir "MeetDX_$($env:VER)_x64_en-US.msi"
+          Copy-Item -Force $nsis[0].FullName $nsisDest
+          Copy-Item -Force $msi[0].FullName  $msiDest
+
+          # Optional Authenticode signing when repository secrets are configured
+          $pfxPath = $null
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'meetdx_win_sign.pfx'
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -like '*\x64\signtool.exe' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $signtool) { throw 'signtool.exe not found while WINDOWS_CERT_PFX_BASE64 is configured!' }
+            foreach ($bin in @($exePath, $nsisDest, $msiDest)) {
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr $env:WINDOWS_TIMESTAMP_URL /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }
+            }
+            Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
+          }
+
+          # Assemble & verify Portable ZIP
           $stage = Join-Path (Get-Location) 'portable_staging\MeetDX-Portable'
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           Copy-Item -Force $exePath (Join-Path $stage 'meetdx.exe')
-          if (Test-Path 'README.txt') { Copy-Item -Force 'README.txt' (Join-Path $stage 'README.txt') }
-          if (Test-Path 'LICENSE')    { Copy-Item -Force 'LICENSE' (Join-Path $stage 'LICENSE') }
+          if (Test-Path 'README.txt')    { Copy-Item -Force 'README.txt' (Join-Path $stage 'README.txt') }
+          if (Test-Path 'README.en.txt') { Copy-Item -Force 'README.en.txt' (Join-Path $stage 'README.en.txt') }
+          if (Test-Path 'LICENSE')       { Copy-Item -Force 'LICENSE' (Join-Path $stage 'LICENSE') }
           Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=true' -Encoding UTF8
 
-          $zipName = "MeetDX-Windows-Portable-$env:TAG.zip"
-          $zipPath = Join-Path (Get-Location) $zipName
-          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          $portZip = Join-Path $outDir "MeetDX-Windows-Portable-$($env:TAG).zip"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $portZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
-          gh release upload $env:TAG $zipName --clobber
+          $zr = [System.IO.Compression.ZipFile]::OpenRead($portZip)
+          try {
+            $entries = $zr.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
+            foreach ($req in @('meetdx.exe', 'portable.flag', 'README.txt', 'README.en.txt', 'LICENSE')) {
+              if ($entries -notcontains $req) { throw "Missing required entry in Windows Portable ZIP: $req" }
+            }
+          } finally {
+            $zr.Dispose()
+          }
 
-  build-web-ftp:
-    name: Build & Verify Web FTP Package
-    needs: prepare-release
-    runs-on: ubuntu-22.04
+          foreach ($f in @($nsisDest, $msiDest, $portZip)) {
+            $item = Get-Item $f
+            if ($item.Length -le 0) { throw "Artifact is empty: $f" }
+            Write-Host "[OK] Windows artifact: $($item.Name) ($($item.Length) bytes)"
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: release_out_windows/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS (Universal Binary DMG)
+    needs: [verify-and-prepare]
+    runs-on: macos-latest
+    outputs:
+      signed: ${{ steps.sign_check.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,wasm32-unknown-unknown
+
       - uses: swatinem/rust-cache@v2
+
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build Web static assets + WASM
+
+      - name: Install Node dependencies & build WASM + Web UI
         run: |
+          set -euo pipefail
+          npm install
+          npm run build:wasm:release
+          npm run build
+          find dist/assets -name '*.wasm' | grep -q '\.wasm$'
+
+      - name: Check optional macOS Developer ID signing & notarization secrets
+        id: sign_check
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "[INFO] Apple Developer ID signing secrets detected."
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "[INFO] Apple Developer ID signing secrets not configured; building unsigned Universal DMG."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build macOS Universal Binary DMG (arm64 + x86_64)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npx tauri build --target universal-apple-darwin --bundles dmg
+
+      - name: Verify Universal Binary (arm64 + x86_64) & stage DMG
+        env:
+          VER: ${{ needs.verify-and-prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).target_directory);')
+          BUNDLE_DIR="${TARGET_DIR}/universal-apple-darwin/release/bundle"
+
+          APP_BIN=$(find "${BUNDLE_DIR}/macos" -path "*.app/Contents/MacOS/*" -type f -perm +111 | head -n 1)
+          if [ -z "$APP_BIN" ]; then
+            echo "::error::Universal .app executable not found under ${BUNDLE_DIR}/macos"
+            exit 1
+          fi
+          ARCHS=$(lipo -archs "$APP_BIN")
+          echo "[INFO] macOS executable architectures (${APP_BIN}): ${ARCHS}"
+          echo "$ARCHS" | grep -qw "arm64"  || { echo "::error::macOS binary is missing arm64 slice!"; exit 1; }
+          echo "$ARCHS" | grep -qw "x86_64" || { echo "::error::macOS binary is missing x86_64 slice!"; exit 1; }
+
+          DMG_SRC=$(find "${BUNDLE_DIR}/dmg" -maxdepth 1 -name "*.dmg" -type f | head -n 1)
+          if [ -z "$DMG_SRC" ]; then
+            echo "::error::macOS DMG not found under ${BUNDLE_DIR}/dmg"
+            exit 1
+          fi
+
+          mkdir -p release_out_macos
+          DMG_DEST="release_out_macos/MeetDX_${VER}_universal.dmg"
+          cp -f "$DMG_SRC" "$DMG_DEST"
+          test -s "$DMG_DEST"
+          ls -lh "$DMG_DEST"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: release_out_macos/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux (DEB + AppImage)
+    needs: [verify-and-prepare]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Linux Tauri v2 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils file libfuse2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Node dependencies & build WASM + Web UI
+        run: |
+          set -euo pipefail
+          npm install
+          npm run build:wasm:release
+          npm run build
+          find dist/assets -name '*.wasm' | grep -q '\.wasm$'
+
+      - name: Build Linux DEB & AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx tauri build --bundles deb,appimage
+
+      - name: Verify & stage Linux DEB + AppImage
+        env:
+          VER: ${{ needs.verify-and-prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).target_directory);')
+          BUNDLE_DIR="${TARGET_DIR}/release/bundle"
+
+          DEB_SRC=$(find "${BUNDLE_DIR}/deb" -maxdepth 1 -name "*.deb" -type f | head -n 1)
+          APPIMG_SRC=$(find "${BUNDLE_DIR}/appimage" -maxdepth 1 -name "*.AppImage" -type f | head -n 1)
+          if [ -z "$DEB_SRC" ]; then
+            echo "::error::Linux .deb not found under ${BUNDLE_DIR}/deb"
+            exit 1
+          fi
+          if [ -z "$APPIMG_SRC" ]; then
+            echo "::error::Linux .AppImage not found under ${BUNDLE_DIR}/appimage"
+            exit 1
+          fi
+
+          mkdir -p release_out_linux
+          DEB_DEST="release_out_linux/MeetDX_${VER}_amd64.deb"
+          APPIMG_DEST="release_out_linux/MeetDX_${VER}_amd64.AppImage"
+          cp -f "$DEB_SRC" "$DEB_DEST"
+          cp -f "$APPIMG_SRC" "$APPIMG_DEST"
+          chmod +x "$APPIMG_DEST"
+
+          dpkg-deb --info "$DEB_DEST" | head -n 20
+          test -s "$DEB_DEST"
+          test -s "$APPIMG_DEST"
+          ls -lh release_out_linux/
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: release_out_linux/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-web-ftp:
+    name: Build Web FTP Package
+    needs: [verify-and-prepare]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build Web static assets + Rust WASM
+        run: |
+          set -euo pipefail
           npm install
           npm run build:wasm:release
           npm run build
 
-      - name: Assemble & verify FTP deployment ZIP
+      - name: Assemble & verify Web FTP ZIP
         env:
-          TAG: ${{ needs.prepare-release.outputs.tag }}
+          TAG: ${{ needs.verify-and-prepare.outputs.tag }}
         run: |
+          set -euo pipefail
           STAGE="web_staging/meetdx-web"
-          mkdir -p "$STAGE/data"
+          mkdir -p "$STAGE/data" release_out_web
 
           cp -r dist/* "$STAGE/"
           cp -r server-php/api "$STAGE/api"
@@ -179,17 +525,24 @@ jobs:
           cp server-php/nginx.meetdx.conf.example "$STAGE/"
           cp server-php/.htaccess "$STAGE/.htaccess"
           cp server-php/data/.htaccess "$STAGE/data/.htaccess"
+          cp README.txt "$STAGE/"
+          cp README.en.txt "$STAGE/"
+          cp LICENSE "$STAGE/"
 
           ZIP_NAME="MeetDX-Web-FTP-${TAG}.zip"
-          (cd web_staging && zip -r "../${ZIP_NAME}" meetdx-web)
+          (cd web_staging && zip -r "../release_out_web/${ZIP_NAME}" meetdx-web)
 
-          LIST=$(unzip -Z1 "${ZIP_NAME}")
+          LIST=$(unzip -Z1 "release_out_web/${ZIP_NAME}")
           for req in \
             "meetdx-web/.htaccess" \
             "meetdx-web/data/.htaccess" \
             "meetdx-web/index.html" \
             "meetdx-web/api/preflight.php" \
-            "meetdx-web/nginx.meetdx.conf.example"; do
+            "meetdx-web/api/SignalingService.php" \
+            "meetdx-web/config.example.php" \
+            "meetdx-web/nginx.meetdx.conf.example" \
+            "meetdx-web/README.txt" \
+            "meetdx-web/LICENSE"; do
             echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
           done
 
@@ -198,11 +551,154 @@ jobs:
             exit 1
           }
 
-          sha256sum "${ZIP_NAME}" > "SHA256SUMS-web-${TAG}.txt"
+          if echo "$LIST" | grep -Eq '(server-php/tests|meetdx-web/tests|meetdx-web/config\.php$)'; then
+            echo "::error::Forbidden file found inside Web FTP ZIP"
+            exit 1
+          fi
 
-      - name: Upload Web FTP ZIP to Release
+          # Backward-compatible Web-only checksum file
+          (cd release_out_web && sha256sum "${ZIP_NAME}" > "SHA256SUMS-web-${TAG}.txt")
+          ls -lh release_out_web/
+
+      - name: Upload Web FTP release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-web-ftp
+          path: release_out_web/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    name: Verify All Artifacts, Generate SHA256SUMS & Publish Release
+    needs: [verify-and-prepare, build-windows, build-macos, build-linux, build-web-ftp]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download all OS & Web release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_artifacts
+
+      - name: Consolidate, verify all 7 distribution files & compute unified SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.verify-and-prepare.outputs.tag }}
+          VER: ${{ needs.verify-and-prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          find downloaded_artifacts -type f -exec cp -f {} release_assets/ \;
+          ls -la release_assets/
+
+          EXPECTED_BINARIES=(
+            "MeetDX_${VER}_x64-setup.exe"
+            "MeetDX_${VER}_x64_en-US.msi"
+            "MeetDX-Windows-Portable-${TAG}.zip"
+            "MeetDX_${VER}_universal.dmg"
+            "MeetDX_${VER}_amd64.deb"
+            "MeetDX_${VER}_amd64.AppImage"
+            "MeetDX-Web-FTP-${TAG}.zip"
+          )
+
+          for f in "${EXPECTED_BINARIES[@]}"; do
+            if [ ! -s "release_assets/${f}" ]; then
+              echo "::error::Missing or empty required release binary: ${f}"
+              exit 1
+            fi
+          done
+
+          # Verify integrity of both ZIP distributions
+          unzip -t "release_assets/MeetDX-Windows-Portable-${TAG}.zip" >/dev/null
+          unzip -t "release_assets/MeetDX-Web-FTP-${TAG}.zip" >/dev/null
+
+          # Compute unified SHA256SUMS.txt across ALL 7 final distribution files (sorted)
+          (
+            cd release_assets
+            LC_ALL=C sha256sum \
+              "MeetDX-Web-FTP-${TAG}.zip" \
+              "MeetDX-Windows-Portable-${TAG}.zip" \
+              "MeetDX_${VER}_amd64.AppImage" \
+              "MeetDX_${VER}_amd64.deb" \
+              "MeetDX_${VER}_universal.dmg" \
+              "MeetDX_${VER}_x64-setup.exe" \
+              "MeetDX_${VER}_x64_en-US.msi" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          echo "=== Unified SHA256SUMS.txt ==="
+          cat release_assets/SHA256SUMS.txt
+
+      - name: Generate final bilingual Release Notes
+        env:
+          VER: ${{ needs.verify-and-prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify-and-prepare.outputs.is_prerelease }}
+          WIN_SIGNED: ${{ needs.build-windows.outputs.signed }}
+          MAC_SIGNED: ${{ needs.build-macos.outputs.signed }}
+        run: |
+          node scripts/generate-release-notes.mjs \
+            --version "$VER" \
+            --prerelease "$IS_PRERELEASE" \
+            --windows-signed "$WIN_SIGNED" \
+            --macos-signed "$MAC_SIGNED" \
+            --out release_notes.md
+
+      - name: Upload all assets & publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
+          TAG: ${{ needs.verify-and-prepare.outputs.tag }}
+          VER: ${{ needs.verify-and-prepare.outputs.version }}
+          COMMIT_SHA: ${{ needs.verify-and-prepare.outputs.commit_sha }}
+          IS_PRERELEASE: ${{ needs.verify-and-prepare.outputs.is_prerelease }}
+          RELEASE_ID: ${{ needs.verify-and-prepare.outputs.release_id }}
         run: |
-          gh release upload "$TAG" "MeetDX-Web-FTP-${TAG}.zip" "SHA256SUMS-web-${TAG}.txt" --clobber
+          set -euo pipefail
+
+          # Final safety check: confirm release is still a draft (never overwrite published)
+          IS_DRAFT=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.draft')
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "::error::Release ID=${RELEASE_ID} (${TAG}) is no longer a draft. Refusing overwrite."
+            exit 1
+          fi
+
+          # Upload all 7 distribution binaries + unified SHA256SUMS.txt + Web-compatible checksum directly to draft RELEASE_ID
+          GITHUB_TOKEN="${GH_TOKEN}" node scripts/upload-release-assets.mjs \
+            --repo "${GITHUB_REPOSITORY}" \
+            --release-id "${RELEASE_ID}" \
+            "release_assets/MeetDX_${VER}_x64-setup.exe" \
+            "release_assets/MeetDX_${VER}_x64_en-US.msi" \
+            "release_assets/MeetDX-Windows-Portable-${TAG}.zip" \
+            "release_assets/MeetDX_${VER}_universal.dmg" \
+            "release_assets/MeetDX_${VER}_amd64.deb" \
+            "release_assets/MeetDX_${VER}_amd64.AppImage" \
+            "release_assets/MeetDX-Web-FTP-${TAG}.zip" \
+            "release_assets/SHA256SUMS.txt" \
+            "release_assets/SHA256SUMS-web-${TAG}.txt"
+
+          # Publish release (draft=false, prerelease=IS_PRERELEASE) with final release notes
+          PUB_URL=$(gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$COMMIT_SHA" \
+            -f name="MeetDX $TAG" \
+            -F draft=false \
+            -F prerelease="$IS_PRERELEASE" \
+            -F body=@release_notes.md \
+            --jq '.html_url')
+
+          echo "[SUCCESS] Published MeetDX ${TAG} (prerelease=${IS_PRERELEASE}): ${PUB_URL}"
+          {
+            echo "## MeetDX ${TAG} Published"
+            echo ""
+            echo "- **URL:** ${PUB_URL}"
+            echo "- **Pre-release:** \`${IS_PRERELEASE}\`"
+            echo "- **Commit:** \`${COMMIT_SHA}\`"
+            echo ""
+            echo '```text'
+            cat release_assets/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

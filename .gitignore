@@ -15,6 +15,12 @@ dist_releases/
 release_out/
 portable_staging/
 web_staging/
+release_assets/
+meetdx-portable-verify.zip
+web-ftp-verify.zip
+SHA256SUMS.txt
+SHA256SUMS-web-*.txt
+release_notes*.md
 
 # PHP server runtime secrets & DB
 server-php/config.php
@@ -23,6 +29,29 @@ server-php/data/*.sqlite-wal
 server-php/data/*.sqlite-shm
 server-php/data/*.log
 meetdx-data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.migration.state.json
+.migration.lock
+*.initialized.json
+
+# Recordings & recovery metadata
+*.webm
+*.mp4
+*.part
+*.meta.json
+.recording_outcomes.json
+.recording_outcomes.lock
+.recovery_locks/
+
+# Signing certificates, keys & environment secrets
+*.pfx
+*.p12
+*.key
+*.pem
+.env
+.env.*
 
 # OS / IDE temporary files
 .DS_Store
@@ -30,4 +59,3 @@ Thumbs.db
 .vscode/
 .idea/
 *.tmp
-*.part

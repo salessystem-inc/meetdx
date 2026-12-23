@@ -1,12 +1,17 @@
-MeetDX v0.2.38 クイックマニュアル
+MeetDX v0.2.39 クイックマニュアル
 ====================================================================
 
 オンライン会議を、もっと軽く、もっと自由に。
 Web ブラウザ（URL 参加）とデスクトップアプリ（Windows / macOS / Linux）の
 両方に対応したセルフホスト型 OSS オンライン会議システムです。
 
+配布ページ (GitHub Releases):
+  https://github.com/salessystem-inc/meetdx/releases
+  ※ v0.x 系は Pre-release として公開されます。全配布物の SHA-256 は
+     SHA256SUMS.txt で検証できます。
+
 1. Web 版の導入（FTP アップロードのみ）
-   - MeetDX-Web-FTP-v0.2.38.zip を解凍し、meetdx-web 内の全ファイル
+   - MeetDX-Web-FTP-v0.2.39.zip を解凍し、meetdx-web 内の全ファイル
      （.htaccess / data/.htaccess / assets/*.wasm / api/*.php 等）を
      HTTPS 対応サーバー（PHP 8.2 以上・PDO SQLite 対応）へアップロードします。
    - https://あなたのドメイン/api/preflight.php を開き、"ready": true を確認します。
@@ -15,14 +20,17 @@ Web ブラウザ（URL 参加）とデスクトップアプリ（Windows / macOS
      自動隔離されます。
 
 2. Windows デスクトップ版の利用
-   - インストーラ版（MeetDX_0.2.38_x64-setup.exe / .msi）をインストールするか、
-     ポータブル版（MeetDX-Windows-Portable-v0.2.38.zip）を解凍して
-     meetdx.exe を起動してください。
+   - インストーラ版（MeetDX_0.2.39_x64-setup.exe / MeetDX_0.2.39_x64_en-US.msi）を
+     インストールするか、ポータブル版（MeetDX-Windows-Portable-v0.2.39.zip）を
+     解凍して meetdx.exe を起動してください。
    - API URL に https://あなたのドメイン/api を入力すると Web 版と相互通話できます。
    - 未署名ビルドのため、初回起動時に SmartScreen の警告が出た場合は
      「詳細情報」→「実行」で起動してください。
 
-3. 手元でのローカルビルド・テスト（Windows 開発者向け）
+3. 自動リリース・ローカルビルドスクリプト（Windows 開発者・管理者向け）
+   - push_to_github.bat       : [1] ソース反映 + CI 検証 + 自動リリース公開（既定）
+                                [2] ソース反映 + CI 検証のみ / --release / --push-only
+   - pull_from_github.bat     : 最新ソース取得および GitHub Releases 配布物ダウンロード
    - test_all.bat             : Rust / WASM / TypeScript / PHP の全テスト実行
    - build_local.bat          : Web FTP ZIP または Windows 配布物の対話式ビルド
    - BUILD_MEETDX_RELEASE.bat : Web FTP ZIP + NSIS/MSI + ポータブル ZIP + SHA256SUMS 一括生成

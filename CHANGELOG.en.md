@@ -4,6 +4,33 @@
 
 # Changelog
 
+## v0.2.39 (2026-12-23)
+Resolved all 3 remaining P2 recording-recovery issues from the v0.2.38 review (6th consecutive review with 0 P0 / 0 P1 issues and approved GitHub documentation unification).
+
+### Quality & Reliability Fixes (P2)
+- **P2-01 Prevent concurrent multi-process recording recovery races (`src-tauri/src/media/recorder.rs`)**:
+  - Added per-recording-ID cross-process exclusive recovery locks (`ExclusiveFileLock` under `.recovery_locks/<id>.lock`) covering existence re-verification, strict file size reads, rename, outcome persistence, and `.meta.json` cleanup.
+  - Eliminated `.unwrap_or(0)` on `fs::metadata()` so metadata I/O failures are never misclassified as 0-byte empty recordings.
+  - Added `is_valid_outcome_transition()` ensuring confirmed positive outcomes (`committed` or non-empty `partial_salvaged`) can never be downgraded to `aborted_empty`, `failed`, or `failed_recoverable` regardless of revision order.
+- **P2-02 Protect `.recording_outcomes.json` against corruption and I/O read failures (`src-tauri/src/media/recorder.rs`)**:
+  - Classified disk reads into 4 explicit states (`OutcomesReadState`: `Absent`, `Valid`, `Corrupt`, `IoError`).
+  - Refused to overwrite `.recording_outcomes.json` on `Corrupt` or `IoError` (fail-closed) while preserving the committed video file and `.meta.json` so recovery reconciles cleanly once the issue is resolved.
+- **P2-03 Unify persistence-before-metadata-deletion order across all exit paths (`src-tauri/src/media/recorder.rs`)**:
+  - Introduced `persist_outcome_and_cleanup_meta()` shared across normal commit, 0-byte stop, rename failure, abnormal abort (partial & 0-byte), and startup recovery so `.meta.json` (and 0-byte `.part`) are deleted strictly after outcome persistence succeeds.
+
+### Automated GitHub Actions Release Pipeline
+- **One-step automated push, CI verification & release (`push_to_github.bat`, `scripts/verify-release-metadata.mjs`, `scripts/verify-ci-for-commit.mjs`)**:
+  - Automatically detects version from `package.json`, verifies all 4 manifests + bilingual docs + artifact names, blocks secrets/SQLite/recordings before commit, attaches fresh extracted ZIP directories onto `origin/main` without `--force`, waits for all 10 `ci.yml` jobs on the exact commit SHA, creates/pushes annotated tag `v0.2.39`, and monitors `release.yml`.
+  - Supports interactive `[1]` Release (default on Enter) / `[2]` Push + CI only / `[3]` Cancel plus non-interactive `--release`, `--push-only`, and `--no-pause` flags, refusing to overwrite published releases or recreate existing tags.
+- **Multi-OS build, unified checksums & auto-publish (`.github/workflows/release.yml`, `scripts/generate-release-notes.mjs`)**:
+  - Re-verifies via GitHub API that all 10 `ci.yml` jobs succeeded on the exact tagged commit SHA (preventing manual-tag CI bypass) with per-tag concurrency protection (`cancel-in-progress: false`).
+  - Builds and verifies all 7 artifacts across Windows (NSIS EXE, MSI, Portable ZIP), macOS (Universal DMG verified with `lipo -archs` for `arm64` + `x86_64`), Linux (DEB, AppImage), and Web FTP ZIP, generates a unified `SHA256SUMS.txt` covering all 7 binaries, attaches bilingual release notes extracted from `CHANGELOG.md` / `CHANGELOG.en.md`, and publishes automatically once all jobs succeed (`v0.x` auto-marked as Pre-release, `v1.0.0+` as Stable, overridable via `workflow_dispatch`).
+  - Prepares optional Windows Authenticode and macOS Developer ID signing/notarization hooks via GitHub Secrets while accurately marking builds as unsigned when secrets are not configured.
+- **Documentation updates**: Added Pre-release-aware Release badge, Releases links, and `SHA256SUMS.txt` verification commands to bilingual `README`, `README.txt`, `CONTRIBUTING`, and `04_BUILD_AND_RELEASE_GUIDE`.
+
+### CI & Regression Tests
+- **Rust Tauri unit tests (29 / +5)**: Added 5 tests covering two-thread `Barrier` concurrent recovery, metadata size-read error + downgrade protection, corrupted `.recording_outcomes.json` non-overwrite + post-fix reconciliation, transient read I/O error non-overwrite, and 0-byte `stop()` persistence failure + restart cleanup.
+
 ## v0.2.38 (2026-12-23)
 - **Rust compile fix (`E0063` / syntax fix in `src-tauri/src/media/recorder.rs`)**: Added `updated_at_ms: 0` and `revision: 0` to all four `RecordingStatusSnapshot` initializers inside `RecorderManager::status()` and removed the stray lines placed outside the final return literal.
 

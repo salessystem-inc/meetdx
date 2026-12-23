@@ -5,6 +5,7 @@
 # MeetDX
 
 [![CI](https://github.com/salessystem-inc/meetdx/actions/workflows/ci.yml/badge.svg)](https://github.com/salessystem-inc/meetdx/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/salessystem-inc/meetdx?include_prereleases&label=Release)](https://github.com/salessystem-inc/meetdx/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-WASM-orange.svg)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB.svg)](https://v2.tauri.app/)
@@ -15,14 +16,14 @@
 
 A self-hosted open-source online meeting system supporting both browser-based Web access via URL and native desktop apps built with Tauri v2 and Rust. With a PHP 8.2+ and SQLite (WAL mode) signaling backend that requires no always-on daemon process, you can deploy it simply by uploading files over FTP to an HTTPS web server.
 
-- **Version:** `v0.2.38`
+- **Version:** `v0.2.39`
 - **Author:** [salessystem-inc](https://github.com/salessystem-inc)
 - **Repository:** https://github.com/salessystem-inc/meetdx
 - **License:** [MIT License](./LICENSE)
 
 > [!NOTE]
-> **Code Signing & Distribution Status**
-> Current MeetDX desktop builds (CI verification builds and local builds) are **unsigned**. Windows SmartScreen or macOS Gatekeeper may display a security warning on first launch. All 10 CI verification jobs run automatically via `ci.yml` on every commit, and draft release packages are generated via `release.yml` when a `v*` tag is pushed.
+> **Code Signing & Release Channel**
+> Current MeetDX desktop builds (Windows / macOS / Linux) are **unsigned** (optional signing & notarization hooks are built into `release.yml` and activate automatically once certificates and GitHub Secrets are configured). Windows SmartScreen or macOS Gatekeeper may show a warning on first launch. All `v0.x` releases are automatically published as **Pre-releases** on GitHub Releases, while `v1.0.0+` publishes as stable.
 
 ---
 
@@ -43,23 +44,37 @@ A self-hosted open-source online meeting system supporting both browser-based We
 | **Auto-Recovery & TURN (coturn)** | Rebuilds `RTCPeerConnection` cleanly with `generation + 1` on transient disconnects without leaving the room. Supports STUN and coturn REST ephemeral HMAC-SHA1 TURN credentials ordered UDP → TCP → TLS. |
 | **SQLite Isolation & Data Protection** | Automatically isolates SQLite outside `DOCUMENT_ROOT` per installation with fail-closed defaults (public fallback disabled unless explicitly configured and verified). Includes exclusive migration locks, integrity checks, backup preservation, and owner verification (`DB_MISMATCH` / `DB_MISSING`). |
 | **Instant JA / EN Language Switch** | Switch between Japanese and English immediately from the lobby header with persisted preferences. |
-| **3-OS CI & Packaging Pipeline** | GitHub Actions runs 10 automated jobs (159 representative-OS tests) covering Rust Core (3 OSes), Tauri unit tests (3 OSes), PHP 8.2/SQLite integration tests, WASM/TypeScript/Web FTP ZIP checks, Playwright WebRTC E2E, and Windows NSIS/MSI/Portable builds. |
+| **3-OS CI & Packaging Pipeline** | GitHub Actions runs 10 automated jobs (164 representative-OS tests) covering Rust Core (3 OSes), Tauri unit tests (3 OSes), PHP 8.2/SQLite integration tests, WASM/TypeScript/Web FTP ZIP checks, Playwright WebRTC E2E, and Windows NSIS/MSI/Portable builds. |
 
 ---
 
 ## Download & Installation
 
-Tagged release packages produced by `release.yml` are published on [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) (or can be built locally with `BUILD_MEETDX_RELEASE.bat`). Every commit in CI verifies Windows installer (NSIS/MSI), Portable ZIP, and Web FTP ZIP assembly.
+Download the latest packages (`v0.x` published as Pre-releases) directly from **[GitHub Releases](https://github.com/salessystem-inc/meetdx/releases)** (or build Windows/Web packages locally using `BUILD_MEETDX_RELEASE.bat`).
 
 | OS | Package | Features & Requirements |
 | :--- | :--- | :--- |
-| **Windows (Installers)** | `MeetDX_0.2.38_x64-setup.exe`<br>`MeetDX_0.2.38_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 Runtime. NSIS installs per-user (Japanese & English UI); MSI provides standard Windows Installer deployment. |
-| **Windows (Portable)** | `MeetDX-Windows-Portable-v0.2.38.zip` | Extract and run `meetdx.exe` directly. Bundled `portable.flag` stores settings, recordings, and downloads beside the executable. |
-| **macOS** | `MeetDX_0.2.38_universal.dmg` (tagged releases) | Universal Binary for Apple Silicon & Intel (`--target universal-apple-darwin`). Built automatically by `release.yml` on tag push. |
-| **Linux** | `MeetDX_0.2.38_amd64.AppImage` / `.deb` (tagged releases) | Ubuntu 22.04+ (WebKitGTK 4.1 based). Built automatically by `release.yml` on tag push. |
-| **Web (Self-Hosted)** | `MeetDX-Web-FTP-v0.2.38.zip` | PHP 8.2+ (`pdo_sqlite`, `sqlite3`, `mbstring`) + HTTPS web server (Apache / Nginx / Plesk). Extract `meetdx-web/` and upload via FTP. |
+| **Windows (Installers)** | `MeetDX_0.2.39_x64-setup.exe`<br>`MeetDX_0.2.39_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 Runtime. NSIS installs per-user (Japanese & English UI); MSI provides standard Windows Installer deployment. |
+| **Windows (Portable)** | `MeetDX-Windows-Portable-v0.2.39.zip` | Extract and run `meetdx.exe` directly. Includes `portable.flag`, bilingual manuals, and `LICENSE` to keep settings, recordings, and downloads beside the binary. |
+| **macOS** | `MeetDX_0.2.39_universal.dmg` | Universal Binary for Apple Silicon (arm64) & Intel (x86_64), verified with `lipo -archs` during release builds. |
+| **Linux** | `MeetDX_0.2.39_amd64.deb`<br>`MeetDX_0.2.39_amd64.AppImage` | Ubuntu 22.04+ (x64, WebKitGTK 4.1 based). Distributed as both `.deb` and single-file `.AppImage`. |
+| **Web (Self-Hosted)** | `MeetDX-Web-FTP-v0.2.39.zip` | PHP 8.2+ (`pdo_sqlite`, `sqlite3`, `mbstring`) + HTTPS web server (Apache / Nginx / Plesk). Extract `meetdx-web/` and upload via FTP. |
+| **Checksums** | `SHA256SUMS.txt` | Unified SHA-256 checksums covering all 7 distribution files above (plus backward-compatible `SHA256SUMS-web-v0.2.39.txt`). |
 
-SHA-256 checksums are generated as `SHA256SUMS-web-v0.2.38.txt` by `release.yml` (Web FTP package) and as `SHA256SUMS.txt` covering all artifacts by `BUILD_MEETDX_RELEASE.bat`.
+### Verifying Checksums
+
+Verify downloaded packages against `SHA256SUMS.txt` before installation:
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\MeetDX_0.2.39_x64-setup.exe -Algorithm SHA256
+```
+
+```bash
+# macOS / Linux
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing   # macOS
+sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
+```
 
 ---
 
@@ -116,7 +131,7 @@ Prerequisites: Rust (stable), Visual Studio C++ Build Tools (Desktop development
 
 ### Web FTP Deployment (Plesk / Shared Hosting)
 
-1. Extract `MeetDX-Web-FTP-v0.2.38.zip` and upload all contents of `meetdx-web/` (including `.htaccess`, `data/.htaccess`, `index.html`, `assets/*.wasm`, `api/*.php`, `config.example.php`, and `nginx.meetdx.conf.example`) to your HTTPS server via FTP.
+1. Extract `MeetDX-Web-FTP-v0.2.39.zip` and upload all contents of `meetdx-web/` (including `.htaccess`, `data/.htaccess`, `index.html`, `assets/*.wasm`, `api/*.php`, `config.example.php`, and `nginx.meetdx.conf.example`) to your HTTPS server via FTP.
 2. Optionally copy `config.example.php` to `config.php` and customize:
    - **SQLite storage:** With the default `'db_path' => 'auto'`, MeetDX isolates SQLite outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`. If your host forbids writing above `DOCUMENT_ROOT`, set `db_path` explicitly to a non-public directory.
    - **Nginx / Plesk Nginx proxy:** Because Nginx ignores `.htaccess`, apply the deny rules in `nginx.meetdx.conf.example`.
@@ -126,7 +141,7 @@ Prerequisites: Rust (stable), Visual Studio C++ Build Tools (Desktop development
 
 ### GitHub Actions Release
 
-Pushing a version tag such as `v0.2.38` triggers `.github/workflows/release.yml`, which verifies version consistency across `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml` and uploads Windows, macOS, Linux, and Web FTP artifacts to a draft GitHub Release. For maintainer scripts (`push_to_github.bat` / `pull_from_github.bat`) and release operations, see the [Build & Release Guide](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+On Windows, running `push_to_github.bat` automates the full release flow: 4-manifest & metadata verification → push to `main` → wait for all 10 CI jobs to pass → create & push annotated tag `v0.2.39` → `release.yml` builds all OS & Web binaries, generates unified `SHA256SUMS.txt`, and automatically publishes to [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) (`v0.x` as Pre-release). See the [Build & Release Guide](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md) for details.
 
 ---
 

@@ -57,7 +57,7 @@ git pull --rebase --autostash origin %BRANCH% || goto :fail
 echo.
 where gh >nul 2>&1
 if errorlevel 1 (
-    echo [INFO] GitHub CLI (gh) not found. Source sync complete.
+    echo [INFO] GitHub CLI [gh] not found. Source sync complete.
     echo        To also download release assets: winget install GitHub.cli
     goto :done
 )

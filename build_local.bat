@@ -7,7 +7,7 @@ echo ====================================================================
 
 where cargo >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Rust (cargo) not found. Install: winget install Rustlang.Rustup
+    echo [ERROR] Rust [cargo] not found. Install: winget install Rustlang.Rustup
     goto :fail
 )
 where node >nul 2>&1

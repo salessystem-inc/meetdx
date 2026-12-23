@@ -39,7 +39,8 @@ MeetDX は以下の技術スタックで構成されています。
    # Rust Desktop (src-tauri)
    cargo test --manifest-path src-tauri/Cargo.toml --lib
 
-   # WASM + TypeScript + Vitest
+   # マニフェスト・ドキュメント整合性チェック + WASM + TypeScript + Vitest
+   node scripts/verify-release-metadata.mjs
    npm run build:wasm:release
    npm run typecheck
    npm test
