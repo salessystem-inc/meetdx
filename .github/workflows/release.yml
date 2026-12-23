@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.3.2). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.3.3). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -443,7 +443,7 @@ jobs:
               export APPLE_TEAM_ID="${RAW_APPLE_TEAM_ID}"
             fi
           fi
-          npx tauri build --target universal-apple-darwin --bundles dmg
+          npx tauri build --target universal-apple-darwin --bundles app,dmg
 
       - name: Verify Universal Binary (arm64 + x86_64) & stage DMG
         env:
@@ -451,21 +451,42 @@ jobs:
         run: |
           set -euo pipefail
           TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | node -e 'const fs = require("fs"); console.log(JSON.parse(fs.readFileSync(0,"utf8")).target_directory);')
-          BUNDLE_DIR="${TARGET_DIR}/universal-apple-darwin/release/bundle"
+          RELEASE_DIR="${TARGET_DIR}/universal-apple-darwin/release"
+          BUNDLE_DIR="${RELEASE_DIR}/bundle"
 
-          APP_BIN=$(find "${BUNDLE_DIR}/macos" -path "*.app/Contents/MacOS/*" -type f -perm +111 | head -n 1)
+          echo "[INFO] Listing ${BUNDLE_DIR}:"
+          ls -la "${BUNDLE_DIR}" || true
+
+          APP_BIN=""
+          if [ -d "${BUNDLE_DIR}/macos" ]; then
+            echo "[INFO] Listing ${BUNDLE_DIR}/macos:"
+            ls -la "${BUNDLE_DIR}/macos" || true
+            while IFS= read -r cand; do
+              if [ -f "$cand" ] && [ -x "$cand" ]; then
+                APP_BIN="$cand"
+                break
+              fi
+            done < <(find "${BUNDLE_DIR}/macos" -path "*.app/Contents/MacOS/*" -type f 2>/dev/null || true)
+          fi
+
+          if [ -z "$APP_BIN" ] && [ -x "${RELEASE_DIR}/meetdx" ]; then
+            APP_BIN="${RELEASE_DIR}/meetdx"
+          fi
+
           if [ -z "$APP_BIN" ]; then
-            echo "::error::Universal .app executable not found under ${BUNDLE_DIR}/macos"
+            echo "::error::Universal executable not found under ${BUNDLE_DIR}/macos or ${RELEASE_DIR}/meetdx"
             exit 1
           fi
+
           ARCHS=$(lipo -archs "$APP_BIN")
           echo "[INFO] macOS executable architectures (${APP_BIN}): ${ARCHS}"
           echo "$ARCHS" | grep -qw "arm64"  || { echo "::error::macOS binary is missing arm64 slice!"; exit 1; }
           echo "$ARCHS" | grep -qw "x86_64" || { echo "::error::macOS binary is missing x86_64 slice!"; exit 1; }
 
-          DMG_SRC=$(find "${BUNDLE_DIR}/dmg" -maxdepth 1 -name "*.dmg" -type f | head -n 1)
+          DMG_SRC=$(find "${BUNDLE_DIR}/dmg" -maxdepth 1 -name "*.dmg" -type f 2>/dev/null | head -n 1 || true)
           if [ -z "$DMG_SRC" ]; then
             echo "::error::macOS DMG not found under ${BUNDLE_DIR}/dmg"
+            ls -la "${BUNDLE_DIR}/dmg" || true
             exit 1
           fi
 

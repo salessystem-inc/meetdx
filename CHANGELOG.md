@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.3.3 (2026-12-24)
+- **macOS Universal Binary 検証ステップの実行ファイル探索修正 (`.github/workflows/release.yml`)**: `npx tauri build --target universal-apple-darwin` のバンドル指定を `--bundles app,dmg` へ変更して `bundle/macos/MeetDX.app` を確実に保持させ、`find` の非移植的な `-perm +111` を廃止して `[ -f "$cand" ] && [ -x "$cand" ]` と `universal-apple-darwin/release/meetdx` フォールバックで `lipo -archs`（`arm64` + `x86_64`）を確実に検証するよう修正。
+
 ## v0.3.2 (2026-12-23)
 - **macOS Universal DMG ビルドのコード署名未設定時エラー修正 (`.github/workflows/release.yml`)**: `APPLE_CERTIFICATE` 等の GitHub Secrets 未設定時に空文字環境変数 `APPLE_CERTIFICATE=""` が `npx tauri build` へ渡され、`security import -f pkcs12` が `SecKeychainItemImport: Unable to decode the provided data.` で失敗していた不具合を修正。署名用 Secrets が 3 点揃って設定されている場合のみ `APPLE_*` を `export` し、未設定時は `unset` した状態で未署名 Universal DMG を正常生成するよう修正。
 - **GitHub Actions の Release 実行タイトルへバージョン表示を追加 (`.github/workflows/release.yml`)**: `run-name` を設定し、`workflow_run`（CI 完了後の自動起動）・タグプッシュ・手動実行のいずれでも Actions 一覧に `Release MeetDX v0.3.2` のようにバージョン付きタイトルが表示されるよう改善。

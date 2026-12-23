@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.3.3 (2026-12-24)
+- **Fix macOS Universal Binary lookup in verification step (`.github/workflows/release.yml`)**: Switched `npx tauri build --target universal-apple-darwin` to `--bundles app,dmg` so `bundle/macos/MeetDX.app` is retained, replaced non-portable `find -perm +111` with `[ -f "$cand" ] && [ -x "$cand" ]`, and added fallback to `universal-apple-darwin/release/meetdx` for `lipo -archs` (`arm64` + `x86_64`) verification.
+
 ## v0.3.2 (2026-12-23)
 - **Fix unsigned macOS Universal DMG bundling error (`.github/workflows/release.yml`)**: Unset `APPLE_CERTIFICATE` and related `APPLE_*` variables before running `npx tauri build`, exporting them only when all required Apple signing secrets are non-empty so `tauri-bundler` never invokes `security import -f pkcs12` on an empty string.
 - **Show version in GitHub Actions Release run titles (`.github/workflows/release.yml`)**: Added `run-name` so `workflow_run`, tag push, and manual dispatches display descriptive titles such as `Release MeetDX v0.3.2` in the Actions runs list.
