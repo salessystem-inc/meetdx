@@ -1,23 +1,35 @@
-MeetDX v0.2.35 クイックガイド
+MeetDX v0.2.36 クイックマニュアル
 ====================================================================
 
-1. GitHub (salessystem-inc/meetdx) へのプッシュ
-   - 事前に GitHub の Settings -> Actions -> General -> Workflow permissions で
-     "Read and write permissions" を有効にしてください。
-   - push_to_github.bat を実行すると、テスト実行・コミット・プッシュ、
-     さらに任意で v0.2.35 タグ発行（全OS自動ビルド開始）まで行えます。
+オンライン会議を、もっと軽く、もっと自由に。
+Web ブラウザ（URL 参加）とデスクトップアプリ（Windows / macOS / Linux）の
+両方に対応したセルフホスト型 OSS オンライン会議システムです。
 
-2. 最新ソースとリリース成果物の取得
-   - pull_from_github.bat を実行すると git pull と GitHub Releases の
-     ビルド済み EXE / Web FTP ZIP を dist_releases\ へ一括取得できます。
+1. Web 版の導入（FTP アップロードのみ）
+   - MeetDX-Web-FTP-v0.2.36.zip を解凍し、meetdx-web 内の全ファイル
+     （.htaccess / data/.htaccess / assets/*.wasm / api/*.php 等）を
+     HTTPS 対応サーバー（PHP 8.2 以上・PDO SQLite 対応）へアップロードします。
+   - https://あなたのドメイン/api/preflight.php を開き、"ready": true を確認します。
+   - https://あなたのドメイン/ からルームを作成して会議を開始できます。
+   - 既定では SQLite DB は DOCUMENT_ROOT 外の meetdx-data/<instance_id>/ へ
+     自動隔離されます。
 
-3. 手元での一括ビルド (Windows EXE + ポータブルZIP + Web FTP ZIP)
-   - BUILD_MEETDX_RELEASE.bat を実行してください。
-   - release_out\MeetDX_v0.2.35\ に全配布物が生成されます。
+2. Windows デスクトップ版の利用
+   - インストーラ版（MeetDX_0.2.36_x64-setup.exe / .msi）をインストールするか、
+     ポータブル版（MeetDX-Windows-Portable-v0.2.36.zip）を解凍して
+     meetdx.exe を起動してください。
+   - API URL に https://あなたのドメイン/api を入力すると Web 版と相互通話できます。
+   - 未署名ビルドのため、初回起動時に SmartScreen の警告が出た場合は
+     「詳細情報」→「実行」で起動してください。
 
-4. Web版の導入 (FTPアップロードのみ)
-   - MeetDX-Web-FTP-v0.2.35.zip を解凍し、HTTPS対応のレンタルサーバーへ
-     FTPアップロードしてください。
-   - https://あなたのドメイン/api/preflight.php にアクセスして
-     "ready": true を確認後、index.html からそのままオンライン会議を始められます。
-   - デスクトップ版からは API URL に https://あなたのドメイン/api を入力して接続します。
+3. 手元でのローカルビルド・テスト（Windows 開発者向け）
+   - test_all.bat             : Rust / WASM / TypeScript / PHP の全テスト実行
+   - build_local.bat          : Web FTP ZIP または Windows 配布物の対話式ビルド
+   - BUILD_MEETDX_RELEASE.bat : Web FTP ZIP + NSIS/MSI + ポータブル ZIP + SHA256SUMS 一括生成
+
+4. 詳細ドキュメント
+   - 製品トップ   : README.md / README.en.md
+   - 仕様書・設計 : docs/README.md / docs/en/README.md
+   - 開発参加方法 : CONTRIBUTING.md / CONTRIBUTING.en.md
+   - 変更履歴     : CHANGELOG.md / CHANGELOG.en.md
+   - ライセンス   : LICENSE (MIT License)

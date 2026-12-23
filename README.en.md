@@ -1,0 +1,150 @@
+<p align="right">
+  <a href="./README.md">日本語</a> | <b>English</b>
+</p>
+
+# MeetDX
+
+[![CI](https://github.com/salessystem-inc/meetdx/actions/workflows/ci.yml/badge.svg)](https://github.com/salessystem-inc/meetdx/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-WASM-orange.svg)](https://www.rust-lang.org/)
+[![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB.svg)](https://v2.tauri.app/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Web-lightgrey.svg)](#download--installation)
+[![Protocol](https://img.shields.io/badge/Protocol-WebRTC-brightgreen.svg)](https://webrtc.org/)
+
+**Online meetings, lighter and freer.**
+
+A self-hosted open-source online meeting system supporting both browser-based Web access via URL and native desktop apps built with Tauri v2 and Rust. With a PHP 8.2+ and SQLite (WAL mode) signaling backend that requires no always-on daemon process, you can deploy it simply by uploading files over FTP to an HTTPS web server.
+
+- **Version:** `v0.2.36`
+- **Author:** [salessystem-inc](https://github.com/salessystem-inc)
+- **Repository:** https://github.com/salessystem-inc/meetdx
+- **License:** [MIT License](./LICENSE)
+
+> [!NOTE]
+> **Code Signing & Distribution Status**
+> Current MeetDX desktop builds (CI verification builds and local builds) are **unsigned**. Windows SmartScreen or macOS Gatekeeper may display a security warning on first launch. All 10 CI verification jobs run automatically via `ci.yml` on every commit, and draft release packages are generated via `release.yml` when a `v*` tag is pushed.
+
+---
+
+## Key Features
+
+| Feature | Overview |
+| :--- | :--- |
+| **Simple Self-Hosting (PHP & SQLite)** | No background daemon required. Upload static assets (HTML/JS/CSS + Rust WASM) and `api/*.php` over FTP to an HTTPS server to start. |
+| **WebRTC P2P Video & Audio** | Uses short-polling PHP signaling (400ms) during connection setup, then offloads video, audio, and DataChannel traffic directly to P2P, switching to a 5-second heartbeat when stable. |
+| **Cross-Platform Support** | Works in modern Web browsers (Chrome / Edge, etc.) and as Tauri v2 + Rust desktop apps on Windows, macOS, and Linux. Windows also supports portable mode via `portable.flag`. |
+| **URL Invites & Browser Join** | Copy `?room=<room_id>` invite links from either the Web or Desktop app so guests can join directly in a browser. |
+| **Screen Sharing** | Standard browser/WebView `getDisplayMedia` screen sharing (with system audio where supported), managed by a dedicated controller with call-epoch isolation and atomic failure rollback. Experimental OS-native capture (Windows WGC/WASAPI, macOS ScreenCaptureKit, Linux PipeWire/XDG Portal) is available as opt-in Cargo features. |
+| **Camera/Mic Control & Mute Guarantee** | Handles all four device combinations (both, mic-only, camera-only, listen-only), seamless mid-call device switching, USB disconnect recovery, and authoritative immediate mute/stop even during pending `replaceTrack` calls. |
+| **Chat, Hand Raise & Reactions** | Real-time text chat, hand raise, and emoji reactions delivered directly over WebRTC DataChannels without traversing the PHP server. |
+| **Large P2P File Sharing (up to 512 MiB)** | Dedicated `transfer` DataChannel with 32 KiB chunks, streaming SHA-256 verification, receiver accept handshake, `transfer_credit` flow control, and `transfer_progress` heartbeats. Desktop writes directly to disk via `.part` atomic commit. |
+| **Resilient Local Recording** | Records the active local stream (active screen share if sharing, otherwise local camera/mic; not full server-side multi-participant compositing). Desktop supports incremental `.part` writes, OS exclusive file locks, disk-persisted outcome history (`.recording_outcomes.json`), and crash recovery. Web enforces a combined 512 MiB cap with re-download retention and explicit release. |
+| **Host Controls & Room Security** | Host authentication, room passcode, room lock/unlock, and participant kick (terminating remote sessions via `PEER_NOT_FOUND` and stopping all tracks). |
+| **Auto-Recovery & TURN (coturn)** | Rebuilds `RTCPeerConnection` cleanly with `generation + 1` on transient disconnects without leaving the room. Supports STUN and coturn REST ephemeral HMAC-SHA1 TURN credentials ordered UDP → TCP → TLS. |
+| **SQLite Isolation & Data Protection** | Automatically isolates SQLite outside `DOCUMENT_ROOT` per installation with fail-closed defaults (public fallback disabled unless explicitly configured and verified). Includes exclusive migration locks, integrity checks, backup preservation, and owner verification (`DB_MISMATCH` / `DB_MISSING`). |
+| **Instant JA / EN Language Switch** | Switch between Japanese and English immediately from the lobby header with persisted preferences. |
+| **3-OS CI & Packaging Pipeline** | GitHub Actions runs 10 automated jobs (152 representative-OS tests) covering Rust Core (3 OSes), Tauri unit tests (3 OSes), PHP 8.2/SQLite integration tests, WASM/TypeScript/Web FTP ZIP checks, Playwright WebRTC E2E, and Windows NSIS/MSI/Portable builds. |
+
+---
+
+## Download & Installation
+
+Packages produced by `release.yml` (on `v*` tag push) and `BUILD_MEETDX_RELEASE.bat` (local all-in-one build) are listed below. Every commit in CI verifies Windows installer (NSIS/MSI), Portable ZIP, and Web FTP ZIP assembly.
+
+| OS | Package | Features & Requirements |
+| :--- | :--- | :--- |
+| **Windows (Installers)** | `MeetDX_0.2.36_x64-setup.exe`<br>`MeetDX_0.2.36_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 Runtime. NSIS installs per-user (Japanese & English UI); MSI provides standard Windows Installer deployment. |
+| **Windows (Portable)** | `MeetDX-Windows-Portable-v0.2.36.zip` | Extract and run `meetdx.exe` directly. Bundled `portable.flag` stores settings, recordings, and downloads beside the executable. |
+| **macOS** | `MeetDX_0.2.36_universal.dmg` (tagged releases) | Universal Binary for Apple Silicon & Intel (`--target universal-apple-darwin`). Built automatically by `release.yml` on tag push. |
+| **Linux** | `MeetDX_0.2.36_amd64.AppImage` / `.deb` (tagged releases) | Ubuntu 22.04+ (WebKitGTK 4.1 based). Built automatically by `release.yml` on tag push. |
+| **Web (Self-Hosted)** | `MeetDX-Web-FTP-v0.2.36.zip` | PHP 8.2+ (`pdo_sqlite`, `sqlite3`, `mbstring`) + HTTPS web server (Apache / Nginx / Plesk). Extract `meetdx-web/` and upload via FTP. |
+
+SHA-256 checksums are generated as `SHA256SUMS-web-v0.2.36.txt` by `release.yml` (Web FTP package) and as `SHA256SUMS.txt` covering all artifacts by `BUILD_MEETDX_RELEASE.bat`.
+
+---
+
+## Quick Start
+
+### Windows (Local Development & Build)
+
+Prerequisites: Rust (stable), Node.js 22+, `wasm-pack`, and PHP 8.2+ (for local PHP signaling & tests).
+
+1. Clone the repository and install Node dependencies:
+   ```bat
+   git clone https://github.com/salessystem-inc/meetdx.git
+   cd meetdx
+   npm install
+   ```
+2. Start the local PHP signaling server in a separate terminal:
+   ```bat
+   php -S 127.0.0.1:8080 -t server-php
+   ```
+3. Launch the Web dev server or Desktop app:
+   ```bat
+   npm run dev
+   ```
+   For the Desktop app, run the following in another terminal and enter `http://127.0.0.1:8080/api` as the API URL:
+   ```bat
+   npx tauri dev
+   ```
+4. Use `test_all.bat` to run all local test suites, `build_local.bat` for interactive Web/Windows builds, or `BUILD_MEETDX_RELEASE.bat` to produce the full release folder (Web FTP ZIP + NSIS/MSI + Portable ZIP + `SHA256SUMS.txt`).
+
+### macOS / Linux (Local Development & Build)
+
+1. Install prerequisites (Rust, `wasm32-unknown-unknown`, `wasm-pack`, Node.js 22+, PHP 8.2+). On Ubuntu 22.04, also install Tauri v2 system libraries:
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+   ```
+2. Install packages, compile the Rust WASM core, and run all tests:
+   ```bash
+   npm install
+   npm run build:wasm:release
+   npm run typecheck
+   npm test
+   cargo test -p meetdx-core --all-features
+   cargo test --manifest-path src-tauri/Cargo.toml --lib
+   php server-php/tests/run_tests.php
+   ```
+3. Build production Web assets and the Desktop bundle:
+   ```bash
+   npm run build
+   npx tauri build
+   ```
+
+### Web FTP Deployment (Plesk / Shared Hosting)
+
+1. Extract `MeetDX-Web-FTP-v0.2.36.zip` and upload all contents of `meetdx-web/` (including `.htaccess`, `data/.htaccess`, `index.html`, `assets/*.wasm`, `api/*.php`, `config.example.php`, and `nginx.meetdx.conf.example`) to your HTTPS server via FTP.
+2. Optionally copy `config.example.php` to `config.php` and customize:
+   - **SQLite storage:** With the default `'db_path' => 'auto'`, MeetDX isolates SQLite outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`. If your host forbids writing above `DOCUMENT_ROOT`, set `db_path` explicitly to a non-public directory.
+   - **Nginx / Plesk Nginx proxy:** Because Nginx ignores `.htaccess`, apply the deny rules in `nginx.meetdx.conf.example`.
+   - **STUN / TURN:** For corporate firewalls or symmetric NATs, configure coturn URLs and `shared_secret` under `turn` in `config.php`.
+3. Open `https://your-domain/api/preflight.php` in a browser and confirm `"ready": true`.
+4. Open `https://your-domain/` to create or join a room. Desktop clients connect by setting API URL to `https://your-domain/api`.
+
+### GitHub Actions Release
+
+Pushing a version tag such as `v0.2.36` triggers `.github/workflows/release.yml`, which verifies version consistency across `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml` and uploads Windows, macOS, Linux, and Web FTP artifacts to a draft GitHub Release. For maintainer scripts (`push_to_github.bat` / `pull_from_github.bat`) and release operations, see the [Build & Release Guide](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+
+---
+
+## Documentation
+
+| Document | 日本語 | English |
+| :--- | :--- | :--- |
+| **Documentation Index** | [docs/README.md](./docs/README.md) | [docs/en/README.md](./docs/en/README.md) |
+| **Text Quick Manual** | [README.txt](./README.txt) | [README.en.txt](./README.en.txt) |
+| **Changelog** | [CHANGELOG.md](./CHANGELOG.md) | [CHANGELOG.en.md](./CHANGELOG.en.md) |
+| **Contributing Guide** | [CONTRIBUTING.md](./CONTRIBUTING.md) | [CONTRIBUTING.en.md](./CONTRIBUTING.en.md) |
+| **System Specification** | [01_SYSTEM_SPECIFICATION.md](./docs/01_SYSTEM_SPECIFICATION.md) | [01_SYSTEM_SPECIFICATION.md](./docs/en/01_SYSTEM_SPECIFICATION.md) |
+| **Functional Specification** | [02_FUNCTIONAL_SPECIFICATION.md](./docs/02_FUNCTIONAL_SPECIFICATION.md) | [02_FUNCTIONAL_SPECIFICATION.md](./docs/en/02_FUNCTIONAL_SPECIFICATION.md) |
+| **Design & Architecture** | [03_DESIGN_AND_ARCHITECTURE.md](./docs/03_DESIGN_AND_ARCHITECTURE.md) | [03_DESIGN_AND_ARCHITECTURE.md](./docs/en/03_DESIGN_AND_ARCHITECTURE.md) |
+| **Build & Release Guide** | [04_BUILD_AND_RELEASE_GUIDE.md](./docs/04_BUILD_AND_RELEASE_GUIDE.md) | [04_BUILD_AND_RELEASE_GUIDE.md](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md) |
+
+---
+
+## Author & License
+
+- **Author:** Sales System Inc. ([salessystem-inc](https://github.com/salessystem-inc))
+- **Copyright:** Copyright (c) 2026 Sales System Inc. / MeetDX Contributors
+- **License:** [MIT License](./LICENSE)

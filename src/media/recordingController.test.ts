@@ -602,4 +602,212 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     ctrl.dispose();
     ctrlUnknown.dispose();
   });
+  it("P2-03 (v0.2.36): starting a new Web recording while old meeting's detached recording is still finalizing NEVER exceeds 512 MiB combined budget", async () => {
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    try {
+      const MIB = 1024 * 1024;
+      const observedCaps: Array<number | undefined> = [];
+      let releaseOldStop!: (res: {
+        outcome: "download_started";
+        recordingId: string;
+        location: string;
+        downloadUrl: string;
+        totalBytes: number;
+      }) => void;
+
+      let callNo = 0;
+      const ctrl = new RecordingController(
+        {},
+        {
+          persistStorage: null,
+          isNativeRuntime: () => false,
+          maxRetainedWebRecordings: 3,
+          maxRetainedWebRecordingBytes: 512 * MIB,
+          startRecording: async (_room, _st, opts) => {
+            callNo += 1;
+            observedCaps.push(opts?.maxWebRecordingBytes);
+            if (callNo === 1) {
+              return {
+                id: "web-detached-A",
+                stop: () =>
+                  new Promise((resolve) => {
+                    releaseOldStop = resolve;
+                  }),
+              };
+            }
+            const cap = opts?.maxWebRecordingBytes ?? 0;
+            return {
+              id: "web-new-B",
+              stop: async () => ({
+                outcome: "download_started" as const,
+                recordingId: "web-new-B",
+                location: "web-new-B.webm",
+                downloadUrl: "blob:web-new-B",
+                totalBytes: Math.min(300 * MIB, cap),
+              }),
+            };
+          },
+        }
+      );
+
+      // Case 1: Meeting A starts recording with 300 MiB explicit cap, then user leaves while stop() is slow!
+      await ctrl.toggle({
+        roomId: "roomA",
+        targetStream: dummyStream,
+        getCallEpoch: () => 1,
+        options: { maxWebRecordingBytes: 300 * MIB },
+      });
+      ctrl.forceStopDetached(5000);
+      expect(ctrl.currentPhase).toBe("idle");
+      // 300 MiB MUST remain reserved while detached Recording A is still finalizing!
+      expect(ctrl.reservedWebBytes).toBe(300 * MIB);
+      expect(ctrl.remainingWebRecordingBudgetBytes).toBe(212 * MIB);
+
+      // Meeting B starts recording while Recording A is STILL finalizing -> capped at remaining 212 MiB!
+      await ctrl.toggle({
+        roomId: "roomB",
+        targetStream: dummyStream,
+        getCallEpoch: () => 2,
+      });
+      expect(observedCaps[1]).toBe(212 * MIB);
+
+      // Both finish -> total retained MUST be 300 + 212 = 512 MiB (NEVER 600 MiB!)
+      await ctrl.toggle({
+        roomId: "roomB",
+        targetStream: dummyStream,
+        getCallEpoch: () => 2,
+      });
+      releaseOldStop({
+        outcome: "download_started",
+        recordingId: "web-detached-A",
+        location: "web-detached-A.webm",
+        downloadUrl: "blob:web-detached-A",
+        totalBytes: 300 * MIB,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(ctrl.reservedWebBytes).toBe(0);
+      expect(ctrl.totalRetainedWebBytes).toBe(512 * MIB);
+      expect(ctrl.remainingWebRecordingBudgetBytes).toBe(0);
+
+      // Case 2: If a full-budget (512 MiB) detached recording is finalizing, starting a new one is rejected!
+      ctrl.releaseAllRetainedRecordings();
+      let releaseFullStop!: () => void;
+      const ctrl2 = new RecordingController(
+        {},
+        {
+          persistStorage: null,
+          isNativeRuntime: () => false,
+          maxRetainedWebRecordingBytes: 512 * MIB,
+          startRecording: async () => ({
+            id: "web-full-A",
+            stop: () =>
+              new Promise((resolve) => {
+                releaseFullStop = () =>
+                  resolve({
+                    outcome: "download_started",
+                    recordingId: "web-full-A",
+                    location: "a.webm",
+                    downloadUrl: "blob:a",
+                    totalBytes: 300 * MIB,
+                  });
+              }),
+          }),
+        }
+      );
+      await ctrl2.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+      ctrl2.forceStopDetached(5000);
+      await expect(
+        ctrl2.toggle({ roomId: "r2", targetStream: dummyStream, getCallEpoch: () => 2 })
+      ).rejects.toThrow("budget is full");
+      releaseFullStop();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ctrl2.remainingWebRecordingBudgetBytes).toBe(212 * MIB);
+
+      ctrl.dispose();
+      ctrl2.dispose();
+    } finally {
+      revokeSpy.mockRestore();
+    }
+  });
+
+  it("P2-04 (v0.2.36): duplicate recording result with identical recordingId and Blob URL NEVER revokes the URL or double-notifies", async () => {
+    const realBlob = new Blob([new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])], {
+      type: "video/webm",
+    });
+    const realUrl = URL.createObjectURL(realBlob);
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL");
+
+    let capturedOnAutoStop:
+      | ((reason: string, res: {
+          outcome: "download_started";
+          recordingId: string;
+          location: string;
+          downloadUrl: string;
+          totalBytes: number;
+        }) => void)
+      | undefined;
+    let resolveDetachedStop!: () => void;
+
+    const sameResult = {
+      outcome: "download_started" as const,
+      recordingId: "web-dup-1",
+      location: "meetdx_dup.webm",
+      downloadUrl: realUrl,
+      totalBytes: realBlob.size,
+    };
+
+    const autoStopCalls: number[] = [];
+    const resolvedCalls: number[] = [];
+
+    try {
+      const ctrl = new RecordingController(
+        {
+          onAutoStop: () => autoStopCalls.push(1),
+          onSalvageResolved: () => resolvedCalls.push(1),
+        },
+        {
+          persistStorage: null,
+          isNativeRuntime: () => false,
+          startRecording: async (_room, _st, opts) => {
+            capturedOnAutoStop = opts?.onAutoStop as typeof capturedOnAutoStop;
+            return {
+              id: "web-dup-1",
+              stop: () =>
+                new Promise((resolve) => {
+                  resolveDetachedStop = () => resolve(sameResult);
+                }),
+            };
+          },
+        }
+      );
+
+      await ctrl.toggle({ roomId: "r1", targetStream: dummyStream, getCallEpoch: () => 1 });
+
+      // User leaves -> detached stop() starts (pending)
+      ctrl.forceStopDetached(5000);
+
+      // 1st arrival: natural onAutoStop delivers `sameResult`
+      capturedOnAutoStop?.("media stream ended", sameResult);
+      // 2nd arrival: detached rec.stop() resolves with the EXACT same recordingId & Blob URL!
+      resolveDetachedStop();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // URL MUST NOT have been revoked!
+      expect(revokeSpy).not.toHaveBeenCalledWith(realUrl);
+      expect(ctrl.retainedRecordings.length).toBe(1);
+      expect(ctrl.retainedRecordings[0].downloadUrl).toBe(realUrl);
+      // Verify the actual Blob URL is still readable/downloadable!
+      const fetched = await fetch(realUrl);
+      expect(fetched.ok).toBe(true);
+      expect((await fetched.arrayBuffer()).byteLength).toBe(8);
+      // Terminal notification fired ONLY ONCE across duplicate deliveries!
+      expect(autoStopCalls.length + resolvedCalls.length).toBe(1);
+
+      ctrl.dispose();
+    } finally {
+      revokeSpy.mockRestore();
+      URL.revokeObjectURL(realUrl);
+    }
+  });
 });

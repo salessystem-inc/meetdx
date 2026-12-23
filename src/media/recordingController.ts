@@ -53,7 +53,7 @@ export interface RecordingControllerDeps {
   salvagePollMaxAttempts?: number;
   persistStorage?: StorageLike | null;
   maxRetainedWebRecordings?: number;
-  /** Combined hard ceiling across retained Web recordings + active Web recording */
+  /** Combined hard ceiling across Active + Finalizing + Retained Web recordings */
   maxRetainedWebRecordingBytes?: number;
   /** Override for runtime detection in unit tests */
   isNativeRuntime?: () => boolean;
@@ -97,6 +97,11 @@ const DEFAULT_SALVAGE_POLL_MAX_ATTEMPTS = 30;
 const DEFAULT_MAX_RETAINED_WEB_RECORDINGS = 3;
 const MAX_PERSISTED_PENDING_SALVAGES = 20;
 const PERSISTED_PENDING_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+const MAX_NOTIFIED_TERMINAL_IDS = 128;
+
+function isTerminalOutcome(outcome: RecordingOutcomeKind): boolean {
+  return outcome !== "pending_salvage";
+}
 
 function normalizeOutput(
   res: RecordingStopOutput,
@@ -110,7 +115,6 @@ function normalizeOutput(
         ? "partial"
         : "saved");
 
-  // P2-04: Never treat a 0-byte recording as saved/downloaded/partial/failed_recoverable
   if (
     (outcome === "saved" ||
       outcome === "download_started" ||
@@ -151,12 +155,11 @@ function getDefaultStorage(): StorageLike | null {
 }
 
 /**
- * P2-01..P2-05 (v0.2.35): Recording State Machine with:
- *  - P2-01: Persistent pending salvage IDs + safe `unknown` retention (never silently deleted; explicit dismiss)
- *  - P2-02: Zero silent eviction of unsaved retained Web recordings
- *  - P2-03: Unified Web memory budget covering BOTH retained recordings AND active recording
- *  - P2-04: Per-ID serialized/coalesced status queries guaranteeing single terminal notification
- *  - P2-05: Full preservation of `failed_recoverable` `.part` path & bytes
+ * P2-01..P2-04 (v0.2.36): Recording State Machine with:
+ *  - P2-03: Unified Web recording capacity budget across Active + Finalizing (including detached stops)
+ *    + Retained recordings so overlapping leave/re-join can NEVER exceed `maxTotalWebRecordingBytes`.
+ *  - P2-04: Idempotent recording result registration & terminal notification per recordingId so
+ *    receiving the same `recordingId` + `downloadUrl` twice NEVER revokes the active Blob URL.
  */
 export class RecordingController {
   private readonly callbacks: RecordingControllerCallbacks;
@@ -177,9 +180,17 @@ export class RecordingController {
 
   private phase: RecordingPhase = "idle";
   private activeRec: ActiveLocalRecording | null = null;
+  private activeReservationKey: string | null = null;
   private recordingEpoch = 0;
+  private budgetOpSeq = 0;
+
+  /** P2-03 (v0.2.36): Reserved bytes for ALL Active & Finalizing (including detached) Web recordings */
+  private reservedWebBudgets = new Map<string, number>();
   private pendingSalvages = new Map<string, PendingSalvageRecord>();
   private retainedWebRecordings: RetainedWebRecording[] = [];
+  /** P2-04 (v0.2.36): Bounded set of recordingIds that already emitted a terminal notification */
+  private notifiedTerminalOrder: string[] = [];
+  private notifiedTerminalIds = new Set<string>();
   private disposed = false;
 
   constructor(
@@ -248,8 +259,24 @@ export class RecordingController {
     return this.retainedWebRecordings.reduce((acc, r) => acc + r.totalBytes, 0);
   }
 
+  public get reservedWebBytes(): number {
+    let sum = 0;
+    for (const v of this.reservedWebBudgets.values()) {
+      sum += v;
+    }
+    return sum;
+  }
+
+  /**
+   * P2-03: Remaining Web recording budget subtracting BOTH Retained AND Active/Finalizing reservations.
+   */
   public get remainingWebRecordingBudgetBytes(): number {
-    return Math.max(0, this.maxTotalWebRecordingBytes - this.totalRetainedWebBytes);
+    return Math.max(
+      0,
+      this.maxTotalWebRecordingBytes -
+        this.totalRetainedWebBytes -
+        this.reservedWebBytes
+    );
   }
 
   public async toggle(params: {
@@ -265,9 +292,12 @@ export class RecordingController {
 
     if (phaseNow === "recording") {
       const rec = this.activeRec;
+      const reservationKey = this.activeReservationKey;
       this.activeRec = null;
+      this.activeReservationKey = null;
       this.setPhase("stopping");
       if (!rec) {
+        if (reservationKey) this.reservedWebBudgets.delete(reservationKey);
         this.setPhase("idle");
         return { kind: "ignored" };
       }
@@ -276,7 +306,11 @@ export class RecordingController {
       try {
         const rawRes = await rec.stop();
         const res = normalizeOutput(rawRes, rec.id);
+        // Move bytes atomically from reservation -> retained BEFORE releasing reservationKey!
         this.retainWebDownloadIfPresent(res);
+        if (reservationKey) {
+          this.reservedWebBudgets.delete(reservationKey);
+        }
         if (res.outcome === "pending_salvage" && res.recordingId) {
           this.trackPendingSalvage(res.recordingId, res.error);
         }
@@ -285,7 +319,9 @@ export class RecordingController {
           params.getCallEpoch() !== myCallEpoch ||
           this.getRecordingEpoch() !== myRecEpoch;
         if (leftDuringStop && !this.disposed) {
-          this.callbacks.onSalvageResolved?.(res);
+          this.emitSalvageResolvedOnce(res);
+        } else if (isTerminalOutcome(res.outcome) && res.recordingId) {
+          this.markTerminalNotified(res.recordingId);
         }
 
         return {
@@ -300,19 +336,23 @@ export class RecordingController {
           ...(leftDuringStop ? { detachedNotified: true } : {}),
         };
       } catch (stopErr) {
+        if (reservationKey) {
+          this.reservedWebBudgets.delete(reservationKey);
+        }
         const leftDuringStop =
           params.getCallEpoch() !== myCallEpoch ||
           this.getRecordingEpoch() !== myRecEpoch;
         if (leftDuringStop && !this.disposed) {
           const errMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
-          this.callbacks.onSalvageResolved?.({
+          const failOut: RecordingStopOutput = {
             outcome: "failed",
             recordingId: rec.id,
             location: "",
             totalBytes: 0,
             partial: true,
             error: errMsg,
-          });
+          };
+          this.emitSalvageResolvedOnce(failOut);
           return {
             kind: "stopped",
             outcome: "failed",
@@ -336,24 +376,32 @@ export class RecordingController {
       throw new Error("No active video or screen stream to record.");
     }
 
-    // P2-02 & P2-03 (v0.2.35): Enforce unified Web recording budget BEFORE starting so
-    // retained + active NEVER exceeds `maxTotalWebRecordingBytes` and unsaved recordings are NEVER evicted!
+    // P2-03 (v0.2.36): Enforce unified Web budget across Active + Finalizing + Retained BEFORE starting!
     const effectiveOptions: StartRecordingOptions = { ...params.options };
+    let reservationKey: string | null = null;
     if (!this.isNativeRuntimeFn()) {
-      if (this.retainedWebRecordings.length >= this.maxRetainedWebRecordings) {
+      const inFlightWebCount = this.reservedWebBudgets.size;
+      if (
+        this.retainedWebRecordings.length + inFlightWebCount >=
+        this.maxRetainedWebRecordings
+      ) {
         throw new Error(
-          `Retained Web recording count limit (${this.maxRetainedWebRecordings}) reached. Please save and clear existing Web recordings before starting a new recording.`
+          `Retained Web recording count limit (${this.maxRetainedWebRecordings}) reached. Please wait for finalizing recordings or clear existing Web recordings before starting a new recording.`
         );
       }
       const remainingBudget = this.remainingWebRecordingBudgetBytes;
       if (remainingBudget <= 0) {
         throw new Error(
-          "Web recording memory budget is full due to retained recordings. Please save and clear existing Web recordings before starting a new recording."
+          "Web recording memory budget is full due to retained or finalizing recordings. Please wait for saving to finish or clear existing Web recordings before starting a new recording."
         );
       }
       const requestedMax =
         effectiveOptions.maxWebRecordingBytes ?? this.maxTotalWebRecordingBytes;
-      effectiveOptions.maxWebRecordingBytes = Math.min(requestedMax, remainingBudget);
+      const allocatedBudget = Math.min(requestedMax, remainingBudget);
+      effectiveOptions.maxWebRecordingBytes = allocatedBudget;
+
+      reservationKey = `web_budget_${++this.budgetOpSeq}`;
+      this.reservedWebBudgets.set(reservationKey, allocatedBudget);
     }
 
     const myCallEpoch = params.getCallEpoch();
@@ -365,17 +413,24 @@ export class RecordingController {
         ...effectiveOptions,
         onAutoStop: (reason, rawRes) => {
           const res = normalizeOutput(rawRes);
+          // Atomically transition reserved -> retained BEFORE releasing reservationKey!
           this.retainWebDownloadIfPresent(res);
+          if (reservationKey) {
+            this.reservedWebBudgets.delete(reservationKey);
+          }
           if (res.outcome === "pending_salvage" && res.recordingId) {
             this.trackPendingSalvage(res.recordingId, res.error ?? reason);
           }
           if (this.getRecordingEpoch() === myRecEpoch) {
             this.activeRec = null;
+            this.activeReservationKey = null;
             this.setPhase("idle");
             if (params.getCallEpoch() === myCallEpoch) {
-              this.callbacks.onAutoStop?.(reason, res);
+              if (this.shouldDeliverNotification(res)) {
+                this.callbacks.onAutoStop?.(reason, res);
+              }
             } else if (!this.disposed) {
-              this.callbacks.onSalvageResolved?.(res);
+              this.emitSalvageResolvedOnce(res);
             }
           }
           params.options?.onAutoStop?.(reason, res);
@@ -396,20 +451,26 @@ export class RecordingController {
         this.getRecordingEpoch() !== myRecEpoch ||
         this.getPhase() !== "starting"
       ) {
+        const lateKey = reservationKey;
         void rec
           .stop()
           .then((rawRes) => {
-            if (this.disposed) return;
+            if (this.disposed) {
+              if (lateKey) this.reservedWebBudgets.delete(lateKey);
+              return;
+            }
             const res = normalizeOutput(rawRes, rec.id);
             this.retainWebDownloadIfPresent(res);
+            if (lateKey) this.reservedWebBudgets.delete(lateKey);
             if (res.outcome === "pending_salvage" && res.recordingId) {
               this.trackPendingSalvage(res.recordingId, res.error);
             }
-            this.callbacks.onSalvageResolved?.(res);
+            this.emitSalvageResolvedOnce(res);
           })
           .catch((stopErr) => {
+            if (lateKey) this.reservedWebBudgets.delete(lateKey);
             if (this.disposed) return;
-            this.callbacks.onSalvageResolved?.({
+            this.emitSalvageResolvedOnce({
               outcome: "failed",
               recordingId: rec.id,
               location: "",
@@ -422,9 +483,13 @@ export class RecordingController {
       }
 
       this.activeRec = rec;
+      this.activeReservationKey = reservationKey;
       this.setPhase("recording");
       return { kind: "started" };
     } catch (err) {
+      if (reservationKey) {
+        this.reservedWebBudgets.delete(reservationKey);
+      }
       const leftDuringStart =
         params.getCallEpoch() !== myCallEpoch ||
         this.getRecordingEpoch() !== myRecEpoch;
@@ -478,7 +543,6 @@ export class RecordingController {
         error: snap.error ?? fallbackError,
       };
     }
-    // P2-05 (v0.2.35): Preserve recoverable `.part` file location & bytes on finalize-commit failure!
     if (
       (snap.state === "failed_recoverable" || snap.state === "failed") &&
       snap.final_path &&
@@ -510,12 +574,6 @@ export class RecordingController {
     return null;
   }
 
-  /**
-   * P2-04 (v0.2.35): Single serialized/coalesced status query per recordingId!
-   * - If a query is already in flight for `record`, awaits the same promise (zero duplicate IPCs/notifications).
-   * - Re-verifies `!record.resolved && this.pendingSalvages.get(id) === record` after `await`.
-   * - Fires `onSalvageResolved` AT MOST ONCE for any terminal outcome.
-   */
   private queryPendingRecordSerialized(
     record: PendingSalvageRecord
   ): Promise<RecordingStopOutput | null> {
@@ -538,10 +596,9 @@ export class RecordingController {
         if (terminal) {
           record.resolved = true;
           this.removePendingSalvage(id);
-          this.callbacks.onSalvageResolved?.(terminal);
+          this.emitSalvageResolvedOnce(terminal);
           return terminal;
         }
-        // P2-01 (v0.2.35): Do NOT silently delete on `unknown`! Flag it so user can verify or explicitly dismiss.
         if (snap.state === "unknown") {
           record.statusUnknown = true;
           this.emitPendingSalvageList();
@@ -594,7 +651,6 @@ export class RecordingController {
       attempt += 1;
 
       const terminal = await this.queryPendingRecordSerialized(record);
-      // P2-04: Re-verify record is STILL active & unresolved after await (manual recheck may have resolved it!)
       if (
         terminal !== null ||
         this.disposed ||
@@ -645,7 +701,6 @@ export class RecordingController {
         results.push(terminal);
         continue;
       }
-      // Re-verify still pending (could have been dismissed/resolved concurrently)
       if (record.resolved || this.pendingSalvages.get(id) !== record) {
         continue;
       }
@@ -665,9 +720,6 @@ export class RecordingController {
     return results;
   }
 
-  /**
-   * P2-01 (v0.2.35): Explicitly dismisses a pending/unknown salvage record after the user checks it.
-   */
   public dismissPendingSalvage(recordingId: string): void {
     const rec = this.pendingSalvages.get(recordingId);
     if (!rec) return;
@@ -692,27 +744,46 @@ export class RecordingController {
     this.callbacks.onRetainedRecordingsChange?.([]);
   }
 
+  /**
+   * P2-03 (v0.2.36): Detaches active recording so UI returns to lobby immediately, while KEEPING
+   * its `reservationKey` in `reservedWebBudgets` until `rec.stop()` finishes so a new meeting
+   * cannot over-allocate Web memory while the previous recording is still finalizing!
+   */
   public forceStopDetached(timeoutMs = 10_000): void {
     this.recordingEpoch += 1;
     const rec = this.activeRec;
+    const detachedReservationKey = this.activeReservationKey;
     this.activeRec = null;
+    this.activeReservationKey = null;
     this.setPhase("idle");
 
     if (rec) {
       const stopPromise = rec
         .stop()
         .then((rawRes) => {
-          if (this.disposed) return;
+          if (this.disposed) {
+            if (detachedReservationKey) {
+              this.reservedWebBudgets.delete(detachedReservationKey);
+            }
+            return;
+          }
           const res = normalizeOutput(rawRes, rec.id);
+          // Atomically retain actual bytes BEFORE releasing finalizing reservation!
           this.retainWebDownloadIfPresent(res);
+          if (detachedReservationKey) {
+            this.reservedWebBudgets.delete(detachedReservationKey);
+          }
           if (res.outcome === "pending_salvage" && res.recordingId) {
             this.trackPendingSalvage(res.recordingId, res.error);
           }
-          this.callbacks.onSalvageResolved?.(res);
+          this.emitSalvageResolvedOnce(res);
         })
         .catch((stopErr) => {
+          if (detachedReservationKey) {
+            this.reservedWebBudgets.delete(detachedReservationKey);
+          }
           if (this.disposed) return;
-          this.callbacks.onSalvageResolved?.({
+          this.emitSalvageResolvedOnce({
             outcome: "failed",
             recordingId: rec.id,
             location: "",
@@ -725,12 +796,15 @@ export class RecordingController {
         stopPromise,
         new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
       ]);
+    } else if (detachedReservationKey) {
+      this.reservedWebBudgets.delete(detachedReservationKey);
     }
   }
 
   public dispose(): void {
     this.disposed = true;
     this.forceStopDetached(1000);
+    this.reservedWebBudgets.clear();
     for (const rec of this.pendingSalvages.values()) {
       rec.resolved = true;
       if (rec.timer !== null) {
@@ -742,9 +816,39 @@ export class RecordingController {
     this.releaseAllRetainedRecordings();
   }
 
+  private markTerminalNotified(recordingId: string): void {
+    if (this.notifiedTerminalIds.has(recordingId)) return;
+    while (this.notifiedTerminalOrder.length >= MAX_NOTIFIED_TERMINAL_IDS) {
+      const oldest = this.notifiedTerminalOrder.shift();
+      if (oldest) this.notifiedTerminalIds.delete(oldest);
+    }
+    this.notifiedTerminalOrder.push(recordingId);
+    this.notifiedTerminalIds.add(recordingId);
+  }
+
+  private shouldDeliverNotification(res: RecordingStopOutput): boolean {
+    if (!res.recordingId || !isTerminalOutcome(res.outcome)) {
+      return true;
+    }
+    if (this.notifiedTerminalIds.has(res.recordingId)) {
+      return false;
+    }
+    this.markTerminalNotified(res.recordingId);
+    return true;
+  }
+
+  private emitSalvageResolvedOnce(res: RecordingStopOutput): void {
+    if (this.disposed) return;
+    if (!this.shouldDeliverNotification(res)) {
+      return;
+    }
+    this.callbacks.onSalvageResolved?.(res);
+  }
+
   /**
-   * P2-02 (v0.2.35): Retains Web recording Blob URL for re-download WITHOUT EVER silently evicting
-   * older potentially-unsaved recordings. Capacity is enforced proactively before starting new recordings.
+   * P2-04 (v0.2.36): Idempotent Web recording retention.
+   * If the exact same `recordingId` AND `downloadUrl` arrive again (e.g., natural stop + detached stop),
+   * treats it as a clean NO-OP and NEVER revokes the active Blob URL!
    */
   private retainWebDownloadIfPresent(res: RecordingStopOutput): void {
     if (
@@ -760,7 +864,12 @@ export class RecordingController {
     const id = res.recordingId ?? `web_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const existingIdx = this.retainedWebRecordings.findIndex((r) => r.id === id);
     if (existingIdx >= 0) {
-      this.revokeUrlSafe(this.retainedWebRecordings[existingIdx].downloadUrl);
+      const existing = this.retainedWebRecordings[existingIdx];
+      if (existing.downloadUrl === res.downloadUrl) {
+        // Exact duplicate result (same ID + same Blob URL) -> NO-OP! Keep URL live!
+        return;
+      }
+      this.revokeUrlSafe(existing.downloadUrl);
       this.retainedWebRecordings.splice(existingIdx, 1);
     }
 

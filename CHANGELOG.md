@@ -1,5 +1,29 @@
 # Changelog
 
+<p align="right">
+  <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
+</p>
+
+## v0.2.36 (2026-12-23)
+v0.2.35 徹底レビュー（4 回連続 P0: 0 件 / P1: 0 件）の残存 P2 全 4 件の根本修正と、DX シリーズ共通フォーマット（FTPDX 準拠）への GitHub ドキュメント全面統一を完了したリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 複数プロセス間での録画結果永続ファイルの排他制御・マージ (`src-tauri/src/media/recorder.rs`)**: `.recording_outcomes.lock` によるクロスプラットフォーム排他ロック（Unix `flock(LOCK_EX)` / Windows `share_mode(0)` リトライ）を導入。書き込み直前に最新の `.recording_outcomes.json` を読み込んでマージしてから原子的に書き戻すことで、多重起動した MeetDX プロセス同士が互いの録画結果を上書き消失させる問題を根絶。`status()` でも別プロセスが記録した結果をディスクから自動再読込。
+- **P2-02 録画確定・結果永続化・復旧メタ削除の安全な状態遷移 (`src-tauri/src/media/recorder.rs`)**:
+  - `stop_internal()`・`execute_locked_salvage_with_hook()`・`recover_incomplete()` で、結果の永続化（`record_outcome` → `Result`）が成功するまで `.meta.json` を削除しない順序へ変更。
+  - Windows の置換処理を非破壊的な `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` へ刷新し、置換失敗時に既存 `.recording_outcomes.json` を削除しないよう保護。
+  - 起動時の `recover_incomplete()` で、`.part` が無くても `final_path` や `partial_<final>` が既にディスクへ確定済みなら `OutcomeStore` へ自動照合・記録してから `.meta.json` を掃除するクラッシュ耐性リカバリを実装。
+- **P2-03 Web 録画の Active・Finalizing・Retained 合計容量一元管理 (`src/media/recordingController.ts`)**: `reservedWebBudgets` を導入し、録画中（Active）および退室後のバックグラウンド停止中（Finalizing）の予約容量を保持済みデータ（Retained）と合算管理。旧会議の録画が保存待ちの間に新会議で録画を開始しても、合算上限（既定 512 MiB）を絶対に超過しないよう制御。
+- **P2-04 同一録画結果の二重到着時の Blob URL 保護・通知冪等化 (`src/media/recordingController.ts`, `src/App.tsx`)**: 同一 `recordingId` かつ同一 `downloadUrl` の結果が重複到着しても既存の Blob URL を `revokeObjectURL` せず無処理で維持し、終端通知（`onAutoStop` / `onSalvageResolved`）も録画 ID 単位で 1 回限りへ冪等化。あわせて Web 版で未保存録画を保持中のページ離脱時に `beforeunload` 警告を表示。
+
+### GitHub ドキュメント統一（DX シリーズ標準・FTPDX 準拠）
+- 日本語標準表示＋右上言語切替リンク（`日本語 | English`）の 2 言語構成へ統一：`README.md` / `README.en.md`、`README.txt` / `README.en.txt`、`CONTRIBUTING.md` / `CONTRIBUTING.en.md`、`CHANGELOG.md` / `CHANGELOG.en.md` を整備。
+- `docs/`（日本語）および `docs/en/`（English）配下に全体仕様書・機能詳細仕様書・内部設計＆アーキテクチャ仕様書・ビルド＆配布＆運用ガイドの計 10 ファイルを新設。管理者向け GitHub プッシュ手順は `docs/04_BUILD_AND_RELEASE_GUIDE.md` へ分離。
+
+### CI・回帰テスト拡充
+- **Rust Tauri 単体テスト（21 件）**: 複数 `RecorderManager` インスタンスの同時永続化マージ検証（P2-01）、動画確定後の永続ファイル置換失敗時に既存結果と `.meta.json` が保護され再起動時 `recover_incomplete()` で自動照合される検証（P2-02）を追加。
+- **Vitest ユニットテスト（87 件）**: 旧会議の退室後録画が保存待ちの間に新会議で録画を開始しても合算 512 MiB を超えない検証（P2-03）、同一 `recordingId`＋同一 Blob URL の二重到着後も `fetch(realUrl)` で再ダウンロード可能かつ通知 1 回であることを検証（P2-04）。
+
 ## v0.2.35 (2026-12-23)
 v0.2.34 徹底レビュー（3回連続 P0: 0件 / P1: 0件）の全 8 項目（P2 5件・CI 3件）をすべて実装・検証し、録画の「録画→保存→回収→永続追跡→利用者確認」ライフサイクルを完結させたリリースです。
 

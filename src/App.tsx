@@ -497,7 +497,11 @@ export const App: React.FC = () => {
       void recCtrlRef.current.recheckPendingSalvages();
     }
 
-    const onBeforeUnload = () => {
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
+      if (recCtrlRef.current && recCtrlRef.current.retainedRecordings.length > 0) {
+        ev.preventDefault();
+        ev.returnValue = "";
+      }
       fileTransferRef.current?.dispose();
       clientRef.current?.leaveOnUnload();
     };
