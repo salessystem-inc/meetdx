@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.3.2 (2026-12-23)
+- **Fix unsigned macOS Universal DMG bundling error (`.github/workflows/release.yml`)**: Unset `APPLE_CERTIFICATE` and related `APPLE_*` variables before running `npx tauri build`, exporting them only when all required Apple signing secrets are non-empty so `tauri-bundler` never invokes `security import -f pkcs12` on an empty string.
+- **Show version in GitHub Actions Release run titles (`.github/workflows/release.yml`)**: Added `run-name` so `workflow_run`, tag push, and manual dispatches display descriptive titles such as `Release MeetDX v0.3.2` in the Actions runs list.
+
 ## v0.3.1 (2026-12-23)
 Implemented the exact FTPDX-compatible language dropdown menu (external JSON language pack import, JSON template export, open languages folder, reload language list) and dual Sun/Moon theme buttons.
 

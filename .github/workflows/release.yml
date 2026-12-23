@@ -1,4 +1,5 @@
 name: Release
+run-name: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.display_title || format('Release MeetDX ({0})', github.event.workflow_run.head_branch)) || format('Release MeetDX {0}', github.event.inputs.tag || github.ref_name) }}
 
 on:
   push:
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.3.0). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.3.2). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -421,13 +422,28 @@ jobs:
 
       - name: Build macOS Universal Binary DMG (arm64 + x86_64)
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npx tauri build --target universal-apple-darwin --bundles dmg
+          RAW_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # Only export APPLE_* to Tauri bundler when signing secrets are actually configured.
+          # Passing empty APPLE_CERTIFICATE="" makes tauri-bundler run `security import -f pkcs12` on empty data.
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          if [ -n "${RAW_APPLE_CERTIFICATE:-}" ] && [ -n "${RAW_APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${RAW_APPLE_SIGNING_IDENTITY:-}" ]; then
+            export APPLE_CERTIFICATE="$(printf '%s' "${RAW_APPLE_CERTIFICATE}" | tr -d '\r\n')"
+            export APPLE_CERTIFICATE_PASSWORD="${RAW_APPLE_CERTIFICATE_PASSWORD}"
+            export APPLE_SIGNING_IDENTITY="${RAW_APPLE_SIGNING_IDENTITY}"
+            if [ -n "${RAW_APPLE_ID:-}" ] && [ -n "${RAW_APPLE_PASSWORD:-}" ] && [ -n "${RAW_APPLE_TEAM_ID:-}" ]; then
+              export APPLE_ID="${RAW_APPLE_ID}"
+              export APPLE_PASSWORD="${RAW_APPLE_PASSWORD}"
+              export APPLE_TEAM_ID="${RAW_APPLE_TEAM_ID}"
+            fi
+          fi
+          npx tauri build --target universal-apple-darwin --bundles dmg
 
       - name: Verify Universal Binary (arm64 + x86_64) & stage DMG
         env:

@@ -16,7 +16,7 @@
 
 A self-hosted open-source online meeting system supporting both browser-based Web access via URL and native desktop apps built with Tauri v2 and Rust. With a PHP 8.2+ and SQLite (WAL mode) signaling backend that requires no always-on daemon process, you can deploy it simply by uploading files over FTP to an HTTPS web server.
 
-- **Version:** `v0.3.1`
+- **Version:** `v0.3.2`
 - **Author:** [salessystem-inc](https://github.com/salessystem-inc)
 - **Repository:** https://github.com/salessystem-inc/meetdx
 - **License:** [MIT License](./LICENSE)
@@ -54,12 +54,12 @@ Download the latest packages (`v0.x` published as Pre-releases) directly from **
 
 | OS | Package | Features & Requirements |
 | :--- | :--- | :--- |
-| **Windows (Installers)** | `MeetDX_0.3.1_x64-setup.exe`<br>`MeetDX_0.3.1_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 Runtime. NSIS installs per-user (Japanese & English UI); MSI provides standard Windows Installer deployment. |
-| **Windows (Portable)** | `MeetDX-Windows-Portable-v0.3.1.zip` | Extract and run `meetdx.exe` directly. Includes `portable.flag`, bilingual manuals, and `LICENSE` to keep settings, recordings, and downloads beside the binary. |
-| **macOS** | `MeetDX_0.3.1_universal.dmg` | Universal Binary for Apple Silicon (arm64) & Intel (x86_64), verified with `lipo -archs` during release builds. |
-| **Linux** | `MeetDX_0.3.1_amd64.deb`<br>`MeetDX_0.3.1_amd64.AppImage` | Ubuntu 22.04+ (x64, WebKitGTK 4.1 based). Distributed as both `.deb` and single-file `.AppImage`. |
-| **Web (Self-Hosted)** | `MeetDX-Web-FTP-v0.3.1.zip` | PHP 8.2+ (`pdo_sqlite`, `sqlite3`, `mbstring`) + HTTPS web server (Apache / Nginx / Plesk). Extract `meetdx-web/` and upload via FTP. |
-| **Checksums** | `SHA256SUMS.txt` | Unified SHA-256 checksums covering all 7 distribution files above (plus backward-compatible `SHA256SUMS-web-v0.3.1.txt`). |
+| **Windows (Installers)** | `MeetDX_0.3.2_x64-setup.exe`<br>`MeetDX_0.3.2_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 Runtime. NSIS installs per-user (Japanese & English UI); MSI provides standard Windows Installer deployment. |
+| **Windows (Portable)** | `MeetDX-Windows-Portable-v0.3.2.zip` | Extract and run `meetdx.exe` directly. Includes `portable.flag`, bilingual manuals, and `LICENSE` to keep settings, recordings, and downloads beside the binary. |
+| **macOS** | `MeetDX_0.3.2_universal.dmg` | Universal Binary for Apple Silicon (arm64) & Intel (x86_64), verified with `lipo -archs` during release builds. |
+| **Linux** | `MeetDX_0.3.2_amd64.deb`<br>`MeetDX_0.3.2_amd64.AppImage` | Ubuntu 22.04+ (x64, WebKitGTK 4.1 based). Distributed as both `.deb` and single-file `.AppImage`. |
+| **Web (Self-Hosted)** | `MeetDX-Web-FTP-v0.3.2.zip` | PHP 8.2+ (`pdo_sqlite`, `sqlite3`, `mbstring`) + HTTPS web server (Apache / Nginx / Plesk). Extract `meetdx-web/` and upload via FTP. |
+| **Checksums** | `SHA256SUMS.txt` | Unified SHA-256 checksums covering all 7 distribution files above (plus backward-compatible `SHA256SUMS-web-v0.3.2.txt`). |
 
 ### Verifying Checksums
 
@@ -67,7 +67,7 @@ Verify downloaded packages against `SHA256SUMS.txt` before installation:
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\MeetDX_0.3.1_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\MeetDX_0.3.2_x64-setup.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -131,7 +131,7 @@ Prerequisites: Rust (stable), Visual Studio C++ Build Tools (Desktop development
 
 ### Web FTP Deployment (Plesk / Shared Hosting)
 
-1. Extract `MeetDX-Web-FTP-v0.3.1.zip` and upload all contents of `meetdx-web/` (including `.htaccess`, `data/.htaccess`, `index.html`, `assets/*.wasm`, `api/*.php`, `config.example.php`, and `nginx.meetdx.conf.example`) to your HTTPS server via FTP.
+1. Extract `MeetDX-Web-FTP-v0.3.2.zip` and upload all contents of `meetdx-web/` (including `.htaccess`, `data/.htaccess`, `index.html`, `assets/*.wasm`, `api/*.php`, `config.example.php`, and `nginx.meetdx.conf.example`) to your HTTPS server via FTP.
 2. Optionally copy `config.example.php` to `config.php` and customize:
    - **SQLite storage:** With the default `'db_path' => 'auto'`, MeetDX isolates SQLite outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`. If your host forbids writing above `DOCUMENT_ROOT`, set `db_path` explicitly to a non-public directory.
    - **Nginx / Plesk Nginx proxy:** Because Nginx ignores `.htaccess`, apply the deny rules in `nginx.meetdx.conf.example`.
@@ -141,7 +141,7 @@ Prerequisites: Rust (stable), Visual Studio C++ Build Tools (Desktop development
 
 ### GitHub Actions Release
 
-On Windows, double-clicking `push_to_github.bat` runs allowlist & secret safety checks and pushes `main` immediately. Only after all 10 `ci.yml` jobs succeed on GitHub Actions does `release.yml` automatically create tag `v0.3.1`, build all OS & Web binaries, perform strict pre-publish draft asset auditing, generate unified `SHA256SUMS.txt`, and publish to [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) (`v0.x` as Pre-release). See the [Build & Release Guide](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md) for details.
+On Windows, double-clicking `push_to_github.bat` runs allowlist & secret safety checks and pushes `main` immediately. Only after all 10 `ci.yml` jobs succeed on GitHub Actions does `release.yml` automatically create tag `v0.3.2`, build all OS & Web binaries, perform strict pre-publish draft asset auditing, generate unified `SHA256SUMS.txt`, and publish to [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) (`v0.x` as Pre-release). See the [Build & Release Guide](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md) for details.
 
 ---
 

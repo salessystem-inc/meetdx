@@ -1,4 +1,4 @@
-MeetDX v0.3.1 クイックマニュアル
+MeetDX v0.3.2 クイックマニュアル
 ====================================================================
 
 オンライン会議を、もっと軽く、もっと自由に。
@@ -11,7 +11,7 @@ Web ブラウザ（URL 参加）とデスクトップアプリ（Windows / macOS
      SHA256SUMS.txt で検証できます。
 
 1. Web 版の導入（FTP アップロードのみ）
-   - MeetDX-Web-FTP-v0.3.1.zip を解凍し、meetdx-web 内の全ファイル
+   - MeetDX-Web-FTP-v0.3.2.zip を解凍し、meetdx-web 内の全ファイル
      （.htaccess / data/.htaccess / assets/*.wasm / api/*.php 等）を
      HTTPS 対応サーバー（PHP 8.2 以上・PDO SQLite 対応）へアップロードします。
    - https://あなたのドメイン/api/preflight.php を開き、"ready": true を確認します。
@@ -20,8 +20,8 @@ Web ブラウザ（URL 参加）とデスクトップアプリ（Windows / macOS
      自動隔離されます。
 
 2. Windows デスクトップ版の利用
-   - インストーラ版（MeetDX_0.3.1_x64-setup.exe / MeetDX_0.3.1_x64_en-US.msi）を
-     インストールするか、ポータブル版（MeetDX-Windows-Portable-v0.3.1.zip）を
+   - インストーラ版（MeetDX_0.3.2_x64-setup.exe / MeetDX_0.3.2_x64_en-US.msi）を
+     インストールするか、ポータブル版（MeetDX-Windows-Portable-v0.3.2.zip）を
      解凍して meetdx.exe を起動してください。
    - API URL に https://あなたのドメイン/api を入力すると Web 版と相互通話できます。
    - 未署名ビルドのため、初回起動時に SmartScreen の警告が出た場合は
