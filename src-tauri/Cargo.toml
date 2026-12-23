@@ -1,6 +1,6 @@
 [package]
 name = "meetdx"
-version = "0.2.36"
+version = "0.2.37"
 description = "MeetDX - Lightweight OSS Video Conferencing"
 edition.workspace = true
 license.workspace = true

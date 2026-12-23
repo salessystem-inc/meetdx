@@ -16,6 +16,7 @@ import {
   enumerateAvDevices,
   type MediaDeviceList,
 } from "./media/deviceManager";
+import { createPageLeaveHandlers } from "./media/pageLeaveGuard";
 import {
   fetchRuntimeInfo,
   getScreenShareSources,
@@ -497,22 +498,43 @@ export const App: React.FC = () => {
       void recCtrlRef.current.recheckPendingSalvages();
     }
 
-    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
-      if (recCtrlRef.current && recCtrlRef.current.retainedRecordings.length > 0) {
-        ev.preventDefault();
-        ev.returnValue = "";
-      }
-      fileTransferRef.current?.dispose();
-      clientRef.current?.leaveOnUnload();
-    };
+    // P2-01 (v0.2.37): Warn in `beforeunload` ONLY; tear down meeting & transfers only on confirmed `pagehide`
+    const pageLeaveHandlers = createPageLeaveHandlers({
+      hasUnsavedOrActiveRecording: () => {
+        const rec = recCtrlRef.current;
+        if (!rec) return false;
+        return (
+          rec.retainedRecordings.length > 0 ||
+          rec.isRecording ||
+          rec.isBusy ||
+          rec.reservedWebBytes > 0
+        );
+      },
+      disposeFileTransfer: () => {
+        fileTransferRef.current?.dispose();
+      },
+      stopRecordingOnUnload: () => {
+        recCtrlRef.current?.forceStopDetached(1000);
+      },
+      leaveMeetingOnUnload: () => {
+        clientRef.current?.leaveOnUnload();
+      },
+      onBfcacheRestore: () => {
+        void enumerateAvDevices().then(setDevices).catch(() => {});
+      },
+    });
     const onDeviceChange = () => {
       void enumerateAvDevices().then(setDevices).catch(() => {});
       mediaCtrlRef.current?.handleDevicesChanged();
     };
-    window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("beforeunload", pageLeaveHandlers.onBeforeUnload);
+    window.addEventListener("pagehide", pageLeaveHandlers.onPageHide);
+    window.addEventListener("pageshow", pageLeaveHandlers.onPageShow);
     navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
     return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("beforeunload", pageLeaveHandlers.onBeforeUnload);
+      window.removeEventListener("pagehide", pageLeaveHandlers.onPageHide);
+      window.removeEventListener("pageshow", pageLeaveHandlers.onPageShow);
       navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
       fileTransferRef.current?.dispose();
       recCtrlRef.current?.dispose();

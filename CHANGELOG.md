@@ -4,6 +4,31 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.2.37 (2026-12-23)
+v0.2.36 徹底レビュー（5 回連続 P0: 0 件 / P1: 0 件）の残存 P2 全 3 件と GitHub ドキュメント最終調整（DOC-01〜03）をすべて完了したリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 ページ離脱キャンセル時の会議切断防止 (`src/media/pageLeaveGuard.ts`, `src/App.tsx`)**:
+  - `beforeunload` と実際の終了処理（`pagehide`）を分離する `createPageLeaveHandlers()` を新設。
+  - `beforeunload` では未保存 Web 録画・録画中（`isRecording`）・録画確定中（`isBusy` / `reservedWebBytes > 0`）がある場合の離脱警告のみを行い、会議終了やファイル転送破棄は一切実行しないよう修正。離脱をキャンセルした場合に WebRTC 通話・ファイル転送・録画データ・会議 UI が完全に維持される。
+  - 実際の離脱確定（`pagehide` かつ `!ev.persisted`）時にのみ `fileTransfer.dispose()`・`recCtrl.forceStopDetached()`・`client.leaveOnUnload()` を 1 回限り実行し、bfcache（`ev.persisted === true`）からの復帰（`pageshow`）にも対応。
+- **P2-02 録画復旧処理の再障害耐性 (`src-tauri/src/media/recorder.rs`)**:
+  - `recover_incomplete()` が `.part`・通常確定済みファイル・`partial_` ファイルに加えて、前回起動時復旧で生成された `recovered_` ファイルも照合対象とするよう拡張。
+  - 0 バイト `.part` やファイル欠損ケースを含め、すべての復旧結果を `record_outcome()` で永続化できた後にのみ `.meta.json` を削除するよう統一し、起動時復旧の永続化失敗後に再起動しても録画 ID と保存先を確実に再照合できる構造を確立。
+- **P2-03 複数プロセス間の録画結果キャッシュ整合性 (`src-tauri/src/media/recorder.rs`)**:
+  - `RecordingStatusSnapshot` に単調増加の `revision` と `updated_at_ms`（後方互換 `#[serde(default)]`）、`PersistedOutcomesFile` に `file_revision` を追加。
+  - `RecorderManager::status()` がキャッシュヒット時も含めて常に最新ディスク状態とマージ（`should_replace_snapshot()` で `revision` → `updated_at_ms` → 状態優先度の順に最新を採用）するよう修正し、別プロセスが `failed_recoverable` から `partial_salvaged` へ更新した結果を即座に取得可能に。
+  - 256 件履歴上限の削除順序も `(updated_at_ms, revision, recording_id)` 昇順で全プロセス決定論的に統一し、永続ファイル置換失敗時はメモリキャッシュを変更しないロールバック安全化を実施。
+
+### GitHub ドキュメント最終調整（DOC-01〜03）
+- **DOC-01 (`CHANGELOG.en.md`)**: `v0.1.0` から `v0.2.37` まで全 39 バージョンを省略・統合なしで日本語版 `CHANGELOG.md` と 1 対 1 対応する英語版へ整備。
+- **DOC-02 (`README.md`, `README.en.md`)**: Windows クイックスタートへ `rustup target add wasm32-unknown-unknown`・`npm run build:wasm:release` の WASM ビルド手順および Visual Studio C++ Build Tools / WebView2 前提条件を追記。
+- **DOC-03 (`README.md`, `README.en.md`, `docs/`)**: ダウンロード・インストール節に GitHub Releases への導線を明記し、日英全ドキュメントのバージョン（`v0.2.37`）と代表 OS 実テスト件数（159 件）を同期。
+
+### CI・回帰テスト拡充
+- **Vitest ユニットテスト（91 件）**: 新設 `src/media/pageLeaveGuard.test.ts`（4 件：離脱警告キャンセル時の会議＆転送維持、録画なし時の非警告、`pagehide(persisted=false)` での 1 回限定終了、bfcache `persisted=true` 非破棄＆`pageshow` 復帰）を追加。
+- **Rust Tauri 単体テスト（24 件）**: ① `recover_incomplete()` での永続化失敗後に再起動して `recovered_` ファイルを再照合するテスト、② 欠損ファイルの復旧永続化失敗時に `.meta.json` が保護され次回起動で `"failed"` 永続化後に削除されるテスト、③ `mgr_a` キャッシュ済み `failed_recoverable` を `mgr_b` が `partial_salvaged` へ更新した際に `mgr_a.status()` が即座に最新結果を返すテストを追加。
+
 ## v0.2.36 (2026-12-23)
 v0.2.35 徹底レビュー（4 回連続 P0: 0 件 / P1: 0 件）の残存 P2 全 4 件の根本修正と、DX シリーズ共通フォーマット（FTPDX 準拠）への GitHub ドキュメント全面統一を完了したリリースです。
 

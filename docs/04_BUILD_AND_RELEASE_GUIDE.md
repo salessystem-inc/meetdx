@@ -4,15 +4,15 @@
 
 # 04. ビルド・配布・運用ガイド
 
-## 1. 自動テストスイート（代表 OS 計 152 件）
+## 1. 自動テストスイート（代表 OS 計 159 件）
 
 MeetDX は GitHub Actions（`.github/workflows/ci.yml`）の 10 ジョブで以下を毎コミット自動検証します。
 
-| テストスイート | コマンド | 件数（v0.2.36） |
+| テストスイート | コマンド | 件数（v0.2.37） |
 | :--- | :--- | :--- |
 | **Rust Core (`meetdx-core`)** | `cargo test -p meetdx-core --all-features` | 5 件（3 OS 実行） |
-| **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 21 件（3 OS 実行） |
-| **TypeScript / Vitest** | `npm run typecheck && npm test` | 87 件 |
+| **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 24 件（3 OS 実行） |
+| **TypeScript / Vitest** | `npm run typecheck && npm test` | 91 件 |
 | **PHP 8.2 / SQLite 結合テスト** | `php server-php/tests/run_tests.php` | 34 件 |
 | **Playwright WebRTC E2E** | `npm run test:e2e` | 5 件 |
 | **追加検証** | WASM バンドル確認、Web FTP ZIP 検証、SQLite 実 HTTP 保護確認、Windows NSIS/MSI/Portable ZIP 検証 | — |
@@ -33,7 +33,7 @@ MeetDX は GitHub Actions（`.github/workflows/ci.yml`）の 10 ジョブで以�
 
 ## 3. Web サーバー（Plesk / Apache / Nginx）への運用設置
 
-1. `MeetDX-Web-FTP-v0.2.36.zip` を解凍し、`meetdx-web/` の中身を公開ディレクトリへアップロードします。
+1. `MeetDX-Web-FTP-v0.2.37.zip` を解凍し、`meetdx-web/` の中身を公開ディレクトリへアップロードします。
 2. 既定では `DOCUMENT_ROOT` の 1 階層上に `meetdx-data/<instance_id>/meetdx.sqlite` が自動作成されます。
 3. 公開ディレクトリ外への書き込みが制限された共有サーバーでやむを得ず `data/` を使用する場合のみ、`config.php` で以下を明示設定します（既定では fail-closed 拒否されます）。
    ```php

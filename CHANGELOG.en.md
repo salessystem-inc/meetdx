@@ -4,68 +4,218 @@
 
 # Changelog
 
-## v0.2.36 (2026-12-23)
-Resolved all 4 remaining P2 items from the v0.2.35 review (4th consecutive review with 0 P0 / 0 P1 issues) and unified all GitHub documentation into the DX Series bilingual standard format.
+## v0.2.37 (2026-12-23)
+Resolved all 3 remaining P2 issues from the v0.2.36 review (5th consecutive review with 0 P0 / 0 P1 issues) and completed the final GitHub documentation alignment (DOC-01 to DOC-03).
 
 ### Quality & Reliability Fixes (P2)
-- **P2-01 Multi-process lock & merge for persisted recording outcomes (`src-tauri/src/media/recorder.rs`)**: Added cross-process exclusive locking (`.recording_outcomes.lock`, Unix `flock(LOCK_EX)` / Windows `share_mode(0)`) with read-latest, merge, and atomic write-back so concurrent MeetDX processes never overwrite each other's outcomes. `status()` also refreshes from disk when an ID is not cached locally.
-- **P2-02 Atomic commit -> persist -> metadata cleanup transition (`src-tauri/src/media/recorder.rs`)**:
-  - `.meta.json` is now deleted ONLY after outcome persistence returns `Ok(())`.
-  - Replaced Windows fallback deletion with non-destructive `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` so a replace failure never destroys existing persisted outcomes.
-  - Enhanced startup `recover_incomplete()` to reconcile already-committed `final_path` or `partial_` files whose `.meta.json` remained after a crash before outcome persistence completed.
-- **P2-03 Unified Web recording budget across Active, Finalizing, and Retained (`src/media/recordingController.ts`)**: Added `reservedWebBudgets` so active and detached finalizing Web recordings keep their memory reservations until completion, ensuring starting a new meeting's recording can never exceed the combined 512 MiB cap.
-- **P2-04 Idempotent recording result registration & URL protection (`src/media/recordingController.ts`, `src/App.tsx`)**: Duplicate delivery of the same `recordingId` and `downloadUrl` is now a clean no-op that never revokes the active Blob URL and never double-notifies. Added a `beforeunload` confirmation guard when retained Web recordings are still held in memory.
+- **P2-01 Prevent meeting disconnect on cancelled page unload (`src/media/pageLeaveGuard.ts`, `src/App.tsx`)**:
+  - Added `createPageLeaveHandlers()` separating the `beforeunload` warning from actual teardown on `pagehide`.
+  - `beforeunload` now ONLY requests the browser leave confirmation when retained Web recordings, an active recording, or a finalizing recording exist—never disconnecting WebRTC or disposing file transfers when the user clicks Cancel.
+  - Confirmed exits (`pagehide` with `!ev.persisted`) run `fileTransfer.dispose()`, `recCtrl.forceStopDetached()`, and `client.leaveOnUnload()` once idempotently, while bfcache transitions (`ev.persisted === true`) skip destructive teardown and invoke `onBfcacheRestore` on `pageshow`.
+- **P2-02 Recovery re-failure resilience (`src-tauri/src/media/recorder.rs`)**:
+  - Extended `recover_incomplete()` to reconcile all four file variants: `.part`, committed final files, `partial_`, and previously created `recovered_` files.
+  - Enforced the invariant that `.meta.json` is never deleted until `record_outcome()` succeeds—including for 0-byte `.part` and missing-file cases—so a persistence failure during startup recovery is cleanly reconciled on the next launch.
+- **P2-03 Multi-process recording outcome cache consistency (`src-tauri/src/media/recorder.rs`)**:
+  - Added monotonic `revision` and `updated_at_ms` fields (`#[serde(default)]`) to `RecordingStatusSnapshot` and `file_revision` to `PersistedOutcomesFile`.
+  - `RecorderManager::status()` now reconciles against disk even when an entry is already cached locally, preferring the higher `(revision, updated_at_ms, state_priority)` so updates by sibling processes (e.g., `failed_recoverable` → `partial_salvaged`) are reflected immediately.
+  - Made the 256-entry history eviction order deterministic across processes (`(updated_at_ms, revision, recording_id)`) and kept in-memory state rolled back if disk replacement fails.
 
-### GitHub Documentation Unification (DX Series Standard)
-- Standardized bilingual documentation with Japanese default and top-right `日本語 | English` switchers across `README.md` / `README.en.md`, `CONTRIBUTING.md` / `CONTRIBUTING.en.md`, `CHANGELOG.md` / `CHANGELOG.en.md`, and `README.txt` / `README.en.txt`.
-- Added 10 structured specification and operations guides under `docs/` (Japanese) and `docs/en/` (English), separating maintainer GitHub push workflows from the user-facing README.
+### Documentation Alignment (DOC-01 to DOC-03)
+- **DOC-01 (`CHANGELOG.en.md`)**: Expanded the English changelog to individual 1-to-1 entries matching every version from `v0.1.0` through `v0.2.37`.
+- **DOC-02 (`README.md`, `README.en.md`)**: Added `rustup target add wasm32-unknown-unknown`, `npm run build:wasm:release`, and Windows Visual Studio C++ Build Tools / WebView2 prerequisites to the Windows Quick Start.
+- **DOC-03 (`README.md`, `README.en.md`, `docs/`)**: Added a direct link to GitHub Releases in Download & Installation and synchronized version (`v0.2.37`) and test count (159) across all Japanese and English documentation.
 
 ### CI & Regression Tests
-- **Rust Tauri unit tests (21)**: Added multi-manager outcome merge test (P2-01) and post-commit persist-failure non-destructive rollback + restart reconciliation test (P2-02).
-- **Vitest unit tests (87)**: Added detached finalizing budget enforcement test (P2-03) and duplicate-delivery Blob URL fetchability + single-notification test (P2-04).
+- **Vitest unit tests (91)**: Added `src/media/pageLeaveGuard.test.ts` (4 tests covering cancelled `beforeunload` warning, no-warning idle state, idempotent `pagehide(persisted=false)` teardown, and bfcache `persisted=true` / `pageshow` handling).
+- **Rust Tauri unit tests (24)**: Added 3 tests covering startup recovery persistence failure + subsequent restart reconciliation of `recovered_` files, missing-file `.meta.json` retention on persistence failure, and cross-process cache refresh from `failed_recoverable` to `partial_salvaged`.
 
----
+## v0.2.36 (2026-12-23)
+Resolved all 4 remaining P2 items from the v0.2.35 review and unified GitHub documentation into the DX Series bilingual format.
+- **P2-01 Multi-process lock & merge for `.recording_outcomes.json` (`src-tauri/src/media/recorder.rs`)**: Added `.recording_outcomes.lock` exclusive locking (Unix `flock` / Windows `share_mode(0)`) with read-latest + merge before atomic write-back.
+- **P2-02 Safe commit → persist → metadata cleanup (`src-tauri/src/media/recorder.rs`)**: Retained `.meta.json` until outcome persistence succeeds, replaced Windows fallback deletion with non-destructive `MoveFileExW`, and added startup reconciliation for already-committed/partial files.
+- **P2-03 Unified Web recording budget across Active, Finalizing, and Retained (`src/media/recordingController.ts`)**: Added `reservedWebBudgets` so detached finalizing recordings retain their memory reservation until completion.
+- **P2-04 Idempotent recording result registration (`src/media/recordingController.ts`, `src/App.tsx`)**: Prevented duplicate delivery of the same `recordingId` + `downloadUrl` from revoking the active Blob URL or double-notifying; added `beforeunload` warning.
+- **GitHub Documentation Unification**: Added bilingual `README`, `CONTRIBUTING`, `CHANGELOG`, `README.txt`, and `docs/` + `docs/en/` specifications (19 documentation files total).
 
 ## v0.2.35 (2026-12-23)
-- Persisted Rust `OutcomeStore` to `.recording_outcomes.json` (up to 256 records) across process restarts and recorded startup recoveries under original `recording_id`.
-- Kept `unknown` status entries until explicit user dismissal instead of silently dropping them.
-- Removed silent eviction of unsaved retained Web recordings, enforced combined Web recording budget before starting new recordings, and added confirmation dialog before releasing retained Web recordings.
-- Coalesced concurrent auto-polling and manual recheck status queries per recording ID.
-- Added `failed_recoverable` outcome preserving `.part` file path and byte size when final rename fails.
+- **P2-01 Rust outcome persistence (`src-tauri/src/media/recorder.rs`, `src-tauri/src/lib.rs`, `src/media/recordingController.ts`, `src/App.tsx`)**: Persisted `OutcomeStore` to `.recording_outcomes.json` (up to 256 entries), restored on startup via `RecorderManager::with_storage_dir()`, recorded startup recoveries under original `recording_id`, and kept `unknown` status entries until explicit user dismissal.
+- **P2-02 Prevent silent eviction of unsaved Web recordings**: Removed automatic eviction of older retained recordings and required confirmation before releasing retained recordings.
+- **P2-03 Unified Web recording memory cap**: Passed remaining memory budget (`remainingWebRecordingBudgetBytes`) to `startPlatformRecording()`.
+- **P2-04 Coalesce concurrent status queries**: Serialized per-ID status queries (`inFlightQuery`) and ensured single terminal notification (`resolved`).
+- **P2-05 Preserve recoverable `.part` path on finalize rename failure**: Added `failed_recoverable` state/outcome surfacing `.part` location and byte size.
 
 ## v0.2.34 (2026-12-23)
-- Connected pending recording salvage recheck UI (`recording-salvage-banner` / `recheck-salvage-btn`) and Web recording re-download/release UI (`retained-recordings-banner`) in both Lobby and Call screens, with `localStorage` persistence for pending salvage IDs.
-- Guaranteed post-leave notifications on all detached stop/start error paths.
-- Prevented 0-byte recordings from being committed as valid final files in both Rust and TypeScript.
-- Distinguished `partial_download_started` for Web partial recordings and added Playwright E2E Test 5.
+- **P2-01 Pending salvage recheck UI & persistence**: Added `localStorage` persistence (`meetdx.pendingRecordingSalvages.v1`) and Lobby/Call banners (`recording-salvage-banner` / `recheck-salvage-btn`) connected to `recheckPendingSalvages()`.
+- **P2-02 Post-leave stop/start error notifications**: Guaranteed `onSalvageResolved` fires across all detached error and late-start paths.
+- **P2-03 Prevent false failure on unknown status**: Kept `pending_salvage` when `recording_abort` returns `null` and `recording_status` times out.
+- **P2-04 Reject 0-byte native recordings**: Prevented Rust `stop_internal()` and TypeScript from classifying 0-byte recordings as `saved`.
+- **P2-05 Web partial download distinction & re-download UI**: Added `partial_download_started` outcome and retained Web recording re-download/release banner (`retained-recordings-banner`), verified by Playwright E2E Test 5.
 
 ## v0.2.33 (2026-12-23)
-- Unified Rust recording salvage ownership atomically under `inner_guard` with explicit `SlotPhase::Salvaging` state.
-- Preserved `pending_salvage` when status poll attempts reach limit and exposed `recheckPendingSalvages()`.
-- Eliminated `BEGIN IMMEDIATE` write locks during steady-state SQLite owner verification in `meetdx_open_db()`.
-- Introduced `download_started` outcome for Web recordings and separated clean natural stream endings from partial truncations.
+- **P2-01 Atomic Rust salvage ownership**: Unified all abort paths into `execute_locked_salvage()` under `inner_guard` so no thread without `ActiveRecording` can claim salvage.
+- **P2-02 Explicit `SlotPhase::Salvaging` & non-destructive poll limit**: Prevented active salvage from reporting `aborted_empty`, preserved `pending_salvage` on poll limit, and exposed `recheckPendingSalvages()`.
+- **P2-03 Notify manual stop completion after leave**: Delivered final recording outcomes via `onSalvageResolved` even if the user left while stopping.
+- **P2-04 Eliminate steady-state SQLite write lock (`server-php/api/bootstrap.php`)**: Added read-only `SELECT` fast path in `meetdx_open_db()` for already-initialized databases.
+- **P2-05 Web `download_started` & clean natural stop**: Distinguished browser download start from native save and separated clean stream endings from partial truncations.
 
-## v0.2.30 – v0.2.32 (2026-12-22)
-- Fixed screen-share rollback `await` race by re-verifying share and call epochs after async stop completion.
-- Atomized first-time SQLite `owner_instance_id` registration (`PRAGMA busy_timeout` before WAL, `BEGIN IMMEDIATE`, init lock) and verified with concurrent multi-process PHP tests.
-- Added dedicated Rust background salvage waiter thread on `TryLockError::WouldBlock` and post-timeout `recording_status` resolution + background salvage polling.
+## v0.2.32 (2026-12-22)
+- **SQLite concurrent initialization `PRAGMA busy_timeout` ordering fix (`server-php/api/bootstrap.php`)**: Moved `PRAGMA busy_timeout = 5000` ahead of `PRAGMA journal_mode = WAL`, added WAL switch retry, moved `CREATE TABLE IF NOT EXISTS meta` inside `BEGIN IMMEDIATE`, and added first-time init lock serialization so losing concurrent workers consistently return `503 DB_MISMATCH`.
 
-## v0.2.26 – v0.2.29 (2026-12-22)
-- Isolated screen-share `ended` listeners per share epoch (`endedCleanupsByEpoch`) so stale rejections (e.g. `NotAllowedError`) never disrupt a newer active share.
-- Hashed per-DB SQLite initialization marker filenames (`SHA-256`) and strictly verified both marker and internal `meta.owner_instance_id`.
-- Offloaded all 5 Rust recording commands onto `tauri::async_runtime::spawn_blocking` and added `recording_status`.
-- Added strict MediaRecorder stop outcome discrimination (`stopped | timeout | error`), Web final-chunk cap non-reentrancy, `NativeAudioBridge` failure cleanup, and full WebM end-to-end playback + audio verification in Playwright E2E Test 4.
+## v0.2.31 (2026-12-22)
+- **Skip redundant `recording_status` IPC on 0-byte start failure (`src/media/platformMedia.ts`)**: Restricted `recording_status` lookup in `releaseRustRecording()` to `stopAttempted || seq > 0 || abortFailed` so clean 0-byte `MediaRecorder.start()` aborts do not issue unnecessary status queries.
 
-## v0.2.20 – v0.2.25 (2026-12-22)
-- Completed `CallMediaController` (`pendingStreams`, actual `getSettings().deviceId` fallback sync, live-track hardware recovery, cancelable partial acquisition), `RecordingController`, and `ScreenShareController`.
-- Hardened SQLite migration state machine (`absent | valid | corrupt`, permanent completion record, `.db.initialized.json` missing-DB guard, fail-closed lock handling).
-- Added Rust `RecorderManager::abort()`, OS-level `.part` locking (`flock` / `share_mode(0)`), and recording chunk/finalize timeouts.
+## v0.2.30 (2026-12-22)
+- **P1-01 Re-verify share/call epochs after async rollback stop (`src/media/screenShareController.ts`)**: Checked `shareEpoch` and `callEpoch` after `await stopShareTracksAndHandle()` so a delayed rollback from Meeting A never clears Meeting B's active share.
+- **P2-01 Atomic SQLite owner claim (`server-php/api/bootstrap.php`)**: Wrapped `INSERT OR IGNORE` + re-read verification of `meta.owner_instance_id` inside `BEGIN IMMEDIATE`, tested with multi-process PHP Test 33.
+- **P2-02 Background salvage waiter thread (`src-tauri/src/media/recorder.rs`)**: Added `salvage_claimed` and `abort_waiter_spawned` with a dedicated `meetdx-rec-salvage` waiter thread on `TryLockError::WouldBlock`.
+- **P2-03 Post-timeout `recording_status` resolution (`src/media/platformMedia.ts`)**: Always queried `recording_status` after `recording_stop` timeout so already-committed recordings report `saved`.
+- **P2-04 Background salvage polling (`src/media/recordingController.ts`, `src/App.tsx`)**: Added `trackPendingSalvage()` polling surviving meeting leave.
 
-## v0.2.10 – v0.2.19 (2026-12-22)
-- Implemented zero-dependency incremental `StreamingSha256` (up to 512 MiB files in 1 MiB slices), `transfer_credit` receiver-paced disk flow control, `transfer_progress` ACK extension, and verified 512 MiB end-to-end tests in TypeScript and Rust.
-- Hardened SQLite migration with `PRAGMA locking_mode = EXCLUSIVE`, dual integrity + content SHA-256 verification, read-only retirement sentinel, non-public backup preservation, and two-phase `origin_probe` HTTP protection check.
-- Added Playwright 3-browser WebRTC E2E and forced-kick media-teardown E2E tests.
+## v0.2.29 (2026-12-22)
+- **P1-01 Per-epoch screen share `ended` listeners (`src/media/screenShareController.ts`)**: Isolated listeners in `endedCleanupsByEpoch` so stale rejections (e.g., `NotAllowedError`) never remove a newer share's listener.
+- **P2-01 Collision-free hashed SQLite init markers (`server-php/api/bootstrap.php`)**: Embedded a 12-hex SHA-256 hash of the canonicalized DB path into marker filenames.
+- **P2-02 Strict SQLite owner verification**: Required non-empty `instance` in markers and cross-checked internal `meta.owner_instance_id` even when markers are absent.
+- **P2-03 Unified Rust cancel handling & atomic commit boundary (`src-tauri/src/media/recorder.rs`)**: Checked `cancelled` on both Ok and Err write paths, held `slot.phase` across commit rename, and added `recording_status` command.
+- **P2-04 UI outcome classification**: Reflected `saved`, `partial`, `pending_salvage`, and `failed` outcomes in UI notices/errors.
+- **P2-05 `NativeAudioBridge` cleanup & `NativeVideoBridge` track-first stop**: Closed `AudioContext` on any `create()` failure and stopped video tracks before awaiting `writer.close()`.
+- **CI E2E playback strengthening**: Extended Playwright E2E Test 4 to play recorded WebM to `ended` and verify decoded video and audio.
 
-## v0.2.4 – v0.2.9 (2026-12-21 – 2026-12-22)
-- Established 3-OS GitHub Actions CI/Release pipeline (Rust Core, Tauri v2, WASM, PHP 8.2/SQLite, Playwright WebRTC E2E, Windows NSIS/MSI/Portable, Web FTP ZIP).
-- Implemented WebRTC generation recovery, DataChannel offload, host lock/kick controls, transfer accept handshake, and outside-webroot per-instance SQLite isolation.
+## v0.2.28 (2026-12-22)
+- **Rust compile fix (`E0597` in `src-tauri/src/media/recorder.rs`)**: Bound `let result = match slot.inner.try_lock() { ... }; result` in `RecorderManager::abort()` so temporary `TryLockResult` drops before `slot`.
+
+## v0.2.27 (2026-12-22)
+- **P1-01 Distinct `MediaRecorder.stop()` outcomes (`src/media/platformMedia.ts`)**: Distinguished `"stopped" | "timeout" | "error"` so stop timeouts trigger `recording_abort` and report `partial: true` rather than normal save.
+- **P2-01 Per-operation partial device tracking (`src/media/callMediaController.ts`)**: Replaced shared `partialAcquireStreams` with `partialAcquireByOp` map so old operations never stop new operations' tracks.
+- **P2-02 Web final-chunk cap non-reentrancy (`src/media/platformMedia.ts`)**: Tracked `webPartialReason` without re-entering `finalizeWeb()`.
+- **P2-03 Async Rust recording commands (`src-tauri/src/media/mod.rs`, `recorder.rs`)**: Offloaded all recording commands onto `tauri::async_runtime::spawn_blocking` and added `startTimeoutMs` with late-start abort compensation.
+- **P2-04 Per-DB SQLite initialized markers (`server-php/api/bootstrap.php`)**: Separated markers per DB filename and validated `target` + `instance`.
+- **P2-05 Cancelable native screen share startup (`src/media/tauriNativeShare.ts`, `screenShareController.ts`)**: Added `AbortSignal` across multi-stage native capture and parallel `Promise.allSettled` stop cleanup.
+- **CI Real WebM Playback E2E**: Added Playwright E2E Test 4 decoding and playing a real recorded `.webm` file.
+
+## v0.2.26 (2026-12-22)
+- **Fix synchronous re-entrancy in recording finalization (`src/media/platformMedia.ts`)**: Set `finalizing` / `webFinalizing` flags before async IIFE execution and added `autoStopNotified` guards so synchronous `onstop` cannot fire `onAutoStop` twice.
+
+## v0.2.25 (2026-12-22)
+- **TypeScript strict fix (`TS2339`) & `dispose()` cleanup (`src/media/callMediaController.ts`)**: Removed duplicate abort block in `leaveCall()` and placed full `lobbyAbort` / `epochMediaAbort` / `partialAcquireStreams` cleanup in `dispose()`.
+
+## v0.2.24 (2026-12-22)
+- **P1-01 Preserve final `dataavailable` chunk on normal stop (`src/media/platformMedia.ts`)**: Separated `acceptingChunks` from `aborted` so short and normal recordings retain the final chunk emitted before `onstop`.
+- **P1-02 Atomic screen share rollback on attach failure (`src/media/screenShareController.ts`, `src/rtc/meetClient.ts`)**: Rolled back tracks, WebRTC attachment, and handles if `attachLocalStream` throws; made `stop()` resilient to detach errors.
+- **P2-01 Recording IPC timeouts (`src/media/platformMedia.ts`, `src-tauri/src/media/recorder.rs`)**: Added `chunkWriteTimeoutMs` and `finalizeTimeoutMs` plus per-recording `RecordingSlot`.
+- **P2-02 Natural `MediaRecorder` / stream-end auto-save (`src/media/platformMedia.ts`)**: Detected natural stop and all-tracks-ended events to auto-save and reset UI state.
+- **P2-03 Strict Web recording byte ceiling**: Checked `accumulatedBytes + ev.data.size > maxWebBytes` prior to pushing chunks.
+- **P2-04 Exclude live recordings from startup recovery (`src-tauri/src/media/recorder.rs`)**: Added OS exclusive `.part` locks (`flock` / `share_mode(0)`) and PID liveness checks.
+- **P2-05 Persistent initial-setup SQLite marker (`server-php/api/bootstrap.php`)**: Persisted `.db.initialized.json` so missing normal-operation DBs fail closed with `503 DB_MISSING`.
+- **P2-06 Cancelable partial camera/mic acquisition (`src/media/deviceManager.ts`, `src/media/callMediaController.ts`)**: Added `AbortSignal` and `onPartialStream` callback to stop already-acquired audio tracks if cancelled while video waits.
+
+## v0.2.23 (2026-12-22)
+- **Vitest async timing fix (`src/media/platformMedia.test.ts`)**: Synchronized slow-disk queue overflow test using `firstWriteStarted` and pre-initialized `firstWriteGate` before emitting the second chunk.
+
+## v0.2.22 (2026-12-22)
+- **P1-01 Permanent SQLite migration completion record (`server-php/api/bootstrap.php`)**: Persisted `state: "completed"` in `.migration.state.json` and checked SQLite 3 header so missing migrated DBs fail closed instead of auto-creating blank databases.
+- **P2-01 Fail-closed migration lock handling**: Removed unlocked fallback paths when `.migration.lock` cannot be opened or locked.
+- **P2-02 Native recording abort & partial salvage (`src-tauri/src/media/recorder.rs`, `src/media/platformMedia.ts`)**: Added `RecorderManager::abort()` / `abort_all()` and `recording_abort` command to clean 0-byte failures and salvage >0-byte failures as `partial_`.
+- **P2-03 Long-recording memory & queue limits**: Added `maxWebRecordingBytes` (512 MiB) and native pending write queue limits (32 MiB / 64 chunks).
+- **P2-04 Actual hardware device ID tracking (`src/media/deviceManager.ts`, `src/media/callMediaController.ts`)**: Extracted `track.getSettings().deviceId` to detect fallbacks, sync UI selectors, and match lobby preview reuse accurately.
+- **P2-05 Dedicated `ScreenShareController` (`src/media/screenShareController.ts`, `src/App.tsx`)**: Added `idle → starting → sharing → stopping` state machine preventing concurrent share races.
+
+## v0.2.21 (2026-12-22)
+- **TypeScript strict test fixes (`TS2540` / `TS2353`)**: Added `FakeTrack.setReadyState()` helper in `src/media/callMediaController.test.ts` and aligned mock objects in `src/media/recordingController.test.ts` to `ActiveLocalRecording`.
+
+## v0.2.20 (2026-12-22)
+- **P1-01 Immediate mute & stop across in-flight `pendingStreams` (`src/media/callMediaController.ts`)**: Managed streams currently undergoing `replaceLocalStreamTracks()` so mute and leave take effect immediately before async completion.
+- **P1-02 Fail-closed corrupt migration state & `LOCK_SH` sync (`server-php/api/bootstrap.php`)**: Upgraded `meetdx_read_migration_state()` to 3-way `absent | valid | corrupt` detection and synchronized DB resolution/open with `LOCK_SH`.
+- **P2-01 Lobby device match on join**: Verified selected camera/mic IDs before reusing lobby preview stream.
+- **P2-02 Live-track check & USB disconnect recovery**: Switched from track array length to `readyState === "live"` and wired `ended` / `devicechange` recovery.
+- **P2-03 Dedicated `RecordingController` (`src/media/recordingController.ts`)**: Added `idle → starting → recording → stopping` state machine preventing double-start.
+
+## v0.2.19 (2026-12-22)
+- **P1-01 Zero-loss SQLite migration state machine (`server-php/api/bootstrap.php`)**: Added `.migration.state.json` (`preparing → verifying → switching`), guaranteed verified non-public backups are never deleted on error, added automatic source restoration on post-sentinel failure, and exposed `meetdx_restore_sqlite_from_backup()`.
+- **P1-02 / P2-01 / P2-03 Dedicated `CallMediaController` (`src/media/callMediaController.ts`, `src/App.tsx`)**: Centralized authoritative mute flags, per-epoch isolated device-switch queues, and `lobby | joining | in_call | leaving` MediaStream ownership.
+- **P2-02 Receiver `transfer_progress` heartbeats (`src/rtc/fileTransfer.ts`)**: Extended sender ACK deadlines dynamically during slow native disk verification/saving.
+
+## v0.2.18 (2026-12-22)
+- **Fix double-increment of `callEpochRef` on join (`src/App.tsx`)**: Passed `joinEpoch` explicitly into `createFileTransferController(joinEpoch)` instead of incrementing `callEpochRef` twice.
+- **Stabilize E2E Test 3 room creation (`e2e/meeting.spec.ts`)**: Added explicit non-empty `room-id-input` wait after clicking `create-room-btn`.
+
+## v0.2.17 (2026-12-22)
+- **TypeScript strict fixes (`TS2339` / `TS7006` / `TS2322`)**: Avoided `never` ref narrowing across `await` in `src/App.tsx` and added explicit nullable track typing on fake RTP senders in `src/rtc/meetClient.test.ts`.
+
+## v0.2.16 (2026-12-22)
+- **P1-01 Call-epoch guards & non-blocking leave teardown (`src/App.tsx`)**: Applied `callEpochRef` across all screen share, recording, join, and device switch async paths; made `cleanupCallResources()` synchronous so camera/mic/screen stop immediately without waiting for `rec.stop()`.
+- **P1-02 Atomic legacy SQLite retirement sentinel (`server-php/api/bootstrap.php`)**: Replaced retired legacy DB paths with a >=4 KiB read-only non-SQLite sentinel (`chmod 0444`) preventing legacy PHP processes from recreating empty split-brain DBs; rolled back target on retirement failure.
+- **P2-01 Native transfer begin/abort race protection (`src/rtc/fileTransfer.ts`, `src-tauri/src/transfer.rs`)**: Added compensating TS abort on late begin and Rust `pre_aborted` tombstones.
+- **P2-02 File finalization timeout (`src/rtc/fileTransfer.ts`)**: Added `finalizeTimeoutMs` (60s) so hung disk saves release concurrency slots cleanly.
+- **P2-03 Full 4-combination camera/mic fallback (`src/media/deviceManager.ts`)**: Added camera-only fallback and default-device fallback when saved `deviceId` is unplugged.
+- **P2-04 Serialized device switching & explicit sender clearing (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**: Tracked sender kinds explicitly and cleared removed tracks via `replaceTrack(null)`.
+- **CI E2E Test 3**: Added forced-kick test during pending screen-share permission and stalled `MediaRecorder.stop()`.
+
+## v0.2.15 (2026-12-22)
+- **TypeScript strict fix (`TS2580` in `src/rtc/fileTransfer.test.ts`)**: Replaced direct Node `process` reference with typed `globalThis` access and hoisted `@tauri-apps/api/core` mock with `vi.hoisted()`.
+- **Receiver-paced native flow control (`src/rtc/fileTransfer.ts`)**: Added `transfer_accept.windowBytes` and `transfer_credit` sliding window pacing for Tauri disk transfers.
+
+## v0.2.14 (2026-12-22)
+- **P1-01 SQLite `EXCLUSIVE` locking during migration (`server-php/api/bootstrap.php`)**: Blocked concurrent legacy PHP updates via `PRAGMA locking_mode = EXCLUSIVE` + `BEGIN EXCLUSIVE` and verified both target and backup with `PRAGMA integrity_check` + deterministic content SHA-256.
+- **P1-02 Two-phase HTTP `origin_probe` (`server-php/api/index.php`, `bootstrap.php`)**: Proved `trusted_base_url` routes to the exact MeetDX installation before testing `.sqlite` / `-wal` / `-shm` denial.
+- **P2-01..P2-04 File transfer hardening**: Added failed attempt caps & peer cooldown, immediate native chunk write error abort + bounded disk queue, cancelable `AbortSignal` streaming SHA-256 + call epoch guard, Web streaming receive SHA-256, and mandatory confirmation on Web file release.
+- **CI 512 MiB full transfer & save tests**: Added end-to-end 512 MiB streaming tests in both Vitest and Rust `transfer.rs`.
+
+## v0.2.13 (2026-12-22)
+- **Streaming SHA-256 optimization (`src/rtc/sha256.ts`)**: Batched block compression (`compressBlocks`) with `Int32Array` and local 32-bit registers for 2–3x faster large-file hashing.
+- **300 MiB test timeout (`src/rtc/fileTransfer.test.ts`)**: Added explicit 30s timeout for the 300 MiB streaming Vitest case.
+
+## v0.2.12 (2026-12-22)
+- **Vitest assertion fix (`src/rtc/fileTransfer.test.ts`)**: Updated outbound queue limit error expectation from `"memory limit"` to `"volume limit"` matching v0.2.11 streaming changes.
+
+## v0.2.11 (2026-12-22)
+- **P1-01 Prevent stealing legacy shared v0.2.8 DB (`server-php/api/bootstrap.php`)**: Required explicit `adopt_legacy_shared_db` authorization instead of auto-claiming shared DBs on first access.
+- **P1-02 Safe locked SQLite migration**: Added `flock(LOCK_EX)`, `VACUUM INTO`, integrity check, row count check, and non-public backup preservation.
+- **P1-03 SSRF-safe HTTP protection probe**: Removed untrusted `HTTP_HOST` usage in favor of admin-configured `trusted_base_url` with TLS verification and `.sqlite` / `-wal` / `-shm` checks.
+- **P2-01..P2-05**: Extended HTTP timeout across response body reading, prevented reuse of completed `transferId`, bounded 0-byte received file counts, distinguished `download_started` vs `saved`, and restored 512 MiB streaming file send via `file.slice()` + `StreamingSha256`.
+
+## v0.2.10 (2026-12-22)
+- **Vitest fake-timer fix (`src/rtc/fileTransfer.test.ts`)**: Fixed stalled send-buffer timeout test under `vi.useFakeTimers()`.
+- **CI/Test stability**: Isolated PHP Test 16 within temp sandbox and added startup retry loop to live HTTP fail-closed CI step.
+
+## v0.2.9 (2026-12-22)
+- **P1-01 Fix self-kick on `TARGET_NOT_FOUND` (`src/rtc/meetClient.ts`)**: Terminated local session only on `ROOM_NOT_FOUND`, `PEER_NOT_FOUND`, or `UNAUTHORIZED` rather than all HTTP 404 responses.
+- **P1-02 Per-instance SQLite isolation (`server-php/api/bootstrap.php`)**: Added `meetdx_resolve_instance_id()` so multiple installs under one `DOCUMENT_ROOT` use separate SQLite databases.
+- **P1-03 Fail-closed public data directory**: Changed `allow_public_data_dir` default to `false` and rejected PHP built-in `cli-server` when DB is inside public webroot.
+- **P2-01..P2-05**: Added `transfer_accept` handshake, prevented silent LRU deletion of unsaved Web received files, added explicit release UI, and added Playwright 3-browser WebRTC E2E Test 2.
+
+## v0.2.8 (2026-12-21)
+- **P1-01 Real `DOCUMENT_ROOT` SQLite isolation (`server-php/api/bootstrap.php`)**: Added path canonicalization and enforced `meetdx_enforce_storage_protection()` across Apache, Plesk Nginx proxy, and standalone Nginx before opening SQLite.
+- **P1-02 Guaranteed production Rust WASM bundling (`src/rtc/coreAdapter.ts`)**: Replaced `/* @vite-ignore */` with static `import.meta.glob` and `?url` asset loading; exposed `data-core-wasm` attribute in `App.tsx`.
+- **P2 & CI hardening**: Added signaling rate limits, idempotent `client_signal_id` deduplication, transfer concurrency/size bounds, and CI WASM + Web FTP ZIP verification.
+
+## v0.2.7 (2026-12-21)
+- **Separate Vitest & Playwright suites (`vitest.config.ts`)**: Scoped Vitest to `src/**/*.test.{ts,tsx}` so Playwright specs in `e2e/` are not collected by `npm test`.
+- **PHP rate-limit test alignment (`server-php/tests/run_tests.php`)**: Aligned Test 13 quota parameters with authenticated rejection accounting.
+- **Parallel E2E PHP server (`.github/workflows/ci.yml`)**: Enabled `PHP_CLI_SERVER_WORKERS=4` for Playwright WebRTC E2E.
+
+## v0.2.6 (2026-12-21)
+- **CI/Release YAML fixes (`.github/workflows/ci.yml`, `release.yml`)**: Removed escaped control character in Windows NSIS path, fixed PowerShell string replacement, and restored multiline shell continuations.
+
+## v0.2.5 (2026-12-21)
+- **P1-01 Dynamic Cargo target directory**: Replaced hardcoded `src-tauri/target/release` paths with `cargo metadata` resolution across `BUILD_MEETDX_RELEASE.bat`, `build_local.bat`, and `release.yml`.
+- **P1-02 Out-of-webroot SQLite & dotfiles packaging**: Added `'db_path' => 'auto'`, `nginx.meetdx.conf.example`, `preflight.php` storage protection checks, and `.NET System.IO.Compression.ZipFile` packaging so hidden `.htaccess` files are reliably included on Windows.
+
+## v0.2.4 (2026-12-21)
+- **Fix SQLite `database table is locked` in PHP (`SignalingService.php`, `rate_limit.php`)**: Added explicit `closeCursor()` after single-row fetches and drained `PRAGMA wal_checkpoint(PASSIVE)` cursors.
+- **Expanded PHP integration tests (11 tests)**: Fixed idle-room cleanup timestamp in Test 6 and added non-forced heartbeat cleanup coverage.
+
+## v0.2.3 (2026-12-21)
+- **Pure-ASCII CRLF Windows batch scripts**: Removed UTF-8/BOM issues across all 5 `.bat` scripts (`push_to_github.bat`, `pull_from_github.bat`, `test_all.bat`, `build_local.bat`, `BUILD_MEETDX_RELEASE.bat`).
+- **Safe non-force Git sync & PowerShell quoting fix**: Added unrelated-history recovery option in `push_to_github.bat` and fixed nested quotes in `build_local.bat`.
+
+## v0.2.2 (2026-12-21)
+- **Fix WASM release build (`Cargo.toml`)**: Removed `strip = true` from `[profile.release]` to avoid `wasm-opt` compatibility errors and removed unused `rust-version` workspace field warning.
+
+## v0.2.1 (2026-12-21)
+- **Zero TypeScript & Rust default-build warnings**: Removed unused `destination` field in `src/media/nativeAudioBridge.ts` (`TS6133`) and cleared 5 unused-code warnings in `src-tauri/src/media/{mod,capture,audio}.rs`.
+
+## v0.2.0 (2026-12-21)
+- **P0 WebRTC negotiation & screen-share fixes**: Added `initialStreams` in `MeetClient.join()`, `pendingNegotiation` glare handling in `PeerLink`, explicit `createOffer()`/`createAnswer()` for WebKitGTK/Safari compatibility, `StreamMeta` DataChannel synchronization, and `signal_wake` + `heartbeat(pending_signals)` fast renegotiation wake.
+
+## v0.1.0 (2026-12-21)
+- Initial architecture and full-stack implementation across Rust Core (`meetdx-core`), Tauri v2 desktop (`src-tauri`), React/TypeScript WebRTC client (`src`), and PHP 8.2 / SQLite WAL signaling backend (`server-php`).

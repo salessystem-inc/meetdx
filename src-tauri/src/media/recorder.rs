@@ -51,6 +51,10 @@ pub struct RecordingStatusSnapshot {
     pub final_path: Option<String>,
     pub total_bytes: u64,
     pub error: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,10 +247,37 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     fs::rename(src, dst).map_err(|e| format!("Failed to replace outcomes file: {e}"))
 }
 
+fn outcome_state_priority(state: &str) -> u8 {
+    match state {
+        "committed" => 6,
+        "partial_salvaged" => 5,
+        "failed_recoverable" => 4,
+        "failed" | "aborted_empty" => 3,
+        "salvaging" => 2,
+        "finalizing" => 1,
+        _ => 0,
+    }
+}
+
+/// P2-03 (v0.2.37): Deterministic precedence rule for merging snapshots across processes.
+fn should_replace_snapshot(
+    existing: &RecordingStatusSnapshot,
+    incoming: &RecordingStatusSnapshot,
+) -> bool {
+    if incoming.revision != existing.revision {
+        return incoming.revision > existing.revision;
+    }
+    if incoming.updated_at_ms != existing.updated_at_ms {
+        return incoming.updated_at_ms > existing.updated_at_ms;
+    }
+    outcome_state_priority(&incoming.state) >= outcome_state_priority(&existing.state)
+}
+
 #[derive(Default)]
 struct OutcomeStore {
     map: HashMap<String, RecordingStatusSnapshot>,
     order: VecDeque<String>,
+    file_revision: u64,
     persist_path: Option<PathBuf>,
     #[cfg(test)]
     fail_next_replace: bool,
@@ -254,6 +285,8 @@ struct OutcomeStore {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedOutcomesFile {
+    #[serde(default)]
+    file_revision: u64,
     outcomes: Vec<RecordingStatusSnapshot>,
 }
 
@@ -262,11 +295,12 @@ impl OutcomeStore {
         let mut store = Self {
             map: HashMap::new(),
             order: VecDeque::new(),
+            file_revision: 0,
             persist_path: Some(path.clone()),
             #[cfg(test)]
             fail_next_replace: false,
         };
-        store.merge_from_disk_unlocked(&path);
+        store.refresh_from_disk();
         store
     }
 
@@ -274,52 +308,89 @@ impl OutcomeStore {
         if self.persist_path.is_some() {
             return;
         }
-        let path = dir.join(OUTCOMES_FILENAME);
-        self.merge_from_disk_unlocked(&path);
-        self.persist_path = Some(path);
+        self.persist_path = Some(dir.join(OUTCOMES_FILENAME));
+        self.refresh_from_disk();
     }
 
-    fn merge_from_disk_unlocked(&mut self, path: &Path) {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(parsed) = serde_json::from_str::<PersistedOutcomesFile>(&raw) {
-                for snap in parsed.outcomes {
-                    self.insert_in_memory(snap);
-                }
+    fn read_disk_file_unlocked(path: &Path) -> Option<PersistedOutcomesFile> {
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<PersistedOutcomesFile>(&raw).ok()
+    }
+
+    fn merge_into_map(
+        map: &mut HashMap<String, RecordingStatusSnapshot>,
+        incoming: RecordingStatusSnapshot,
+    ) {
+        let id = incoming.recording_id.clone();
+        match map.get(&id) {
+            Some(existing) if !should_replace_snapshot(existing, &incoming) => {}
+            _ => {
+                map.insert(id, incoming);
             }
         }
     }
 
-    /// Reads latest disk state under exclusive lock so sibling processes' outcomes are visible.
+    /// P2-03 (v0.2.37): Deterministic 256-entry ordering & eviction across all processes:
+    /// sorted ascending by `(updated_at_ms, revision, recording_id)` so oldest entries evict identically everywhere.
+    fn rebuild_deterministic_order(
+        map: &mut HashMap<String, RecordingStatusSnapshot>,
+    ) -> VecDeque<String> {
+        let mut keys: Vec<(u64, u64, String)> = map
+            .values()
+            .map(|s| (s.updated_at_ms, s.revision, s.recording_id.clone()))
+            .collect();
+        keys.sort();
+        if keys.len() > MAX_RECORDED_OUTCOMES {
+            let excess = keys.len() - MAX_RECORDED_OUTCOMES;
+            for (_, _, evicted_id) in keys.drain(0..excess) {
+                map.remove(&evicted_id);
+            }
+        }
+        keys.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// P2-03 (v0.2.37): Always reconciles in-memory cache against the latest persisted file under
+    /// `OutcomesFileLock` so updates by sibling MeetDX processes immediately supersede stale cache entries.
     fn refresh_from_disk(&mut self) {
         let Some(path) = self.persist_path.clone() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            if let Ok(_lock) = OutcomesFileLock::acquire(parent) {
-                self.merge_from_disk_unlocked(&path);
-            }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if !path.is_file() {
+            return;
         }
-    }
-
-    fn insert_in_memory(&mut self, snap: RecordingStatusSnapshot) {
-        let id = snap.recording_id.clone();
-        if !self.map.contains_key(&id) {
-            while self.order.len() >= MAX_RECORDED_OUTCOMES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.map.remove(&oldest);
+        if let Ok(_lock) = OutcomesFileLock::acquire(parent) {
+            if let Some(parsed) = Self::read_disk_file_unlocked(&path) {
+                self.file_revision = self.file_revision.max(parsed.file_revision);
+                for snap in parsed.outcomes {
+                    Self::merge_into_map(&mut self.map, snap);
                 }
+                self.order = Self::rebuild_deterministic_order(&mut self.map);
             }
-            self.order.push_back(id.clone());
         }
-        self.map.insert(id, snap);
     }
 
-    /// P2-01 & P2-02 (v0.2.36): Acquires cross-process exclusive lock, merges the latest
-    /// `.recording_outcomes.json` from disk, applies `snap`, writes & fsyncs temp file,
-    /// and atomically replaces the outcomes file without ever deleting the old file on failure.
-    fn record(&mut self, snap: RecordingStatusSnapshot) -> Result<(), String> {
+    fn insert_in_memory_monotonic(&mut self, mut snap: RecordingStatusSnapshot) {
+        let (prev_rev, prev_ts) = self
+            .map
+            .get(&snap.recording_id)
+            .map(|s| (s.revision, s.updated_at_ms))
+            .unwrap_or((0, 0));
+        let now_ms = unix_now_millis() as u64;
+        snap.revision = prev_rev.saturating_add(1);
+        snap.updated_at_ms = now_ms.max(prev_ts.saturating_add(1));
+        Self::merge_into_map(&mut self.map, snap);
+        self.order = Self::rebuild_deterministic_order(&mut self.map);
+    }
+
+    /// P2-01, P2-02, P2-03 (v0.2.37): Acquires cross-process exclusive lock, builds merged state
+    /// against the latest disk file, bumps monotonic `(revision, updated_at_ms)`, writes & fsyncs temp,
+    /// atomically replaces without deleting existing file, and commits to memory ONLY on success.
+    fn record(&mut self, mut snap: RecordingStatusSnapshot) -> Result<(), String> {
         let Some(path) = self.persist_path.clone() else {
-            self.insert_in_memory(snap);
+            self.insert_in_memory_monotonic(snap);
             return Ok(());
         };
         let parent = path
@@ -330,16 +401,35 @@ impl OutcomeStore {
 
         let _lock = OutcomesFileLock::acquire(parent)?;
 
-        // Merge latest outcomes written by any sibling MeetDX process BEFORE applying our new snap
-        self.merge_from_disk_unlocked(&path);
-        self.insert_in_memory(snap);
+        let mut working_map = self.map.clone();
+        let mut next_file_rev = self.file_revision;
+        if let Some(parsed) = Self::read_disk_file_unlocked(&path) {
+            next_file_rev = next_file_rev.max(parsed.file_revision);
+            for disk_snap in parsed.outcomes {
+                Self::merge_into_map(&mut working_map, disk_snap);
+            }
+        }
 
-        let ordered: Vec<RecordingStatusSnapshot> = self
-            .order
+        let (prev_rev, prev_ts) = working_map
+            .get(&snap.recording_id)
+            .map(|s| (s.revision, s.updated_at_ms))
+            .unwrap_or((0, 0));
+        let now_ms = unix_now_millis() as u64;
+        snap.revision = prev_rev.saturating_add(1);
+        snap.updated_at_ms = now_ms.max(prev_ts.saturating_add(1));
+
+        Self::merge_into_map(&mut working_map, snap);
+        let working_order = Self::rebuild_deterministic_order(&mut working_map);
+        next_file_rev = next_file_rev.saturating_add(1);
+
+        let ordered: Vec<RecordingStatusSnapshot> = working_order
             .iter()
-            .filter_map(|id| self.map.get(id).cloned())
+            .filter_map(|id| working_map.get(id).cloned())
             .collect();
-        let payload = PersistedOutcomesFile { outcomes: ordered };
+        let payload = PersistedOutcomesFile {
+            file_revision: next_file_rev,
+            outcomes: ordered,
+        };
         let json = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("Failed to serialize outcomes JSON: {e}"))?;
 
@@ -380,6 +470,9 @@ impl OutcomeStore {
             return Err(replace_err);
         }
 
+        self.map = working_map;
+        self.order = working_order;
+        self.file_revision = next_file_rev;
         Ok(())
     }
 }
@@ -906,6 +999,8 @@ impl RecorderManager {
                     final_path: None,
                     total_bytes: 0,
                     error: Some(err_msg.clone()),
+                    updated_at_ms: 0,
+                    revision: 0,
                 });
                 self.remove_slot(recording_id);
                 return Err(err_msg);
@@ -924,6 +1019,8 @@ impl RecorderManager {
                     final_path: Some(rec.part_path.to_string_lossy().into_owned()),
                     total_bytes: actual_bytes,
                     error: Some(err_msg.clone()),
+                    updated_at_ms: 0,
+                    revision: 0,
                 });
                 self.remove_slot(recording_id);
                 return Err(err_msg);
@@ -947,6 +1044,8 @@ impl RecorderManager {
                     final_path: Some(final_path_str),
                     total_bytes: actual_bytes,
                     error: None,
+                    updated_at_ms: 0,
+                    revision: 0,
                 })
                 .is_ok()
             {
@@ -1138,10 +1237,9 @@ impl RecorderManager {
         }
 
         if let Ok(mut store) = self.outcomes.lock() {
-            if let Some(snap) = store.map.get(recording_id) {
-                return snap.clone();
-            }
-            // Refresh from disk in case a sibling MeetDX process persisted this outcome
+            // P2-03 (v0.2.37): Always reconcile with disk before returning so newer outcomes
+            // persisted by sibling MeetDX processes (e.g. failed_recoverable -> partial_salvaged)
+            // immediately supersede stale local cache entries!
             store.refresh_from_disk();
             if let Some(snap) = store.map.get(recording_id) {
                 return snap.clone();
@@ -1155,6 +1253,8 @@ impl RecorderManager {
             total_bytes: 0,
             error: None,
         }
+                        updated_at_ms: 0,
+                        revision: 0,
     }
 
     pub fn abort_all(&self) {
@@ -1180,6 +1280,8 @@ impl RecorderManager {
                 final_path: Some(res.final_path.clone()),
                 total_bytes: res.total_bytes,
                 error,
+                updated_at_ms: 0,
+                revision: 0,
             },
             None => RecordingStatusSnapshot {
                 recording_id: recording_id.to_string(),
@@ -1187,6 +1289,8 @@ impl RecorderManager {
                 final_path: None,
                 total_bytes: 0,
                 error,
+                updated_at_ms: 0,
+                revision: 0,
             },
         };
         self.record_outcome(snap)
@@ -1247,12 +1351,13 @@ impl RecorderManager {
             }
 
             let part_path = dir.join(&meta.part_filename);
-            if !part_path.is_file() {
-                // P2-02 (v0.2.36): `.part` is gone — check if the video was already committed or partially
-                // renamed before a crash/persistence error prevented `.meta.json` cleanup!
-                let final_path = dir.join(&meta.final_filename);
-                let partial_path = dir.join(format!("partial_{}", meta.final_filename));
+            let final_path = dir.join(&meta.final_filename);
+            let partial_path = dir.join(format!("partial_{}", meta.final_filename));
+            let recovered_path = dir.join(format!("recovered_{}", meta.final_filename));
 
+            if !part_path.is_file() {
+                // P2-02 (v0.2.37): Reconcile ALL 3 non-part forms (`final`, `partial_`, `recovered_`)
+                // and NEVER delete `.meta.json` until outcome persistence succeeds!
                 if final_path.is_file() {
                     let final_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
                     if final_size > 0 {
@@ -1264,6 +1369,8 @@ impl RecorderManager {
                                 final_path: Some(final_str),
                                 total_bytes: final_size,
                                 error: None,
+                                updated_at_ms: 0,
+                                revision: 0,
                             })
                             .is_ok()
                         {
@@ -1282,6 +1389,8 @@ impl RecorderManager {
                                 final_path: Some(partial_str),
                                 total_bytes: partial_size,
                                 error: Some("Reconciled partial recording on startup".to_string()),
+                                updated_at_ms: 0,
+                                revision: 0,
                             })
                             .is_ok()
                         {
@@ -1289,9 +1398,55 @@ impl RecorderManager {
                         }
                         continue;
                     }
+                } else if recovered_path.is_file() {
+                    let rec_size = fs::metadata(&recovered_path).map(|m| m.len()).unwrap_or(0);
+                    if rec_size > 0 {
+                        let rec_str = recovered_path.to_string_lossy().into_owned();
+                        if self
+                            .record_outcome(RecordingStatusSnapshot {
+                                recording_id: meta.recording_id.clone(),
+                                state: "partial_salvaged".to_string(),
+                                final_path: Some(rec_str.clone()),
+                                total_bytes: rec_size,
+                                error: Some("Reconciled previously recovered recording on startup".to_string()),
+                                updated_at_ms: 0,
+                                revision: 0,
+                            })
+                            .is_ok()
+                        {
+                            let _ = fs::remove_file(&path);
+                        }
+                        recovered.push(RecoveredRecording {
+                            original_part_path: part_path.to_string_lossy().into_owned(),
+                            recovered_path: rec_str,
+                            total_bytes: rec_size,
+                            room_id: meta.room_id,
+                        });
+                        continue;
+                    }
                 }
 
-                let _ = fs::remove_file(&path);
+                // None of .part / final / partial_ / recovered_ exists with >0 bytes ->
+                // persist the confirmed missing/empty outcome FIRST, and ONLY delete `.meta.json` if persisted!
+                let already_recorded = {
+                    let cur = self.status(&meta.recording_id);
+                    cur.state != "unknown" && cur.state != "active"
+                };
+                if already_recorded
+                    || self
+                        .record_outcome(RecordingStatusSnapshot {
+                            recording_id: meta.recording_id.clone(),
+                            state: "failed".to_string(),
+                            final_path: None,
+                            total_bytes: 0,
+                            error: Some("Recording file missing during startup recovery".to_string()),
+                            updated_at_ms: 0,
+                            revision: 0,
+                        })
+                        .is_ok()
+                {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
 
@@ -1301,13 +1456,25 @@ impl RecorderManager {
 
             let size = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
             if size == 0 {
-                let _ = fs::remove_file(&part_path);
-                let _ = fs::remove_file(&path);
+                // Persist 0-byte aborted_empty outcome BEFORE removing `.meta.json`!
+                if self
+                    .record_outcome(RecordingStatusSnapshot {
+                        recording_id: meta.recording_id.clone(),
+                        state: "aborted_empty".to_string(),
+                        final_path: None,
+                        total_bytes: 0,
+                        error: Some("Zero-byte incomplete recording cleaned up on startup".to_string()),
+                        updated_at_ms: 0,
+                        revision: 0,
+                    })
+                    .is_ok()
+                {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
 
-            let recovered_name = format!("recovered_{}", meta.final_filename);
-            let recovered_path = dir.join(&recovered_name);
             if fs::rename(&part_path, &recovered_path).is_ok() {
                 let recovered_str = recovered_path.to_string_lossy().into_owned();
                 if self
@@ -1317,6 +1484,8 @@ impl RecorderManager {
                         final_path: Some(recovered_str.clone()),
                         total_bytes: size,
                         error: Some("Recovered incomplete recording on startup".to_string()),
+                        updated_at_ms: 0,
+                        revision: 0,
                     })
                     .is_ok()
                 {
@@ -1964,6 +2133,154 @@ mod tests {
         assert_eq!(reconciled.final_path.as_deref(), Some(h_new.final_path.as_str()));
         assert_eq!(reconciled.total_bytes, 20);
         assert!(!Path::new(&meta_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p2_02_v0237_recovery_persist_failure_keeps_meta_and_reconciles_recovered_file_on_next_restart() {
+        let dir = make_temp_dir("recover_refail");
+
+        let crashed_id: String;
+        let final_path_str: String;
+        {
+            let crashed = RecorderManager::with_storage_dir(dir.clone());
+            let h = crashed
+                .start(
+                    &dir,
+                    RecordingStartRequest {
+                        room_id: "room-refail".into(),
+                        mime_type: "video/webm".into(),
+                        custom_dir: None,
+                    },
+                )
+                .unwrap();
+            crashed
+                .append_chunk(&h.recording_id, 1, b"recovered-twice-payload")
+                .unwrap();
+            crashed_id = h.recording_id;
+            final_path_str = h.final_path;
+        }
+
+        let meta_path = PathBuf::from(format!("{final_path_str}.meta.json"));
+        let final_name = Path::new(&final_path_str)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let recovered_path = dir.join(format!("recovered_{final_name}"));
+
+        // Startup #1: recover_incomplete renames `.part` -> `recovered_...`, BUT outcome persistence FAILS!
+        {
+            let mgr1 = RecorderManager::with_storage_dir(dir.clone());
+            mgr1.outcomes.lock().unwrap().fail_next_replace = true;
+            let list1 = mgr1.recover_incomplete(&dir).unwrap();
+            assert_eq!(list1.len(), 1);
+            assert!(recovered_path.is_file());
+            assert!(meta_path.is_file());
+        }
+
+        // Startup #2: `recover_incomplete` MUST match `recovered_` file, persist outcome, and remove `.meta.json`!
+        let mgr2 = RecorderManager::with_storage_dir(dir.clone());
+        let list2 = mgr2.recover_incomplete(&dir).unwrap();
+        assert_eq!(list2.len(), 1);
+        assert!(!meta_path.exists());
+
+        let st = mgr2.status(&crashed_id);
+        assert_eq!(st.state, "partial_salvaged");
+        assert_eq!(st.total_bytes, 23);
+        assert_eq!(
+            st.final_path.as_deref(),
+            Some(recovered_path.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_02_v0237_missing_file_recovery_persists_failure_before_deleting_meta() {
+        let dir = make_temp_dir("missing_meta");
+
+        let orphan_id: String;
+        let part_path_str: String;
+        let meta_path: PathBuf;
+        {
+            let crashed = RecorderManager::with_storage_dir(dir.clone());
+            let h = crashed
+                .start(
+                    &dir,
+                    RecordingStartRequest {
+                        room_id: "room-missing".into(),
+                        mime_type: "video/webm".into(),
+                        custom_dir: None,
+                    },
+                )
+                .unwrap();
+            orphan_id = h.recording_id;
+            part_path_str = h.part_path;
+            meta_path = PathBuf::from(format!("{}.meta.json", h.final_path));
+        }
+
+        fs::remove_file(&part_path_str).unwrap();
+        assert!(meta_path.is_file());
+
+        // First recovery attempt fails persistence -> MUST NOT delete `.meta.json`!
+        let mgr1 = RecorderManager::with_storage_dir(dir.clone());
+        mgr1.outcomes.lock().unwrap().fail_next_replace = true;
+        let _ = mgr1.recover_incomplete(&dir).unwrap();
+        assert!(meta_path.is_file());
+
+        // Second recovery attempt succeeds -> persists "failed" AND deletes `.meta.json`!
+        let mgr2 = RecorderManager::with_storage_dir(dir.clone());
+        let _ = mgr2.recover_incomplete(&dir).unwrap();
+        assert!(!meta_path.exists());
+        let st = mgr2.status(&orphan_id);
+        assert_eq!(st.state, "failed");
+        assert_eq!(st.total_bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_03_v0237_cross_process_status_refreshes_stale_cached_entry_and_trims_deterministically() {
+        let dir = make_temp_dir("cross_proc_refresh");
+
+        let mgr_a = RecorderManager::with_storage_dir(dir.clone());
+        let h = mgr_a
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-stale".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+        mgr_a
+            .append_chunk(&h.recording_id, 1, b"recoverable-data-99")
+            .unwrap();
+
+        fs::create_dir_all(&h.final_path).unwrap();
+        fs::write(Path::new(&h.final_path).join("block.txt"), b"x").unwrap();
+        assert!(mgr_a.stop(&h.recording_id).is_err());
+
+        let st_a_before = mgr_a.status(&h.recording_id);
+        assert_eq!(st_a_before.state, "failed_recoverable");
+        assert_eq!(st_a_before.revision, 1);
+
+        // Instance B recovers `.part` -> persists `partial_salvaged` (revision 2)
+        let mgr_b = RecorderManager::with_storage_dir(dir.clone());
+        let recovered = mgr_b.recover_incomplete(&dir).unwrap();
+        assert_eq!(recovered.len(), 1);
+        let st_b = mgr_b.status(&h.recording_id);
+        assert_eq!(st_b.state, "partial_salvaged");
+        assert_eq!(st_b.revision, 2);
+
+        // Instance A ALREADY cached `h.recording_id`, yet `mgr_a.status()` MUST refresh & return `partial_salvaged` (rev 2)!
+        let st_a_after = mgr_a.status(&h.recording_id);
+        assert_eq!(st_a_after.state, "partial_salvaged");
+        assert_eq!(st_a_after.revision, 2);
+        assert_eq!(st_a_after.final_path, st_b.final_path);
+        assert_eq!(st_a_after.total_bytes, 19);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -15,7 +15,7 @@
 
 ブラウザから URL だけで参加できる Web アプリと、Tauri v2 + Rust で動作するデスクトップアプリの両方に対応した、セルフホスト型のオープンソースオンライン会議システムです。PHP 8.2 以上と SQLite（WAL モード）による常駐プロセス不要の基本構成で、HTTPS 対応サーバーへ FTP アップロードするだけで導入できます。
 
-- **Version:** `v0.2.36`
+- **Version:** `v0.2.37`
 - **Author:** [salessystem-inc](https://github.com/salessystem-inc)
 - **Repository:** https://github.com/salessystem-inc/meetdx
 - **License:** [MIT License](./LICENSE)
@@ -43,23 +43,23 @@
 | **自動再接続・TURN（coturn）対応** | 回線瞬断時はルーム退室せず世代番号（`generation + 1`）で `RTCPeerConnection` を再構築。`config.php` で STUN および coturn REST 準拠の短命 HMAC-SHA1 TURN 認証（UDP → TCP → TLS 順）を構成できます。 |
 | **SQLite 非公開保存・データ保護** | 既定で `DOCUMENT_ROOT` 外のインスタンス別ディレクトリへ SQLite を自動隔離し、公開ディレクトリへのフォールバックは fail-closed（既定拒否）。移行時の排他ロック・整合性検査・バックアップ保護・所有者照合（`DB_MISMATCH` / `DB_MISSING`）を実装しています。 |
 | **日英 UI 切替（JA / EN）** | ロビー画面右上のボタンで日本語・English を即座に切り替え可能。設定は自動保存されます。 |
-| **3 OS 自動テスト・配布パイプライン** | GitHub Actions 上で Rust Core（3 OS）、Tauri 単体テスト（3 OS）、PHP 8.2 / SQLite 結合テスト、WASM・TypeScript・Web FTP ZIP 検証、Playwright WebRTC E2E、Windows NSIS/MSI/Portable ビルドの計 10 ジョブ（代表 OS 計 152 テスト）を自動検証します。 |
+| **3 OS 自動テスト・配布パイプライン** | GitHub Actions 上で Rust Core（3 OS）、Tauri 単体テスト（3 OS）、PHP 8.2 / SQLite 結合テスト、WASM・TypeScript・Web FTP ZIP 検証、Playwright WebRTC E2E、Windows NSIS/MSI/Portable ビルドの計 10 ジョブ（代表 OS 計 159 テスト）を自動検証します。 |
 
 ---
 
 ## ダウンロード・インストール
 
-`release.yml`（タグ発行時）および `BUILD_MEETDX_RELEASE.bat`（ローカル一括ビルド）で生成される配布物は以下のとおりです。CI では毎コミット時に Windows インストーラ（NSIS / MSI）・ポータブル ZIP・Web FTP ZIP の生成と内容検証を行っています。
+`release.yml`（タグ発行時）で生成される配布物は [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) に公開されます（ローカル環境では `BUILD_MEETDX_RELEASE.bat` で一括生成可能）。CI では毎コミット時に Windows インストーラ（NSIS / MSI）・ポータブル ZIP・Web FTP ZIP の生成と内容検証を行っています。
 
 | OS | 配布ファイル | 特徴・動作要件 |
 | :--- | :--- | :--- |
-| **Windows（インストーラ）** | `MeetDX_0.2.36_x64-setup.exe`<br>`MeetDX_0.2.36_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
-| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.2.36.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag` により設定・録画・ダウンロードデータを同階層へ保存。 |
-| **macOS** | `MeetDX_0.2.36_universal.dmg`（タグリリース時） | Apple Silicon / Intel 両対応（Universal Binary、`--target universal-apple-darwin`）。`release.yml` によるタグ発行時に生成。 |
-| **Linux** | `MeetDX_0.2.36_amd64.AppImage` / `.deb`（タグリリース時） | Ubuntu 22.04 以降（WebKitGTK 4.1 ベース）。`release.yml` によるタグ発行時に生成。 |
-| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.2.36.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
+| **Windows（インストーラ）** | `MeetDX_0.2.37_x64-setup.exe`<br>`MeetDX_0.2.37_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
+| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.2.37.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag` により設定・録画・ダウンロードデータを同階層へ保存。 |
+| **macOS** | `MeetDX_0.2.37_universal.dmg`（タグリリース時） | Apple Silicon / Intel 両対応（Universal Binary、`--target universal-apple-darwin`）。`release.yml` によるタグ発行時に生成。 |
+| **Linux** | `MeetDX_0.2.37_amd64.AppImage` / `.deb`（タグリリース時） | Ubuntu 22.04 以降（WebKitGTK 4.1 ベース）。`release.yml` によるタグ発行時に生成。 |
+| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.2.37.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
 
-チェックサムは `release.yml` の Web FTP ビルドで `SHA256SUMS-web-v0.2.36.txt`、ローカルの `BUILD_MEETDX_RELEASE.bat` では全配布物対象の `SHA256SUMS.txt` が生成されます。
+チェックサムは `release.yml` の Web FTP ビルドで `SHA256SUMS-web-v0.2.37.txt`、ローカルの `BUILD_MEETDX_RELEASE.bat` では全配布物対象の `SHA256SUMS.txt` が生成されます。
 
 ---
 
@@ -67,13 +67,15 @@
 
 ### Windows（ソースからローカル実行・ビルド）
 
-必要環境: Rust (stable) / Node.js 22+ / `wasm-pack` / （PHP 結合テストを行う場合は PHP 8.2+）
+必要環境: Rust (stable) / Visual Studio C++ Build Tools（デスクトップ C++ 開発ワークロード）/ WebView2 ランタイム / Node.js 22+ / `wasm-pack` / （ローカル PHP シグナリング・結合テストを行う場合は PHP 8.2+）
 
-1. リポジトリを取得し、依存パッケージを導入します。
+1. リポジトリを取得し、Rust WASM ターゲット追加・依存パッケージ導入・WASM ビルドを実行します。
    ```bat
    git clone https://github.com/salessystem-inc/meetdx.git
    cd meetdx
+   rustup target add wasm32-unknown-unknown
    npm install
+   npm run build:wasm:release
    ```
 2. 別ターミナルでローカル PHP シグナリングサーバーを起動します。
    ```bat
@@ -114,7 +116,7 @@
 
 ### Web 版の FTP 設置（Plesk / レンタルサーバー）
 
-1. `MeetDX-Web-FTP-v0.2.36.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
+1. `MeetDX-Web-FTP-v0.2.37.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
 2. 必要に応じて `config.example.php` を `config.php` にコピーして設定します。
    - **SQLite 保存先:** 既定（`'db_path' => 'auto'`）では `DOCUMENT_ROOT` の 1 階層上の `meetdx-data/<instance_id>/meetdx.sqlite` へ自動隔離されます。共有レンタルサーバー等で親ディレクトリへ書き込めない場合は、非公開ディレクトリの絶対パスを `db_path` に明示指定してください。
    - **Nginx / Plesk Nginx プロキシ:** `.htaccess` が効かない構成では `nginx.meetdx.conf.example` の拒否ルールを適用してください。
@@ -124,7 +126,7 @@
 
 ### GitHub Actions リリース
 
-`v0.2.36` などのバージョンタグをプッシュすると、`.github/workflows/release.yml` が `package.json`・`src-tauri/tauri.conf.json`・`src-tauri/Cargo.toml` のバージョン一致を検証したうえで、Windows / macOS / Linux デスクトップ配布物と Web FTP ZIP をドラフトリリースへ自動生成します。詳しい運用手順や管理者向けスクリプト（`push_to_github.bat` / `pull_from_github.bat`）は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+`v0.2.37` などのバージョンタグをプッシュすると、`.github/workflows/release.yml` が `package.json`・`src-tauri/tauri.conf.json`・`src-tauri/Cargo.toml` のバージョン一致を検証したうえで、Windows / macOS / Linux デスクトップ配布物と Web FTP ZIP をドラフトリリースへ自動生成します。詳しい運用手順や管理者向けスクリプト（`push_to_github.bat` / `pull_from_github.bat`）は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 
