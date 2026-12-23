@@ -4,6 +4,14 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.3.4 (2026-12-24)
+MeetDX 公式ブランドロゴ（ライト／ダークモード別）および公式アプリアイコン・ファビコンを全プラットフォーム（Web / Windows / macOS / Linux）へ適用したリリースです。
+
+### ブランドロゴ・アイコン適用
+- **アプリ内ライト／ダーク別公式ロゴ (`src/assets/logo_lightmode.png`, `src/assets/logo_darkmode.png`, `src/App.tsx`, `src/styles.css`, `src/components/Icons.tsx`)**: ロビー画面トップバーおよび通話画面ヘッダーのブランド表示を、テーマに応じて自動切替される公式ロゴ画像（ライトモード: `logo_lightmode.png` / ダークモード: `logo_darkmode.png`）へ刷新。
+- **Web 版ファビコン＆アイコン (`public/favicon.ico`, `public/icon.png`, `index.html`)**: ブラウザタブ用ファビコンおよび Apple Touch Icon へ公式アイコンを適用（サブディレクトリ設置対応の相対パス指定）。
+- **デスクトップ版全 OS アプリアイコン (`src-tauri/icons/`)**: 公式 `icon.png` から Windows 用マルチ解像度 `icon.ico`（16〜256px 全 7 サイズ）、macOS 用 `icon.icns`（16〜512px）、および `32x32.png`・`128x128.png`・`128x128@2x.png`・`icon.png`（512x512）を生成・刷新。
+
 ## v0.3.3 (2026-12-24)
 - **macOS Universal Binary 検証ステップの実行ファイル探索修正 (`.github/workflows/release.yml`)**: `npx tauri build --target universal-apple-darwin` のバンドル指定を `--bundles app,dmg` へ変更して `bundle/macos/MeetDX.app` を確実に保持させ、`find` の非移植的な `-perm +111` を廃止して `[ -f "$cand" ] && [ -x "$cand" ]` と `universal-apple-darwin/release/meetdx` フォールバックで `lipo -archs`（`arm64` + `x86_64`）を確実に検証するよう修正。
 

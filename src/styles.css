@@ -111,10 +111,27 @@ body,
   vertical-align: middle;
 }
 
-.brand-logo-svg {
-  flex-shrink: 0;
+.brand-heading {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  line-height: 1;
+}
+
+.brand-wordmark {
   display: block;
-  filter: drop-shadow(0 2px 6px rgba(37, 99, 235, 0.25));
+  width: auto;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.brand-wordmark--lobby {
+  height: 32px;
+}
+
+.brand-wordmark--call {
+  height: 24px;
 }
 
 /* ---------------- Buttons & Inputs ---------------- */

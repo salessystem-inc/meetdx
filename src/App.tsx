@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import logoDarkUrl from "./assets/logo_darkmode.png";
+import logoLightUrl from "./assets/logo_lightmode.png";
 import {
-  BrandLogo,
   CheckIcon,
   ClockIcon,
   CopyIcon,
@@ -1274,9 +1275,15 @@ export const App: React.FC = () => {
       <div className="lobby-shell" data-testid="lobby-screen" data-core-wasm={coreIsWasm ? "true" : "false"}>
         <header className="lobby-topbar">
           <div className="brand-group">
-            <BrandLogo size={34} />
             <div className="brand-titles">
-              <h1>{t("appTitle")}</h1>
+              <h1 className="brand-heading">
+                <img
+                  src={theme === "dark" ? logoDarkUrl : logoLightUrl}
+                  alt={t("appTitle")}
+                  className="brand-wordmark brand-wordmark--lobby"
+                  data-testid="brand-logo"
+                />
+              </h1>
               <span className="brand-tagline">{t("brandTagline")}</span>
             </div>
           </div>
@@ -1564,8 +1571,12 @@ export const App: React.FC = () => {
     <div className="call-shell" data-testid="call-screen" data-core-wasm={coreIsWasm ? "true" : "false"}>
       <header className="call-header">
         <div className="call-header-left">
-          <BrandLogo size={26} />
-          <strong className="call-brand-title">{t("appTitle")}</strong>
+          <img
+            src={theme === "dark" ? logoDarkUrl : logoLightUrl}
+            alt={t("appTitle")}
+            className="brand-wordmark brand-wordmark--call"
+            data-testid="call-brand-logo"
+          />
           <span className="room-code" data-testid="active-room-id">
             Room: {roomId}
           </span>

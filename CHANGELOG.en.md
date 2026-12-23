@@ -4,6 +4,14 @@
 
 # Changelog
 
+## v0.3.4 (2026-12-24)
+Applied official MeetDX brand logos (Light/Dark variants), app icons, and favicons across Web, Windows, macOS, and Linux.
+
+### Official Brand Logos & Icons
+- **Theme-aware In-App Logos (`src/assets/logo_lightmode.png`, `src/assets/logo_darkmode.png`, `src/App.tsx`, `src/styles.css`, `src/components/Icons.tsx`)**: Updated the Lobby topbar and Call header to render the official Light and Dark brand logos dynamically based on the active theme.
+- **Web Favicon & Touch Icon (`public/favicon.ico`, `public/icon.png`, `index.html`)**: Added relative-path favicon and Apple Touch Icon links compatible with root and subdirectory Web deployments.
+- **Desktop Multi-OS App Icons (`src-tauri/icons/`)**: Regenerated multi-resolution Windows `icon.ico` (16–256px), macOS `icon.icns` (16–512px), and `32x32.png`, `128x128.png`, `128x128@2x.png`, and `icon.png` (512x512) from the official `icon.png`.
+
 ## v0.3.3 (2026-12-24)
 - **Fix macOS Universal Binary lookup in verification step (`.github/workflows/release.yml`)**: Switched `npx tauri build --target universal-apple-darwin` to `--bundles app,dmg` so `bundle/macos/MeetDX.app` is retained, replaced non-portable `find -perm +111` with `[ -f "$cand" ] && [ -x "$cand" ]`, and added fallback to `universal-apple-darwin/release/meetdx` for `lipo -archs` (`arm64` + `x86_64`) verification.
 

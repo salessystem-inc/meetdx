@@ -24,27 +24,6 @@ const BaseSvg: React.FC<
   </svg>
 );
 
-export const BrandLogo: React.FC<{ size?: number }> = ({ size = 28 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 36 36"
-    fill="none"
-    className="brand-logo-svg"
-    aria-hidden="true"
-  >
-    <defs>
-      <linearGradient id="meetdxGrad" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#2563eb" />
-        <stop offset="100%" stopColor="#0ea5e9" />
-      </linearGradient>
-    </defs>
-    <rect x="2" y="2" width="32" height="32" rx="9" fill="url(#meetdxGrad)" />
-    <rect x="8.5" y="11.5" width="13.5" height="13" rx="3" stroke="#ffffff" strokeWidth="2.2" />
-    <path d="M22 15.8L27.5 12.6V23.4L22 20.2V15.8Z" fill="#ffffff" />
-  </svg>
-);
-
 export const SunIcon: React.FC<IconProps> = (p) => (
   <BaseSvg {...p}>
     <circle cx="12" cy="12" r="4" />
