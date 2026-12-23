@@ -28,8 +28,8 @@ Web ブラウザ（URL 参加）とデスクトップアプリ（Windows / macOS
      「詳細情報」→「実行」で起動してください。
 
 3. 自動リリース・ローカルビルドスクリプト（Windows 開発者・管理者向け）
-   - push_to_github.bat       : [1] ソース反映 + CI 検証 + 自動リリース公開（既定）
-                                [2] ソース反映 + CI 検証のみ / --release / --push-only
+   - push_to_github.bat       : ダブルクリックだけで main と v0.2.39 タグの両方をプッシュ
+                                （--push-only で main のみ / --wait で完了まで待機）
    - pull_from_github.bat     : 最新ソース取得および GitHub Releases 配布物ダウンロード
    - test_all.bat             : Rust / WASM / TypeScript / PHP の全テスト実行
    - build_local.bat          : Web FTP ZIP または Windows 配布物の対話式ビルド

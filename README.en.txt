@@ -27,8 +27,8 @@ Download Page (GitHub Releases):
      on first launch (click "More info" -> "Run anyway" if trusted).
 
 3. Automated Release & Local Build Scripts (Windows Developers / Maintainers)
-   - push_to_github.bat       : [1] Push + CI verify + Auto-release (default)
-                                [2] Push + CI verify only / --release / --push-only
+   - push_to_github.bat       : Double-click to push both main and v0.2.39 tag
+                                (--push-only for main only / --wait to watch Actions)
    - pull_from_github.bat     : Pull latest source and download GitHub Release assets
    - test_all.bat             : Run Rust, WASM, TypeScript, and PHP tests
    - build_local.bat          : Interactive Web FTP ZIP / Windows Desktop build

@@ -31,12 +31,13 @@ Whether running inside an existing Git clone or a freshly extracted full-source 
 ### `push_to_github.bat` Modes
 
 ```bat
-rem Interactive mode (press Enter for [1] Push + CI + Auto-release)
+rem Default (double-click to push BOTH main and vX.Y.Z tag automatically)
 push_to_github.bat
 
-rem Non-interactive modes
-push_to_github.bat --release     --no-pause   & rem [1] Push + CI verify + Release publish
-push_to_github.bat --push-only   --no-pause   & rem [2] Push + CI verify only
+rem Optional flags
+push_to_github.bat --push-only               & rem Push main only (skip release tag)
+push_to_github.bat --wait                    & rem Stay open and poll CI + Release until done
+push_to_github.bat --release --no-pause      & rem Unattended run without pause
 ```
 
 Automated execution sequence:

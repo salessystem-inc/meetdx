@@ -120,7 +120,7 @@ jobs:
             --sha "${COMMIT_SHA}" \
             --workflow "ci.yml" \
             --min-jobs 10 \
-            --appear-timeout 90 \
+            --appear-timeout 180 \
             --complete-timeout 2400
 
       - name: Create or update Draft GitHub Release
