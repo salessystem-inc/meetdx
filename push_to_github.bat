@@ -7,7 +7,7 @@ cd /d "%~dp0"
 set "REPO_SLUG=salessystem-inc/meetdx"
 set "REPO_URL=https://github.com/%REPO_SLUG%.git"
 set "BRANCH=main"
-set "PUSH_TAG=1"
+set "AUTO_RELEASE=1"
 set "WAIT_ACTIONS=0"
 set "NO_PAUSE=0"
 set "TMP_VER=%TEMP%\meetdx_ver_%RANDOM%.tmp"
@@ -24,12 +24,12 @@ echo Usage: push_to_github.bat [--release or --push-only] [--wait] [--no-pause]
 goto :fail
 
 :arg_release
-set "PUSH_TAG=1"
+set "AUTO_RELEASE=1"
 shift
 goto :parse_args
 
 :arg_push_only
-set "PUSH_TAG=0"
+set "AUTO_RELEASE=0"
 shift
 goto :parse_args
 
@@ -45,7 +45,7 @@ goto :parse_args
 
 :args_done
 echo ====================================================================
-echo  MeetDX - One-Click GitHub Push [main + Release Tag]
+echo  MeetDX - One-Click GitHub Push [CI Gate / Auto Tag / Release]
 echo  Repository : https://github.com/%REPO_SLUG%
 echo  Branch     : %BRANCH%
 echo ====================================================================
@@ -84,15 +84,15 @@ del /q "%TMP_VER%" >nul 2>&1
 if not defined VER goto :err_bad_ver
 set "TAG=v%VER%"
 
-if "%PUSH_TAG%"=="1" goto :set_msg_release
-set "COMMIT_MSG=Update MeetDX %TAG%"
+if "%AUTO_RELEASE%"=="1" goto :set_msg_release
+set "COMMIT_MSG=Update MeetDX %TAG% [skip release]"
 echo [INFO] Mode             : Push %BRANCH% only [--push-only]
 echo [INFO] Detected version : %TAG%
 goto :step_verify_meta
 
 :set_msg_release
 set "COMMIT_MSG=Release MeetDX %TAG%"
-echo [INFO] Mode             : Push %BRANCH% + Tag %TAG% [Auto Release]
+echo [INFO] Mode             : Push %BRANCH% / CI 10-of-10 / Auto Tag %TAG% / Release
 echo [INFO] Detected version : %TAG%
 goto :step_verify_meta
 
@@ -108,13 +108,13 @@ goto :fail
 :step_verify_meta
 rem 4. Verify 4 manifests, README, CHANGELOG and artifact filenames
 echo.
-echo [STEP 1/6] Verifying 4 manifests, README, CHANGELOG and artifact names...
+echo [STEP 1/5] Verifying 4 manifests, README, CHANGELOG and artifact names...
 node scripts\verify-release-metadata.mjs --tag "%TAG%"
 if errorlevel 1 goto :fail
 
 rem 5. Verify Git repository and sync cleanly with origin/main [supports fresh ZIP folder]
 echo.
-echo [STEP 2/6] Syncing Git repository with origin/%BRANCH%...
+echo [STEP 2/5] Syncing Git repository with origin/%BRANCH%...
 if exist ".git" goto :existing_git
 
 echo [INFO] Fresh extracted ZIP folder detected [.git absent].
@@ -190,14 +190,14 @@ git update-ref refs/heads/%BRANCH% refs/remotes/origin/%BRANCH% || goto :fail
 git reset --mixed HEAD >nul 2>&1 || goto :fail
 
 :after_git_sync
-rem 6. Secret and runtime artifact scan + published release overwrite guard
+rem 6. P1-01: Pre-staging safety check across working tree, tracked tree and commit history
 echo.
-echo [STEP 3/6] Checking for secrets, local configs, SQLite DBs and recordings...
-node scripts\verify-release-metadata.mjs --check-secrets
+echo [STEP 3/5] Running allowlist, secret, local-data and history safety scan...
+node scripts\verify-release-metadata.mjs --check-secrets --check-tree --check-history
 if errorlevel 1 goto :fail
 
 set "EXISTING_RELEASE_STATE=none"
-if not "%PUSH_TAG%"=="1" goto :step_commit
+if not "%AUTO_RELEASE%"=="1" goto :step_commit
 node scripts\verify-ci-for-commit.mjs --mode check-release --repo "%REPO_SLUG%" --tag "%TAG%" > "%TMP_REL%"
 if errorlevel 1 goto :warn_rel_check
 set /p "EXISTING_RELEASE_STATE="<"%TMP_REL%"
@@ -216,16 +216,31 @@ echo         Refusing to overwrite a published release. Bump version first.
 goto :fail
 
 :step_commit
-rem 7. Stage, verify staged diff for secrets, and commit
+rem 7. P1-01: Explicit allowlist staging + staged diff and tree scan
 echo.
-echo [STEP 4/6] Staging and committing changes [%COMMIT_MSG%]...
+echo [STEP 4/5] Allowlist staging and committing changes [%COMMIT_MSG%]...
 git -c core.quotepath=false status -s
-set "HAS_CHANGES="
-for /f "delims=" %%i in ('git status --porcelain') do set "HAS_CHANGES=1"
-if not defined HAS_CHANGES goto :no_new_changes
 
-git add -A || goto :fail
-node scripts\verify-release-metadata.mjs --check-staged
+git add -u || goto :fail
+if exist ".github" git add -- .github || goto :fail
+if exist "crates" git add -- crates || goto :fail
+if exist "docs" git add -- docs || goto :fail
+if exist "e2e" git add -- e2e || goto :fail
+if exist "public" git add -- public || goto :fail
+if exist "scripts" git add -- scripts || goto :fail
+if exist "server-php" git add -- server-php || goto :fail
+if exist "src" git add -- src || goto :fail
+if exist "src-tauri" git add -- src-tauri || goto :fail
+if exist "dist\.gitkeep" git add -f -- dist/.gitkeep || goto :fail
+
+for %%f in (.gitignore BUILD_MEETDX_RELEASE.bat CHANGELOG.en.md CHANGELOG.md CONTRIBUTING.en.md CONTRIBUTING.md Cargo.toml LICENSE README.en.md README.en.txt README.md README.txt build_local.bat index.html package.json playwright.config.ts pull_from_github.bat push_to_github.bat test_all.bat tsconfig.json vite.config.ts vitest.config.ts) do (
+    if exist "%%f" git add -- "%%f" || goto :fail
+)
+
+git diff --cached --quiet
+if not errorlevel 1 goto :no_new_changes
+
+node scripts\verify-release-metadata.mjs --check-staged --check-tree --check-history
 if errorlevel 1 goto :staged_secret_fail
 git commit -m "%COMMIT_MSG%" || goto :fail
 goto :step_push_main
@@ -238,75 +253,37 @@ goto :fail
 echo [INFO] Working tree matches HEAD. Skipping new commit.
 
 :step_push_main
-rem 8. Push main branch [NEVER force-push]
+rem 8. P2-01: Push main branch ONLY [NEVER force-push, NEVER create tag before CI passes!]
 echo.
-echo [STEP 5/6] Pushing %BRANCH% to origin...
+echo [STEP 5/5] Pushing %BRANCH% to origin...
 git push -u origin %BRANCH% || goto :fail
 
 set "HEAD_SHA="
 for /f "delims=" %%h in ('git rev-parse HEAD') do set "HEAD_SHA=%%h"
 echo [OK] Pushed %BRANCH% at commit %HEAD_SHA%
 
-if "%PUSH_TAG%"=="0" goto :done_push_only
-
-rem 9. Create and push annotated tag %TAG% immediately [NEVER delete or move an existing tag]
-echo.
-echo [STEP 6/6] Pushing annotated release tag %TAG%...
-set "LOCAL_TAG_SHA="
-for /f "delims=" %%t in ('git rev-list -n 1 "%TAG%" 2^>nul') do set "LOCAL_TAG_SHA=%%t"
-
-set "REMOTE_TAG_SHA="
-for /f "tokens=1" %%t in ('git ls-remote --tags origin "refs/tags/%TAG%^{}" 2^>nul') do set "REMOTE_TAG_SHA=%%t"
-if not defined REMOTE_TAG_SHA for /f "tokens=1" %%t in ('git ls-remote --tags origin "refs/tags/%TAG%" 2^>nul') do set "REMOTE_TAG_SHA=%%t"
-
-if defined REMOTE_TAG_SHA goto :handle_existing_remote_tag
-if defined LOCAL_TAG_SHA goto :handle_existing_local_tag
-
-git tag -a "%TAG%" -m "Release MeetDX %TAG%" || goto :fail
-goto :do_push_tag
-
-:handle_existing_remote_tag
-if /i "%REMOTE_TAG_SHA%"=="%HEAD_SHA%" goto :trigger_existing_tag
-echo [ERROR] Remote tag %TAG% already exists on a different commit [%REMOTE_TAG_SHA%].
-echo         Refusing to delete or move an existing tag. Bump version instead.
-goto :fail
-
-:trigger_existing_tag
-echo [INFO] Remote tag %TAG% already points to %HEAD_SHA%.
-echo [INFO] Dispatching release.yml for existing tag %TAG%...
-node scripts\verify-ci-for-commit.mjs --mode dispatch-release --repo "%REPO_SLUG%" --tag "%TAG%" --workflow "release.yml"
-if errorlevel 1 goto :fail
-goto :after_tag_pushed
-
-:handle_existing_local_tag
-if /i "%LOCAL_TAG_SHA%"=="%HEAD_SHA%" goto :do_push_tag
-echo [ERROR] Local tag %TAG% already exists on a different commit [%LOCAL_TAG_SHA%].
-echo         Refusing to delete or recreate tag %TAG%.
-goto :fail
-
-:do_push_tag
-git push origin "%TAG%" || goto :fail
-echo [OK] Pushed annotated tag %TAG% at commit %HEAD_SHA%
-
-:after_tag_pushed
+if "%AUTO_RELEASE%"=="0" goto :done_push_only
 if "%WAIT_ACTIONS%"=="1" goto :wait_on_actions
+
 echo.
 echo ====================================================================
-echo  [SUCCESS] Pushed BOTH %BRANCH% and %TAG%!
+echo  [SUCCESS] Pushed %BRANCH% for MeetDX %TAG%!
 echo  Commit       : %HEAD_SHA%
 echo  CI Actions   : https://github.com/%REPO_SLUG%/actions/workflows/ci.yml
 echo  Release Job  : https://github.com/%REPO_SLUG%/actions/workflows/release.yml
 echo  Release Page : https://github.com/%REPO_SLUG%/releases/tag/%TAG%
 echo --------------------------------------------------------------------
-echo  GitHub Actions release.yml automatically waits for ALL 10 ci.yml
-echo  jobs to succeed, builds Win/macOS/Linux/Web + SHA256SUMS.txt, and
-echo  publishes %TAG% to GitHub Releases. You may close this window.
+echo  P2-01 Safe Flow: GitHub Actions runs ALL 10 CI jobs first.
+echo  ONLY after CI passes 10/10, release.yml automatically creates tag
+echo  %TAG%, builds Win/macOS/Linux/Web + SHA256SUMS.txt, audits every
+echo  draft asset, and publishes %TAG% to GitHub Releases.
+echo  If CI fails, tag %TAG% is NOT consumed. You may close this window.
 echo ====================================================================
 goto :finish_ok
 
 :wait_on_actions
 echo.
-echo [WAIT] Waiting for CI [ci.yml] and Release [release.yml] to complete...
+echo [WAIT] Monitoring CI [ci.yml] and auto-triggered Release [release.yml]...
 node scripts\verify-ci-for-commit.mjs --mode wait-ci --repo "%REPO_SLUG%" --sha "%HEAD_SHA%" --workflow "ci.yml" --min-jobs 10
 if errorlevel 1 goto :fail
 node scripts\verify-ci-for-commit.mjs --mode wait-release --repo "%REPO_SLUG%" --tag "%TAG%" --sha "%HEAD_SHA%" --workflow "release.yml"
@@ -321,7 +298,7 @@ goto :finish_ok
 :done_push_only
 echo.
 echo ====================================================================
-echo  [SUCCESS] Pushed %BRANCH% only [--push-only]
+echo  [SUCCESS] Pushed %BRANCH% only [--push-only, skipped release]
 echo  Commit     : %HEAD_SHA%
 echo  CI Actions : https://github.com/%REPO_SLUG%/actions/workflows/ci.yml
 echo ====================================================================

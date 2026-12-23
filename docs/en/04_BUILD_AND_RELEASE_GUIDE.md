@@ -4,15 +4,15 @@
 
 # 04. Build, Release & Operations Guide
 
-## 1. Automated Test Suite (164 Representative-OS Tests)
+## 1. Automated Test Suite (178 Representative-OS Tests)
 
 GitHub Actions (`.github/workflows/ci.yml`) runs 10 jobs on every commit:
 
-| Test Suite | Command | Count (v0.2.39) |
+| Test Suite | Command | Count (v0.3.1) |
 | :--- | :--- | :--- |
 | **Rust Core (`meetdx-core`)** | `cargo test -p meetdx-core --all-features` | 5 (3 OSes) |
-| **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 29 (3 OSes) |
-| **TypeScript / Vitest** | `npm run typecheck && npm test` | 91 |
+| **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 36 (3 OSes) |
+| **TypeScript / Vitest** | `npm run typecheck && npm test` | 98 |
 | **PHP 8.2 / SQLite Integration** | `php server-php/tests/run_tests.php` | 34 |
 | **Playwright WebRTC E2E** | `npm run test:e2e` | 5 |
 | **Additional Verifications** | 4-manifest & docs consistency (`scripts/verify-release-metadata.mjs`), production WASM bundle check, Web FTP ZIP verification, live HTTP fail-closed SQLite check, Windows NSIS/MSI/Portable ZIP verification | — |
@@ -31,7 +31,7 @@ Whether running inside an existing Git clone or a freshly extracted full-source 
 ### `push_to_github.bat` Modes
 
 ```bat
-rem Default (double-click to push BOTH main and vX.Y.Z tag automatically)
+rem Default (double-click to verify allowlist & push main -> CI 10/10 -> auto tag & publish)
 push_to_github.bat
 
 rem Optional flags
@@ -42,12 +42,12 @@ push_to_github.bat --release --no-pause      & rem Unattended run without pause
 
 Automated execution sequence:
 
-1. Reads the version automatically from `package.json` (e.g. `0.2.39`) and verifies alignment across all 4 manifests (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `crates/meetdx-core/Cargo.toml`), bilingual `README`, bilingual `CHANGELOG`, and expected artifact names.
+1. Reads the version automatically from `package.json` (e.g. `0.3.1`) and verifies alignment across all 4 manifests (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `crates/meetdx-core/Cargo.toml`), bilingual `README`, bilingual `CHANGELOG`, and expected artifact names.
 2. Safely attaches fresh extracted ZIP directories to `origin/main` history without `--force` and without losing commit history.
 3. Scans working tree and staged files to block secrets, `server-php/config.php`, SQLite DBs, recordings, certificates, or tokens from being committed.
 4. Displays a pre-execution summary and aborts if a published (non-draft) GitHub Release already exists for the target tag.
-5. Commits (`Release MeetDX v0.2.39`), pushes to `main`, and waits for all 10 jobs of `ci.yml` on the exact pushed commit SHA to succeed.
-6. In mode `[1]`, creates and pushes annotated tag `v0.2.39` (never deleting or moving an existing tag) and monitors `release.yml` through publication (closing the terminal does not interrupt GitHub Actions).
+5. Commits (`Release MeetDX v0.3.1`), pushes to `main`, and waits for all 10 jobs of `ci.yml` on the exact pushed commit SHA to succeed.
+6. In mode `[1]`, creates and pushes annotated tag `v0.3.1` (never deleting or moving an existing tag) and monitors `release.yml` through publication (closing the terminal does not interrupt GitHub Actions).
 
 ### `release.yml` Safety Guarantees & Artifacts
 
@@ -79,7 +79,7 @@ Automated execution sequence:
 
 ## 4. Web Server Deployment (Plesk / Apache / Nginx)
 
-1. Download `MeetDX-Web-FTP-v0.2.39.zip` from [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases), extract it, and upload all contents of `meetdx-web/` to your HTTPS document root.
+1. Download `MeetDX-Web-FTP-v0.3.1.zip` from [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases), extract it, and upload all contents of `meetdx-web/` to your HTTPS document root.
 2. By default, SQLite is created outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`.
 3. Only if your host forbids writing outside `DOCUMENT_ROOT`, explicitly opt in via `config.php` (public fallback is fail-closed by default):
    ```php

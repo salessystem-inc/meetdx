@@ -1,6 +1,7 @@
 # Node / Vite / WASM
 node_modules/
 dist/
+!dist/.gitkeep
 src/wasm/
 *.tsbuildinfo
 
@@ -9,6 +10,16 @@ target/
 src-tauri/target/
 src-tauri/gen/
 
+# Portable / local runtime data (P1-01: never commit local settings, downloads, or recordings!)
+/data/
+/downloads/
+/recordings/
+/languages/
+settings.json
+portable.flag
+meetdx.exe
+*.log
+
 # Local build & release outputs
 dist_local/
 dist_releases/
@@ -16,18 +27,23 @@ release_out/
 portable_staging/
 web_staging/
 release_assets/
+downloaded_artifacts/
 meetdx-portable-verify.zip
 web-ftp-verify.zip
 SHA256SUMS.txt
 SHA256SUMS-web-*.txt
 release_notes*.md
+*.zip
+*.exe
+*.msi
+*.dmg
+*.deb
+*.AppImage
 
-# PHP server runtime secrets & DB
+# PHP server runtime secrets & DB (preserve server-php/data/.htaccess!)
 server-php/config.php
-server-php/data/*.sqlite
-server-php/data/*.sqlite-wal
-server-php/data/*.sqlite-shm
-server-php/data/*.log
+server-php/data/*
+!server-php/data/.htaccess
 meetdx-data/
 *.sqlite
 *.sqlite-wal

@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 /**
- * Uploads binary assets directly to a specific Draft GitHub Release by RELEASE_ID.
- * - Verifies the target release is still a draft (never modifies a published release).
- * - Deletes any pre-existing asset with the same filename on that draft before re-uploading.
- * - Verifies the uploaded asset size reported by GitHub matches the local file size.
+ * MeetDX Draft Release Asset Uploader & Strict Pre-Publish Integrity Verifier (P2-02 v0.3.0)
+ *
+ * 1. Verifies target RELEASE_ID is still a draft (never touches published releases).
+ * 2. Deletes any stale same-name draft asset, uploads each expected file, and checks uploaded size.
+ * 3. Re-fetches the COMPLETE remote asset list on RELEASE_ID and enforces:
+ *    - Exact filename set match: ZERO missing files AND ZERO unexpected/stray draft files!
+ *    - Exact byte size match for every single asset.
+ *    - Local SHA-256 cross-check against `SHA256SUMS.txt` AND GitHub API `asset.digest` (when present).
+ *    If ANY unexpected file or mismatch exists, exits non-zero BEFORE publishing so draft stays unpublished!
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -27,7 +33,9 @@ if (!token) {
   process.exit(1);
 }
 if (!repo || !releaseId || files.length === 0) {
-  console.error("Usage: upload-release-assets.mjs --repo owner/name --release-id <id> <file1> [file2 ...]");
+  console.error(
+    "Usage: upload-release-assets.mjs --repo owner/name --release-id <id> <file1> [file2 ...]"
+  );
   process.exit(1);
 }
 
@@ -48,17 +56,47 @@ function contentTypeFor(filename) {
   return "application/octet-stream";
 }
 
+function sha256Hex(buffer) {
+  return crypto.createHash("sha256").update(buffer).digest("hex").toLowerCase();
+}
+
+async function listAllReleaseAssets() {
+  const all = [];
+  let page = 1;
+  while (page <= 10) {
+    const res = await fetch(
+      `https://api.github.com/repos/${repo}/releases/${releaseId}/assets?per_page=100&page=${page}`,
+      { headers: apiHeaders }
+    );
+    if (!res.ok) {
+      throw new Error(
+        `Failed to list assets for release ${releaseId} (HTTP ${res.status}): ${await res.text()}`
+      );
+    }
+    const batch = await res.json();
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    all.push(...batch);
+    if (batch.length < 100) break;
+    page += 1;
+  }
+  return all;
+}
+
 async function main() {
   const relRes = await fetch(
     `https://api.github.com/repos/${repo}/releases/${releaseId}`,
     { headers: apiHeaders }
   );
   if (!relRes.ok) {
-    throw new Error(`Failed to fetch release ${releaseId} (HTTP ${relRes.status}): ${await relRes.text()}`);
+    throw new Error(
+      `Failed to fetch release ${releaseId} (HTTP ${relRes.status}): ${await relRes.text()}`
+    );
   }
   const rel = await relRes.json();
   if (rel.draft !== true) {
-    throw new Error(`Release ID=${releaseId} (${rel.tag_name}) is not a draft. Refusing to modify published release.`);
+    throw new Error(
+      `Release ID=${releaseId} (${rel.tag_name}) is not a draft. Refusing to modify published release.`
+    );
   }
 
   const uploadBase = String(rel.upload_url || "").replace(/\{[^}]*\}$/, "");
@@ -66,7 +104,9 @@ async function main() {
     throw new Error(`Release ID=${releaseId} did not return a valid upload_url.`);
   }
 
-  const existingAssets = Array.isArray(rel.assets) ? rel.assets : [];
+  const existingAssets = await listAllReleaseAssets();
+  const localManifest = new Map();
+  let shaSumsContent = "";
 
   for (const filePath of files) {
     const stat = fs.statSync(filePath);
@@ -74,8 +114,14 @@ async function main() {
       throw new Error(`Release asset is missing or empty: ${filePath}`);
     }
     const name = path.basename(filePath);
+    const buf = fs.readFileSync(filePath);
+    const hash = sha256Hex(buf);
+    localManifest.set(name, { size: buf.byteLength, sha256: hash });
+    if (name === "SHA256SUMS.txt") {
+      shaSumsContent = buf.toString("utf8");
+    }
 
-    // Clean any pre-existing draft asset with the same filename (safe idempotent re-run)
+    // Replace same-name asset on draft release cleanly
     const prev = existingAssets.find((a) => a && a.name === name);
     if (prev && prev.id) {
       const delRes = await fetch(
@@ -87,7 +133,6 @@ async function main() {
       }
     }
 
-    const buf = fs.readFileSync(filePath);
     const upUrl = `${uploadBase}?name=${encodeURIComponent(name)}`;
     const upRes = await fetch(upUrl, {
       method: "POST",
@@ -103,10 +148,84 @@ async function main() {
     }
     const uploaded = await upRes.json();
     if (Number(uploaded.size) !== buf.byteLength) {
-      throw new Error(`Uploaded size mismatch for ${name}: local=${buf.byteLength}, remote=${uploaded.size}`);
+      throw new Error(
+        `Uploaded size mismatch for ${name}: local=${buf.byteLength}, remote=${uploaded.size}`
+      );
     }
-    console.log(`[OK] Uploaded ${name} (${buf.byteLength.toLocaleString()} bytes) -> asset #${uploaded.id}`);
+    console.log(
+      `[OK] Uploaded ${name} (${buf.byteLength.toLocaleString()} bytes, sha256=${hash.slice(0, 12)}...) -> asset #${uploaded.id}`
+    );
   }
+
+  // Verify SHA256SUMS.txt matches every binary file's local SHA-256
+  if (shaSumsContent) {
+    const sumsMap = new Map();
+    for (const line of shaSumsContent.split(/\r?\n/)) {
+      const m = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+      if (m) {
+        sumsMap.set(m[2].trim(), m[1].toLowerCase());
+      }
+    }
+    for (const [name, info] of localManifest.entries()) {
+      if (name.startsWith("SHA256SUMS")) continue;
+      const listed = sumsMap.get(name);
+      if (!listed) {
+        throw new Error(`SHA256SUMS.txt is missing entry for binary asset: ${name}`);
+      }
+      if (listed !== info.sha256) {
+        throw new Error(
+          `SHA256SUMS.txt digest mismatch for ${name}: listed=${listed}, actual=${info.sha256}`
+        );
+      }
+    }
+  }
+
+  // P2-02 (v0.3.0): STRICT PRE-PUBLISH AUDIT OF LIVE REMOTE DRAFT ASSETS!
+  const finalAssets = await listAllReleaseAssets();
+  const remoteByName = new Map();
+  for (const a of finalAssets) {
+    if (a && a.name) {
+      remoteByName.set(a.name, a);
+    }
+  }
+
+  // 1) Reject ANY unexpected / stray assets present in the draft release!
+  const unexpected = [];
+  for (const remoteName of remoteByName.keys()) {
+    if (!localManifest.has(remoteName)) {
+      unexpected.push(remoteName);
+    }
+  }
+  if (unexpected.length > 0) {
+    throw new Error(
+      `Refusing to publish: unexpected/stray asset(s) detected in draft release ID=${releaseId}: ${unexpected.join(", ")}. Remove stray assets before publishing.`
+    );
+  }
+
+  // 2) Verify EVERY expected asset exists, matches byte size, and matches remote SHA-256 digest when available!
+  for (const [expectedName, localInfo] of localManifest.entries()) {
+    const remote = remoteByName.get(expectedName);
+    if (!remote) {
+      throw new Error(`Refusing to publish: expected asset missing from GitHub draft: ${expectedName}`);
+    }
+    if (Number(remote.size) !== localInfo.size) {
+      throw new Error(
+        `Refusing to publish: size mismatch on GitHub for ${expectedName} (expected=${localInfo.size}, remote=${remote.size})`
+      );
+    }
+    if (typeof remote.digest === "string" && remote.digest.trim() !== "") {
+      const normalizedRemote = remote.digest.trim().toLowerCase().replace(/^sha256:/, "");
+      if (normalizedRemote !== localInfo.sha256) {
+        throw new Error(
+          `Refusing to publish: GitHub digest mismatch for ${expectedName} (expected=${localInfo.sha256}, remote=${remote.digest})`
+        );
+      }
+    }
+  }
+
+  console.log(
+    `[OK] Pre-publish strict audit passed: exact ${finalAssets.length}/${localManifest.size} assets verified (names, sizes, SHA-256 digests, zero stray files).`
+  );
 }
 
 main().catch((err) => {

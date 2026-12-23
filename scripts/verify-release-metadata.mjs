@@ -1,14 +1,20 @@
 #!/usr/bin/env node
 /**
- * MeetDX Release Metadata & Pre-Commit Safety Verifier
- * - Validates version consistency across all 4 manifests:
- *     1) package.json
- *     2) src-tauri/tauri.conf.json
- *     3) src-tauri/Cargo.toml
- *     4) crates/meetdx-core/Cargo.toml
- * - Validates version & distribution filename consistency across README, CHANGELOG, and platformMedia.ts
- * - Optionally validates `--tag vX.Y.Z` matches the manifest version
- * - Optionally validates `--check-secrets` (working tree / staged files contain no secrets, SQLite DBs, or recordings)
+ * MeetDX Release Metadata & Public-Repository Safety Verifier (P1-01 v0.3.0)
+ *
+ * Checks:
+ *  - Version consistency across all 4 manifests (package.json, tauri.conf.json, src-tauri/Cargo.toml, crates/meetdx-core/Cargo.toml)
+ *  - Version & artifact filename consistency across README (JA/EN), README.txt (JA/EN), CHANGELOG (JA/EN), platformMedia.ts
+ *  - Strict repository allowlist + forbidden-file policy (blocking portable data/settings.json, data/downloads/*,
+ *    SQLite DBs, recordings, keys, secrets) while explicitly preserving server-php/data/.htaccess
+ *  - Modes:
+ *      --print-version : print package.json version and exit
+ *      --tag vX.Y.Z    : require tag to match manifest version
+ *      --check-secrets : scan untracked/modified working-tree files
+ *      --check-staged  : scan staged files AND staged text diff (fail-closed on any scan error)
+ *      --check-tree    : scan ENTIRE tracked repository tree (git ls-files & git ls-tree HEAD)
+ *      --check-history : scan commit history for forbidden leaked runtime/secret paths (fail-closed)
+ *      --root <dir>    : optional repository root override (used by regression tests)
  */
 
 import { execFileSync } from "node:child_process";
@@ -18,24 +24,24 @@ import path from "node:path";
 const args = process.argv.slice(2);
 let expectedTag = "";
 let checkSecrets = false;
-let checkStagedOnly = false;
+let checkStaged = false;
+let checkTree = false;
+let checkHistory = false;
 let printVersionOnly = false;
+let skipDocChecks = false;
+let rootDir = process.cwd();
 
 for (let i = 0; i < args.length; i += 1) {
   const a = args[i];
-  if (a === "--tag" && i + 1 < args.length) {
-    expectedTag = args[++i].trim();
-  } else if (a === "--check-secrets") {
-    checkSecrets = true;
-  } else if (a === "--check-staged") {
-    checkSecrets = true;
-    checkStagedOnly = true;
-  } else if (a === "--print-version") {
-    printVersionOnly = true;
-  }
+  if (a === "--tag" && i + 1 < args.length) expectedTag = args[++i].trim();
+  else if (a === "--check-secrets") checkSecrets = true;
+  else if (a === "--check-staged") checkStaged = true;
+  else if (a === "--check-tree") checkTree = true;
+  else if (a === "--check-history") checkHistory = true;
+  else if (a === "--print-version") printVersionOnly = true;
+  else if (a === "--safety-only") skipDocChecks = true;
+  else if (a === "--root" && i + 1 < args.length) rootDir = path.resolve(args[++i].trim());
 }
-
-const rootDir = process.cwd();
 
 function readText(relPath) {
   const full = path.join(rootDir, relPath);
@@ -54,165 +60,231 @@ function parseCargoVersion(relPath) {
   return m[1].trim();
 }
 
-const pkgVer = String(JSON.parse(readText("package.json")).version ?? "").trim();
-if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(pkgVer)) {
-  console.error(`[ERROR] Invalid package.json version: "${pkgVer}"`);
-  process.exit(1);
-}
-
-if (printVersionOnly) {
-  process.stdout.write(pkgVer);
-  process.exit(0);
-}
-
-const tauriVer = String(
-  JSON.parse(readText("src-tauri/tauri.conf.json")).version ?? ""
-).trim();
-const desktopCargoVer = parseCargoVersion("src-tauri/Cargo.toml");
-const coreCargoVer = parseCargoVersion("crates/meetdx-core/Cargo.toml");
-
 const errors = [];
 
-if (tauriVer !== pkgVer) {
-  errors.push(
-    `Version mismatch: src-tauri/tauri.conf.json (${tauriVer}) != package.json (${pkgVer})`
-  );
-}
-if (desktopCargoVer !== pkgVer) {
-  errors.push(
-    `Version mismatch: src-tauri/Cargo.toml (${desktopCargoVer}) != package.json (${pkgVer})`
-  );
-}
-if (coreCargoVer !== pkgVer) {
-  errors.push(
-    `Version mismatch: crates/meetdx-core/Cargo.toml (${coreCargoVer}) != package.json (${pkgVer})`
-  );
-}
-
-const tagName = `v${pkgVer}`;
-if (expectedTag && expectedTag !== tagName) {
-  errors.push(
-    `Tag mismatch: expected ${expectedTag} to equal ${tagName} (from package.json)`
-  );
-}
-
-// Verify platformMedia.ts Web fallback runtime version
-const platformMedia = readText("src/media/platformMedia.ts");
-if (!platformMedia.includes(`version: "${pkgVer}"`)) {
-  errors.push(
-    `src/media/platformMedia.ts does not contain version: "${pkgVer}"`
-  );
-}
-
-// Verify README.md & README.en.md version + exact distribution filenames
-const expectedArtifacts = [
-  `MeetDX_${pkgVer}_x64-setup.exe`,
-  `MeetDX_${pkgVer}_x64_en-US.msi`,
-  `MeetDX-Windows-Portable-v${pkgVer}.zip`,
-  `MeetDX_${pkgVer}_universal.dmg`,
-  `MeetDX_${pkgVer}_amd64.deb`,
-  `MeetDX_${pkgVer}_amd64.AppImage`,
-  `MeetDX-Web-FTP-v${pkgVer}.zip`,
-];
-
-for (const readmeRel of ["README.md", "README.en.md"]) {
-  const txt = readText(readmeRel);
-  if (!txt.includes(`\`v${pkgVer}\``)) {
-    errors.push(`${readmeRel} is missing version badge/metadata \`v${pkgVer}\``);
+let pkgVer = "";
+if (!skipDocChecks || printVersionOnly) {
+  pkgVer = String(JSON.parse(readText("package.json")).version ?? "").trim();
+  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(pkgVer)) {
+    console.error(`[ERROR] Invalid package.json version: "${pkgVer}"`);
+    process.exit(1);
   }
-  for (const artifact of expectedArtifacts) {
-    if (!txt.includes(artifact)) {
-      errors.push(`${readmeRel} is missing expected artifact filename: ${artifact}`);
+  if (printVersionOnly) {
+    process.stdout.write(pkgVer);
+    process.exit(0);
+  }
+
+  const tauriVer = String(
+    JSON.parse(readText("src-tauri/tauri.conf.json")).version ?? ""
+  ).trim();
+  const desktopCargoVer = parseCargoVersion("src-tauri/Cargo.toml");
+  const coreCargoVer = parseCargoVersion("crates/meetdx-core/Cargo.toml");
+
+  if (tauriVer !== pkgVer) {
+    errors.push(`Version mismatch: src-tauri/tauri.conf.json (${tauriVer}) != package.json (${pkgVer})`);
+  }
+  if (desktopCargoVer !== pkgVer) {
+    errors.push(`Version mismatch: src-tauri/Cargo.toml (${desktopCargoVer}) != package.json (${pkgVer})`);
+  }
+  if (coreCargoVer !== pkgVer) {
+    errors.push(`Version mismatch: crates/meetdx-core/Cargo.toml (${coreCargoVer}) != package.json (${pkgVer})`);
+  }
+
+  const tagName = `v${pkgVer}`;
+  if (expectedTag && expectedTag !== tagName) {
+    errors.push(`Tag mismatch: expected ${expectedTag} to equal ${tagName} (from package.json)`);
+  }
+
+  const platformMedia = readText("src/media/platformMedia.ts");
+  if (!platformMedia.includes(`version: "${pkgVer}"`)) {
+    errors.push(`src/media/platformMedia.ts does not contain version: "${pkgVer}"`);
+  }
+
+  const expectedArtifacts = [
+    `MeetDX_${pkgVer}_x64-setup.exe`,
+    `MeetDX_${pkgVer}_x64_en-US.msi`,
+    `MeetDX-Windows-Portable-v${pkgVer}.zip`,
+    `MeetDX_${pkgVer}_universal.dmg`,
+    `MeetDX_${pkgVer}_amd64.deb`,
+    `MeetDX_${pkgVer}_amd64.AppImage`,
+    `MeetDX-Web-FTP-v${pkgVer}.zip`,
+  ];
+
+  for (const readmeRel of ["README.md", "README.en.md"]) {
+    const txt = readText(readmeRel);
+    if (!txt.includes(`\`v${pkgVer}\``)) {
+      errors.push(`${readmeRel} is missing version badge/metadata \`v${pkgVer}\``);
+    }
+    for (const artifact of expectedArtifacts) {
+      if (!txt.includes(artifact)) {
+        errors.push(`${readmeRel} is missing expected artifact filename: ${artifact}`);
+      }
+    }
+  }
+
+  for (const txtRel of ["README.txt", "README.en.txt"]) {
+    const txt = readText(txtRel);
+    if (!txt.includes(`v${pkgVer}`)) {
+      errors.push(`${txtRel} does not reference v${pkgVer}`);
+    }
+  }
+
+  for (const chgRel of ["CHANGELOG.md", "CHANGELOG.en.md"]) {
+    const txt = readText(chgRel);
+    const re = new RegExp(`^##\\s+v${pkgVer.replace(/\./g, "\\.")}\\b`, "m");
+    if (!re.test(txt)) {
+      errors.push(`${chgRel} is missing heading "## v${pkgVer}"`);
     }
   }
 }
 
-for (const txtRel of ["README.txt", "README.en.txt"]) {
-  const txt = readText(txtRel);
-  if (!txt.includes(`v${pkgVer}`)) {
-    errors.push(`${txtRel} does not reference v${pkgVer}`);
+// ============================================================================
+// P1-01: Allowlist + Forbidden Path & Secret Policy
+// ============================================================================
+const ALLOWED_TOP_LEVEL_DIRS = new Set([
+  ".github",
+  "crates",
+  "docs",
+  "e2e",
+  "public",
+  "scripts",
+  "server-php",
+  "src",
+  "src-tauri",
+]);
+
+const ALLOWED_EXACT_PATHS = new Set([
+  ".gitignore",
+  "BUILD_MEETDX_RELEASE.bat",
+  "CHANGELOG.en.md",
+  "CHANGELOG.md",
+  "CONTRIBUTING.en.md",
+  "CONTRIBUTING.md",
+  "Cargo.lock",
+  "Cargo.toml",
+  "LICENSE",
+  "README.en.md",
+  "README.en.txt",
+  "README.md",
+  "README.txt",
+  "build_local.bat",
+  "dist/.gitkeep",
+  "index.html",
+  "package-lock.json",
+  "package.json",
+  "playwright.config.ts",
+  "pull_from_github.bat",
+  "push_to_github.bat",
+  "test_all.bat",
+  "tsconfig.json",
+  "vite.config.ts",
+  "vitest.config.ts",
+]);
+
+const FORBIDDEN_PATH_PATTERNS = [
+  { re: /(^|\/)server-php\/config\.php$/i, label: "server-php/config.php" },
+  { re: /^server-php\/data\/(?!\.htaccess$).+/i, label: "runtime file inside server-php/data/" },
+  { re: /^data(\/|$)/i, label: "portable/local data/ directory" },
+  { re: /(^|\/)downloads(\/|$)/i, label: "downloaded/received user files directory" },
+  { re: /(^|\/)recordings(\/|$)/i, label: "local recordings directory" },
+  { re: /(^|\/)settings\.json$/i, label: "local runtime settings.json" },
+  { re: /(^|\/)portable\.flag$/i, label: "portable runtime flag" },
+  { re: /\.sqlite(?:-wal|-shm)?$/i, label: "SQLite database file" },
+  { re: /(^|\/)meetdx-data(\/|$)/i, label: "meetdx-data runtime directory" },
+  { re: /(^|\/)\.migration\.(?:state\.json|lock)$/i, label: "SQLite migration state/lock" },
+  { re: /\.initialized\.json$/i, label: "SQLite initialized marker" },
+  { re: /\.(?:webm|mp4|part)$/i, label: "recording or partial transfer file" },
+  { re: /\.meta\.json$/i, label: "recording metadata file" },
+  { re: /(^|\/)\.recording_outcomes\.(?:json|lock)$/i, label: "recording outcomes state" },
+  { re: /(^|\/)\.recovery_locks(\/|$)/i, label: "recording recovery lock" },
+  { re: /\.(?:pfx|p12|key|pem)$/i, label: "certificate or private key" },
+  { re: /(^|\/)\.env(?:\..+)?$/i, label: ".env secret file" },
+  { re: /\.(?:exe|msi|dmg|deb|AppImage|zip)$/i, label: "compiled binary or archive artifact" },
+];
+
+function validateRepoPath(relPath, contextLabel, enforceAllowlist = true) {
+  const norm = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!norm) return;
+
+  // Always allow server-php/data/.htaccess & dist/.gitkeep explicitly
+  if (norm === "server-php/data/.htaccess" || norm === "dist/.gitkeep") {
+    return;
   }
-}
 
-// Verify CHANGELOG.md & CHANGELOG.en.md both have an explicit section for this exact version
-for (const chgRel of ["CHANGELOG.md", "CHANGELOG.en.md"]) {
-  const txt = readText(chgRel);
-  const re = new RegExp(`^##\\s+v${pkgVer.replace(/\./g, "\\.")}\\b`, "m");
-  if (!re.test(txt)) {
-    errors.push(`${chgRel} is missing heading "## v${pkgVer}"`);
+  for (const rule of FORBIDDEN_PATH_PATTERNS) {
+    if (rule.re.test(norm)) {
+      errors.push(`[${contextLabel}] Forbidden file detected (${rule.label}): ${norm}`);
+      return;
+    }
   }
-}
 
-// Optional secret / runtime artifact check before committing
-if (checkSecrets) {
-  const forbiddenPathPatterns = [
-    { re: /(^|\/)server-php\/config\.php$/i, label: "server-php/config.php" },
-    { re: /\.sqlite(?:-wal|-shm)?$/i, label: "SQLite database file" },
-    { re: /(^|\/)meetdx-data(\/|$)/i, label: "meetdx-data runtime directory" },
-    { re: /(^|\/)\.migration\.(?:state\.json|lock)$/i, label: "SQLite migration state/lock" },
-    { re: /\.initialized\.json$/i, label: "SQLite initialized marker" },
-    { re: /\.(?:webm|mp4|part)$/i, label: "Recording or partial transfer file" },
-    { re: /\.meta\.json$/i, label: "Recording metadata file" },
-    { re: /(^|\/)\.recording_outcomes\.(?:json|lock)$/i, label: "Recording outcomes state" },
-    { re: /(^|\/)\.recovery_locks(\/|$)/i, label: "Recording recovery lock" },
-    { re: /\.(?:pfx|p12|key|pem)$/i, label: "Certificate or private key" },
-    { re: /(^|\/)\.env(?:\..+)?$/i, label: ".env secret file" },
-  ];
-
-  let candidateFiles = [];
-  try {
-    if (checkStagedOnly) {
-      const out = execFileSync(
-        "git",
-        ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        { encoding: "utf8", cwd: rootDir }
+  if (enforceAllowlist) {
+    if (ALLOWED_EXACT_PATHS.has(norm)) {
+      return;
+    }
+    const topDir = norm.split("/")[0];
+    if (!ALLOWED_TOP_LEVEL_DIRS.has(topDir)) {
+      errors.push(
+        `[${contextLabel}] Unexpected path outside repository allowlist: ${norm}`
       );
-      candidateFiles = out
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-    } else {
-      const out = execFileSync("git", ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"], {
-        encoding: "utf8",
-        cwd: rootDir,
-      });
-      for (const line of out.split(/\r?\n/)) {
-        if (!line || line.length < 4) continue;
-        const statusCode = line.slice(0, 2);
-        if (statusCode.includes("D")) continue;
-        let p = line.slice(3).trim();
-        if (p.includes(" -> ")) {
-          p = p.split(" -> ").pop().trim();
-        }
-        if (p.startsWith('"') && p.endsWith('"')) {
-          p = p.slice(1, -1);
-        }
-        candidateFiles.push(p.replace(/\\/g, "/"));
-      }
+    }
+  }
+}
+
+function runGit(gitArgs, maxBuffer = 64 * 1024 * 1024) {
+  return execFileSync("git", ["-c", "core.quotepath=false", ...gitArgs], {
+    encoding: "utf8",
+    cwd: rootDir,
+    maxBuffer,
+  });
+}
+
+function parsePorcelainPaths(raw) {
+  const paths = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || line.length < 4) continue;
+    const statusCode = line.slice(0, 2);
+    if (statusCode.includes("D")) continue;
+    let p = line.slice(3).trim();
+    if (p.includes(" -> ")) {
+      p = p.split(" -> ").pop().trim();
+    }
+    if (p.startsWith('"') && p.endsWith('"')) {
+      p = p.slice(1, -1);
+    }
+    if (p) paths.push(p.replace(/\\/g, "/"));
+  }
+  return paths;
+}
+
+if (checkSecrets) {
+  try {
+    const out = runGit(["status", "--porcelain", "-uall"]);
+    for (const p of parsePorcelainPaths(out)) {
+      validateRepoPath(p, "working-tree", true);
     }
   } catch (err) {
     errors.push(
-      `Failed to inspect git files for secret check: ${err instanceof Error ? err.message : String(err)}`
+      `[working-tree] Safety scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`
     );
   }
+}
 
-  for (const rel of candidateFiles) {
-    const norm = rel.replace(/\\/g, "/");
-    for (const rule of forbiddenPathPatterns) {
-      if (rule.re.test(norm)) {
-        errors.push(`Forbidden file detected (${rule.label}): ${norm}`);
-      }
+if (checkStaged) {
+  try {
+    const stagedRaw = runGit(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]);
+    const stagedFiles = stagedRaw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const p of stagedFiles) {
+      validateRepoPath(p, "staged", true);
     }
-  }
 
-  // Scan staged text diff for accidental tokens / private key headers
-  if (checkStagedOnly && candidateFiles.length > 0) {
-    try {
-      const diff = execFileSync("git", ["diff", "--cached", "--unified=0"], {
-        encoding: "utf8",
-        cwd: rootDir,
-        maxBuffer: 20 * 1024 * 1024,
-      });
+    // Fail-closed secret content scan over staged diff (NEVER swallow diff errors!)
+    if (stagedFiles.length > 0) {
+      const diff = runGit(["diff", "--cached", "--unified=0"], 64 * 1024 * 1024);
       const addedLines = diff
         .split(/\r?\n/)
         .filter((l) => l.startsWith("+") && !l.startsWith("+++"));
@@ -224,14 +296,83 @@ if (checkSecrets) {
       for (const line of addedLines) {
         for (const sp of secretPatterns) {
           if (sp.re.test(line)) {
-            errors.push(`Possible secret detected in staged diff (${sp.label})`);
+            errors.push(`[staged-diff] Possible secret detected (${sp.label})`);
             break;
           }
         }
       }
-    } catch {
-      // Ignore binary/large diff scan issues
     }
+  } catch (err) {
+    errors.push(
+      `[staged] Safety scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+if (checkTree) {
+  try {
+    const trackedRaw = runGit(["ls-files"]);
+    const trackedFiles = trackedRaw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const p of trackedFiles) {
+      validateRepoPath(p, "tracked-tree", true);
+    }
+
+    // Verify required server-php/data/.htaccess is NOT accidentally removed!
+    if (!skipDocChecks && !trackedFiles.includes("server-php/data/.htaccess")) {
+      errors.push("[tracked-tree] Required distribution file missing from git index: server-php/data/.htaccess");
+    }
+
+    // Also inspect HEAD commit tree if HEAD exists
+    let hasHead = false;
+    try {
+      runGit(["rev-parse", "--verify", "HEAD"]);
+      hasHead = true;
+    } catch {
+      hasHead = false;
+    }
+    if (hasHead) {
+      const headRaw = runGit(["ls-tree", "-r", "--name-only", "HEAD"]);
+      for (const p of headRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+        validateRepoPath(p, "head-tree", true);
+      }
+    }
+  } catch (err) {
+    errors.push(
+      `[tree] Commit tree safety scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+if (checkHistory) {
+  try {
+    let hasHead = false;
+    try {
+      runGit(["rev-parse", "--verify", "HEAD"]);
+      hasHead = true;
+    } catch {
+      hasHead = false;
+    }
+    if (hasHead) {
+      const histRaw = runGit(["log", "--all", "--name-only", "--pretty=format:"], 64 * 1024 * 1024);
+      const uniqueHistPaths = new Set(
+        histRaw
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      // Scan commit history for forbidden runtime/secret paths (do not apply strict current allowlist to historical renames)
+      for (const p of uniqueHistPaths) {
+        validateRepoPath(p, "git-history", false);
+      }
+    }
+  } catch (err) {
+    errors.push(
+      `[git-history] History safety scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`
+    );
   }
 }
 
@@ -244,5 +385,7 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `[OK] Verified MeetDX v${pkgVer} across 4 manifests, README (JA/EN), CHANGELOG (JA/EN), and artifact names.`
+  skipDocChecks
+    ? "[OK] Repository safety verification passed."
+    : `[OK] Verified MeetDX v${pkgVer} across 4 manifests, README (JA/EN), CHANGELOG (JA/EN), artifact names, and repository safety policy.`
 );

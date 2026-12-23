@@ -762,31 +762,89 @@ fn is_other_process_alive(_pid: u32) -> bool {
     false
 }
 
+/// P2-03 (v0.3.0): Explicit 4-way file existence & size classification.
+/// Never conflates transient I/O / permission errors with `Missing` or `Empty` (0 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileProbeState {
+    Missing,
+    Empty,
+    NonEmpty(u64),
+    IoError(String),
+}
+
+fn probe_file_state(path: &Path) -> FileProbeState {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileProbeState::Missing,
+        Err(e) => FileProbeState::IoError(format!("Failed to stat file: {e}")),
+        Ok(meta) => {
+            if !meta.is_file() {
+                return FileProbeState::IoError("Target path is not a regular file".to_string());
+            }
+            let len = meta.len();
+            if len == 0 {
+                FileProbeState::Empty
+            } else {
+                FileProbeState::NonEmpty(len)
+            }
+        }
+    }
+}
+
 struct AbortedCleanupPlan {
     result: Option<RecordingResult>,
     meta_to_remove: Option<PathBuf>,
     zero_part_to_remove: Option<PathBuf>,
+    /// Set when file probe returned IoError while tracked bytes == 0; preserves `.part` & `.meta.json`!
+    probe_error_part_path: Option<PathBuf>,
+    probe_error: Option<String>,
 }
 
 fn finalize_aborted_recording(
     recording_id: &str,
-    mut rec: ActiveRecording,
+    rec: ActiveRecording,
 ) -> AbortedCleanupPlan {
+    finalize_aborted_recording_with_probe(recording_id, rec, probe_file_state)
+}
+
+fn finalize_aborted_recording_with_probe<P>(
+    recording_id: &str,
+    mut rec: ActiveRecording,
+    mut probe_fn: P,
+) -> AbortedCleanupPlan
+where
+    P: FnMut(&Path) -> FileProbeState,
+{
     let _ = rec.file.flush();
     let _ = rec.file.sync_all();
     drop(rec.file);
 
-    let disk_bytes = fs::metadata(&rec.part_path)
-        .map(|m| m.len())
-        .unwrap_or(rec.total_bytes);
-    let salvaged_bytes = rec.total_bytes.max(disk_bytes);
+    let salvaged_bytes = match probe_fn(&rec.part_path) {
+        FileProbeState::NonEmpty(disk_bytes) => rec.total_bytes.max(disk_bytes),
+        FileProbeState::Empty | FileProbeState::Missing => rec.total_bytes,
+        FileProbeState::IoError(err_msg) => {
+            if rec.total_bytes > 0 {
+                rec.total_bytes
+            } else {
+                // P2-03 (v0.3.0): Cannot verify file size due to I/O error — NEVER delete `.part` or `.meta.json`!
+                return AbortedCleanupPlan {
+                    result: None,
+                    meta_to_remove: None,
+                    zero_part_to_remove: None,
+                    probe_error_part_path: Some(rec.part_path),
+                    probe_error: Some(err_msg),
+                };
+            }
+        }
+    };
 
     if salvaged_bytes == 0 {
-        // P2-03 (v0.2.39): Defer deleting BOTH `.part` and `.meta.json` until outcome persistence succeeds!
+        // Confirmed empty/missing with 0 tracked bytes: defer deletion until outcome persistence succeeds
         return AbortedCleanupPlan {
             result: None,
             meta_to_remove: Some(rec.meta_path),
             zero_part_to_remove: Some(rec.part_path),
+            probe_error_part_path: None,
+            probe_error: None,
         };
     }
 
@@ -823,6 +881,8 @@ fn finalize_aborted_recording(
             None
         },
         zero_part_to_remove: None,
+        probe_error_part_path: None,
+        probe_error: None,
     }
 }
 
@@ -1044,11 +1104,10 @@ impl RecorderManager {
     }
 
     pub fn stop(&self, recording_id: &str) -> Result<RecordingResult, String> {
-        self.stop_internal(recording_id, || {})
+        self.stop_internal_with_probe(recording_id, || {}, probe_file_state)
     }
 
-    /// P2-03 (v0.2.29): Atomic commit boundary holds `slot.phase` across the final `cancelled` check
-    /// and the `Finalizing -> Committed` transition so `abort()` and `stop()` can never race the rename.
+    #[cfg(test)]
     fn stop_internal<F>(
         &self,
         recording_id: &str,
@@ -1056,6 +1115,20 @@ impl RecorderManager {
     ) -> Result<RecordingResult, String>
     where
         F: FnOnce(),
+    {
+        self.stop_internal_with_probe(recording_id, before_commit_hook, probe_file_state)
+    }
+
+    /// P2-03 (v0.3.0): Atomic commit boundary with strict 4-way `FileProbeState`.
+    fn stop_internal_with_probe<F, P>(
+        &self,
+        recording_id: &str,
+        before_commit_hook: F,
+        mut probe_fn: P,
+    ) -> Result<RecordingResult, String>
+    where
+        F: FnOnce(),
+        P: FnMut(&Path) -> FileProbeState,
     {
         let slot = {
             let guard = self
@@ -1138,12 +1211,40 @@ impl RecorderManager {
 
             drop(rec.file);
 
-            // P2-04 & P2-03 (v0.2.39): NEVER promote a 0-byte recording, AND persist failure outcome
-            // BEFORE deleting `.meta.json` / `.part` so persistence failure keeps recovery metadata!
-            let disk_bytes = fs::metadata(&rec.part_path)
-                .map(|m| m.len())
-                .unwrap_or(rec.total_bytes);
-            let actual_bytes = rec.total_bytes.max(disk_bytes);
+            // P2-03 (v0.3.0): Strict 4-state file probe — NEVER treat an I/O error as 0 bytes!
+            let actual_bytes = match probe_fn(&rec.part_path) {
+                FileProbeState::NonEmpty(disk_bytes) => rec.total_bytes.max(disk_bytes),
+                FileProbeState::Empty | FileProbeState::Missing => rec.total_bytes,
+                FileProbeState::IoError(probe_err) => {
+                    if rec.total_bytes > 0 {
+                        rec.total_bytes
+                    } else {
+                        // Cannot confirm 0 bytes due to I/O error: keep `.part` AND `.meta.json` intact!
+                        *phase_guard = SlotPhase::Aborted;
+                        drop(phase_guard);
+                        drop(inner_guard);
+                        let err_msg = format!(
+                            "Unable to verify recording file size during stop ({probe_err}); preserving files for recovery"
+                        );
+                        let _ = self.persist_outcome_and_cleanup_meta(
+                            RecordingStatusSnapshot {
+                                recording_id: recording_id.to_string(),
+                                state: "failed_recoverable".to_string(),
+                                final_path: Some(rec.part_path.to_string_lossy().into_owned()),
+                                total_bytes: 0,
+                                error: Some(err_msg.clone()),
+                                updated_at_ms: 0,
+                                revision: 0,
+                            },
+                            None,
+                            None,
+                        );
+                        self.remove_slot(recording_id);
+                        return Err(err_msg);
+                    }
+                }
+            };
+
             if actual_bytes == 0 {
                 *phase_guard = SlotPhase::Aborted;
                 drop(phase_guard);
@@ -1279,10 +1380,12 @@ impl RecorderManager {
                 result: None,
                 meta_to_remove: None,
                 zero_part_to_remove: None,
+                probe_error_part_path: None,
+                probe_error: None,
             },
         };
-        let snap = match &plan.result {
-            Some(res) => RecordingStatusSnapshot {
+        let snap = if let Some(res) = &plan.result {
+            RecordingStatusSnapshot {
                 recording_id: recording_id.to_string(),
                 state: "partial_salvaged".to_string(),
                 final_path: Some(res.final_path.clone()),
@@ -1290,8 +1393,20 @@ impl RecorderManager {
                 error,
                 updated_at_ms: 0,
                 revision: 0,
-            },
-            None => RecordingStatusSnapshot {
+            }
+        } else if let Some(part_path) = &plan.probe_error_part_path {
+            // P2-03 (v0.3.0): File probe failed with I/O error -> preserve `.part` & `.meta.json`!
+            RecordingStatusSnapshot {
+                recording_id: recording_id.to_string(),
+                state: "failed_recoverable".to_string(),
+                final_path: Some(part_path.to_string_lossy().into_owned()),
+                total_bytes: 0,
+                error: plan.probe_error.clone().or(error),
+                updated_at_ms: 0,
+                revision: 0,
+            }
+        } else {
+            RecordingStatusSnapshot {
                 recording_id: recording_id.to_string(),
                 state: "aborted_empty".to_string(),
                 final_path: None,
@@ -1299,7 +1414,7 @@ impl RecorderManager {
                 error,
                 updated_at_ms: 0,
                 revision: 0,
-            },
+            }
         };
         let _ = self.persist_outcome_and_cleanup_meta(
             snap,
@@ -1488,12 +1603,10 @@ impl RecorderManager {
     }
 
     pub fn recover_incomplete(&self, dir: &Path) -> Result<Vec<RecoveredRecording>, String> {
-        self.recover_incomplete_with_size_reader(dir, |p| fs::metadata(p).map(|m| m.len()))
+        self.recover_incomplete_with_probe(dir, probe_file_state)
     }
 
-    /// P2-01 & P2-03 (v0.2.39): Serialized per-recording-ID recovery holding an exclusive
-    /// cross-process recovery lock across existence check, strict size check (NEVER treating
-    /// metadata errors as 0 bytes), rename, outcome persistence, and `.meta.json` removal.
+    #[cfg(test)]
     fn recover_incomplete_with_size_reader<F>(
         &self,
         dir: &Path,
@@ -1501,6 +1614,26 @@ impl RecorderManager {
     ) -> Result<Vec<RecoveredRecording>, String>
     where
         F: FnMut(&Path) -> Result<u64, std::io::Error>,
+    {
+        self.recover_incomplete_with_probe(dir, |p| match read_file_size(p) {
+            Ok(0) => FileProbeState::Empty,
+            Ok(n) => FileProbeState::NonEmpty(n),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileProbeState::Missing,
+            Err(e) => FileProbeState::IoError(e.to_string()),
+        })
+    }
+
+    /// P2-01 & P2-03 (v0.3.0): Serialized per-recording-ID recovery using strict 4-way
+    /// `FileProbeState` (`Missing | Empty | NonEmpty(u64) | IoError`).
+    /// Never uses `Path::is_file()` or `Path::exists()` on target video files, so transient I/O
+    /// errors can NEVER cause false `Missing` or 0-byte deletion.
+    fn recover_incomplete_with_probe<P>(
+        &self,
+        dir: &Path,
+        mut probe_fn: P,
+    ) -> Result<Vec<RecoveredRecording>, String>
+    where
+        P: FnMut(&Path) -> FileProbeState,
     {
         if !dir.is_dir() {
             return Ok(Vec::new());
@@ -1529,7 +1662,6 @@ impl RecorderManager {
                 continue;
             };
 
-            // Fast pre-check before acquiring per-recording recovery lock
             let is_locally_active = self
                 .active
                 .lock()
@@ -1539,14 +1671,14 @@ impl RecorderManager {
                 continue;
             }
 
-            // P2-01: Acquire per-recording-ID cross-process exclusive lock for the entire recovery sequence!
             let Ok(_rec_lock) = acquire_recording_recovery_lock(dir, &meta.recording_id) else {
                 continue;
             };
 
-            // Re-verify AFTER acquiring the exclusive lock: another process may have finished recovering!
-            if !path.is_file() {
-                continue;
+            // Re-verify `.meta.json` via strict probe after acquiring lock
+            match probe_fn(&path) {
+                FileProbeState::NonEmpty(_) => {}
+                _ => continue,
             }
             let is_locally_active_locked = self
                 .active
@@ -1562,29 +1694,24 @@ impl RecorderManager {
             let partial_path = dir.join(format!("partial_{}", meta.final_filename));
             let recovered_path = dir.join(format!("recovered_{}", meta.final_filename));
 
-            // If another process ALREADY persisted a positive outcome (committed / partial_salvaged),
-            // NEVER downgrade it; clean up any stale `.meta.json` if `.part` is already gone.
             let existing_status = self.status(&meta.recording_id);
-            if is_positive_outcome(&existing_status) && !part_path.exists() {
+            let part_state = probe_fn(&part_path);
+
+            // If another process ALREADY persisted a positive outcome AND `.part` is confirmed Missing, clean `.meta.json`
+            if is_positive_outcome(&existing_status) && matches!(part_state, FileProbeState::Missing) {
                 let _ = fs::remove_file(&path);
                 continue;
             }
 
-            if part_path.is_file() {
-                if is_part_file_actively_locked(&part_path) {
+            match part_state {
+                FileProbeState::IoError(_) => {
+                    // Cannot inspect `.part` due to I/O error -> preserve everything for later recovery!
                     continue;
                 }
-
-                // P2-01: NEVER treat `metadata()` failure as 0 bytes!
-                let size = match read_file_size(&part_path) {
-                    Ok(sz) => sz,
-                    Err(_) => {
-                        // Transient I/O error or concurrent rename -> do NOT record aborted_empty!
+                FileProbeState::Empty => {
+                    if is_part_file_actively_locked(&part_path) {
                         continue;
                     }
-                };
-
-                if size == 0 {
                     let _ = self.persist_outcome_and_cleanup_meta(
                         RecordingStatusSnapshot {
                             recording_id: meta.recording_id.clone(),
@@ -1602,100 +1729,20 @@ impl RecorderManager {
                     );
                     continue;
                 }
-
-                if fs::rename(&part_path, &recovered_path).is_ok() {
-                    let recovered_str = recovered_path.to_string_lossy().into_owned();
-                    let _ = self.persist_outcome_and_cleanup_meta(
-                        RecordingStatusSnapshot {
-                            recording_id: meta.recording_id.clone(),
-                            state: "partial_salvaged".to_string(),
-                            final_path: Some(recovered_str.clone()),
-                            total_bytes: size,
-                            error: Some("Recovered incomplete recording on startup".to_string()),
-                            updated_at_ms: 0,
-                            revision: 0,
-                        },
-                        Some(&path),
-                        None,
-                    );
-                    recovered.push(RecoveredRecording {
-                        original_part_path: part_path.to_string_lossy().into_owned(),
-                        recovered_path: recovered_str,
-                        total_bytes: size,
-                        room_id: meta.room_id,
-                    });
-                }
-                continue;
-            }
-
-            // `.part` does not exist -> reconcile committed final, partial_, or recovered_ files!
-            let mut size_read_failed = false;
-
-            if final_path.is_file() {
-                match read_file_size(&final_path) {
-                    Ok(final_size) if final_size > 0 => {
-                        let final_str = final_path.to_string_lossy().into_owned();
-                        let _ = self.persist_outcome_and_cleanup_meta(
-                            RecordingStatusSnapshot {
-                                recording_id: meta.recording_id.clone(),
-                                state: "committed".to_string(),
-                                final_path: Some(final_str),
-                                total_bytes: final_size,
-                                error: None,
-                                updated_at_ms: 0,
-                                revision: 0,
-                            },
-                            Some(&path),
-                            None,
-                        );
+                FileProbeState::NonEmpty(size) => {
+                    if is_part_file_actively_locked(&part_path) {
                         continue;
                     }
-                    Err(_) => {
-                        size_read_failed = true;
-                    }
-                    Ok(_) => {}
-                }
-            }
-
-            if partial_path.is_file() {
-                match read_file_size(&partial_path) {
-                    Ok(partial_size) if partial_size > 0 => {
-                        let partial_str = partial_path.to_string_lossy().into_owned();
+                    if fs::rename(&part_path, &recovered_path).is_ok() {
+                        let recovered_str = recovered_path.to_string_lossy().into_owned();
                         let _ = self.persist_outcome_and_cleanup_meta(
                             RecordingStatusSnapshot {
                                 recording_id: meta.recording_id.clone(),
                                 state: "partial_salvaged".to_string(),
-                                final_path: Some(partial_str),
-                                total_bytes: partial_size,
-                                error: Some("Reconciled partial recording on startup".to_string()),
-                                updated_at_ms: 0,
-                                revision: 0,
-                            },
-                            Some(&path),
-                            None,
-                        );
-                        continue;
-                    }
-                    Err(_) => {
-                        size_read_failed = true;
-                    }
-                    Ok(_) => {}
-                }
-            }
-
-            if recovered_path.is_file() {
-                match read_file_size(&recovered_path) {
-                    Ok(rec_size) if rec_size > 0 => {
-                        let rec_str = recovered_path.to_string_lossy().into_owned();
-                        let _ = self.persist_outcome_and_cleanup_meta(
-                            RecordingStatusSnapshot {
-                                recording_id: meta.recording_id.clone(),
-                                state: "partial_salvaged".to_string(),
-                                final_path: Some(rec_str.clone()),
-                                total_bytes: rec_size,
+                                final_path: Some(recovered_str.clone()),
+                                total_bytes: size,
                                 error: Some(
-                                    "Reconciled previously recovered recording on startup"
-                                        .to_string(),
+                                    "Recovered incomplete recording on startup".to_string(),
                                 ),
                                 updated_at_ms: 0,
                                 revision: 0,
@@ -1705,25 +1752,105 @@ impl RecorderManager {
                         );
                         recovered.push(RecoveredRecording {
                             original_part_path: part_path.to_string_lossy().into_owned(),
-                            recovered_path: rec_str,
-                            total_bytes: rec_size,
+                            recovered_path: recovered_str,
+                            total_bytes: size,
                             room_id: meta.room_id,
                         });
-                        continue;
                     }
-                    Err(_) => {
-                        size_read_failed = true;
-                    }
-                    Ok(_) => {}
+                    continue;
+                }
+                FileProbeState::Missing => {
+                    // Proceed below to strictly probe `final`, `partial_`, and `recovered_`
                 }
             }
 
-            // If any existing video file failed `metadata()` read, NEVER classify as missing/failed!
-            if size_read_failed {
+            let mut any_probe_error = false;
+
+            match probe_fn(&final_path) {
+                FileProbeState::NonEmpty(final_size) => {
+                    let final_str = final_path.to_string_lossy().into_owned();
+                    let _ = self.persist_outcome_and_cleanup_meta(
+                        RecordingStatusSnapshot {
+                            recording_id: meta.recording_id.clone(),
+                            state: "committed".to_string(),
+                            final_path: Some(final_str),
+                            total_bytes: final_size,
+                            error: None,
+                            updated_at_ms: 0,
+                            revision: 0,
+                        },
+                        Some(&path),
+                        None,
+                    );
+                    continue;
+                }
+                FileProbeState::IoError(_) => {
+                    any_probe_error = true;
+                }
+                FileProbeState::Missing | FileProbeState::Empty => {}
+            }
+
+            match probe_fn(&partial_path) {
+                FileProbeState::NonEmpty(partial_size) => {
+                    let partial_str = partial_path.to_string_lossy().into_owned();
+                    let _ = self.persist_outcome_and_cleanup_meta(
+                        RecordingStatusSnapshot {
+                            recording_id: meta.recording_id.clone(),
+                            state: "partial_salvaged".to_string(),
+                            final_path: Some(partial_str),
+                            total_bytes: partial_size,
+                            error: Some("Reconciled partial recording on startup".to_string()),
+                            updated_at_ms: 0,
+                            revision: 0,
+                        },
+                        Some(&path),
+                        None,
+                    );
+                    continue;
+                }
+                FileProbeState::IoError(_) => {
+                    any_probe_error = true;
+                }
+                FileProbeState::Missing | FileProbeState::Empty => {}
+            }
+
+            match probe_fn(&recovered_path) {
+                FileProbeState::NonEmpty(rec_size) => {
+                    let rec_str = recovered_path.to_string_lossy().into_owned();
+                    let _ = self.persist_outcome_and_cleanup_meta(
+                        RecordingStatusSnapshot {
+                            recording_id: meta.recording_id.clone(),
+                            state: "partial_salvaged".to_string(),
+                            final_path: Some(rec_str.clone()),
+                            total_bytes: rec_size,
+                            error: Some(
+                                "Reconciled previously recovered recording on startup".to_string(),
+                            ),
+                            updated_at_ms: 0,
+                            revision: 0,
+                        },
+                        Some(&path),
+                        None,
+                    );
+                    recovered.push(RecoveredRecording {
+                        original_part_path: part_path.to_string_lossy().into_owned(),
+                        recovered_path: rec_str,
+                        total_bytes: rec_size,
+                        room_id: meta.room_id,
+                    });
+                    continue;
+                }
+                FileProbeState::IoError(_) => {
+                    any_probe_error = true;
+                }
+                FileProbeState::Missing | FileProbeState::Empty => {}
+            }
+
+            // If ANY candidate path could not be probed due to I/O error, NEVER declare missing/failed!
+            if any_probe_error {
                 continue;
             }
 
-            // Confirmed missing: persist `"failed"` BEFORE deleting `.meta.json` (unless already recorded).
             let already_terminal = existing_status.state != "unknown"
                 && existing_status.state != "active"
                 && existing_status.state != "finalizing"
@@ -2806,6 +2933,150 @@ mod tests {
         let st = mgr_restarted.status(&h.recording_id);
         assert_eq!(st.state, "aborted_empty");
         assert_eq!(st.total_bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p2_03_v030_stop_metadata_io_error_with_zero_tracked_bytes_preserves_part_and_meta() {
+        let dir = make_temp_dir("stop_probe_ioerr");
+        let mgr = RecorderManager::with_storage_dir(dir.clone());
+
+        let h = mgr
+            .start(
+                &dir,
+                RecordingStartRequest {
+                    room_id: "room-stop-io".into(),
+                    mime_type: "video/webm".into(),
+                    custom_dir: None,
+                },
+            )
+            .unwrap();
+
+        // Simulate partial write directly to disk that failed before total_bytes was incremented
+        let _ = mgr.append_chunk_internal(
+            &h.recording_id,
+            1,
+            b"unaccounted-disk-bytes",
+            |file, data, _| {
+                file.write_all(data).map_err(|e| e.to_string())?;
+                Err("Simulated disk error after partial write".to_string())
+            },
+            || {},
+        );
+
+        // Now stop() runs while metadata probe fails with IoError -> MUST NOT delete `.part` or `.meta.json`!
+        let err = mgr
+            .stop_internal_with_probe(
+                &h.recording_id,
+                || {},
+                |_| FileProbeState::IoError("EIO: disk busy".to_string()),
+            )
+            .unwrap_err();
+        assert!(err.contains("Unable to verify recording file size"));
+
+        let meta_path = PathBuf::from(format!("{}.meta.json", h.final_path));
+        assert!(Path::new(&h.part_path).is_file());
+        assert!(meta_path.is_file());
+        assert_eq!(fs::read(&h.part_path).unwrap(), b"unaccounted-disk-bytes");
+        assert_eq!(mgr.status(&h.recording_id).state, "failed_recoverable");
+
+        // Subsequent recovery once disk I/O clears MUST salvage the 22 bytes!
+        let recovered = mgr.recover_incomplete(&dir).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].total_bytes, 22);
+        assert_eq!(mgr.status(&h.recording_id).state, "partial_salvaged");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_03_v030_abort_metadata_io_error_with_zero_tracked_bytes_preserves_part_and_meta() {
+        let dir = make_temp_dir("abort_probe_ioerr");
+        let part_path = dir.join("meetdx_room_1.webm.part");
+        let final_path = dir.join("meetdx_room_1.webm");
+        let meta_path = dir.join("meetdx_room_1.webm.meta.json");
+
+        fs::write(&part_path, b"partial-write-before-error").unwrap();
+        fs::write(&meta_path, b"{}").unwrap();
+        let file = OpenOptions::new().write(true).open(&part_path).unwrap();
+
+        let rec = ActiveRecording {
+            file,
+            part_path: part_path.clone(),
+            final_path,
+            meta_path: meta_path.clone(),
+            started_at_sec: unix_now_sec(),
+            last_seq: 0,
+            total_bytes: 0,
+        };
+
+        let plan = finalize_aborted_recording_with_probe("rec_abort_io", rec, |_| {
+            FileProbeState::IoError("EIO: stat failed".to_string())
+        });
+
+        assert!(plan.result.is_none());
+        assert!(plan.meta_to_remove.is_none());
+        assert!(plan.zero_part_to_remove.is_none());
+        assert_eq!(plan.probe_error_part_path.as_deref(), Some(part_path.as_path()));
+        // Actual files on disk MUST remain completely intact!
+        assert!(part_path.is_file());
+        assert!(meta_path.is_file());
+        assert_eq!(fs::read(&part_path).unwrap(), b"partial-write-before-error");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_03_v030_recover_incomplete_probe_io_error_never_classifies_as_missing_or_empty() {
+        let dir = make_temp_dir("recover_probe_ioerr");
+
+        let crashed_id: String;
+        let part_path_str: String;
+        let final_path_str: String;
+        {
+            let crashed = RecorderManager::with_storage_dir(dir.clone());
+            let h = crashed
+                .start(
+                    &dir,
+                    RecordingStartRequest {
+                        room_id: "room-probe-err".into(),
+                        mime_type: "video/webm".into(),
+                        custom_dir: None,
+                    },
+                )
+                .unwrap();
+            crashed
+                .append_chunk(&h.recording_id, 1, b"precious-data-probe")
+                .unwrap();
+            crashed_id = h.recording_id;
+            part_path_str = h.part_path;
+            final_path_str = h.final_path;
+        }
+        let meta_path = PathBuf::from(format!("{final_path_str}.meta.json"));
+
+        // Inject IoError when probing `.part` (while `.meta.json` itself probes normally)
+        let mgr = RecorderManager::with_storage_dir(dir.clone());
+        let list_ioerr = mgr
+            .recover_incomplete_with_probe(&dir, |p| {
+                if p == Path::new(&meta_path) {
+                    probe_file_state(p)
+                } else {
+                    FileProbeState::IoError("EIO: storage temporarily unavailable".to_string())
+                }
+            })
+            .unwrap();
+
+        // MUST NOT delete `.part` or `.meta.json`, and MUST NOT record `failed` or `aborted_empty`!
+        assert_eq!(list_ioerr.len(), 0);
+        assert!(Path::new(&part_path_str).is_file());
+        assert!(meta_path.is_file());
+        assert_eq!(mgr.status(&crashed_id).state, "unknown");
+
+        // Once disk recovers, normal `recover_incomplete` salvages the full 19 bytes cleanly!
+        let list_ok = mgr.recover_incomplete(&dir).unwrap();
+        assert_eq!(list_ok.len(), 1);
+        assert_eq!(list_ok[0].total_bytes, 19);
+        assert_eq!(mgr.status(&crashed_id).state, "partial_salvaged");
 
         let _ = fs::remove_dir_all(&dir);
     }

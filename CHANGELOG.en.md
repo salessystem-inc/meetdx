@@ -4,6 +4,48 @@
 
 # Changelog
 
+## v0.3.1 (2026-12-23)
+Implemented the exact FTPDX-compatible language dropdown menu (external JSON language pack import, JSON template export, open languages folder, reload language list) and dual Sun/Moon theme buttons.
+
+### FTPDX-Unified Language & Theme UI/UX
+- **Language & Theme Toolbar (`src/components/LanguageThemeBar.tsx`, `src/styles.css`, `src/App.tsx`)**:
+  - Replaced the single-toggle controls in both Lobby and Call headers with `[Globe] 日本語 ▾ | [☀️] [🌙]`, highlighting the active Light (Sun) or Dark (Moon) button identically to FTPDX.
+  - Added dropdown menu with checked language list (`日本語 (ja)`, `English (en)`, plus imported JSON packs), divider, and all 4 actions: `Add Language File (JSON)...`, `Export Language Template (JSON)...`, `Open Languages Folder`, and `Reload Language List`.
+- **Extensible JSON Language Engine (`src/i18n/messages.ts`, `src/i18n/languageManager.ts`, `src-tauri/src/i18n.rs`, `src-tauri/src/lib.rs`)**:
+  - Supports both FTPDX nested `{ "code", "name", "strings": { ... } }` and flat JSON schemas with automatic English fallback for untranslated keys.
+  - Added 4 Rust Tauri commands (`i18n_list_language_packs`, `i18n_save_language_pack`, `i18n_export_language_template`, `i18n_open_languages_folder`) managing `<data_dir>/languages/` with strict code validation (path-traversal protection, 2 MiB size cap), atomic writes, and native Explorer/Finder/xdg-open launch.
+  - Web Edition shares the same dropdown menu using `localStorage` persistence and browser download for `meetdx-language-template.json`.
+- **Documentation updates**: Updated `CONTRIBUTING` (JA/EN), `README` (JA/EN), and `docs/` for external JSON language packs and `v0.3.1` (178 representative-OS tests).
+
+### CI & Regression Tests (178 Representative-OS Tests)
+- **Rust Tauri unit tests (36 / +4)**: Added 4 tests in `src-tauri/src/i18n.rs` covering code validation/path-traversal rejection, save + list skipping `template.json` and corrupt JSON, nested/flat JSON parsing, and atomic template export.
+- **Vitest unit tests (98 / +5)**: Added 5 tests in `src/i18n/messages.test.ts` covering built-in JA/EN interpolation, nested/flat JSON parsing + invalid code rejection, fallback + complete template key coverage, Web `localStorage` persistence/reload, and Tauri IPC integration.
+
+## v0.3.0 (2026-12-23)
+First v0.3 series release combining a full FTPDX-grade UI/UX and layout overhaul (Light/Dark theme toggle, crisp inline SVG icons, screen-share spotlight layout, file transfer progress bars) with all 4 fixes (1 P1, 3 P2) from the v0.2.39 review.
+
+### UI/UX & Layout Design Overhaul (Zero Functional Regressions)
+- **Light / Dark Theme Switcher (`src/media/themeStore.ts`, `src/styles.css`, `src/App.tsx`)**: Added a persisted Sun/Moon theme toggle (`data-testid="theme-toggle-btn"`, light default matching FTPDX) across Lobby and Call headers with complete Light and Dark CSS design tokens, layered shadows, focus rings, and frosted-glass control dock.
+- **Zero-Dependency Inline SVG Icon Kit (`src/components/Icons.tsx`)**: Added crisp vector icons for brand emblem, media controls, devices, status pills, chat, transfers, and modal headers.
+- **Lobby Studio Upgrade**: Added top brand header bar with tagline, preview-frame quick audio/video toggle buttons, circular initial avatars when video is off, animated gradient mic-level meter, and copy-invite check confirmation.
+- **Call Workspace Upgrade**: Added adaptive stage grid (`data-tile-count` and full-width spotlight for active screen shares), live meeting duration timer (`MM:SS`), animated connection status dot, collapsible Chat & Files panel (distinct self/remote message bubbles + animated file transfer progress bars), grouped control dock with dividers, and Escape-key modal close.
+
+### Security & Release Safety Fixes (P1)
+- **P1-01 Prevent local/runtime data leaks into GitHub (`push_to_github.bat`, `.gitignore`, `scripts/verify-release-metadata.mjs`, `scripts/test-release-scripts.mjs`, `ci.yml`, `release.yml`)**:
+  - Updated `.gitignore` to ignore portable runtime data (`/data/`, `/downloads/`, `/recordings/`, `settings.json`, `portable.flag`, etc.) while preserving `server-php/data/.htaccess` and `dist/.gitkeep`.
+  - Replaced blind `git add -A` in `push_to_github.bat` with explicit allowlist staging.
+  - Added strict repository allowlist checks, full commit-tree checks (`--check-tree`), commit history scans (`--check-history`), and fail-closed diff scans in `scripts/verify-release-metadata.mjs`, enforced in both `ci.yml` and `release.yml` with dummy-file regression tests (`scripts/test-release-scripts.mjs`).
+
+### Quality & Reliability Fixes (P2)
+- **P2-01 Create release tag ONLY after all 10 CI jobs pass (`.github/workflows/release.yml`, `push_to_github.bat`)**: Chained `release.yml` via `workflow_run` on successful `CI` completion on `main`. Double-clicking `push_to_github.bat` pushes `main` quickly while GitHub Actions creates annotated tag `v0.3.0` only after 10/10 CI success, avoiding wasted tags on CI failure (`--push-only` appends `[skip release]`).
+- **P2-02 Strict pre-publish draft release asset audit (`scripts/upload-release-assets.mjs`, `.github/workflows/release.yml`)**: Fetches the live remote asset list on `RELEASE_ID` right before publication, verifying exact filename set equality (aborting if any unexpected/stray asset exists), exact byte sizes, `SHA256SUMS.txt` match, and GitHub API `asset.digest` SHA-256 verification.
+- **P2-03 Unified 4-state recording file probing (`src-tauri/src/media/recorder.rs`)**: Applied `FileProbeState` (`Missing | Empty | NonEmpty(u64) | IoError(String)`) uniformly across normal stop, abnormal abort, and startup recovery so I/O errors are never misclassified as 0-byte or missing files and `.part`/`.meta.json` remain preserved for recovery.
+
+### CI & Regression Tests (169 Representative-OS Tests + Safety Script Suite)
+- **Rust Tauri unit tests (32 / +3)**: Added 3 fault-injection tests verifying `.part` and `.meta.json` preservation on `FileProbeState::IoError` across `stop_internal_with_probe`, `finalize_aborted_recording_with_probe`, and `recover_incomplete_with_probe`.
+- **Vitest unit tests (93 / +2)**: Added `src/media/themeStore.test.ts` verifying light default, theme persistence, and `document.documentElement` updates.
+- **CI Release Safety Suite**: Runs `scripts/test-release-scripts.mjs` on every commit verifying dummy `data/settings.json`, `data/downloads/fixture.txt`, and non-allowlisted paths fail while `server-php/data/.htaccess` passes.
+
 ## v0.2.39 (2026-12-23)
 Resolved all 3 remaining P2 recording-recovery issues from the v0.2.38 review (6th consecutive review with 0 P0 / 0 P1 issues and approved GitHub documentation unification).
 

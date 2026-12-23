@@ -1,3 +1,4 @@
+mod i18n;
 mod media;
 mod portable;
 mod transfer;
@@ -131,6 +132,10 @@ pub fn run() {
             transfer::transfer_receive_chunk,
             transfer::transfer_receive_finish,
             transfer::transfer_receive_abort,
+            i18n::i18n_list_language_packs,
+            i18n::i18n_save_language_pack,
+            i18n::i18n_export_language_template,
+            i18n::i18n_open_languages_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MeetDX desktop application");

@@ -62,14 +62,14 @@ MeetDX は以下の技術スタックで構成されています。
 
 ## 新しい言語・翻訳の提供方法
 
-MeetDX の UI 多言語辞書は現在 **`src/i18n/messages.ts`** に TypeScript オブジェクト（`MESSAGES`）として定義されています（外部 JSON ファイル読み込み方式ではありません）。
+MeetDX は FTPDX と同じ仕様の **外部 JSON 言語ファイル読み込み** に対応しています（標準の日本語 `ja`・英語 `en` は `src/i18n/messages.ts` に内蔵）。
 
-新しい言語を追加・翻訳改善する場合は、以下の手順で変更してください。
+新しい言語をすぐ試す・翻訳を提供する場合は、以下の手順で作成できます。
 
-1. `src/i18n/messages.ts` の `Locale` 型および `MESSAGES` に言語キーと全メッセージキーの翻訳を追加します（`MESSAGES.ja` と同一キー構成を保ってください）。
-2. `detectInitialLocale()` と `src/App.tsx` の言語切替 UI を必要に応じて更新します。
-3. `npm run typecheck` と `npm test` がエラーなく通過することを確認します。
-4. `docs/` や `README` の翻訳追加も歓迎します。
+1. MeetDX 画面右上の言語ドロップダウンから **「言語テンプレートを出力 (JSON)...」** を実行します（デスクトップ版は `<data_dir>/languages/template.json` へ出力、Web 版は JSON をダウンロード）。
+2. `code`（例: `"ko"`, `"zh-cn"`, `"fr"`）と `name`（例: `"한국어"`）を書き換え、`strings` 配下の文言を翻訳します。
+3. 言語メニューの **「言語ファイルを追加 (JSON)...」** から読み込むか、デスクトップ版の **「言語フォルダを開く」** で開いたフォルダへ `<code>.json` を配置して **「言語リストを再読込」** を実行すると即座に反映されます。
+4. 内蔵翻訳（`ja` / `en`）の改善や新しい翻訳ファイルの提供は Pull Request でお送りください。`npm run typecheck`・`npm test`・`cargo test` の通過を確認してください。
 
 ---
 

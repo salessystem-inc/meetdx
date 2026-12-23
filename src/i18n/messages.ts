@@ -1,8 +1,31 @@
-export type Locale = "ja" | "en";
+export type BuiltinLocale = "ja" | "en";
+export type Locale = string;
 
 export const MESSAGES = {
   ja: {
     appTitle: "MeetDX",
+    brandTagline: "オンライン会議を、もっと軽く、もっと自由に。",
+    previewStudioTitle: "カメラ・マイク事前チェック",
+    joinCardTitle: "会議に参加・作成",
+    themeSwitchDark: "ダークモードへ切替",
+    themeSwitchLight: "ライトモードへ切替",
+    themeLightTitle: "ライトモード",
+    themeDarkTitle: "ダークモード",
+    langMenuAriaLabel: "言語メニュー",
+    langMenuAddJson: "言語ファイルを追加 (JSON)...",
+    langMenuExportTemplate: "言語テンプレートを出力 (JSON)...",
+    langMenuOpenFolder: "言語フォルダを開く",
+    langMenuReload: "言語リストを再読込",
+    langAddedNotice: "言語ファイルを追加しました: {name} ({code})",
+    langTemplateExportedNotice: "言語テンプレートを出力しました: {path}",
+    langReloadedNotice: "言語リストを再読込しました（利用可能: {count} 言語）",
+    langFolderOpenedNotice: "言語フォルダを開きました: {path}",
+    langWebFolderHint: "Web 版では追加した言語 JSON をブラウザ内に保存します。「言語ファイルを追加 (JSON)...」から直接読み込めます。",
+    langImportError: "言語ファイルの読み込みに失敗しました: {detail}",
+    copiedBadge: "コピー済み",
+    toggleChatBtn: "チャット",
+    emptyChatHint: "メッセージや最大 512 MiB のファイルを P2P で直接共有できます。",
+    devicesSectionTitle: "使用デバイス",
     editionWeb: "Web 版",
     editionDesktop: "デスクトップ版 {version}",
     portableTag: "ポータブル",
@@ -99,6 +122,28 @@ export const MESSAGES = {
   },
   en: {
     appTitle: "MeetDX",
+    brandTagline: "Online meetings, lighter and freer.",
+    previewStudioTitle: "Audio & Video Preview",
+    joinCardTitle: "Join or Create a Meeting",
+    themeSwitchDark: "Switch to Dark Mode",
+    themeSwitchLight: "Switch to Light Mode",
+    themeLightTitle: "Light Mode",
+    themeDarkTitle: "Dark Mode",
+    langMenuAriaLabel: "Language Menu",
+    langMenuAddJson: "Add Language File (JSON)...",
+    langMenuExportTemplate: "Export Language Template (JSON)...",
+    langMenuOpenFolder: "Open Languages Folder",
+    langMenuReload: "Reload Language List",
+    langAddedNotice: "Language file added: {name} ({code})",
+    langTemplateExportedNotice: "Language template exported: {path}",
+    langReloadedNotice: "Reloaded language list ({count} languages available)",
+    langFolderOpenedNotice: "Opened languages folder: {path}",
+    langWebFolderHint: "Web Edition stores custom JSON languages in your browser. Use 'Add Language File (JSON)...' to import directly.",
+    langImportError: "Failed to import language file: {detail}",
+    copiedBadge: "Copied",
+    toggleChatBtn: "Chat",
+    emptyChatHint: "Share messages or files up to 512 MiB directly over P2P.",
+    devicesSectionTitle: "Devices",
     editionWeb: "Web Edition",
     editionDesktop: "Desktop {version}",
     portableTag: "Portable",
@@ -197,21 +242,193 @@ export const MESSAGES = {
 
 export type MessageKey = keyof typeof MESSAGES.ja;
 
+export interface ExternalLanguagePack {
+  code: string;
+  name: string;
+  strings: Record<string, string>;
+  file_path?: string | null;
+}
+
+export interface LanguageOption {
+  code: string;
+  name: string;
+  builtin: boolean;
+}
+
+const BUILTIN_LANGUAGES: ReadonlyArray<LanguageOption> = [
+  { code: "ja", name: "日本語", builtin: true },
+  { code: "en", name: "English", builtin: true },
+];
+
 const STORAGE_KEY = "meetdx_locale";
+const LANGUAGE_CODE_RE = /^[a-z0-9][a-z0-9_-]{1,15}$/;
+const MAX_LANGUAGE_JSON_CHARS = 2 * 1024 * 1024;
+
+const externalPacks = new Map<string, ExternalLanguagePack>();
+
+export function normalizeLanguageCode(raw: string): string {
+  const code = raw.trim().toLowerCase();
+  if (!LANGUAGE_CODE_RE.test(code)) {
+    throw new Error(
+      "Language code must be 2-16 ASCII characters (letters, digits, '-' or '_')."
+    );
+  }
+  if (code === "template") {
+    throw new Error("Language code 'template' is reserved.");
+  }
+  return code;
+}
+
+/**
+ * Parses an external language pack JSON string supporting BOTH:
+ *  - FTPDX standard nested schema: `{ "code": "ko", "name": "한국어", "strings": { ... } }`
+ *  - Flat schema: `{ "code": "ko", "name": "한국어", "joinRoom": "..." }`
+ */
+export function parseLanguagePackJson(
+  rawJson: string,
+  fallbackCode?: string
+): ExternalLanguagePack {
+  if (rawJson.length > MAX_LANGUAGE_JSON_CHARS) {
+    throw new Error("Language JSON file exceeds 2 MiB limit.");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON syntax: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Language JSON root must be an object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  const rawCode =
+    typeof obj.code === "string" && obj.code.trim() !== ""
+      ? obj.code
+      : fallbackCode;
+  if (!rawCode) {
+    throw new Error("Language JSON is missing required 'code' field.");
+  }
+  const code = normalizeLanguageCode(rawCode);
+  const name =
+    typeof obj.name === "string" && obj.name.trim() !== ""
+      ? obj.name.trim()
+      : code;
+
+  const strings: Record<string, string> = {};
+  if (
+    obj.strings &&
+    typeof obj.strings === "object" &&
+    !Array.isArray(obj.strings)
+  ) {
+    for (const [k, v] of Object.entries(obj.strings as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        strings[k] = v;
+      }
+    }
+  } else {
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === "code" || k === "name" || k === "_comment" || k === "version") {
+        continue;
+      }
+      if (typeof v === "string") {
+        strings[k] = v;
+      }
+    }
+  }
+
+  if (Object.keys(strings).length === 0) {
+    throw new Error("Language JSON must contain at least one translation string.");
+  }
+
+  return { code, name, strings };
+}
+
+export function registerExternalLanguagePacks(
+  packs: ReadonlyArray<ExternalLanguagePack>
+): LanguageOption[] {
+  externalPacks.clear();
+  for (const pack of packs) {
+    try {
+      const code = normalizeLanguageCode(pack.code);
+      externalPacks.set(code, {
+        code,
+        name: pack.name.trim() || code,
+        strings: { ...pack.strings },
+        file_path: pack.file_path ?? null,
+      });
+    } catch {
+      // Skip invalid entries gracefully
+    }
+  }
+  return getAvailableLanguages();
+}
+
+export function getAvailableLanguages(): LanguageOption[] {
+  const result: LanguageOption[] = BUILTIN_LANGUAGES.map((b) => {
+    const ext = externalPacks.get(b.code);
+    return ext ? { code: b.code, name: ext.name, builtin: true } : { ...b };
+  });
+
+  const extra = Array.from(externalPacks.values())
+    .filter((p) => p.code !== "ja" && p.code !== "en")
+    .sort((a, b) => a.code.localeCompare(b.code))
+    .map((p) => ({
+      code: p.code,
+      name: p.name,
+      builtin: false,
+    }));
+
+  return [...result, ...extra];
+}
+
+export function getLanguageDisplayName(locale: Locale): string {
+  const code = locale.trim().toLowerCase();
+  const ext = externalPacks.get(code);
+  if (ext) return ext.name;
+  const builtin = BUILTIN_LANGUAGES.find((b) => b.code === code);
+  return builtin ? builtin.name : locale;
+}
+
+export function isKnownLocale(locale: string): boolean {
+  const code = locale.trim().toLowerCase();
+  return code === "ja" || code === "en" || externalPacks.has(code);
+}
+
+/**
+ * Generates an FTPDX-compatible MeetDX language JSON template containing every UI key.
+ */
+export function buildLanguageTemplateJson(baseLocale: BuiltinLocale = "en"): string {
+  const baseStrings = baseLocale === "ja" ? MESSAGES.ja : MESSAGES.en;
+  const payload = {
+    _comment:
+      "MeetDX Language Template. Change 'code' (e.g. 'zh', 'ko', 'fr') and 'name', translate values under 'strings', and import via Language Menu -> Add Language File (JSON)...",
+    code: "xx",
+    name: "Custom Language",
+    strings: { ...baseStrings },
+  };
+  return JSON.stringify(payload, null, 2) + "\n";
+}
 
 export function detectInitialLocale(): Locale {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved === "ja" || saved === "en") return saved;
+    if (saved && saved.trim() !== "") {
+      return saved.trim().toLowerCase();
+    }
   } catch {
     // ignore
   }
-  return navigator.language.toLowerCase().startsWith("ja") ? "ja" : "en";
+  if (typeof navigator !== "undefined" && typeof navigator.language === "string") {
+    return navigator.language.toLowerCase().startsWith("ja") ? "ja" : "en";
+  }
+  return "ja";
 }
 
 export function saveLocale(locale: Locale): void {
   try {
-    localStorage.setItem(STORAGE_KEY, locale);
+    localStorage.setItem(STORAGE_KEY, locale.trim().toLowerCase());
   } catch {
     // ignore
   }
@@ -222,11 +439,23 @@ export function translate(
   key: MessageKey,
   params?: Record<string, string | number>
 ): string {
-  let text: string = MESSAGES[locale][key] ?? MESSAGES.en[key];
-  if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      text = text.replaceAll(`{${k}}`, String(v));
+  const code = locale.trim().toLowerCase();
+  const ext = externalPacks.get(code);
+  let text: string | undefined = ext?.strings[key];
+  if (text === undefined) {
+    if (code === "ja") {
+      text = MESSAGES.ja[key];
+    } else if (code === "en") {
+      text = MESSAGES.en[key];
+    } else {
+      text = MESSAGES.en[key];
     }
   }
-  return text;
+  let resolved = text ?? MESSAGES.en[key];
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      resolved = resolved.replaceAll(`{${k}}`, String(v));
+    }
+  }
+  return resolved;
 }

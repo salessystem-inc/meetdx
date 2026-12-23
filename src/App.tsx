@@ -1,8 +1,44 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BrandLogo,
+  CheckIcon,
+  ClockIcon,
+  CopyIcon,
+  DownloadIcon,
+  HandIcon,
+  LockIcon,
+  MessageSquareIcon,
+  MicIcon,
+  MicOffIcon,
+  PaperclipIcon,
+  PhoneOffIcon,
+  PlusIcon,
+  RecordIcon,
+  RefreshIcon,
+  ScreenShareIcon,
+  SendIcon,
+  ShieldCheckIcon,
+  SlidersIcon,
+  UnlockIcon,
+  UsersIcon,
+  VideoIcon,
+  VideoOffIcon,
+  VolumeIcon,
+  XIcon,
+} from "./components/Icons";
+import { LanguageThemeBar } from "./components/LanguageThemeBar";
+import {
+  exportLanguageTemplate,
+  importLanguagePackJson,
+  openLanguagesFolder,
+  reloadExternalLanguages,
+} from "./i18n/languageManager";
+import {
   detectInitialLocale,
+  getAvailableLanguages,
   saveLocale,
   translate,
+  type LanguageOption,
   type Locale,
   type MessageKey,
 } from "./i18n/messages";
@@ -39,6 +75,13 @@ import {
   loadPersistedSettings,
   savePersistedSettings,
 } from "./media/settingsStore";
+import {
+  applyThemeToDocument,
+  detectInitialTheme,
+  normalizeTheme,
+  saveTheme,
+  type ThemeMode,
+} from "./media/themeStore";
 import type { CaptureSourceInfo } from "./media/tauriNativeShare";
 import {
   DEFAULT_MAX_HISTORY_ITEMS,
@@ -65,11 +108,27 @@ interface ReactionToast {
   emoji: string;
 }
 
+function formatElapsedDuration(totalSec: number): string {
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function getInitialGlyph(label: string): string {
+  const clean = label.replace(/\(.*?\)/g, "").trim();
+  if (!clean) return "M";
+  return Array.from(clean)[0]?.toUpperCase() ?? "M";
+}
+
 const VideoTile: React.FC<{
   stream: MediaStream | null;
   label: string;
   placeholderText: string;
   tileTestId?: string;
+  isScreen?: boolean;
   muted?: boolean;
   forceVideoOff?: boolean;
   speakerId?: string;
@@ -83,6 +142,7 @@ const VideoTile: React.FC<{
   label,
   placeholderText,
   tileTestId,
+  isScreen = false,
   muted = false,
   forceVideoOff = false,
   speakerId = "",
@@ -118,7 +178,11 @@ const VideoTile: React.FC<{
     );
 
   return (
-    <div className="video-tile" data-testid={tileTestId}>
+    <div
+      className={`video-tile${isScreen ? " video-tile--screen" : ""}`}
+      data-testid={tileTestId}
+      data-tile-kind={isScreen ? "screen" : "camera"}
+    >
       {stream ? (
         <video
           ref={ref}
@@ -128,7 +192,12 @@ const VideoTile: React.FC<{
           className={hasVideo ? "" : "video-audio-only"}
         />
       ) : null}
-      {!hasVideo && <div className="video-placeholder">{placeholderText}</div>}
+      {!hasVideo && (
+        <div className="video-placeholder">
+          <div className="avatar-circle">{getInitialGlyph(label)}</div>
+          <span>{placeholderText}</span>
+        </div>
+      )}
       <div className="tile-footer">
         <span className="tile-label">{label}</span>
         <div className="tile-badges">
@@ -160,10 +229,18 @@ export const App: React.FC = () => {
   }, []);
 
   const [locale, setLocale] = useState<Locale>(() => detectInitialLocale());
+  const [availableLanguages, setAvailableLanguages] = useState<LanguageOption[]>(
+    () => getAvailableLanguages()
+  );
+  const [langRevision, setLangRevision] = useState(0);
+  const [theme, setTheme] = useState<ThemeMode>(() => detectInitialTheme());
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [callSeconds, setCallSeconds] = useState(0);
   const t = useCallback(
     (key: MessageKey, params?: Record<string, string | number>) =>
       translate(locale, key, params),
-    [locale]
+    [locale, langRevision]
   );
 
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
@@ -437,11 +514,16 @@ export const App: React.FC = () => {
   }, []);
 
   const persistCurrentSettings = useCallback(
-    (overrides?: { locale?: Locale; serverUrl?: string; displayName?: string }) => {
+    (overrides?: {
+      locale?: Locale;
+      theme?: ThemeMode;
+      serverUrl?: string;
+      displayName?: string;
+    }) => {
       void savePersistedSettings({
         display_name: overrides?.displayName ?? displayName,
         server_url: overrides?.serverUrl ?? apiBaseUrl,
-        theme: "light",
+        theme: overrides?.theme ?? theme,
         locale: overrides?.locale ?? locale,
         default_audio_muted: joinMutedAudio,
         default_video_muted: joinMutedVideo,
@@ -459,26 +541,144 @@ export const App: React.FC = () => {
       selectedCameraId,
       selectedMicId,
       selectedSpeakerId,
+      theme,
     ]
   );
 
-  const toggleLocale = () => {
-    const next: Locale = locale === "ja" ? "en" : "ja";
-    setLocale(next);
-    saveLocale(next);
-    persistCurrentSettings({ locale: next });
-  };
+  const handleSelectLocale = useCallback(
+    (next: Locale) => {
+      const normalized = next.trim().toLowerCase() || "ja";
+      setLocale(normalized);
+      saveLocale(normalized);
+      persistCurrentSettings({ locale: normalized });
+    },
+    [persistCurrentSettings]
+  );
+
+  const handleSelectTheme = useCallback(
+    (next: ThemeMode) => {
+      setTheme(next);
+      saveTheme(next);
+      persistCurrentSettings({ theme: next });
+    },
+    [persistCurrentSettings]
+  );
+
+  const handleImportLanguageFile = useCallback(
+    async (file: File) => {
+      setError("");
+      try {
+        const rawJson = await file.text();
+        const { pack, languages } = await importLanguagePackJson(rawJson, file.name);
+        setAvailableLanguages(languages);
+        setLangRevision((v) => v + 1);
+        setLocale(pack.code);
+        saveLocale(pack.code);
+        persistCurrentSettings({ locale: pack.code });
+        setNotice(
+          translate(pack.code, "langAddedNotice", {
+            name: pack.name,
+            code: pack.code,
+          })
+        );
+      } catch (err) {
+        setError(
+          t("langImportError", {
+            detail: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    },
+    [persistCurrentSettings, t]
+  );
+
+  const handleExportLanguageTemplate = useCallback(async () => {
+    setError("");
+    try {
+      const base = locale === "ja" ? "ja" : "en";
+      const out = await exportLanguageTemplate(base);
+      setNotice(t("langTemplateExportedNotice", { path: out.path }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [locale, t]);
+
+  const handleOpenLanguagesFolder = useCallback(async () => {
+    setError("");
+    try {
+      const res = await openLanguagesFolder();
+      if (res.opened && res.path) {
+        setNotice(t("langFolderOpenedNotice", { path: res.path }));
+      } else {
+        setNotice(t("langWebFolderHint"));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [t]);
+
+  const handleReloadLanguages = useCallback(async () => {
+    setError("");
+    try {
+      const languages = await reloadExternalLanguages();
+      setAvailableLanguages(languages);
+      setLangRevision((v) => v + 1);
+      setNotice(t("langReloadedNotice", { count: languages.length }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [t]);
+
+  useEffect(() => {
+    applyThemeToDocument(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (!inCall) {
+      setCallSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setCallSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [inCall]);
+
+  useEffect(() => {
+    if (!sharePickerOpen && !devicesModalOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setSharePickerOpen(false);
+        setDevicesModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sharePickerOpen, devicesModalOpen]);
 
   useEffect(() => {
     void fetchRuntimeInfo().then(setRuntime);
     void loadCoreRuntime().then((core) => setCoreIsWasm(core.isWasm));
+    void reloadExternalLanguages().then((langs) => {
+      setAvailableLanguages(langs);
+      setLangRevision((v) => v + 1);
+    });
     void loadPersistedSettings().then((saved) => {
       if (saved.server_url) setApiBaseUrl(saved.server_url);
       else if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
         setApiBaseUrl("");
       }
       if (saved.display_name) setDisplayName(saved.display_name);
-      if (saved.locale === "ja" || saved.locale === "en") setLocale(saved.locale);
+      if (saved.locale && saved.locale.trim() !== "") {
+        const restoredLocale = saved.locale.trim().toLowerCase();
+        setLocale(restoredLocale);
+        saveLocale(restoredLocale);
+      }
+      if (saved.theme === "light" || saved.theme === "dark") {
+        const restoredTheme = normalizeTheme(saved.theme);
+        setTheme(restoredTheme);
+        saveTheme(restoredTheme);
+      }
       setJoinMutedAudio(saved.default_audio_muted);
       setJoinMutedVideo(saved.default_video_muted);
       if (saved.preferred_video_device_id) setSelectedCameraId(saved.preferred_video_device_id);
@@ -645,6 +845,8 @@ export const App: React.FC = () => {
     } catch {
       setNotice(invite);
     }
+    setInviteCopied(true);
+    window.setTimeout(() => setInviteCopied(false), 2000);
   };
 
   const handleUnlockAudio = () => {
@@ -1070,21 +1272,79 @@ export const App: React.FC = () => {
   if (!inCall) {
     return (
       <div className="lobby-shell" data-testid="lobby-screen" data-core-wasm={coreIsWasm ? "true" : "false"}>
-        <div className="lobby-layout">
-          <div className="lobby-preview-panel">
-            <VideoTile
-              stream={localCameraStream}
-              label={`${displayName || "Guest"} ${t("youSuffix")}`}
-              placeholderText={t("videoOff")}
-              tileTestId="lobby-preview-tile"
-              muted
-              forceVideoOff={joinMutedVideo}
-              badges={[
-                ...(joinMutedAudio ? [t("mutedBadge")] : []),
-                ...(joinMutedVideo ? [t("videoOff")] : []),
-              ]}
+        <header className="lobby-topbar">
+          <div className="brand-group">
+            <BrandLogo size={34} />
+            <div className="brand-titles">
+              <h1>{t("appTitle")}</h1>
+              <span className="brand-tagline">{t("brandTagline")}</span>
+            </div>
+          </div>
+          <div className="lobby-header-right">
+            <span className="runtime-pill">{editionText}</span>
+            <span className="status-chip wasm">
+              <ShieldCheckIcon size={14} />
+              {coreIsWasm ? "Rust WASM" : "TS Core"}
+            </span>
+            <LanguageThemeBar
+              locale={locale}
+              languages={availableLanguages}
+              theme={theme}
+              t={t}
+              onSelectLocale={handleSelectLocale}
+              onImportLanguageFile={handleImportLanguageFile}
+              onExportTemplate={handleExportLanguageTemplate}
+              onOpenLanguagesFolder={handleOpenLanguagesFolder}
+              onReloadLanguages={handleReloadLanguages}
+              onSelectTheme={handleSelectTheme}
             />
+          </div>
+        </header>
+
+        <div className="lobby-layout">
+          <section className="lobby-preview-panel">
+            <div className="panel-heading">
+              <h2>
+                <VideoIcon size={17} />
+                {t("previewStudioTitle")}
+              </h2>
+            </div>
+
+            <div className="preview-stage-wrap">
+              <div className="preview-quick-controls">
+                <button
+                  type="button"
+                  className={`preview-quick-btn${joinMutedAudio ? " is-off" : ""}`}
+                  title={joinMutedAudio ? t("micOn") : t("micOff")}
+                  onClick={() => setJoinMutedAudio((v) => !v)}
+                >
+                  {joinMutedAudio ? <MicOffIcon size={15} /> : <MicIcon size={15} />}
+                </button>
+                <button
+                  type="button"
+                  className={`preview-quick-btn${joinMutedVideo ? " is-off" : ""}`}
+                  title={joinMutedVideo ? t("camOn") : t("camOff")}
+                  onClick={() => setJoinMutedVideo((v) => !v)}
+                >
+                  {joinMutedVideo ? <VideoOffIcon size={15} /> : <VideoIcon size={15} />}
+                </button>
+              </div>
+              <VideoTile
+                stream={localCameraStream}
+                label={`${displayName || "Guest"} ${t("youSuffix")}`}
+                placeholderText={t("videoOff")}
+                tileTestId="lobby-preview-tile"
+                muted
+                forceVideoOff={joinMutedVideo}
+                badges={[
+                  ...(joinMutedAudio ? [t("mutedBadge")] : []),
+                  ...(joinMutedVideo ? [t("videoOff")] : []),
+                ]}
+              />
+            </div>
+
             <div className="mic-meter-row">
+              <MicIcon size={15} />
               <span>{t("micLevelLabel")}</span>
               <div className="mic-meter-track">
                 <div
@@ -1096,7 +1356,10 @@ export const App: React.FC = () => {
 
             <div className="device-grid">
               <label className="field">
-                <span>{t("cameraLabel")}</span>
+                <span className="field-label">
+                  <VideoIcon size={14} />
+                  {t("cameraLabel")}
+                </span>
                 <select
                   value={selectedCameraId}
                   onChange={(e) => setSelectedCameraId(e.target.value)}
@@ -1111,7 +1374,10 @@ export const App: React.FC = () => {
               </label>
 
               <label className="field">
-                <span>{t("micLabel")}</span>
+                <span className="field-label">
+                  <MicIcon size={14} />
+                  {t("micLabel")}
+                </span>
                 <select
                   value={selectedMicId}
                   onChange={(e) => setSelectedMicId(e.target.value)}
@@ -1126,7 +1392,10 @@ export const App: React.FC = () => {
               </label>
 
               <label className="field">
-                <span>{t("speakerLabel")}</span>
+                <span className="field-label">
+                  <VolumeIcon size={14} />
+                  {t("speakerLabel")}
+                </span>
                 <select
                   value={selectedSpeakerId}
                   onChange={(e) => setSelectedSpeakerId(e.target.value)}
@@ -1159,17 +1428,14 @@ export const App: React.FC = () => {
                 <span>{t("joinMutedVideo")}</span>
               </label>
             </div>
-          </div>
+          </section>
 
-          <div className="lobby-card">
-            <div className="lobby-header">
-              <h1>{t("appTitle")}</h1>
-              <div className="lobby-header-right">
-                <span className="runtime-pill">{editionText}</span>
-                <button type="button" className="lang-btn" onClick={toggleLocale}>
-                  {locale === "ja" ? "EN" : "JA"}
-                </button>
-              </div>
+          <section className="lobby-card">
+            <div className="panel-heading">
+              <h2>
+                <UsersIcon size={17} />
+                {t("joinCardTitle")}
+              </h2>
             </div>
 
             {runtime?.isTauri && !apiBaseUrl.trim() && (
@@ -1203,6 +1469,7 @@ export const App: React.FC = () => {
                   onClick={handlePreflightCheck}
                   disabled={busy}
                 >
+                  <RefreshIcon size={14} />
                   {t("checkServer")}
                 </button>
               </div>
@@ -1229,7 +1496,8 @@ export const App: React.FC = () => {
                 />
                 {roomId.trim() && (
                   <button type="button" onClick={handleCopyInvite}>
-                    {t("copyInvite")}
+                    {inviteCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                    {inviteCopied ? t("copiedBadge") : t("copyInvite")}
                   </button>
                 )}
               </div>
@@ -1252,6 +1520,7 @@ export const App: React.FC = () => {
                 onClick={handleCreateRoom}
                 disabled={busy}
               >
+                <PlusIcon size={16} />
                 {t("createRoom")}
               </button>
               <button
@@ -1261,25 +1530,48 @@ export const App: React.FC = () => {
                 onClick={handleJoin}
                 disabled={busy}
               >
+                <VideoIcon size={16} />
                 {t("joinRoom")}
               </button>
             </div>
-          </div>
+          </section>
         </div>
       </div>
     );
   }
 
+  const remotePeerList = peers.filter(
+    (p) => p.peer_id !== clientRef.current?.peerId
+  );
+  const remoteScreenActive = remotePeerList.some((peer) =>
+    (remoteStreams[peer.peer_id] ?? []).some(
+      (st, idx) => (streamKinds[st.id] ?? (idx === 0 ? "camera" : "screen")) === "screen"
+    )
+  );
+  const hasAnyScreen = Boolean(activeShare) || remoteScreenActive;
+  const totalVisibleTiles =
+    1 +
+    (activeShare ? 1 : 0) +
+    remotePeerList.reduce(
+      (sum, peer) => sum + Math.max(1, (remoteStreams[peer.peer_id] ?? []).length),
+      0
+    );
+  const tileCountBucket =
+    totalVisibleTiles <= 1 ? "1" : totalVisibleTiles === 2 ? "2" : "many";
+  const sidebarBadgeCount = chatLog.length + transfers.length;
+
   return (
     <div className="call-shell" data-testid="call-screen" data-core-wasm={coreIsWasm ? "true" : "false"}>
       <header className="call-header">
         <div className="call-header-left">
-          <strong>{t("appTitle")}</strong>
+          <BrandLogo size={26} />
+          <strong className="call-brand-title">{t("appTitle")}</strong>
           <span className="room-code" data-testid="active-room-id">
             Room: {roomId}
           </span>
           <button type="button" className="small-btn" onClick={handleCopyInvite}>
-            {t("copyInvite")}
+            {inviteCopied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+            {inviteCopied ? t("copiedBadge") : t("copyInvite")}
           </button>
           {isHost && (
             <button
@@ -1288,43 +1580,99 @@ export const App: React.FC = () => {
               data-testid="toggle-lock-btn"
               onClick={() => void toggleRoomLock()}
             >
+              {roomLocked ? <UnlockIcon size={13} /> : <LockIcon size={13} />}
               {roomLocked ? t("unlockRoom") : t("lockRoom")}
             </button>
           )}
         </div>
         <div className="header-status">
-          {roomLocked && <span className="status-chip">{t("roomLockedBadge")}</span>}
+          <span className="status-chip">
+            <ClockIcon size={13} />
+            {formatElapsedDuration(callSeconds)}
+          </span>
+          {roomLocked && (
+            <span className="status-chip locked">
+              <LockIcon size={13} />
+              {t("roomLockedBadge")}
+            </span>
+          )}
           <span
             className="status-chip"
             data-testid="cadence-chip"
             data-cadence={cadence}
           >
+            <span
+              className={`status-dot ${cadence === "idle_heartbeat" ? "stable" : "connecting"}`}
+            />
             {cadence === "idle_heartbeat" ? t("statusStable") : t("statusConnecting")}
           </span>
-          <span className="status-chip" data-testid="core-runtime-chip" data-core-wasm={coreIsWasm ? "true" : "false"}>
+          <span
+            className="status-chip wasm"
+            data-testid="core-runtime-chip"
+            data-core-wasm={coreIsWasm ? "true" : "false"}
+          >
             {coreIsWasm ? "Rust WASM" : "TS Core"}
           </span>
           <span className="status-chip" data-testid="participants-chip">
+            <UsersIcon size={13} />
             {t("participantsCount", { count: peers.length })}
           </span>
           {recordingPhase === "recording" && <span className="status-chip rec">● REC</span>}
-          <button type="button" className="lang-btn" onClick={toggleLocale}>
-            {locale === "ja" ? "EN" : "JA"}
+          <button
+            type="button"
+            className="small-btn"
+            data-testid="toggle-sidebar-btn"
+            onClick={() => setSidebarOpen((v) => !v)}
+          >
+            <MessageSquareIcon size={13} />
+            {t("toggleChatBtn")}
+            {sidebarBadgeCount > 0 ? ` (${sidebarBadgeCount})` : ""}
           </button>
+          <LanguageThemeBar
+            locale={locale}
+            languages={availableLanguages}
+            theme={theme}
+            t={t}
+            onSelectLocale={handleSelectLocale}
+            onImportLanguageFile={handleImportLanguageFile}
+            onExportTemplate={handleExportLanguageTemplate}
+            onOpenLanguagesFolder={handleOpenLanguagesFolder}
+            onReloadLanguages={handleReloadLanguages}
+            onSelectTheme={handleSelectTheme}
+          />
         </div>
       </header>
 
       {audioBlocked && (
         <button type="button" className="banner audio-unlock" onClick={handleUnlockAudio}>
+          <VolumeIcon size={16} />
           {t("enableAudioPrompt")}
         </button>
       )}
-      {notice && <div className="banner info" data-testid="notice-banner">{notice}</div>}
-      {error && <div className="banner error" data-testid="error-banner">{error}</div>}
-      {renderRecordingActionBanners()}
+      <div className="banner-stack">
+        {notice && <div className="banner info" data-testid="notice-banner">{notice}</div>}
+        {error && <div className="banner error" data-testid="error-banner">{error}</div>}
+        {renderRecordingActionBanners()}
+      </div>
 
-      <div className="call-body">
-        <main className="stage-grid">
+      <div className={`call-body${sidebarOpen ? "" : " sidebar-closed"}`}>
+        <main
+          className="stage-grid"
+          data-tile-count={tileCountBucket}
+          data-has-screen={hasAnyScreen ? "true" : "false"}
+        >
+          {activeShare && (
+            <VideoTile
+              stream={activeShare.stream}
+              label={t("screenShareLabel", {
+                mode: activeShare.isNative ? "Native" : "Web",
+              })}
+              placeholderText={t("videoOff")}
+              tileTestId="local-screen-tile"
+              isScreen
+              muted
+            />
+          )}
           <VideoTile
             stream={localCameraStream}
             label={`${displayName} ${t("youSuffix")}`}
@@ -1337,78 +1685,66 @@ export const App: React.FC = () => {
               ...(handRaised ? [t("handBadge")] : []),
             ]}
           />
-          {activeShare && (
-            <VideoTile
-              stream={activeShare.stream}
-              label={t("screenShareLabel", {
-                mode: activeShare.isNative ? "Native" : "Web",
-              })}
-              placeholderText={t("videoOff")}
-              tileTestId="local-screen-tile"
-              muted
-            />
-          )}
-          {peers
-            .filter((p) => p.peer_id !== clientRef.current?.peerId)
-            .flatMap((peer) => {
-              const streams = remoteStreams[peer.peer_id] ?? [];
-              const tm = telemetry[peer.peer_id];
-              const badges: string[] = [];
-              if (peer.audio_muted) badges.push(t("mutedBadge"));
-              if (peer.hand_raised) badges.push(t("handBadge"));
-              if (tm && tm.routeClass !== "unknown") {
-                badges.push(
-                  tm.currentRoundTripTimeMs !== null
-                    ? `${tm.routeClass} ${tm.currentRoundTripTimeMs}ms`
-                    : tm.routeClass
-                );
-              }
-              if (streams.length === 0) {
-                return [
-                  <VideoTile
-                    key={peer.peer_id}
-                    stream={null}
-                    label={peer.display_name}
-                    placeholderText={t("videoOff")}
-                    tileTestId="remote-video-tile"
-                    speakerId={selectedSpeakerId}
-                    badges={badges}
-                    actionLabel={isHost ? t("kickPeer") : undefined}
-                    actionTestId={`kick-btn-${peer.display_name}`}
-                    onAction={isHost ? () => void handleKickPeer(peer.peer_id) : undefined}
-                  />,
-                ];
-              }
-              return streams.map((st, idx) => {
-                const kind: StreamKind =
-                  streamKinds[st.id] ?? (idx === 0 ? "camera" : "screen");
-                const isScreen = kind === "screen";
-                return (
-                  <VideoTile
-                    key={`${peer.peer_id}_${st.id}`}
-                    stream={st}
-                    label={
-                      isScreen
-                        ? `${peer.display_name} (${t("shareStart")})`
-                        : peer.display_name
-                    }
-                    placeholderText={t("videoOff")}
-                    tileTestId={isScreen ? "remote-screen-tile" : "remote-video-tile"}
-                    forceVideoOff={!isScreen && peer.video_muted}
-                    speakerId={selectedSpeakerId}
-                    badges={!isScreen ? badges : []}
-                    actionLabel={!isScreen && isHost ? t("kickPeer") : undefined}
-                    actionTestId={`kick-btn-${peer.display_name}`}
-                    onAction={
-                      !isScreen && isHost
-                        ? () => void handleKickPeer(peer.peer_id)
-                        : undefined
-                    }
-                    onAutoplayBlocked={() => setAudioBlocked(true)}
-                  />
-                );
-              });
-            })}
+          {remotePeerList.flatMap((peer) => {
+            const streams = remoteStreams[peer.peer_id] ?? [];
+            const tm = telemetry[peer.peer_id];
+            const badges: string[] = [];
+            if (peer.audio_muted) badges.push(t("mutedBadge"));
+            if (peer.hand_raised) badges.push(t("handBadge"));
+            if (tm && tm.routeClass !== "unknown") {
+              badges.push(
+                tm.currentRoundTripTimeMs !== null
+                  ? `${tm.routeClass} ${tm.currentRoundTripTimeMs}ms`
+                  : tm.routeClass
+              );
+            }
+            if (streams.length === 0) {
+              return [
+                <VideoTile
+                  key={peer.peer_id}
+                  stream={null}
+                  label={peer.display_name}
+                  placeholderText={t("videoOff")}
+                  tileTestId="remote-video-tile"
+                  speakerId={selectedSpeakerId}
+                  badges={badges}
+                  actionLabel={isHost ? t("kickPeer") : undefined}
+                  actionTestId={`kick-btn-${peer.display_name}`}
+                  onAction={isHost ? () => void handleKickPeer(peer.peer_id) : undefined}
+                />,
+              ];
+            }
+            return streams.map((st, idx) => {
+              const kind: StreamKind =
+                streamKinds[st.id] ?? (idx === 0 ? "camera" : "screen");
+              const isScreen = kind === "screen";
+              return (
+                <VideoTile
+                  key={`${peer.peer_id}_${st.id}`}
+                  stream={st}
+                  label={
+                    isScreen
+                      ? `${peer.display_name} (${t("shareStart")})`
+                      : peer.display_name
+                  }
+                  placeholderText={t("videoOff")}
+                  tileTestId={isScreen ? "remote-screen-tile" : "remote-video-tile"}
+                  isScreen={isScreen}
+                  forceVideoOff={!isScreen && peer.video_muted}
+                  speakerId={selectedSpeakerId}
+                  badges={!isScreen ? badges : []}
+                  actionLabel={!isScreen && isHost ? t("kickPeer") : undefined}
+                  actionTestId={`kick-btn-${peer.display_name}`}
+                  onAction={
+                    !isScreen && isHost
+                      ? () => void handleKickPeer(peer.peer_id)
+                      : undefined
+                  }
+                  onAutoplayBlocked={() => setAudioBlocked(true)}
+                />
+              );
+            });
+          })}
 
           {reactions.length > 0 && (
             <div className="reaction-overlay">
@@ -1422,179 +1758,262 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        <aside className="chat-panel">
-          <div className="chat-header">{t("chatHeader")}</div>
-          <div className="chat-messages" data-testid="chat-messages">
-            {chatLog.map((m) => (
-              <div key={m.id} className="chat-item" data-testid="chat-item">
-                <div className="chat-sender">
-                  {peerNameMap[m.sender_id] ?? m.sender_id.slice(0, 6)}
+        {sidebarOpen && (
+          <aside className="chat-panel">
+            <div className="chat-header">
+              <span className="chat-header-title">
+                <MessageSquareIcon size={15} />
+                {t("chatHeader")}
+              </span>
+              {sidebarBadgeCount > 0 && (
+                <span className="chat-count-pill">{sidebarBadgeCount}</span>
+              )}
+            </div>
+            <div className="chat-messages" data-testid="chat-messages">
+              {chatLog.length === 0 && transfers.length === 0 && (
+                <div className="chat-empty">
+                  <MessageSquareIcon size={26} />
+                  <span>{t("emptyChatHint")}</span>
                 </div>
-                <div className="chat-text">{m.text}</div>
-              </div>
-            ))}
-            {transfers.map((ft) => {
-              const pct = ft.size > 0 ? Math.round((ft.transferred / ft.size) * 100) : 100;
-              return (
-                <div
-                  key={ft.id}
-                  className="transfer-card"
-                  data-testid={`transfer-card-${ft.direction}`}
-                  data-status={ft.status}
-                >
-                  <div className="transfer-title">
-                    <strong>{ft.name}</strong>
-                    <span>
-                      {ft.status === "queued"
-                        ? t("fileQueued")
-                        : ft.direction === "send"
-                          ? `${t("fileSending")} (${pct}%)`
-                          : `${t("fileReceiving")} (${pct}%)`}
-                    </span>
+              )}
+              {chatLog.map((m) => {
+                const isSelf = m.sender_id === clientRef.current?.peerId;
+                return (
+                  <div
+                    key={m.id}
+                    className={`chat-item${isSelf ? " chat-item--self" : ""}`}
+                    data-testid="chat-item"
+                  >
+                    <div className="chat-sender">
+                      {peerNameMap[m.sender_id] ?? m.sender_id.slice(0, 6)}
+                    </div>
+                    <div className="chat-text">{m.text}</div>
                   </div>
-                  <div className="transfer-meta">
-                    {ft.status === "awaiting_ack" && (
-                      <span className="pending-text">{t("fileAwaitingAck")}</span>
-                    )}
-                    {ft.status === "verified" && (
-                      <span className="ok-text" data-testid="transfer-verified">
-                        {t("fileVerified")}
+                );
+              })}
+              {transfers.map((ft) => {
+                const pct = ft.size > 0 ? Math.round((ft.transferred / ft.size) * 100) : 100;
+                return (
+                  <div
+                    key={ft.id}
+                    className="transfer-card"
+                    data-testid={`transfer-card-${ft.direction}`}
+                    data-status={ft.status}
+                  >
+                    <div className="transfer-title">
+                      <strong>{ft.name}</strong>
+                      <span>
+                        {ft.status === "queued"
+                          ? t("fileQueued")
+                          : ft.direction === "send"
+                            ? `${t("fileSending")} (${pct}%)`
+                            : `${t("fileReceiving")} (${pct}%)`}
                       </span>
-                    )}
-                    {ft.status === "download_started" && (
-                      <span className="ok-text" data-testid="transfer-download-started">
-                        {t("fileDownloadStarted")}
-                      </span>
-                    )}
-                    {ft.status === "saved" && (
-                      <span className="ok-text" data-testid="transfer-saved">
-                        {t("fileSaved")}
-                      </span>
-                    )}
-                    {ft.status === "released" && (
-                      <span className="pending-text" data-testid="transfer-released">
-                        {t("fileReleased")}
-                      </span>
-                    )}
-                    {ft.status === "failed" && (
-                      <span className="err-text">
-                        {t("fileFailed", { error: ft.error ?? "error" })}
-                      </span>
-                    )}
-                    {ft.savedPath && <div className="saved-path">{ft.savedPath}</div>}
-                    {ft.downloadUrl && (
-                      <div className="transfer-actions">
-                        <a
-                          href={ft.downloadUrl}
-                          download={ft.name}
-                          className="download-link"
-                          onClick={() => fileTransferRef.current?.markDownloadStarted(ft.id)}
-                        >
-                          {t("fileDownload")}
-                        </a>
-                        <button
-                          type="button"
-                          className="small-btn"
-                          onClick={() => {
-                            const ctrl = fileTransferRef.current;
-                            if (!ctrl) return;
-                            const confirmMsg = ctrl.isDownloadStarted(ft.id)
-                              ? t("fileReleaseConfirmStarted")
-                              : t("fileReleaseConfirm");
-                            if (!window.confirm(confirmMsg)) {
-                              return;
-                            }
-                            ctrl.releaseDownloadUrl(ft.id);
-                          }}
-                        >
-                          {t("fileReleaseBtn")}
-                        </button>
-                      </div>
-                    )}
+                    </div>
+                    <div className="transfer-progress-bar">
+                      <div
+                        className="transfer-progress-fill"
+                        style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                      />
+                    </div>
+                    <div className="transfer-meta">
+                      {ft.status === "awaiting_ack" && (
+                        <span className="pending-text">{t("fileAwaitingAck")}</span>
+                      )}
+                      {ft.status === "verified" && (
+                        <span className="ok-text" data-testid="transfer-verified">
+                          {t("fileVerified")}
+                        </span>
+                      )}
+                      {ft.status === "download_started" && (
+                        <span className="ok-text" data-testid="transfer-download-started">
+                          {t("fileDownloadStarted")}
+                        </span>
+                      )}
+                      {ft.status === "saved" && (
+                        <span className="ok-text" data-testid="transfer-saved">
+                          {t("fileSaved")}
+                        </span>
+                      )}
+                      {ft.status === "released" && (
+                        <span className="pending-text" data-testid="transfer-released">
+                          {t("fileReleased")}
+                        </span>
+                      )}
+                      {ft.status === "failed" && (
+                        <span className="err-text">
+                          {t("fileFailed", { error: ft.error ?? "error" })}
+                        </span>
+                      )}
+                      {ft.savedPath && <div className="saved-path">{ft.savedPath}</div>}
+                      {ft.downloadUrl && (
+                        <div className="transfer-actions">
+                          <a
+                            href={ft.downloadUrl}
+                            download={ft.name}
+                            className="download-link"
+                            onClick={() => fileTransferRef.current?.markDownloadStarted(ft.id)}
+                          >
+                            <DownloadIcon size={13} />
+                            {t("fileDownload")}
+                          </a>
+                          <button
+                            type="button"
+                            className="small-btn"
+                            onClick={() => {
+                              const ctrl = fileTransferRef.current;
+                              if (!ctrl) return;
+                              const confirmMsg = ctrl.isDownloadStarted(ft.id)
+                                ? t("fileReleaseConfirmStarted")
+                                : t("fileReleaseConfirm");
+                              if (!window.confirm(confirmMsg)) {
+                                return;
+                              }
+                              ctrl.releaseDownloadUrl(ft.id);
+                            }}
+                          >
+                            {t("fileReleaseBtn")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-          <form className="chat-form" onSubmit={handleSendChat}>
-            <input
-              data-testid="chat-input"
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder={t("chatPlaceholder")}
-            />
-            <button type="submit" data-testid="chat-send-btn">
-              {t("send")}
-            </button>
-          </form>
-        </aside>
+                );
+              })}
+            </div>
+            <form className="chat-form" onSubmit={handleSendChat}>
+              <input
+                data-testid="chat-input"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={t("chatPlaceholder")}
+              />
+              <button type="submit" className="primary" data-testid="chat-send-btn">
+                <SendIcon size={15} />
+                {t("send")}
+              </button>
+            </form>
+          </aside>
+        )}
       </div>
 
       <footer className="control-bar">
-        <button type="button" onClick={toggleAudio}>
-          {audioMuted ? t("micOn") : t("micOff")}
-        </button>
-        <button type="button" onClick={toggleVideo}>
-          {videoMuted ? t("camOn") : t("camOff")}
-        </button>
-        <button
-          type="button"
-          data-testid="screen-share-btn"
-          disabled={screenSharePhase === "starting" || screenSharePhase === "stopping"}
-          onClick={openOrStopScreenShare}
-        >
-          {screenSharePhase === "sharing" ? t("shareStop") : t("shareStart")}
-        </button>
-        <button
-          type="button"
-          data-testid="record-btn"
-          disabled={recordingPhase === "starting" || recordingPhase === "stopping"}
-          onClick={toggleRecording}
-        >
-          {recordingPhase === "recording" ? t("recStop") : t("recStart")}
-        </button>
-        <button type="button" onClick={() => fileInputRef.current?.click()}>
-          {t("sendFile")}
-        </button>
-        <input
-          ref={fileInputRef}
-          data-testid="file-upload-input"
-          type="file"
-          style={{ display: "none" }}
-          onChange={handleFileSelected}
-        />
-        <button type="button" onClick={toggleHand}>
-          {handRaised ? t("handLower") : t("handRaise")}
-        </button>
-        <div className="reaction-bar">
-          {["👍", "👏", "🎉"].map((emoji) => (
-            <button
-              key={emoji}
-              type="button"
-              className="small-btn"
-              onClick={() => clientRef.current?.sendReaction(emoji)}
-            >
-              {emoji}
-            </button>
-          ))}
+        <div className="control-group">
+          <button
+            type="button"
+            className={`ctrl-btn${audioMuted ? " is-muted" : ""}`}
+            onClick={toggleAudio}
+          >
+            {audioMuted ? <MicOffIcon size={17} /> : <MicIcon size={17} />}
+            {audioMuted ? t("micOn") : t("micOff")}
+          </button>
+          <button
+            type="button"
+            className={`ctrl-btn${videoMuted ? " is-muted" : ""}`}
+            onClick={toggleVideo}
+          >
+            {videoMuted ? <VideoOffIcon size={17} /> : <VideoIcon size={17} />}
+            {videoMuted ? t("camOn") : t("camOff")}
+          </button>
+          <button
+            type="button"
+            className="ctrl-btn"
+            onClick={() => setDevicesModalOpen(true)}
+          >
+            <SlidersIcon size={17} />
+            {t("devicesBtn")}
+          </button>
         </div>
-        <button type="button" onClick={() => setDevicesModalOpen(true)}>
-          {t("devicesBtn")}
-        </button>
-        <button
-          type="button"
-          className="danger"
-          data-testid="leave-btn"
-          onClick={handleLeave}
-        >
-          {t("leave")}
-        </button>
+
+        <span className="control-divider" aria-hidden="true" />
+
+        <div className="control-group">
+          <button
+            type="button"
+            className={`ctrl-btn${screenSharePhase === "sharing" ? " is-active" : ""}`}
+            data-testid="screen-share-btn"
+            disabled={screenSharePhase === "starting" || screenSharePhase === "stopping"}
+            onClick={openOrStopScreenShare}
+          >
+            <ScreenShareIcon size={17} />
+            {screenSharePhase === "sharing" ? t("shareStop") : t("shareStart")}
+          </button>
+          <button
+            type="button"
+            className={`ctrl-btn${recordingPhase === "recording" ? " is-recording" : ""}`}
+            data-testid="record-btn"
+            disabled={recordingPhase === "starting" || recordingPhase === "stopping"}
+            onClick={toggleRecording}
+          >
+            <RecordIcon size={17} />
+            {recordingPhase === "recording" ? t("recStop") : t("recStart")}
+          </button>
+          <button
+            type="button"
+            className="ctrl-btn"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <PaperclipIcon size={17} />
+            {t("sendFile")}
+          </button>
+          <input
+            ref={fileInputRef}
+            data-testid="file-upload-input"
+            type="file"
+            style={{ display: "none" }}
+            onChange={handleFileSelected}
+          />
+          <button
+            type="button"
+            className={`ctrl-btn${handRaised ? " is-hand" : ""}`}
+            onClick={toggleHand}
+          >
+            <HandIcon size={17} />
+            {handRaised ? t("handLower") : t("handRaise")}
+          </button>
+          <div className="reaction-bar">
+            {["👍", "👏", "🎉"].map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                className="reaction-btn"
+                onClick={() => clientRef.current?.sendReaction(emoji)}
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <span className="control-divider" aria-hidden="true" />
+
+        <div className="control-group">
+          <button
+            type="button"
+            className="danger ctrl-leave"
+            data-testid="leave-btn"
+            onClick={handleLeave}
+          >
+            <PhoneOffIcon size={17} />
+            {t("leave")}
+          </button>
+        </div>
       </footer>
 
       {sharePickerOpen && (
         <div className="modal-backdrop" onClick={() => setSharePickerOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h2>{t("pickerTitle")}</h2>
+            <div className="modal-header">
+              <h2>{t("pickerTitle")}</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t("close")}
+                onClick={() => setSharePickerOpen(false)}
+              >
+                <XIcon size={16} />
+              </button>
+            </div>
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -1630,9 +2049,22 @@ export const App: React.FC = () => {
       {devicesModalOpen && (
         <div className="modal-backdrop" onClick={() => setDevicesModalOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h2>{t("devicesModalTitle")}</h2>
+            <div className="modal-header">
+              <h2>{t("devicesModalTitle")}</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={t("close")}
+                onClick={() => setDevicesModalOpen(false)}
+              >
+                <XIcon size={16} />
+              </button>
+            </div>
             <label className="field">
-              <span>{t("cameraLabel")}</span>
+              <span className="field-label">
+                <VideoIcon size={14} />
+                {t("cameraLabel")}
+              </span>
               <select
                 value={selectedCameraId}
                 onChange={(e) =>
@@ -1648,7 +2080,10 @@ export const App: React.FC = () => {
               </select>
             </label>
             <label className="field">
-              <span>{t("micLabel")}</span>
+              <span className="field-label">
+                <MicIcon size={14} />
+                {t("micLabel")}
+              </span>
               <select
                 value={selectedMicId}
                 onChange={(e) =>
@@ -1664,7 +2099,10 @@ export const App: React.FC = () => {
               </select>
             </label>
             <label className="field">
-              <span>{t("speakerLabel")}</span>
+              <span className="field-label">
+                <VolumeIcon size={14} />
+                {t("speakerLabel")}
+              </span>
               <select
                 value={selectedSpeakerId}
                 onChange={(e) => setSelectedSpeakerId(e.target.value)}
@@ -1678,7 +2116,7 @@ export const App: React.FC = () => {
               </select>
             </label>
             <div className="modal-footer">
-              <button type="button" onClick={() => setDevicesModalOpen(false)}>
+              <button type="button" className="primary" onClick={() => setDevicesModalOpen(false)}>
                 {t("close")}
               </button>
             </div>

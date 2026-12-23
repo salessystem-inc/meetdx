@@ -62,14 +62,14 @@ MeetDX is built with the following toolchain:
 
 ## Contributing New Languages & Translations
 
-MeetDX UI translations are currently defined as a typed TypeScript dictionary (`MESSAGES`) inside **`src/i18n/messages.ts`** (not external JSON language packs).
+MeetDX supports FTPDX-compatible **external JSON language packs** alongside built-in Japanese (`ja`) and English (`en`) dictionaries in `src/i18n/messages.ts`.
 
-To add or improve a language:
+To create, test, or contribute a new language:
 
-1. Add the locale identifier to the `Locale` union type and provide all keys in `MESSAGES` inside `src/i18n/messages.ts` (matching the key set of `MESSAGES.ja` / `MESSAGES.en`).
-2. Update `detectInitialLocale()` and the language switcher in `src/App.tsx` if adding a third locale.
-3. Verify `npm run typecheck` and `npm test` pass cleanly.
-4. Documentation translations under `docs/` are also welcome.
+1. Open the top-right language dropdown in MeetDX and click **"Export Language Template (JSON)..."** (Desktop writes `<data_dir>/languages/template.json`; Web downloads `meetdx-language-template.json`).
+2. Set `code` (e.g. `"ko"`, `"zh-cn"`, `"fr"`) and `name` (e.g. `"한국어"`), then translate the entries under `strings`.
+3. Import via **"Add Language File (JSON)..."**, or place `<code>.json` into the folder opened by **"Open Languages Folder"** and click **"Reload Language List"** to preview immediately.
+4. Submit improvements to built-in `ja`/`en` translations or new language files via Pull Request after verifying `npm run typecheck`, `npm test`, and `cargo test`.
 
 ---
 

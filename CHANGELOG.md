@@ -4,6 +4,48 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.3.1 (2026-12-23)
+姉妹製品 FTPDX と同一仕様・同一 UI/UX の言語ドロップダウンメニュー（外部 JSON 言語ファイル追加・テンプレート出力・言語フォルダを開く・言語リスト再読込）および太陽／月 2 ボタン式テーマ切替を実装したリリースです。
+
+### 多言語管理・UI/UX の FTPDX 統一
+- **FTPDX 準拠の言語＆テーマツールバー (`src/components/LanguageThemeBar.tsx`, `src/styles.css`, `src/App.tsx`)**:
+  - ロビー・通話画面の右上へ `[地球儀] 日本語 ▾ | [☀️] [🌙]` 構成を実装。太陽（ライトモード）・月（ダークモード）の 2 つの独立ボタンで現在アクティブなテーマを視覚強調表示。
+  - 言語ドロップダウン内に選択チェックボックス付きの言語一覧（`日本語 (ja)`・`English (en)`・追加済み JSON 言語）と、区切り線以下の 4 メニュー項目（`言語ファイルを追加 (JSON)...` / `言語テンプレートを出力 (JSON)...` / `言語フォルダを開く` / `言語リストを再読込`）を実装。
+- **外部 JSON 言語ファイル管理エンジン (`src/i18n/messages.ts`, `src/i18n/languageManager.ts`, `src-tauri/src/i18n.rs`, `src-tauri/src/lib.rs`)**:
+  - FTPDX 標準の `{ "code", "name", "strings": { ... } }` 形式およびフラット JSON 形式の双方に対応し、未翻訳キーは自動で英語（`en`）へフォールバック。
+  - デスクトップ版は Rust の新設コマンド（`i18n_list_language_packs` / `i18n_save_language_pack` / `i18n_export_language_template` / `i18n_open_languages_folder`）により `<data_dir>/languages/` へ原子的保存・`template.json` 出力・OS ファイルマネージャ（Explorer / Finder / xdg-open）でのフォルダ起動・再スキャンに対応（パストラバーサルおよび 2 MiB 超過拒否付き）。
+  - Web 版でも同じメニューから JSON インポート（`localStorage` 永続化）・`meetdx-language-template.json` ダウンロード・再読込が可能。
+- **ドキュメント更新**: `CONTRIBUTING.md` / `CONTRIBUTING.en.md`・`README.md` / `README.en.md`・`docs/` を外部 JSON 言語パック仕様および `v0.3.1`（代表 OS 計 178 テスト）へ更新。
+
+### CI・回帰テスト拡充（代表 OS 計 178 件）
+- **Rust Tauri 単体テスト（36 件 / +4 件）**: `src-tauri/src/i18n.rs` にパストラバーサル／不正コード拒否、保存＆一覧取得（`template.json`・破損 JSON スキップ）、ネスト／フラット JSON 解析、テンプレート原子的出力の 4 テストを追加。
+- **Vitest ユニットテスト（98 件 / +5 件）**: `src/i18n/messages.test.ts` に内蔵 JA/EN 補間、ネスト＆フラット JSON 解析・不正コード拒否、カスタムパック登録＆英語フォールバック＆全キー網羅テンプレート検証、Web `localStorage` 永続化＆再読込、Tauri コマンド連携の 5 テストを追加。
+
+## v0.3.0 (2026-12-23)
+FTPDX レベルのリッチな UI/UX・レイアウト刷新（ライト／ダークテーマ切替・SVG アイコン・画面共有スポットライト・転送プログレスバー）と、v0.2.39 徹底レビューの全 4 項目（P1 1 件・P2 3 件）をすべて解消した v0.3 シリーズ初回リリースです。
+
+### UI/UX・デザイン刷新（FTPDX レベル品質・既存機能完全維持）
+- **ライト／ダークモード切替（既定ライト、`src/media/themeStore.ts`, `src/styles.css`, `src/App.tsx`）**: ロビー・通話画面ヘッダーの太陽／月ボタン（`data-testid="theme-toggle-btn"`）で即座にテーマを切替・永続化。ライト／ダーク両対応の CSS デザインシステム（エレベーション影・ガラスモーフィックコントロールバー・フォーカスリング・洗練された余白設計）へ全面刷新。
+- **インライン SVG アイコンセット新設 (`src/components/Icons.tsx`)**: 外部依存ゼロで全ボタン・デバイス項目・ステータスチップ・ブランドロゴに鮮明なベクターアイコンを統一適用。
+- **ロビー画面リッチ化**: ブランドロゴ＋キャッチコピーのトップバー、プレビュー映像上のクイックミュート／カメラ切替ボタン、カメラ OFF 時のイニシャルアバター表示、グラデーションマイクレベルメーター、招待 URL コピー完了バッジ（`コピー済み`）を追加。
+- **通話画面レイアウト最適化**: 参加者数・画面共有状態に応じたアダプティブステージグリッド（画面共有時の全幅スポットライト表示、1 人／2 人時のバランス配置）、通話経過タイマー（`MM:SS`）、接続状態パルスドット、折りたたみ可能なチャット＆ファイルパネル（自他メッセージの視覚分離＋ファイル転送プログレスバー）、グループ化されたコントロールバー、Escape キー対応モーダルを導入。
+
+### P1：重大な不具合の修正（v0.2.39 レビュー対応）
+- **P1-01 ローカル／ランタイムデータの GitHub 混入防止 (`push_to_github.bat`, `.gitignore`, `scripts/verify-release-metadata.mjs`, `scripts/test-release-scripts.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - `.gitignore` でポータブル実行時データ（`/data/`・`/downloads/`・`/recordings/`・`settings.json`・`portable.flag` 等）を明示除外しつつ、`server-php/data/.htaccess` と `dist/.gitkeep` を確実に保護。
+  - `push_to_github.bat` の無差別 `git add -A` を廃止し、明示的な許可リストステージングへ刷新。
+  - `scripts/verify-release-metadata.mjs` にトップレベル許可リスト検証・追跡ツリー全体検査（`--check-tree`）・履歴スキャン（`--check-history`）・fail-closed 差分検査を実装し、`ci.yml`・`release.yml` 双方で強制実行。ダミーファイルによる回帰テスト（`scripts/test-release-scripts.mjs`）を CI へ組み込み。
+
+### P2：重要な不具合の修正（v0.2.39 レビュー対応）
+- **P2-01 CI 全 10 ジョブ成功後のタグ自動発行 (`.github/workflows/release.yml`, `push_to_github.bat`)**: `release.yml` を `workflow_run`（`CI` 完了＋`conclusion == 'success'` on `main`）で自動起動する設計へ移行。`push_to_github.bat` のダブルクリック操作（数秒で `main` プッシュ完了）を維持しつつ、CI が 10/10 成功した後にのみ GitHub Actions 側で注釈付きタグ（`v0.3.0`）を発行し、CI 失敗時に未公開タグを消費しない安全運用を確立（`--push-only` は `[skip release]` 付きでタグ発行を抑止）。
+- **P2-02 公開直前の Release アセット完全性監査 (`scripts/upload-release-assets.mjs`, `.github/workflows/release.yml`)**: ドラフトリリース公開直前に GitHub API から実アセット一覧を取得し、正規の 9 ファイル（7 配布物＋2 チェックサム）との完全一致・バイトサイズ一致・`SHA256SUMS.txt` および GitHub `asset.digest` との SHA-256 照合を実行。想定外の余分なアセットが 1 件でも存在する場合は自動公開を中止。
+- **P2-03 録画データ存在・容量確認の 4 状態厳密化 (`src-tauri/src/media/recorder.rs`)**: `FileProbeState`（`Missing` / `Empty` / `NonEmpty(u64)` / `IoError(String)`）を通常停止（`stop_internal_with_probe`）・異常中断（`finalize_aborted_recording_with_probe`）・起動時復旧（`recover_incomplete_with_probe`）の全経路へ統一適用。I/O エラーを 0 バイトや欠損とみなさず、`.part` と `.meta.json` を確実に保護。
+
+### CI・回帰テスト拡充（代表 OS 計 169 件＋安全性スクリプト回帰）
+- **Rust Tauri 単体テスト（32 件 / +3 件）**: 部分書き込み後 `stop()` での `IoError` 時ファイル保護、`abort()` での `IoError` 時ファイル保護、`recover_incomplete()` での `IoError` 時非削除を検証する障害注入テスト 3 件を追加。
+- **Vitest ユニットテスト（93 件 / +2 件）**: 新設 `src/media/themeStore.test.ts`（ライト既定・ダーク／ライト永続化・DOM 属性反映）を追加。
+- **CI リリース安全性テスト**: `scripts/test-release-scripts.mjs` でダミー `data/settings.json` / `data/downloads/fixture.txt` / 許可リスト外ディレクトリの検出と `server-php/data/.htaccess` の許可を毎コミット自動検証。
+
 ## v0.2.39 (2026-12-23)
 v0.2.38 徹底レビュー（6 回連続 P0: 0 件 / P1: 0 件・GitHub ドキュメント統一合格）で残った録画復旧エンジンの P2 全 3 件を根本修正し、v0.2 系のコード品質仕上げを完結させたリリースです。
 

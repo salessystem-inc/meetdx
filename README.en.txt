@@ -1,4 +1,4 @@
-MeetDX v0.2.39 Quick Manual
+MeetDX v0.3.1 Quick Manual
 ====================================================================
 
 Online meetings, lighter and freer.
@@ -11,7 +11,7 @@ Download Page (GitHub Releases):
         against SHA256SUMS.txt.
 
 1. Web Edition Deployment (FTP Upload Only)
-   - Extract MeetDX-Web-FTP-v0.2.39.zip and upload all files inside meetdx-web/
+   - Extract MeetDX-Web-FTP-v0.3.1.zip and upload all files inside meetdx-web/
      (including .htaccess, data/.htaccess, assets/*.wasm, api/*.php) to an
      HTTPS server running PHP 8.2+ with PDO SQLite enabled.
    - Open https://your-domain/api/preflight.php and verify "ready": true.
@@ -20,14 +20,14 @@ Download Page (GitHub Releases):
      ../meetdx-data/<instance_id>/meetdx.sqlite.
 
 2. Windows Desktop Edition
-   - Install via MeetDX_0.2.39_x64-setup.exe / MeetDX_0.2.39_x64_en-US.msi,
-     or extract MeetDX-Windows-Portable-v0.2.39.zip and run meetdx.exe directly.
+   - Install via MeetDX_0.3.1_x64-setup.exe / MeetDX_0.3.1_x64_en-US.msi,
+     or extract MeetDX-Windows-Portable-v0.3.1.zip and run meetdx.exe directly.
    - Enter https://your-domain/api as the API URL to join rooms with Web users.
    - Because current builds are unsigned, Windows SmartScreen may show a warning
      on first launch (click "More info" -> "Run anyway" if trusted).
 
 3. Automated Release & Local Build Scripts (Windows Developers / Maintainers)
-   - push_to_github.bat       : Double-click to push both main and v0.2.39 tag
+   - push_to_github.bat       : Double-click to verify & push main (auto-tags & publishes after 10/10 CI)
                                 (--push-only for main only / --wait to watch Actions)
    - pull_from_github.bat     : Pull latest source and download GitHub Release assets
    - test_all.bat             : Run Rust, WASM, TypeScript, and PHP tests

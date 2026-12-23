@@ -16,7 +16,7 @@
 
 ブラウザから URL だけで参加できる Web アプリと、Tauri v2 + Rust で動作するデスクトップアプリの両方に対応した、セルフホスト型のオープンソースオンライン会議システムです。PHP 8.2 以上と SQLite（WAL モード）による常駐プロセス不要の基本構成で、HTTPS 対応サーバーへ FTP アップロードするだけで導入できます。
 
-- **Version:** `v0.2.39`
+- **Version:** `v0.3.1`
 - **Author:** [salessystem-inc](https://github.com/salessystem-inc)
 - **Repository:** https://github.com/salessystem-inc/meetdx
 - **License:** [MIT License](./LICENSE)
@@ -43,8 +43,8 @@
 | **ホスト管理・入室セキュリティ** | ルーム作成時のホスト認証、パスコード設定、入室ロック／解除、参加者キック（`PEER_NOT_FOUND` による即時切断・全トラック停止）を備えています。 |
 | **自動再接続・TURN（coturn）対応** | 回線瞬断時はルーム退室せず世代番号（`generation + 1`）で `RTCPeerConnection` を再構築。`config.php` で STUN および coturn REST 準拠の短命 HMAC-SHA1 TURN 認証（UDP → TCP → TLS 順）を構成できます。 |
 | **SQLite 非公開保存・データ保護** | 既定で `DOCUMENT_ROOT` 外のインスタンス別ディレクトリへ SQLite を自動隔離し、公開ディレクトリへのフォールバックは fail-closed（既定拒否）。移行時の排他ロック・整合性検査・バックアップ保護・所有者照合（`DB_MISMATCH` / `DB_MISSING`）を実装しています。 |
-| **日英 UI 切替（JA / EN）** | ロビー画面右上のボタンで日本語・English を即座に切り替え可能。設定は自動保存されます。 |
-| **3 OS 自動テスト・配布パイプライン** | GitHub Actions 上で Rust Core（3 OS）、Tauri 単体テスト（3 OS）、PHP 8.2 / SQLite 結合テスト、WASM・TypeScript・Web FTP ZIP 検証、Playwright WebRTC E2E、Windows NSIS/MSI/Portable ビルドの計 10 ジョブ（代表 OS 計 164 テスト）を自動検証します。 |
+| **リッチ UI/UX・テーマ＆拡張多言語 (JSON)** | FTPDX 準拠の言語ドロップダウン（`日本語 (ja)` / `English (en)` / JSON 言語ファイル追加 / テンプレート出力 / 言語フォルダを開く / リスト再読込）と太陽・月ライト／ダーク切替（既定ライト）を搭載。画面共有スポットライト・アバター・SVG アイコン・通話タイマー・転送プログレスバーを備えます。 |
+| **3 OS 自動テスト・配布パイプライン** | GitHub Actions 上で Rust Core（3 OS）、Tauri 単体テスト（3 OS）、PHP 8.2 / SQLite 結合テスト、WASM・TypeScript・Web FTP ZIP 検証、Playwright WebRTC E2E、Windows NSIS/MSI/Portable ビルドの計 10 ジョブ（代表 OS 計 178 テスト）を自動検証します。 |
 
 ---
 
@@ -54,12 +54,12 @@
 
 | OS | 配布ファイル | 特徴・動作要件 |
 | :--- | :--- | :--- |
-| **Windows（インストーラ）** | `MeetDX_0.2.39_x64-setup.exe`<br>`MeetDX_0.2.39_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
-| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.2.39.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag`・日英マニュアル・`LICENSE` により設定・録画・ダウンロードデータを同階層へ保存。 |
-| **macOS** | `MeetDX_0.2.39_universal.dmg` | Apple Silicon (arm64) / Intel (x86_64) 両対応 Universal Binary（`lipo -archs` で両アーキテクチャ検証済み）。 |
-| **Linux** | `MeetDX_0.2.39_amd64.deb`<br>`MeetDX_0.2.39_amd64.AppImage` | Ubuntu 22.04 以降 (x64, WebKitGTK 4.1 ベース)。DEB パッケージおよび単一実行ファイル形式 AppImage を提供。 |
-| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.2.39.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
-| **チェックサム** | `SHA256SUMS.txt` | 上記全 7 配布ファイルを対象とした共通 SHA-256 チェックサム一覧（Web 単体互換の `SHA256SUMS-web-v0.2.39.txt` も併設）。 |
+| **Windows（インストーラ）** | `MeetDX_0.3.1_x64-setup.exe`<br>`MeetDX_0.3.1_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
+| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.3.1.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag`・日英マニュアル・`LICENSE` により設定・録画・ダウンロードデータを同階層へ保存。 |
+| **macOS** | `MeetDX_0.3.1_universal.dmg` | Apple Silicon (arm64) / Intel (x86_64) 両対応 Universal Binary（`lipo -archs` で両アーキテクチャ検証済み）。 |
+| **Linux** | `MeetDX_0.3.1_amd64.deb`<br>`MeetDX_0.3.1_amd64.AppImage` | Ubuntu 22.04 以降 (x64, WebKitGTK 4.1 ベース)。DEB パッケージおよび単一実行ファイル形式 AppImage を提供。 |
+| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.3.1.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
+| **チェックサム** | `SHA256SUMS.txt` | 上記全 7 配布ファイルを対象とした共通 SHA-256 チェックサム一覧（Web 単体互換の `SHA256SUMS-web-v0.3.1.txt` も併設）。 |
 
 ### チェックサムの検証方法
 
@@ -67,7 +67,7 @@
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\MeetDX_0.2.39_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\MeetDX_0.3.1_x64-setup.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -131,7 +131,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
 
 ### Web 版の FTP 設置（Plesk / レンタルサーバー）
 
-1. `MeetDX-Web-FTP-v0.2.39.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
+1. `MeetDX-Web-FTP-v0.3.1.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
 2. 必要に応じて `config.example.php` を `config.php` にコピーして設定します。
    - **SQLite 保存先:** 既定（`'db_path' => 'auto'`）では `DOCUMENT_ROOT` の 1 階層上の `meetdx-data/<instance_id>/meetdx.sqlite` へ自動隔離されます。共有レンタルサーバー等で親ディレクトリへ書き込めない場合は、非公開ディレクトリの絶対パスを `db_path` に明示指定してください。
    - **Nginx / Plesk Nginx プロキシ:** `.htaccess` が効かない構成では `nginx.meetdx.conf.example` の拒否ルールを適用してください。
@@ -141,7 +141,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
 
 ### GitHub Actions リリース
 
-Windows 環境では `push_to_github.bat` を実行するだけで、4 マニフェスト整合検証 → `main` プッシュ → CI 全 10 ジョブ成功確認 → `v0.2.39` 注釈付きタグ発行 → `release.yml` による全 OS ビルド・共通 `SHA256SUMS.txt` 生成 → [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) への自動公開（`v0.x` 系は Pre-release）まで一気通貫で完了します。詳細は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+Windows 環境では `push_to_github.bat` をダブルクリックするだけで、許可リスト＋秘密情報検証 → `main` プッシュまで即完了します。GitHub Actions 上で `ci.yml` 全 10 ジョブが成功した後にのみ `release.yml` が自動で `v0.3.1` 注釈付きタグを発行し、全 OS ビルド・厳格アセット監査・共通 `SHA256SUMS.txt` 生成・[GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) への自動公開（`v0.x` 系は Pre-release）を実行します。詳細は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 

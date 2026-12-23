@@ -4,10 +4,14 @@ on:
   push:
     tags:
       - "v*"
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.2.39). Blank uses current tag ref."
+        description: "Release tag to build/publish (e.g. v0.3.0). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -20,9 +24,9 @@ on:
           - prerelease
           - stable
 
-# Prevent concurrent release runs on the same tag without cancelling an active build
+# Prevent concurrent release runs for the same target without cancelling an active build
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release-${{ github.event.inputs.tag || github.event.workflow_run.head_sha || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -31,9 +35,12 @@ permissions:
 
 jobs:
   verify-and-prepare:
-    name: Verify CI Gate & Prepare Draft Release
+    name: Verify CI Gate, Tag & Prepare Draft Release
+    # P2-01 (v0.3.0): When triggered by CI workflow_run, ONLY run if CI completed with conclusion == 'success'!
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-22.04
     outputs:
+      should_release: ${{ steps.meta.outputs.should_release == 'true' && steps.check_existing.outputs.skip_published != 'true' }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
@@ -42,28 +49,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Validate tag, 4 manifests, docs & release channel
+      - name: Validate version, 4 manifests, repo safety (P1-01) & release channel
         id: meta
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
           RELEASE_CHANNEL: ${{ github.event.inputs.release_channel || 'auto' }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          COMMIT_MSG="$(git log -1 --pretty=%B)"
+
+          # If auto-triggered from CI on main and commit explicitly opted out with [skip release], exit cleanly
+          if [ "$EVENT_NAME" = "workflow_run" ] && echo "$COMMIT_MSG" | grep -qi '\[skip release\]'; then
+            echo "[INFO] Commit contains [skip release]; skipping automatic release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PKG_VER="$(node scripts/verify-release-metadata.mjs --print-version)"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${PKG_VER}"
+          fi
+
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-][0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::Invalid release tag '$TAG'. Expected SemVer tag like v0.2.39 or v1.0.0."
+            echo "::error::Invalid release tag '$TAG'. Expected SemVer tag like v0.3.0 or v1.0.0."
             exit 1
           fi
           VER="${TAG#v}"
-          COMMIT_SHA="$(git rev-parse HEAD)"
 
-          node scripts/verify-release-metadata.mjs --tag "$TAG"
+          # P1-01: Verify 4 manifests, docs, artifact names AND full repository tree safety policy!
+          node scripts/verify-release-metadata.mjs --tag "$TAG" --check-tree
 
           IS_PRERELEASE="true"
           if [ "$RELEASE_CHANNEL" = "stable" ]; then
@@ -71,7 +98,6 @@ jobs:
           elif [ "$RELEASE_CHANNEL" = "prerelease" ]; then
             IS_PRERELEASE="true"
           else
-            # auto: v0.x or hyphenated suffixes (-alpha, -beta, -rc) -> Pre-release; v1.0.0+ -> Stable
             if [[ "$VER" == 0.* ]] || [[ "$VER" == *-* ]]; then
               IS_PRERELEASE="true"
             else
@@ -79,16 +105,19 @@ jobs:
             fi
           fi
 
-          echo "Tag: $TAG | Version: $VER | Commit: $COMMIT_SHA | Pre-release: $IS_PRERELEASE"
+          echo "Event: $EVENT_NAME | Tag: $TAG | Version: $VER | Commit: $COMMIT_SHA | Pre-release: $IS_PRERELEASE"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Guard against overwriting an already-published release
+        if: steps.meta.outputs.should_release == 'true'
         id: check_existing
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
@@ -100,16 +129,25 @@ jobs:
             IS_DRAFT=$(node -e 'const o = JSON.parse(process.argv[1]); console.log(String(o.draft));' "$MATCH_JSON")
             REL_URL=$(node -e 'const o = JSON.parse(process.argv[1]); console.log(o.html_url);' "$MATCH_JSON")
             if [ "$IS_DRAFT" != "true" ]; then
+              if [ "$EVENT_NAME" = "workflow_run" ]; then
+                echo "[INFO] Release ${TAG} is already published (${REL_URL}); skipping auto-release on non-bumped commit."
+                echo "skip_published=true" >> "$GITHUB_OUTPUT"
+                echo "existing_draft_id=" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
               echo "::error::Release ${TAG} is already published (${REL_URL}). Refusing to overwrite published assets."
               exit 1
             fi
             echo "[INFO] Reusing existing draft release ID=${REL_ID} for ${TAG}"
+            echo "skip_published=false" >> "$GITHUB_OUTPUT"
             echo "existing_draft_id=${REL_ID}" >> "$GITHUB_OUTPUT"
           else
+            echo "skip_published=false" >> "$GITHUB_OUTPUT"
             echo "existing_draft_id=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Mandatory CI Gate — Verify ALL ci.yml jobs succeeded on exact commit SHA
+      - name: Mandatory CI Gate — Verify ALL 10 ci.yml jobs succeeded on exact commit SHA
+        if: steps.meta.outputs.should_release == 'true' && steps.check_existing.outputs.skip_published != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
@@ -123,7 +161,34 @@ jobs:
             --appear-timeout 180 \
             --complete-timeout 2400
 
+      - name: P2-01 — Create & push annotated release tag AFTER CI passed (never move existing tag)
+        if: steps.meta.outputs.should_release == 'true' && steps.check_existing.outputs.skip_published != 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          REMOTE_SHA=$(git ls-remote --tags origin "refs/tags/${TAG}^{}" | awk '{print $1}' | head -n 1 || true)
+          if [ -z "$REMOTE_SHA" ]; then
+            REMOTE_SHA=$(git ls-remote --tags origin "refs/tags/${TAG}" | awk '{print $1}' | head -n 1 || true)
+          fi
+
+          if [ -n "$REMOTE_SHA" ]; then
+            if [ "$REMOTE_SHA" != "$COMMIT_SHA" ]; then
+              echo "::error::Tag ${TAG} already exists on commit ${REMOTE_SHA} (expected ${COMMIT_SHA}). Refusing to move or delete existing tag."
+              exit 1
+            fi
+            echo "[OK] Tag ${TAG} already exists on verified commit ${COMMIT_SHA}."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" "${COMMIT_SHA}" -m "Release MeetDX ${TAG}"
+            git push origin "refs/tags/${TAG}"
+            echo "[OK] Created & pushed annotated tag ${TAG} -> ${COMMIT_SHA} AFTER 10/10 CI success."
+          fi
+
       - name: Create or update Draft GitHub Release
+        if: steps.meta.outputs.should_release == 'true' && steps.check_existing.outputs.skip_published != 'true'
         id: draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -165,13 +230,14 @@ jobs:
   build-windows:
     name: Build Windows (NSIS + MSI + Portable ZIP)
     needs: [verify-and-prepare]
+    if: needs.verify-and-prepare.outputs.should_release == 'true' && needs.verify-and-prepare.outputs.release_id != ''
     runs-on: windows-latest
     outputs:
       signed: ${{ steps.sign_check.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ needs.verify-and-prepare.outputs.commit_sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -253,8 +319,6 @@ jobs:
           Copy-Item -Force $nsis[0].FullName $nsisDest
           Copy-Item -Force $msi[0].FullName  $msiDest
 
-          # Optional Authenticode signing when repository secrets are configured
-          $pfxPath = $null
           if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
             $pfxPath = Join-Path $env:RUNNER_TEMP 'meetdx_win_sign.pfx'
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
@@ -270,7 +334,6 @@ jobs:
             Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
           }
 
-          # Assemble & verify Portable ZIP
           $stage = Join-Path (Get-Location) 'portable_staging\MeetDX-Portable'
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -311,13 +374,14 @@ jobs:
   build-macos:
     name: Build macOS (Universal Binary DMG)
     needs: [verify-and-prepare]
+    if: needs.verify-and-prepare.outputs.should_release == 'true' && needs.verify-and-prepare.outputs.release_id != ''
     runs-on: macos-latest
     outputs:
       signed: ${{ steps.sign_check.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ needs.verify-and-prepare.outputs.commit_sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -406,11 +470,12 @@ jobs:
   build-linux:
     name: Build Linux (DEB + AppImage)
     needs: [verify-and-prepare]
+    if: needs.verify-and-prepare.outputs.should_release == 'true' && needs.verify-and-prepare.outputs.release_id != ''
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ needs.verify-and-prepare.outputs.commit_sha }}
 
       - name: Install Linux Tauri v2 dependencies
         run: |
@@ -485,11 +550,12 @@ jobs:
   build-web-ftp:
     name: Build Web FTP Package
     needs: [verify-and-prepare]
+    if: needs.verify-and-prepare.outputs.should_release == 'true' && needs.verify-and-prepare.outputs.release_id != ''
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ needs.verify-and-prepare.outputs.commit_sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -556,7 +622,6 @@ jobs:
             exit 1
           fi
 
-          # Backward-compatible Web-only checksum file
           (cd release_out_web && sha256sum "${ZIP_NAME}" > "SHA256SUMS-web-${TAG}.txt")
           ls -lh release_out_web/
 
@@ -569,13 +634,14 @@ jobs:
           retention-days: 1
 
   publish-release:
-    name: Verify All Artifacts, Generate SHA256SUMS & Publish Release
+    name: Verify All Assets, Generate SHA256SUMS & Publish Release
     needs: [verify-and-prepare, build-windows, build-macos, build-linux, build-web-ftp]
+    if: needs.verify-and-prepare.outputs.should_release == 'true' && needs.verify-and-prepare.outputs.release_id != ''
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ needs.verify-and-prepare.outputs.commit_sha }}
 
       - uses: actions/setup-node@v4
         with:
@@ -613,11 +679,9 @@ jobs:
             fi
           done
 
-          # Verify integrity of both ZIP distributions
           unzip -t "release_assets/MeetDX-Windows-Portable-${TAG}.zip" >/dev/null
           unzip -t "release_assets/MeetDX-Web-FTP-${TAG}.zip" >/dev/null
 
-          # Compute unified SHA256SUMS.txt across ALL 7 final distribution files (sorted)
           (
             cd release_assets
             LC_ALL=C sha256sum \
@@ -648,7 +712,7 @@ jobs:
             --macos-signed "$MAC_SIGNED" \
             --out release_notes.md
 
-      - name: Upload all assets & publish GitHub Release
+      - name: Upload all assets, run P2-02 strict draft audit & publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.verify-and-prepare.outputs.tag }}
@@ -659,14 +723,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Final safety check: confirm release is still a draft (never overwrite published)
           IS_DRAFT=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.draft')
           if [ "$IS_DRAFT" != "true" ]; then
             echo "::error::Release ID=${RELEASE_ID} (${TAG}) is no longer a draft. Refusing overwrite."
             exit 1
           fi
 
-          # Upload all 7 distribution binaries + unified SHA256SUMS.txt + Web-compatible checksum directly to draft RELEASE_ID
+          # P2-02: Upload exact 9 assets AND strictly audit remote draft (zero stray assets, exact sizes & SHA-256)
           GITHUB_TOKEN="${GH_TOKEN}" node scripts/upload-release-assets.mjs \
             --repo "${GITHUB_REPOSITORY}" \
             --release-id "${RELEASE_ID}" \
@@ -680,7 +743,6 @@ jobs:
             "release_assets/SHA256SUMS.txt" \
             "release_assets/SHA256SUMS-web-${TAG}.txt"
 
-          # Publish release (draft=false, prerelease=IS_PRERELEASE) with final release notes
           PUB_URL=$(gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
             -f tag_name="$TAG" \
             -f target_commitish="$COMMIT_SHA" \

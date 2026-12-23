@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+/**
+ * P1-01 (v0.3.0) Regression Test Suite for verify-release-metadata.mjs
+ * Uses only synthetic dummy fixtures in an isolated temp git repository (zero real secrets).
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const verifierScript = path.resolve(process.cwd(), "scripts/verify-release-metadata.mjs");
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "meetdx-safety-test-"));
+
+function runGit(args) {
+  return execFileSync("git", args, { cwd: tmpDir, encoding: "utf8" });
+}
+
+function runVerifier(extraArgs) {
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [verifierScript, "--root", tmpDir, "--safety-only", ...extraArgs],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    return { ok: true, output: out };
+  } catch (err) {
+    return {
+      ok: false,
+      output: `${err.stdout ?? ""}\n${err.stderr ?? ""}`,
+    };
+  }
+}
+
+try {
+  runGit(["init"]);
+  runGit(["config", "user.email", "test@meetdx.local"]);
+  runGit(["config", "user.name", "MeetDX CI Test"]);
+
+  // 1. Legitimate repository files (including server-php/data/.htaccess) MUST PASS!
+  fs.mkdirSync(path.join(tmpDir, "server-php/data"), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, "server-php/data/.htaccess"), "Require all denied\n");
+  fs.writeFileSync(path.join(tmpDir, "src/index.ts"), "export const ok = true;\n");
+  fs.copyFileSync(path.join(process.cwd(), ".gitignore"), path.join(tmpDir, ".gitignore"));
+
+  runGit(["add", ".gitignore", "server-php/data/.htaccess", "src/index.ts"]);
+  const okStaged = runVerifier(["--check-staged", "--check-tree"]);
+  assert.equal(okStaged.ok, true, `Expected clean repo + server-php/data/.htaccess to pass: ${okStaged.output}`);
+  runGit(["commit", "-m", "clean baseline"]);
+
+  // 2. Portable runtime dummy files (`data/settings.json` & `data/downloads/fixture.txt`):
+  //    (a) Ignored by .gitignore so `git status` does not expose them
+  fs.mkdirSync(path.join(tmpDir, "data/downloads"), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, "data/settings.json"), '{"display_name":"DummyUser"}\n');
+  fs.writeFileSync(path.join(tmpDir, "data/downloads/fixture.txt"), "dummy received file\n");
+  const cleanWithIgnored = runVerifier(["--check-secrets", "--check-tree"]);
+  assert.equal(cleanWithIgnored.ok, true, "Ignored portable data/ files must stay out of git status");
+
+  //    (b) Force-staged (`git add -f`) MUST BE REJECTED by BOTH --check-staged AND --check-tree!
+  runGit(["add", "-f", "data/settings.json", "data/downloads/fixture.txt"]);
+  const failStaged = runVerifier(["--check-staged"]);
+  assert.equal(failStaged.ok, false, "Force-staged data/settings.json & data/downloads/fixture.txt MUST fail --check-staged");
+  assert.match(failStaged.output, /data\/settings\.json/);
+  assert.match(failStaged.output, /data\/downloads\/fixture\.txt/);
+
+  const failTree = runVerifier(["--check-tree"]);
+  assert.equal(failTree.ok, false, "Force-staged data/ files MUST fail --check-tree");
+
+  //    (c) If committed in history and later deleted, --check-history MUST STILL DETECT the historical leak!
+  runGit(["commit", "-m", "accidental leak commit"]);
+  runGit(["rm", "data/settings.json", "data/downloads/fixture.txt"]);
+  runGit(["commit", "-m", "delete leaked files"]);
+
+  const treeCleanAgain = runVerifier(["--check-tree"]);
+  assert.equal(treeCleanAgain.ok, true, "HEAD tree is clean after removal");
+
+  const failHist = runVerifier(["--check-history"]);
+  assert.equal(failHist.ok, false, "Historical leak in git log MUST be detected by --check-history");
+  assert.match(failHist.output, /data\/settings\.json/);
+
+  // 3. Unexpected directory outside repository allowlist MUST BE REJECTED!
+  fs.mkdirSync(path.join(tmpDir, "unexpected_dir"), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, "unexpected_dir/notes.txt"), "stray file\n");
+  const failAllowlist = runVerifier(["--check-secrets"]);
+  assert.equal(failAllowlist.ok, false, "Unexpected top-level directory MUST fail allowlist check");
+  assert.match(failAllowlist.output, /outside repository allowlist/);
+
+  console.log("[PASS] All P1-01 release safety & allowlist regression checks passed!");
+} finally {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
