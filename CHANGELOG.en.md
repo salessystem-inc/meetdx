@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.2.38 (2026-12-23)
+- **Rust compile fix (`E0063` / syntax fix in `src-tauri/src/media/recorder.rs`)**: Added `updated_at_ms: 0` and `revision: 0` to all four `RecordingStatusSnapshot` initializers inside `RecorderManager::status()` and removed the stray lines placed outside the final return literal.
+
 ## v0.2.37 (2026-12-23)
 Resolved all 3 remaining P2 issues from the v0.2.36 review (5th consecutive review with 0 P0 / 0 P1 issues) and completed the final GitHub documentation alignment (DOC-01 to DOC-03).
 

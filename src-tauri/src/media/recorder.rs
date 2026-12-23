@@ -1210,6 +1210,8 @@ impl RecorderManager {
                         final_path: None,
                         total_bytes: 0,
                         error: None,
+                        updated_at_ms: 0,
+                        revision: 0,
                     };
                 }
                 SlotPhase::Finalizing => {
@@ -1219,6 +1221,8 @@ impl RecorderManager {
                         final_path: None,
                         total_bytes: 0,
                         error: None,
+                        updated_at_ms: 0,
+                        revision: 0,
                     };
                 }
                 SlotPhase::Salvaging => {
@@ -1228,6 +1232,8 @@ impl RecorderManager {
                         final_path: None,
                         total_bytes: 0,
                         error: None,
+                        updated_at_ms: 0,
+                        revision: 0,
                     };
                 }
                 SlotPhase::Committed | SlotPhase::Aborted => {
@@ -1252,9 +1258,9 @@ impl RecorderManager {
             final_path: None,
             total_bytes: 0,
             error: None,
+            updated_at_ms: 0,
+            revision: 0,
         }
-                        updated_at_ms: 0,
-                        revision: 0,
     }
 
     pub fn abort_all(&self) {

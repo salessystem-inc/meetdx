@@ -8,7 +8,7 @@
 
 MeetDX は GitHub Actions（`.github/workflows/ci.yml`）の 10 ジョブで以下を毎コミット自動検証します。
 
-| テストスイート | コマンド | 件数（v0.2.37） |
+| テストスイート | コマンド | 件数（v0.2.38） |
 | :--- | :--- | :--- |
 | **Rust Core (`meetdx-core`)** | `cargo test -p meetdx-core --all-features` | 5 件（3 OS 実行） |
 | **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 24 件（3 OS 実行） |
@@ -33,7 +33,7 @@ MeetDX は GitHub Actions（`.github/workflows/ci.yml`）の 10 ジョブで以�
 
 ## 3. Web サーバー（Plesk / Apache / Nginx）への運用設置
 
-1. `MeetDX-Web-FTP-v0.2.37.zip` を解凍し、`meetdx-web/` の中身を公開ディレクトリへアップロードします。
+1. `MeetDX-Web-FTP-v0.2.38.zip` を解凍し、`meetdx-web/` の中身を公開ディレクトリへアップロードします。
 2. 既定では `DOCUMENT_ROOT` の 1 階層上に `meetdx-data/<instance_id>/meetdx.sqlite` が自動作成されます。
 3. 公開ディレクトリ外への書き込みが制限された共有サーバーでやむを得ず `data/` を使用する場合のみ、`config.php` で以下を明示設定します（既定では fail-closed 拒否されます）。
    ```php

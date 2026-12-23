@@ -8,7 +8,7 @@
 
 GitHub Actions (`.github/workflows/ci.yml`) runs 10 jobs on every commit:
 
-| Test Suite | Command | Count (v0.2.37) |
+| Test Suite | Command | Count (v0.2.38) |
 | :--- | :--- | :--- |
 | **Rust Core (`meetdx-core`)** | `cargo test -p meetdx-core --all-features` | 5 (3 OSes) |
 | **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 24 (3 OSes) |
@@ -33,7 +33,7 @@ The repository includes Windows batch scripts for local testing and packaging:
 
 ## 3. Web Server Deployment (Plesk / Apache / Nginx)
 
-1. Extract `MeetDX-Web-FTP-v0.2.37.zip` and upload all files inside `meetdx-web/` to your HTTPS document root.
+1. Extract `MeetDX-Web-FTP-v0.2.38.zip` and upload all files inside `meetdx-web/` to your HTTPS document root.
 2. By default, SQLite is created outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`.
 3. Only if your hosting environment forbids writing outside `DOCUMENT_ROOT`, explicitly opt in via `config.php` (public fallback is fail-closed by default):
    ```php

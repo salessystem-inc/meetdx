@@ -15,7 +15,7 @@
 
 A self-hosted open-source online meeting system supporting both browser-based Web access via URL and native desktop apps built with Tauri v2 and Rust. With a PHP 8.2+ and SQLite (WAL mode) signaling backend that requires no always-on daemon process, you can deploy it simply by uploading files over FTP to an HTTPS web server.
 
-- **Version:** `v0.2.37`
+- **Version:** `v0.2.38`
 - **Author:** [salessystem-inc](https://github.com/salessystem-inc)
 - **Repository:** https://github.com/salessystem-inc/meetdx
 - **License:** [MIT License](./LICENSE)
@@ -53,13 +53,13 @@ Tagged release packages produced by `release.yml` are published on [GitHub Relea
 
 | OS | Package | Features & Requirements |
 | :--- | :--- | :--- |
-| **Windows (Installers)** | `MeetDX_0.2.37_x64-setup.exe`<br>`MeetDX_0.2.37_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 Runtime. NSIS installs per-user (Japanese & English UI); MSI provides standard Windows Installer deployment. |
-| **Windows (Portable)** | `MeetDX-Windows-Portable-v0.2.37.zip` | Extract and run `meetdx.exe` directly. Bundled `portable.flag` stores settings, recordings, and downloads beside the executable. |
-| **macOS** | `MeetDX_0.2.37_universal.dmg` (tagged releases) | Universal Binary for Apple Silicon & Intel (`--target universal-apple-darwin`). Built automatically by `release.yml` on tag push. |
-| **Linux** | `MeetDX_0.2.37_amd64.AppImage` / `.deb` (tagged releases) | Ubuntu 22.04+ (WebKitGTK 4.1 based). Built automatically by `release.yml` on tag push. |
-| **Web (Self-Hosted)** | `MeetDX-Web-FTP-v0.2.37.zip` | PHP 8.2+ (`pdo_sqlite`, `sqlite3`, `mbstring`) + HTTPS web server (Apache / Nginx / Plesk). Extract `meetdx-web/` and upload via FTP. |
+| **Windows (Installers)** | `MeetDX_0.2.38_x64-setup.exe`<br>`MeetDX_0.2.38_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 Runtime. NSIS installs per-user (Japanese & English UI); MSI provides standard Windows Installer deployment. |
+| **Windows (Portable)** | `MeetDX-Windows-Portable-v0.2.38.zip` | Extract and run `meetdx.exe` directly. Bundled `portable.flag` stores settings, recordings, and downloads beside the executable. |
+| **macOS** | `MeetDX_0.2.38_universal.dmg` (tagged releases) | Universal Binary for Apple Silicon & Intel (`--target universal-apple-darwin`). Built automatically by `release.yml` on tag push. |
+| **Linux** | `MeetDX_0.2.38_amd64.AppImage` / `.deb` (tagged releases) | Ubuntu 22.04+ (WebKitGTK 4.1 based). Built automatically by `release.yml` on tag push. |
+| **Web (Self-Hosted)** | `MeetDX-Web-FTP-v0.2.38.zip` | PHP 8.2+ (`pdo_sqlite`, `sqlite3`, `mbstring`) + HTTPS web server (Apache / Nginx / Plesk). Extract `meetdx-web/` and upload via FTP. |
 
-SHA-256 checksums are generated as `SHA256SUMS-web-v0.2.37.txt` by `release.yml` (Web FTP package) and as `SHA256SUMS.txt` covering all artifacts by `BUILD_MEETDX_RELEASE.bat`.
+SHA-256 checksums are generated as `SHA256SUMS-web-v0.2.38.txt` by `release.yml` (Web FTP package) and as `SHA256SUMS.txt` covering all artifacts by `BUILD_MEETDX_RELEASE.bat`.
 
 ---
 
@@ -116,7 +116,7 @@ Prerequisites: Rust (stable), Visual Studio C++ Build Tools (Desktop development
 
 ### Web FTP Deployment (Plesk / Shared Hosting)
 
-1. Extract `MeetDX-Web-FTP-v0.2.37.zip` and upload all contents of `meetdx-web/` (including `.htaccess`, `data/.htaccess`, `index.html`, `assets/*.wasm`, `api/*.php`, `config.example.php`, and `nginx.meetdx.conf.example`) to your HTTPS server via FTP.
+1. Extract `MeetDX-Web-FTP-v0.2.38.zip` and upload all contents of `meetdx-web/` (including `.htaccess`, `data/.htaccess`, `index.html`, `assets/*.wasm`, `api/*.php`, `config.example.php`, and `nginx.meetdx.conf.example`) to your HTTPS server via FTP.
 2. Optionally copy `config.example.php` to `config.php` and customize:
    - **SQLite storage:** With the default `'db_path' => 'auto'`, MeetDX isolates SQLite outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`. If your host forbids writing above `DOCUMENT_ROOT`, set `db_path` explicitly to a non-public directory.
    - **Nginx / Plesk Nginx proxy:** Because Nginx ignores `.htaccess`, apply the deny rules in `nginx.meetdx.conf.example`.
@@ -126,7 +126,7 @@ Prerequisites: Rust (stable), Visual Studio C++ Build Tools (Desktop development
 
 ### GitHub Actions Release
 
-Pushing a version tag such as `v0.2.37` triggers `.github/workflows/release.yml`, which verifies version consistency across `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml` and uploads Windows, macOS, Linux, and Web FTP artifacts to a draft GitHub Release. For maintainer scripts (`push_to_github.bat` / `pull_from_github.bat`) and release operations, see the [Build & Release Guide](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
+Pushing a version tag such as `v0.2.38` triggers `.github/workflows/release.yml`, which verifies version consistency across `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml` and uploads Windows, macOS, Linux, and Web FTP artifacts to a draft GitHub Release. For maintainer scripts (`push_to_github.bat` / `pull_from_github.bat`) and release operations, see the [Build & Release Guide](./docs/en/04_BUILD_AND_RELEASE_GUIDE.md).
 
 ---
 

@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.2.38 (2026-12-23)
+- **Rust コンパイルエラー修正 (`E0063` / 構文修正 in `src-tauri/src/media/recorder.rs`)**: `RecorderManager::status()` 内の 4 箇所の `RecordingStatusSnapshot` 構造体リテラルへ `updated_at_ms: 0`・`revision: 0` を正しく設定し、関数末尾へ誤挿入されていた余剰フィールド行を削除。
+
 ## v0.2.37 (2026-12-23)
 v0.2.36 徹底レビュー（5 回連続 P0: 0 件 / P1: 0 件）の残存 P2 全 3 件と GitHub ドキュメント最終調整（DOC-01〜03）をすべて完了したリリースです。
 
