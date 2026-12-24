@@ -4,7 +4,7 @@
 
 # MeetDX Documentation Index
 
-Official documentation covering system specifications, functional details, internal architecture, and build/release operations for MeetDX `v0.4.6`.
+Official documentation covering system specifications, functional details, internal architecture, and build/release operations for MeetDX `v0.4.7`.
 
 | Document | Summary | 日本語 |
 | :--- | :--- | :--- |

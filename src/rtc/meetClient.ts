@@ -135,7 +135,9 @@ export class MeetClient {
   private peersAwaitingLink = new Set<string>();
   private pendingPeerCreations = new Set<string>();
   private bufferedSignalsByPeer = new Map<string, IncomingSignal[]>();
+  private flushingSignalIds = new Set<number>();
   private highestObservedSignalId = 0;
+  private highestHandledSignalId = 0;
   private pollIntervalMs = 400;
   private heartbeatIntervalMs = 5000;
   private locked = false;
@@ -263,10 +265,12 @@ export class MeetClient {
     this.turnRefreshFailures = 0;
     this.nextTurnRefreshAllowedAtMs = 0;
     this.highestObservedSignalId = 0;
+    this.highestHandledSignalId = 0;
     this.activeRemotePeerIds.clear();
     this.peersAwaitingLink.clear();
     this.pendingPeerCreations.clear();
     this.bufferedSignalsByPeer.clear();
+    this.flushingSignalIds.clear();
     this.serverClockOffsetMs =
       typeof joined.server_time === "number" ? joined.server_time * 1000 - Date.now() : 0;
     this.iceServers = filterIceServersForPolicy(joined.ice_servers, this.iceTransportPolicy);
@@ -534,6 +538,8 @@ export class MeetClient {
     this.peersAwaitingLink.clear();
     this.pendingPeerCreations.clear();
     this.bufferedSignalsByPeer.clear();
+    this.flushingSignalIds.clear();
+    this.highestHandledSignalId = 0;
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
     this.sessionAbort?.abort();
@@ -670,6 +676,7 @@ export class MeetClient {
           const link = this.peerLinks.get(sig.from_peer_id);
           if (link) {
             await link.handleSignal(sig);
+            this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
           } else if (
             this.activeRemotePeerIds.has(sig.from_peer_id) ||
             this.peersAwaitingLink.has(sig.from_peer_id) ||
@@ -677,6 +684,9 @@ export class MeetClient {
           ) {
             // P2-02 (v0.4.5): Buffer signals arriving while PeerLink awaits TURN refresh!
             this.bufferSignalForPeer(sig);
+          } else {
+            // Signal from an already-departed peer: safe to consider handled
+            this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
           }
         }
 
@@ -781,21 +791,27 @@ export class MeetClient {
   }
 
   /**
-   * P2-02 (v0.4.5): Only advances `pendingAckId` strictly below the lowest unconsumed buffered signal ID,
-   * guaranteeing buffered offers/answers/ICE are NEVER prematurely ACKed & deleted on the server.
+   * P2-02 (v0.4.7): Only advances `pendingAckId` up to the minimum of `highestHandledSignalId`
+   * and `(lowest unconsumed/flushing signal ID - 1)`, guaranteeing buffered or in-flight
+   * offers/answers/ICE are NEVER prematurely ACKed and unprocessed IDs are never speculatively ACKed.
    */
   private advancePendingAckSafely(): void {
-    let minBufferedId: number | null = null;
+    let minUnprocessedId: number | null = null;
     for (const list of this.bufferedSignalsByPeer.values()) {
       for (const sig of list) {
-        if (minBufferedId === null || sig.id < minBufferedId) {
-          minBufferedId = sig.id;
+        if (minUnprocessedId === null || sig.id < minUnprocessedId) {
+          minUnprocessedId = sig.id;
         }
       }
     }
+    for (const sigId of this.flushingSignalIds) {
+      if (minUnprocessedId === null || sigId < minUnprocessedId) {
+        minUnprocessedId = sigId;
+      }
+    }
     const safeTarget =
-      minBufferedId !== null
-        ? Math.max(0, minBufferedId - 1)
+      minUnprocessedId !== null
+        ? Math.max(0, Math.min(this.highestHandledSignalId, minUnprocessedId - 1))
         : this.highestObservedSignalId;
     if (safeTarget > this.pendingAckId) {
       this.pendingAckId = safeTarget;
@@ -813,16 +829,27 @@ export class MeetClient {
       this.advancePendingAckSafely();
       return;
     }
+    for (const sig of queued) {
+      this.flushingSignalIds.add(sig.id);
+    }
     const myEpoch = this.sessionEpoch;
     void (async () => {
-      for (const sig of queued) {
-        if (!this.running || this.sessionEpoch !== myEpoch || this.peerLinks.get(peerId) !== link) {
-          return;
+      try {
+        for (const sig of queued) {
+          if (!this.running || this.sessionEpoch !== myEpoch || this.peerLinks.get(peerId) !== link) {
+            return;
+          }
+          await link.handleSignal(sig);
+          this.flushingSignalIds.delete(sig.id);
+          this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
         }
-        await link.handleSignal(sig);
-      }
-      if (this.running && this.sessionEpoch === myEpoch) {
-        this.advancePendingAckSafely();
+      } finally {
+        for (const sig of queued) {
+          this.flushingSignalIds.delete(sig.id);
+        }
+        if (this.running && this.sessionEpoch === myEpoch) {
+          this.advancePendingAckSafely();
+        }
       }
     })();
   }

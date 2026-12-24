@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.6)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.7)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.6)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.4.6 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.4.7 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.6)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.4.6): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.4.7): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -408,7 +408,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.6)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.4.6): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.4.7): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -547,7 +547,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.6)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.4.6): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.4.7): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -731,7 +731,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.6)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.4.6 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.4.7 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -889,7 +889,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.6)", () => {
       });
     }
   });
-  test("v0.4.6 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.4.7 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {

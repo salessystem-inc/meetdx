@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.7 (2026-12-24)
+- **保留シグナル ACK 境界の厳格化 (`src/rtc/meetClient.ts`)**: `advancePendingAckSafely()` が `minUnprocessedId - 1` 単体ではなく `Math.min(highestHandledSignalId, minUnprocessedId - 1)` を使うよう修正し、未処理のシグナル ID を推測的に ACK しない動作を徹底。さらに `flushingSignalIds` を導入し、保留シグナルの非同期フラッシュ完了前に別ポーリングが先行 ACK してしまう競合窓も解消。
+
 ## v0.4.6 (2026-12-24)
 - **TURN 更新失敗後のバックオフ遵守強化 (`src/rtc/meetClient.ts`)**: `ensureAwaitingPeerLinks()` が `nextTurnRefreshAllowedAtMs` を参照するよう修正し、TURN 更新失敗直後の高速ポーリング（400ms）ごとに `refresh_ice` が即再送されてバックオフを迂回してしまう挙動を解消。バックオフタイマー満了後に安全に再試行し、成功時に待機中の `PeerLink` 生成と保留シグナル配信を実行。
 - **P2-02 Vitest テストの決定論化 (`src/rtc/iceConfig.test.ts`)**: `P2-02 (v0.4.5)` テストを `vi.useFakeTimers()` ベースへ刷新し、初回失敗後のバックオフ待機中に `refresh_ice` が連打されず未処理 `offer` が誤 ACK されないこと、およびバックオフ経過後の再試行で `PeerLink` 生成・`offer` 配信・安全な ACK 進行まで完了することを厳密に検証。

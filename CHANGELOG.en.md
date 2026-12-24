@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.4.7 (2026-12-24)
+- **Tighten buffered-signal ACK boundary (`src/rtc/meetClient.ts`)**: Updated `advancePendingAckSafely()` to cap `pendingAckId` at `Math.min(highestHandledSignalId, minUnprocessedId - 1)` so unreceived/unprocessed signal IDs are never speculatively ACKed, and tracked `flushingSignalIds` so signals remain protected against premature ACK while `flushBufferedSignalsForPeer()` awaits `handleSignal()`.
+
 ## v0.4.6 (2026-12-24)
 - **Enforce TURN retry backoff during awaiting PeerLink reconciliation (`src/rtc/meetClient.ts`)**: Added `nextTurnRefreshAllowedAtMs` cooldown check in `ensureAwaitingPeerLinks()` so 400ms fast-signaling poll ticks do not bypass exponential backoff after a transient `refresh_ice` failure.
 - **Make P2-02 Vitest test fully deterministic (`src/rtc/iceConfig.test.ts`)**: Converted the P2-02 retry/buffering test to `vi.useFakeTimers()` to verify backoff suppression during polls, non-premature ACK of buffered offers, and PeerLink creation + signal delivery + safe ACK after backoff recovery.
