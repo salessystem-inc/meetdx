@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.4.6 (2026-12-24)
+- **Enforce TURN retry backoff during awaiting PeerLink reconciliation (`src/rtc/meetClient.ts`)**: Added `nextTurnRefreshAllowedAtMs` cooldown check in `ensureAwaitingPeerLinks()` so 400ms fast-signaling poll ticks do not bypass exponential backoff after a transient `refresh_ice` failure.
+- **Make P2-02 Vitest test fully deterministic (`src/rtc/iceConfig.test.ts`)**: Converted the P2-02 retry/buffering test to `vi.useFakeTimers()` to verify backoff suppression during polls, non-premature ACK of buffered offers, and PeerLink creation + signal delivery + safe ACK after backoff recovery.
+
 ## v0.4.5 (2026-12-24)
 Resolved all **1 P1 and 5 P2 issues** from the v0.4.4 review—hardening network policy schema enforcement, revision fingerprinting, TURN credential refresh & retry reliability, and adding a real `coturn` short-TTL (60s) automatic refresh + late-joiner Playwright E2E test.
 

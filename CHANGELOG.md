@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.6 (2026-12-24)
+- **TURN 更新失敗後のバックオフ遵守強化 (`src/rtc/meetClient.ts`)**: `ensureAwaitingPeerLinks()` が `nextTurnRefreshAllowedAtMs` を参照するよう修正し、TURN 更新失敗直後の高速ポーリング（400ms）ごとに `refresh_ice` が即再送されてバックオフを迂回してしまう挙動を解消。バックオフタイマー満了後に安全に再試行し、成功時に待機中の `PeerLink` 生成と保留シグナル配信を実行。
+- **P2-02 Vitest テストの決定論化 (`src/rtc/iceConfig.test.ts`)**: `P2-02 (v0.4.5)` テストを `vi.useFakeTimers()` ベースへ刷新し、初回失敗後のバックオフ待機中に `refresh_ice` が連打されず未処理 `offer` が誤 ACK されないこと、およびバックオフ経過後の再試行で `PeerLink` 生成・`offer` 配信・安全な ACK 進行まで完了することを厳密に検証。
+
 ## v0.4.5 (2026-12-24)
 v0.4.4 徹底レビューで指摘された通信ポリシー強制力と TURN 認証更新の異常系 **P1 全 1 件・P2 全 5 件** をすべて根本修正し、さらに短命 TTL（60 秒）の自動更新後に遅着参加者が実 `coturn` 経由で接続できる実通信 E2E テストを追加したリリースです。
 

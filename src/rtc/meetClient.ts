@@ -126,6 +126,7 @@ export class MeetClient {
   private turnExpiresAtSec: number | null = null;
   private turnTtlSec = 600;
   private turnRefreshFailures = 0;
+  private nextTurnRefreshAllowedAtMs = 0;
   private serverClockOffsetMs = 0;
   private turnRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private refreshIceInFlight: Promise<boolean> | null = null;
@@ -260,6 +261,7 @@ export class MeetClient {
           : 600;
     this.turnTtlSec = inferredTtl;
     this.turnRefreshFailures = 0;
+    this.nextTurnRefreshAllowedAtMs = 0;
     this.highestObservedSignalId = 0;
     this.activeRemotePeerIds.clear();
     this.peersAwaitingLink.clear();
@@ -527,6 +529,7 @@ export class MeetClient {
     this.refreshIceSeq += 1;
     this.refreshIceInFlight = null;
     this.turnRefreshFailures = 0;
+    this.nextTurnRefreshAllowedAtMs = 0;
     this.activeRemotePeerIds.clear();
     this.peersAwaitingLink.clear();
     this.pendingPeerCreations.clear();
@@ -859,6 +862,11 @@ export class MeetClient {
       return;
     }
 
+    // Respect P2-04 exponential backoff after a TURN refresh failure instead of spamming on every poll tick
+    if (this.nextTurnRefreshAllowedAtMs > 0 && Date.now() < this.nextTurnRefreshAllowedAtMs) {
+      return;
+    }
+
     const myEpoch = this.sessionEpoch;
     for (const peerId of candidates) {
       this.pendingPeerCreations.add(peerId);
@@ -1011,9 +1019,11 @@ export class MeetClient {
       remainingSec,
       this.turnRetryRandom
     );
+    this.nextTurnRefreshAllowedAtMs = Date.now() + delayMs;
     const myEpoch = this.sessionEpoch;
     this.turnRefreshTimer = setTimeout(() => {
       this.turnRefreshTimer = null;
+      this.nextTurnRefreshAllowedAtMs = 0;
       if (!this.running || this.sessionEpoch !== myEpoch) return;
       void this.refreshIceCredentials(true);
     }, delayMs);
@@ -1085,6 +1095,7 @@ export class MeetClient {
           this.turnTtlSec = Math.max(10, this.turnExpiresAtSec - res.server_time);
         }
         this.turnRefreshFailures = 0;
+        this.nextTurnRefreshAllowedAtMs = 0;
 
         for (const link of this.peerLinks.values()) {
           link.updateIceConfig(this.iceServers, this.iceTransportPolicy);
