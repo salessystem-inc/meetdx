@@ -110,6 +110,12 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
           connectionState: "new",
           iceConnectionState: "new",
           remoteDescription: null,
+          createDataChannel: vi.fn(() => ({
+            readyState: "connecting",
+            bufferedAmount: 0,
+            close: vi.fn(),
+            send: vi.fn(),
+          })),
           close: vi.fn(),
           getStats: vi.fn(async () => new Map()),
         } as unknown as RTCPeerConnection;

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.4.2 (2026-12-24)
+- **Fix Vitest mock in `src/rtc/iceConfig.test.ts`**: Added missing `createDataChannel` mock to the `pcFactory` stub in `defaults PeerLink iceTransportPolicy to 'all' when omitted for backward compatibility` to resolve `TypeError: pc.createDataChannel is not a function`.
+
 ## v0.4.1 (2026-12-24)
 Hardening release following a thorough end-to-end audit of v0.4.0's 3-mode network routing, admin UI, and forced TURN relay—resolving 6 quality, UX, and security edge cases.
 

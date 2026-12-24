@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.2 (2026-12-24)
+- **Vitest モック不足の修正 (`src/rtc/iceConfig.test.ts`)**: `defaults PeerLink iceTransportPolicy to 'all' when omitted for backward compatibility` テストの `pcFactory` モックに `createDataChannel` が不足していたため `TypeError: pc.createDataChannel is not a function` が発生していた問題を修正。
+
 ## v0.4.1 (2026-12-24)
 v0.4.0 で新設した 3 モード通信経路設定・管理 UI・WebRTC 強制 TURN 中継を徹底監査し、フォーム競合・認証順序・URI 検証・設定リセット／ロックなど全 6 件の品質・セキュリティ補強を行ったリリースです。
 
