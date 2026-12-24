@@ -2558,5 +2558,82 @@ run_test('v0.4.9 P2-05 (2/2): meetdx_load_config preserves invalid scalar ice_se
     }
 }, $passed, $failed);
 
+run_test('v0.4.12 P2-05 (1/2): config.php rejects static TURN entries with missing, empty, whitespace, or invalid credentials/credentialType (503 Fail-Closed)', function (SignalingService $_unused, PDO $pdo): void {
+    $baseCfg = meetdx_load_config(dirname(__DIR__));
+    $baseCfg['allow_ui_network_config'] = false;
+    $baseCfg['network_mode'] = 'closed';
+    $baseCfg['force_turn_relay'] = true;
+    $baseCfg['turn'] = ['enabled' => false, 'urls' => [], 'shared_secret' => '', 'ttl_sec' => 600];
+
+    $badStaticCases = [
+        'missing username & credential' => [
+            ['urls' => ['turn:turn.example.com:3478']],
+        ],
+        'missing credential only' => [
+            ['urls' => ['turn:turn.example.com:3478'], 'username' => 'corp-user'],
+        ],
+        'missing username only' => [
+            ['urls' => ['turn:turn.example.com:3478'], 'credential' => 'corp-pass'],
+        ],
+        'empty username' => [
+            ['urls' => ['turn:turn.example.com:3478'], 'username' => '   ', 'credential' => 'corp-pass'],
+        ],
+        'empty credential' => [
+            ['urls' => ['turn:turn.example.com:3478'], 'username' => 'corp-user', 'credential' => ''],
+        ],
+        'non-string credential' => [
+            ['urls' => ['turn:turn.example.com:3478'], 'username' => 'corp-user', 'credential' => 12345],
+        ],
+        'unsupported credentialType' => [
+            ['urls' => ['turn:turn.example.com:3478'], 'username' => 'corp-user', 'credential' => 'corp-pass', 'credentialType' => 'oauth'],
+        ],
+        'mixed STUN and TURN without credentials' => [
+            ['urls' => ['stun:turn.example.com:3478', 'turn:turn.example.com:3478']],
+        ],
+    ];
+
+    foreach ($badStaticCases as $label => $iceServers) {
+        $cfg = $baseCfg;
+        $cfg['ice_servers'] = $iceServers;
+        $svc = new SignalingService($pdo, $cfg);
+        assert_api_error(
+            fn () => $svc->getNetworkConfigPublic(),
+            'NETWORK_POLICY_CORRUPT',
+            503,
+            'static TURN rejects ' . $label
+        );
+    }
+}, $passed, $failed);
+
+run_test('v0.4.12 P2-05 (2/2): valid authenticated static TURN entry succeeds in Closed Forced-Relay mode and preserves relay policy', function (SignalingService $_unused, PDO $pdo): void {
+    $cfg = meetdx_load_config(dirname(__DIR__));
+    $cfg['allow_ui_network_config'] = false;
+    $cfg['network_mode'] = 'closed';
+    $cfg['force_turn_relay'] = true;
+    $cfg['turn'] = ['enabled' => false, 'urls' => [], 'shared_secret' => '', 'ttl_sec' => 600];
+    $cfg['ice_servers'] = [
+        [
+            'urls'           => ['turns:turn.corp.internal:5349?transport=tcp'],
+            'username'       => 'corp-static-user',
+            'credential'     => 'corp-static-secret-value',
+            'credentialType' => 'password',
+        ],
+    ];
+
+    $svc = new SignalingService($pdo, $cfg);
+    $pub = $svc->getNetworkConfigPublic();
+    assert_same('closed', $pub['mode'], 'mode is closed');
+    assert_same('relay', $pub['ice_transport_policy'], 'transport policy is relay');
+    assert_same('turn_relay_forced', $pub['summary']['media'], 'media summary is turn_relay_forced');
+
+    $room = $svc->createRoom('Static TURN Room');
+    $joined = $svc->joinRoom($room['room_id'], 'Alice');
+    assert_same('relay', $joined['ice_transport_policy'], 'joinRoom enforces relay');
+    assert_same(1, count($joined['ice_servers']), '1 static TURN server returned');
+    assert_same('corp-static-user', $joined['ice_servers'][0]['username'], 'static username returned');
+    assert_same('corp-static-secret-value', $joined['ice_servers'][0]['credential'], 'static credential returned');
+    assert_same('password', $joined['ice_servers'][0]['credentialType'], 'credentialType preserved');
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

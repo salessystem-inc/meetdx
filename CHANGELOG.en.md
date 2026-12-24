@@ -4,6 +4,25 @@
 
 # Changelog
 
+## v0.4.12 (2026-12-25)
+Resolved all **5 P2 issues** from the v0.4.11 review (0 P0 / 0 P1, real `coturn` stop/restart recovery E2E passed), hardening SDP failure handling, overflow ACK barriers, transactional `RTCPeerConnection` construction, bounded ICE candidate memory, and strict static TURN credential validation.
+
+### Quality, Reliability & Security Fixes (P2)
+- **P2-01 Prevent premature ACK on SDP failure & surface unrecoverable peers (`src/rtc/types.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - Extended `SignalHandleResult` with `"unrecoverable"` and updated `PeerLink.scheduleRecovery()` to return whether recovery is scheduled. SDP failures now return `"deferred"` (locking a `recoveryAckBarrierByPeer` until the next generation establishes without infinite retry loops) or `"unrecoverable"` (never ACKing the signal and notifying the user via `onPeerUnrecoverable`).
+- **P2-02 Release overflow ACK barrier ONLY after recovered generation establishes (`src/rtc/meetClient.ts`)**:
+  - Unified critical SDP overflow protection into `recoveryAckBarrierByPeer` (`minSignalId` + `requiredGeneration`), keeping the barrier locked across `triggerRecovery("signal-buffer-overflow")` and stale `gen=0` DataChannel events until `onDataChannelState(peerId, true)` confirms `currentGeneration >= requiredGeneration`. Made buffer eviction generation-aware (lowest-generation `ice` first, then lowest-generation SDP).
+- **P2-03 Transactional `PeerConnection` construction & partial-init cleanup (`src/rtc/peerLink.ts`)**:
+  - Refactored `buildPeerConnection()` to stage `pcFactory()`, `createDataChannel("control" / "transfer")`, and `addTrack()` locally BEFORE tearing down the existing connection or advancing `generation`. Any initialization exception closes partially created resources, preserves the existing PC and `generation`, schedules bounded retry, and returns `"retry_required"` so retrying the same generation offer succeeds cleanly.
+- **P2-04 Bounded ICE candidate memory & generation limits (`src/rtc/peerLink.ts`)**:
+  - Added strict per-PeerLink bounds on `pendingIce` and `futureIceByGen` (2 KiB max per candidate, 64 current-gen pending, 8 distinct future generations, 32 per future gen, 128 total candidates, 64 KiB total byte budget, 90s TTL, deduplication, and purge of keys `<= gen` on commit) plus `getIceBufferStats()`.
+- **P2-05 Require valid credentials on static `config.php` TURN entries (`server-php/api/SignalingService.php`)**:
+  - Enforced non-empty string `username` and `credential` (and `credentialType === "password"` when provided) on all static `turn:`/`turns:` entries in `config.php` `ice_servers`, failing closed with HTTP 503 `NETWORK_POLICY_CORRUPT` instead of accepting unauthenticated TURN servers.
+
+### CI & Regression Tests (229 Representative-OS Tests)
+- **PHP 8.2 / SQLite integration tests (50 / +2)**: Added tests rejecting static TURN entries with missing/empty/whitespace/non-string credentials or unsupported `credentialType` (503 Fail-Closed) and confirming valid authenticated static TURN works in Closed Forced-Relay mode.
+- **Vitest unit tests (130 / +6)**: Added tests for SDP failure after `MAX_RECOVERY_ATTEMPTS` exhaustion (`unrecoverable` + blocked ACK), 65 critical SDP overflow keeping ACK barrier locked until `gen=1` DC opens, `pcFactory` failure preserving generation + `relay` recovery, `createDataChannel`/`addTrack` partial-init cleanup + auto-retry, 1,000 future-generation ICE flood respecting memory/generation caps, and recoverable SDP error returning `"deferred"` with `relay` intact.
+
 ## v0.4.11 (2026-12-25)
 - **Fix real `coturn` stop/restart E2E recovery synchronization & UI telemetry reset (`src/App.tsx`, `src/rtc/peerLink.ts`, `e2e/meeting.spec.ts`)**:
   - Cleared stale previous-generation `remoteStreams` and `telemetry` inside `App.tsx`'s `onPeerRecovery` handler and exposed `data-peer-generation` / `data-peer-dc-connected` on remote video tiles so in-progress recovery is clearly distinguished from completed reconnection.

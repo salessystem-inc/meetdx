@@ -4,6 +4,27 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.12 (2026-12-25)
+v0.4.11 徹底レビュー（P0: 0 件・P1: 0 件・実 `coturn` 停止＆再起動自動復旧 E2E 合格）で指摘された通信復旧エンジンの複合異常系・リソース上限管理・静的 TURN 認証検証の **P2 全 5 件** を根本修正したリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 SDP 処理失敗時の誤 ACK 防止＆復旧不能状態の明示管理 (`src/rtc/types.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - `SignalHandleResult` に `"unrecoverable"` を追加し、`PeerLink.scheduleRecovery()` が復旧予約の成否（`boolean`）を返すよう改善。SDP 処理で例外が発生した場合に `"handled"` を返さず、再接続予約時は `"deferred"`、再接続上限（5 回）到達時は `isUnrecoverable = true`・`onRecoveryExhausted` 発火のうえ `"unrecoverable"` を返却。
+  - `MeetClient` は `"deferred"` を `recoveryAckBarrierByPeer` で保護して無限再試行せず新世代開通まで ACK を抑止し、`"unrecoverable"` 時は未処理シグナルを ACK せず UI へ再入室案内エラーを表示。
+- **P2-02 保留シグナル上限到達後の ACK 制限解除を「新世代接続の確立」へ厳密化 (`src/rtc/meetClient.ts`)**:
+  - 64 件すべてが重要 SDP シグナルで超過した場合に `recoveryAckBarrierByPeer`（`minSignalId`＋`requiredGeneration`）を記録し、再接続要求（`triggerRecovery`）時点ではバリアを解除せず、`onDataChannelState(peerId, true)` で `link.currentGeneration >= requiredGeneration` の新世代 DataChannel が実際に開通した時点でのみ解除するよう刷新（旧世代 `gen = 0` の開通では誤解除されない）。
+  - 保留超過時の追い出しも「最低世代の最古 `ice`」→「最低世代の最古 SDP」の世代優先順位へ統一。
+- **P2-03 `PeerConnection` 生成・初期化失敗時のトランザクション的世代管理 (`src/rtc/peerLink.ts`)**:
+  - `buildPeerConnection()` をステージング先行型へ刷新し、`pcFactory()`・`createDataChannel("control" / "transfer")`・`addTrack()` のすべてが成功してから初めて既存 PC の破棄と `generation` の確定を実行。途中で例外が発生した場合は生成途中の DataChannel / PC を即時クローズして既存 PC と `generation` を保全し、`"retry_required"` を返して自動再試行および同一世代 `offer` の再受信による復旧を保証。
+- **P2-04 `PeerLink` 内部 ICE 候補の厳格なメモリ＆世代上限管理 (`src/rtc/peerLink.ts`)**:
+  - `pendingIce` / `futureIceByGen` へ 1 候補最大 2 KiB・現在世代最大 64 件・将来世代最大 8 世代（各最大 32 件）・総計最大 128 件／64 KiB・有効期限 90 秒・重複排除の上限管理を導入。世代進行時に不要な過去世代候補（`<= gen`）を即時解放し、`getIceBufferStats()` で使用量を検証可能化。
+- **P2-05 静的 TURN 設定の認証情報必須化＆整合性検証 (`server-php/api/SignalingService.php`)**:
+  - `config.php` の `ice_servers` に静的 `turn:` / `turns:` URL を指定した場合、非空文字列の `username` および `credential`（および指定時は `credentialType === "password"`）を必須化。欠落・空文字・制御文字・型不正は 503 `NETWORK_POLICY_CORRUPT` で Fail-Closed に拒否し、強制 TURN モードでも認証済み TURN サーバーの実在を検証。
+
+### CI・回帰テスト拡充（代表 OS 計 229 件）
+- **PHP 8.2 / SQLite 結合テスト（50 件 / +2 件）**: 静的 TURN の `username`/`credential` 欠落・空文字・空白・型不正・不正 `credentialType`・STUN 混在未認証の 503 拒否と、認証済み静的 TURN の完全閉域強制中継成功を検証。
+- **Vitest ユニットテスト（130 件 / +6 件）**: ① 再接続上限到達時の SDP 失敗による `"unrecoverable"` 通知＆非 ACK、② 重要 SDP 65 件超過時の `triggerRecovery`・`gen=0` DC 開通中バリア維持→`gen=1` 開通後 ACK、③ `pcFactory` 失敗時の世代保全・同一 `gen=1` 再試行復旧＆`relay` 維持、④ `createDataChannel` / `addTrack` 途中失敗時のリソース解放＆自動リトライ復旧、⑤ 将来世代 ICE 1,000 件＋巨大候補受信時のメモリ／世代上限厳守、⑥ 復旧可能 SDP 失敗の `"deferred"` バリア＆`relay` 維持の 6 テストを追加。
+
 ## v0.4.11 (2026-12-25)
 - **実 `coturn` 停止・再起動 E2E の復旧世代完了待機と UI 状態同期の修正 (`src/App.tsx`, `src/rtc/peerLink.ts`, `e2e/meeting.spec.ts`)**:
   - `App.tsx` の `onPeerRecovery` で旧世代の `remoteStreams` と `telemetry`（旧 `turn-relay` 表示）を即時リセットし、リモートビデオタイルへ `data-peer-generation` および `data-peer-dc-connected` を付与して復旧中と復旧完了を正確に区別できるよう改善。

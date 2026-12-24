@@ -3,6 +3,7 @@ import type {
   IceSignalPayload,
   IncomingSignal,
   NegotiationRole,
+  PeerIceBufferStats,
   PeerTelemetry,
   SdpSignalPayload,
   SignalHandleResult,
@@ -24,6 +25,34 @@ const PROTOCOL_CAPABILITIES = [
 const DISCONNECT_GRACE_MS = 5000;
 const MAX_RECOVERY_ATTEMPTS = 5;
 
+// P2-04 (v0.4.12): Strict per-PeerLink ICE candidate memory & generation bounds
+const MAX_SINGLE_ICE_BYTES = 2048;
+const MAX_PENDING_ICE_CURRENT_GEN = 64;
+const MAX_FUTURE_ICE_GENERATIONS = 8;
+const MAX_FUTURE_ICE_PER_GEN = 32;
+const MAX_TOTAL_ICE_CANDIDATES = 128;
+const MAX_TOTAL_ICE_BYTES = 64 * 1024;
+const MAX_FUTURE_ICE_AGE_MS = 90_000;
+
+interface BufferedIceEntry {
+  candidate: RTCIceCandidateInit;
+  bytes: number;
+  addedAtMs: number;
+  key: string;
+}
+
+function makeIceKey(cand: RTCIceCandidateInit): string {
+  return `${cand.candidate ?? ""}|${cand.sdpMid ?? ""}|${cand.sdpMLineIndex ?? ""}`;
+}
+
+function estimateIceBytes(cand: RTCIceCandidateInit): number {
+  try {
+    return JSON.stringify(cand).length;
+  } catch {
+    return (cand.candidate?.length ?? 0) + 64;
+  }
+}
+
 export interface PeerLinkCallbacks {
   sendSignal: (
     toPeerId: string,
@@ -38,6 +67,7 @@ export interface PeerLinkCallbacks {
   onTransferMessage?: (peerId: string, data: string | ArrayBuffer) => void;
   onRecoveryStarted: (peerId: string, newGeneration: number, reason: string) => void;
   onRecoveryDeferredForIce?: (peerId: string, reason: string) => void;
+  onRecoveryExhausted?: (peerId: string, reason: string) => void;
   prepareIceForRecovery?: (peerId: string, reason: string) => boolean | Promise<boolean>;
   onTelemetryChange: (telemetry: PeerTelemetry) => void;
   getLocalStreams: () => Map<string, MediaStream>;
@@ -61,14 +91,15 @@ export class PeerLink {
   private targetGeneration = 0;
   private rebuildSeq = 0;
   private recoveryAttempts = 0;
+  private unrecoverable = false;
   private awaitingIceRefreshRecovery: { reason: string } | null = null;
   private sdpChain: Promise<void> = Promise.resolve();
   private makingOffer = false;
   private pendingNegotiation = false;
   private ignoreOffer = false;
   private isSettingRemoteAnswerPending = false;
-  private pendingIce: RTCIceCandidateInit[] = [];
-  private futureIceByGen = new Map<number, RTCIceCandidateInit[]>();
+  private pendingIce: BufferedIceEntry[] = [];
+  private futureIceByGen = new Map<number, BufferedIceEntry[]>();
 
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,11 +121,19 @@ export class PeerLink {
     this.pcFactory =
       options.pcFactory ?? ((cfg) => new RTCPeerConnection(cfg));
 
-    this.buildPeerConnection(0, this.role === "impolite");
+    const ok = this.buildPeerConnection(0, this.role === "impolite");
+    if (!ok) {
+      // P2-03 (v0.4.12): Initial build failed -> keep pc=null, generation=0, schedule bounded retry
+      this.scheduleRecovery("pc-init-failed");
+    }
   }
 
   public get currentGeneration(): number {
     return this.generation;
+  }
+
+  public get hasActivePeerConnection(): boolean {
+    return !this.disposed && this.pc !== null;
   }
 
   public get isDataChannelOpen(): boolean {
@@ -105,12 +144,37 @@ export class PeerLink {
     return this.awaitingIceRefreshRecovery !== null;
   }
 
+  public get isUnrecoverable(): boolean {
+    return this.unrecoverable;
+  }
+
   public get isRecovering(): boolean {
     return (
       this.recoveryTimer !== null ||
       this.awaitingIceRefreshRecovery !== null ||
       !this.isDataChannelOpen
     );
+  }
+
+  /**
+   * P2-04 (v0.4.12): Exposes bounded ICE candidate buffer usage for telemetry & verification.
+   */
+  public getIceBufferStats(): PeerIceBufferStats {
+    this.pruneIceBuffers();
+    let totalCount = this.pendingIce.length;
+    let totalBytes = this.pendingIce.reduce((sum, e) => sum + e.bytes, 0);
+    for (const list of this.futureIceByGen.values()) {
+      totalCount += list.length;
+      for (const e of list) {
+        totalBytes += e.bytes;
+      }
+    }
+    return {
+      pendingCount: this.pendingIce.length,
+      futureGenCount: this.futureIceByGen.size,
+      totalCandidateCount: totalCount,
+      totalBytes,
+    };
   }
 
   public getTransferChannel(): RTCDataChannel | null {
@@ -196,9 +260,11 @@ export class PeerLink {
   }
 
   /**
-   * P2-01 & P2-03 (v0.4.9): Explicitly returns a `SignalHandleResult` so callers never ACK
-   * signals that failed pre-rebuild TURN refresh (`retry_required`) or were deferred (`deferred`).
-   * Captures `(pc, gen)` at SDP entry and re-verifies ownership after EVERY await.
+   * P2-01, P2-03 & P2-04 (v0.4.12):
+   * - Returns explicit `SignalHandleResult` ("handled" | "obsolete" | "deferred" | "retry_required" | "unrecoverable").
+   * - Never returns "handled" on SDP failure (returns "deferred" if recovery is scheduled, "unrecoverable" if exhausted).
+   * - Safely rebuilds when `pc === null` (e.g., after an earlier `pcFactory` failure).
+   * - Bounds all buffered ICE candidates in memory.
    */
   public async handleSignal(signal: IncomingSignal): Promise<SignalHandleResult> {
     if (this.disposed) return "obsolete";
@@ -213,28 +279,31 @@ export class PeerLink {
       return "obsolete";
     }
 
-    if (sigGen > this.generation) {
+    if (sigGen > this.generation || (sigGen === this.generation && !this.pc)) {
       if (signal.type === "ice") {
         const ice = (payload as unknown as IceSignalPayload).candidate;
         if (ice) {
-          const list = this.futureIceByGen.get(sigGen) ?? [];
-          list.push(ice);
-          this.futureIceByGen.set(sigGen, list);
+          if (sigGen > this.generation) {
+            this.storeFutureIce(sigGen, ice);
+          } else {
+            this.storePendingIce(ice);
+          }
         }
         return "handled";
       }
       if (signal.type === "offer" || signal.type === "renegotiate") {
-        // Generation upgrade runs outside `sdpChain` so a newer generation immediately supersedes
-        // an older pending refresh without deadlocking.
         const outcome = await this.rebuildForGenerationDetailed(
           sigGen,
           false,
-          "remote-generation"
+          sigGen > this.generation ? "remote-generation" : "pc-init-retry"
         );
         if (outcome === "retry_required") {
           return "retry_required";
         }
-        if (outcome === "obsolete" || this.disposed || this.generation !== sigGen) {
+        if (outcome === "unrecoverable") {
+          return "unrecoverable";
+        }
+        if (outcome === "obsolete" || this.disposed || this.generation !== sigGen || !this.pc) {
           return "obsolete";
         }
       } else {
@@ -252,7 +321,9 @@ export class PeerLink {
 
       const pc = this.pc;
       const gen = this.generation;
-      if (!pc) return "retry_required";
+      if (!pc) {
+        return this.unrecoverable ? "unrecoverable" : "retry_required";
+      }
 
       if (signal.type === "offer" || signal.type === "renegotiate" || signal.type === "answer") {
         const sdpPayload = payload as unknown as SdpSignalPayload;
@@ -308,7 +379,6 @@ export class PeerLink {
             }
             const localSdp = pc.localDescription?.sdp ?? answer.sdp;
             if (localSdp) {
-              // P2-03 (v0.4.9): ALWAYS send captured `gen` (never mutable `this.generation`)!
               await this.callbacks.sendSignal(this.remotePeerId, "answer", {
                 sdp: localSdp,
                 type: "answer",
@@ -337,8 +407,9 @@ export class PeerLink {
             return "obsolete";
           }
           this.isSettingRemoteAnswerPending = false;
-          this.scheduleRecovery(`sdp-error:${String(err)}`);
-          return "handled";
+          // P2-01 (v0.4.12): NEVER return "handled" when SDP fails!
+          const scheduled = this.scheduleRecovery(`sdp-error:${String(err)}`);
+          return scheduled ? "deferred" : "unrecoverable";
         }
       }
 
@@ -352,7 +423,7 @@ export class PeerLink {
               return "obsolete";
             }
           } else {
-            this.pendingIce.push(icePayload.candidate);
+            this.storePendingIce(icePayload.candidate);
           }
         } catch {
           // ignore transient candidate timing errors
@@ -392,25 +463,46 @@ export class PeerLink {
   public triggerRecovery(reason: string): void {
     if (this.disposed) return;
     if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+      this.markRecoveryExhausted(reason);
       return;
     }
-    const nextGen = Math.max(this.generation, this.targetGeneration) + 1;
+    const nextGen = this.pc
+      ? Math.max(this.generation, this.targetGeneration) + 1
+      : Math.max(this.generation, this.targetGeneration);
     void this.startGenerationRebuildDetailed(nextGen, true, reason);
   }
 
+  private markRecoveryExhausted(reason: string): void {
+    if (this.disposed) return;
+    if (!this.unrecoverable) {
+      this.unrecoverable = true;
+      this.callbacks.onRecoveryExhausted?.(this.remotePeerId, reason);
+    }
+  }
+
   /**
-   * P2-02 & P2-03 (v0.4.9): Shared generation rebuild coordinator used by BOTH local recovery
+   * P2-02 & P2-03 (v0.4.12): Shared generation rebuild coordinator used by BOTH local recovery
    * (`triggerRecovery`) and remote generation upgrades (`handleSignal`).
-   * - Separates "waiting for TURN credential refresh" from actual `recoveryAttempts`.
-   * - On local recovery TURN refresh failure, preserves `awaitingIceRefreshRecovery` so recovery
-   *   automatically resumes when TURN credentials recover.
+   * - Allows `targetGen === this.generation` when `!this.pc` (recovering from failed build).
+   * - Never commits `this.generation` if `buildPeerConnection` fails; rolls back `targetGeneration`
+   *   and schedules bounded retry so the same generation can be retried cleanly.
    */
   private startGenerationRebuildDetailed(
     targetGen: number,
     initiateOffer: boolean,
     reason: string
-  ): "rebuilt" | "obsolete" | "retry_required" | Promise<"rebuilt" | "obsolete" | "retry_required"> {
-    if (this.disposed || targetGen <= this.generation || targetGen < this.targetGeneration) {
+  ):
+    | "rebuilt"
+    | "obsolete"
+    | "retry_required"
+    | "unrecoverable"
+    | Promise<"rebuilt" | "obsolete" | "retry_required" | "unrecoverable"> {
+    const canRetryCurrentWithoutPc = !this.pc && targetGen === this.generation;
+    if (
+      this.disposed ||
+      (!canRetryCurrentWithoutPc && targetGen <= this.generation) ||
+      targetGen < this.targetGeneration
+    ) {
       return "obsolete";
     }
     this.clearTimers();
@@ -418,34 +510,52 @@ export class PeerLink {
     const mySeq = ++this.rebuildSeq;
 
     const markDeferredOnRefreshFailure = (): "retry_required" | "obsolete" => {
-      if (this.disposed || this.generation >= targetGen) {
+      if (this.disposed || (this.pc && this.generation >= targetGen)) {
         return "obsolete";
       }
       if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
         this.targetGeneration = this.generation;
       }
-      if (initiateOffer && !this.disposed && this.generation < targetGen) {
+      if (initiateOffer && !this.disposed) {
         this.awaitingIceRefreshRecovery = { reason };
         this.callbacks.onRecoveryDeferredForIce?.(this.remotePeerId, reason);
       }
       return "retry_required";
     };
 
-    const commitRebuild = (): "rebuilt" | "obsolete" => {
+    const commitRebuild = (): "rebuilt" | "obsolete" | "retry_required" | "unrecoverable" => {
+      const stillValidTarget = !this.pc
+        ? targetGen >= this.generation
+        : targetGen > this.generation;
       if (
         this.disposed ||
         this.rebuildSeq !== mySeq ||
         targetGen < this.targetGeneration ||
-        targetGen <= this.generation
+        !stillValidTarget
       ) {
         return "obsolete";
       }
       this.awaitingIceRefreshRecovery = null;
-      if (initiateOffer) {
-        this.recoveryAttempts += 1;
+
+      // P2-03 (v0.4.12): Attempt transactional staging BEFORE mutating generation or tearing down old PC!
+      const built = this.buildPeerConnection(targetGen, initiateOffer, () => {
+        if (initiateOffer) {
+          this.recoveryAttempts += 1;
+        }
+        this.callbacks.onRecoveryStarted(this.remotePeerId, targetGen, reason);
+      });
+
+      if (!built) {
+        if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
+          this.targetGeneration = this.generation;
+        }
+        if (initiateOffer) {
+          this.recoveryAttempts += 1;
+        }
+        const retryScheduled = this.scheduleRecovery(`pc-build-failed:${reason}`);
+        return retryScheduled ? "retry_required" : "unrecoverable";
       }
-      this.callbacks.onRecoveryStarted(this.remotePeerId, targetGen, reason);
-      this.buildPeerConnection(targetGen, initiateOffer);
+
       return "rebuilt";
     };
 
@@ -473,7 +583,7 @@ export class PeerLink {
     targetGen: number,
     initiateOffer: boolean,
     reason: string
-  ): Promise<"rebuilt" | "obsolete" | "retry_required"> {
+  ): Promise<"rebuilt" | "obsolete" | "retry_required" | "unrecoverable"> {
     const res = this.startGenerationRebuildDetailed(targetGen, initiateOffer, reason);
     return typeof res === "string" ? res : await res;
   }
@@ -484,86 +594,151 @@ export class PeerLink {
     this.awaitingIceRefreshRecovery = null;
     this.clearTimers();
     this.teardownCurrentPc();
+    this.pendingIce = [];
     this.futureIceByGen.clear();
   }
 
-  private buildPeerConnection(gen: number, initiateOffer: boolean): void {
+  /**
+   * P2-03 (v0.4.12): Transactional PeerConnection builder.
+   * Stages pcFactory + control/transfer DataChannels + addTrack FIRST; if any step throws,
+   * cleans up all partially created resources and returns `false` without mutating `generation`
+   * or tearing down any existing working connection.
+   */
+  private buildPeerConnection(
+    gen: number,
+    initiateOffer: boolean,
+    onCommitted?: () => void
+  ): boolean {
+    let nextPc: RTCPeerConnection | null = null;
+    let nextControlDc: RTCDataChannel | null = null;
+    let nextTransferDc: RTCDataChannel | null = null;
+    const nextSendersByTag = new Map<
+      string,
+      Array<{ kind: "audio" | "video"; sender: RTCRtpSender }>
+    >();
+    const localStreams = this.callbacks.getLocalStreams();
+
+    try {
+      nextPc = this.pcFactory({
+        iceServers: this.iceServers,
+        iceTransportPolicy: this.iceTransportPolicy,
+        iceCandidatePoolSize: 2,
+      });
+
+      // Lane 0: ordered control & chat DataChannel
+      nextControlDc = nextPc.createDataChannel("control", {
+        negotiated: true,
+        id: 0,
+        ordered: true,
+      });
+
+      // Lane 1: dedicated ordered binary file-transfer DataChannel
+      nextTransferDc = nextPc.createDataChannel("transfer", {
+        negotiated: true,
+        id: 1,
+        ordered: true,
+      });
+      nextTransferDc.binaryType = "arraybuffer";
+      nextTransferDc.bufferedAmountLowThreshold = 128 * 1024;
+
+      // Stage all local tracks before committing
+      for (const [tag, stream] of localStreams.entries()) {
+        const entries: Array<{ kind: "audio" | "video"; sender: RTCRtpSender }> = [];
+        for (const track of stream.getTracks()) {
+          const kind: "audio" | "video" = track.kind === "audio" ? "audio" : "video";
+          entries.push({ kind, sender: nextPc.addTrack(track, stream) });
+        }
+        nextSendersByTag.set(tag, entries);
+      }
+    } catch {
+      for (const ch of [nextTransferDc, nextControlDc]) {
+        if (!ch) continue;
+        try {
+          ch.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (nextPc) {
+        try {
+          nextPc.close();
+        } catch {
+          // ignore
+        }
+      }
+      return false;
+    }
+
+    // Staging succeeded -> atomically commit new generation & tear down previous PC
     this.teardownCurrentPc();
     this.sdpChain = Promise.resolve();
 
     this.generation = gen;
     if (gen > this.targetGeneration) this.targetGeneration = gen;
+    this.unrecoverable = false;
     this.makingOffer = false;
     this.pendingNegotiation = false;
     this.ignoreOffer = false;
     this.isSettingRemoteAnswerPending = false;
-    this.pendingIce = this.futureIceByGen.get(gen) ?? [];
-    this.futureIceByGen.delete(gen);
 
-    const pc = this.pcFactory({
-      iceServers: this.iceServers,
-      iceTransportPolicy: this.iceTransportPolicy,
-      iceCandidatePoolSize: 2,
-    });
+    // P2-04 (v0.4.12): Drain matching future ICE for `gen` and purge all obsolete keys <= gen
+    const carried = this.futureIceByGen.get(gen) ?? [];
+    for (const keyGen of Array.from(this.futureIceByGen.keys())) {
+      if (keyGen <= gen) {
+        this.futureIceByGen.delete(keyGen);
+      }
+    }
+    this.pendingIce = carried.slice(0, MAX_PENDING_ICE_CURRENT_GEN);
+    this.pruneIceBuffers();
+
+    const pc = nextPc;
+    const dc = nextControlDc;
+    const transferDc = nextTransferDc;
     this.pc = pc;
-
-    // Lane 0: ordered control & chat DataChannel
-    const dc = pc.createDataChannel("control", {
-      negotiated: true,
-      id: 0,
-      ordered: true,
-    });
     this.controlChannel = dc;
+    this.transferChannel = transferDc;
+    this.sendersByTag = nextSendersByTag;
 
     dc.onopen = () => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       this.recoveryAttempts = 0;
+      this.unrecoverable = false;
       this.clearTimers();
       this.callbacks.onDataChannelState(this.remotePeerId, true);
       void this.emitTelemetry(pc, gen);
     };
 
     dc.onclose = () => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       this.callbacks.onDataChannelState(this.remotePeerId, false);
     };
 
     dc.onmessage = (ev) => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       if (typeof ev.data === "string") {
         this.callbacks.onDataChannelMessage(this.remotePeerId, ev.data);
       }
     };
 
-    // Lane 1: dedicated ordered binary file-transfer DataChannel
-    const transferDc = pc.createDataChannel("transfer", {
-      negotiated: true,
-      id: 1,
-      ordered: true,
-    });
-    transferDc.binaryType = "arraybuffer";
-    transferDc.bufferedAmountLowThreshold = 128 * 1024;
-    this.transferChannel = transferDc;
-
     transferDc.onopen = () => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       this.callbacks.onTransferChannelState?.(this.remotePeerId, true);
     };
 
     transferDc.onclose = () => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       this.callbacks.onTransferChannelState?.(this.remotePeerId, false);
     };
 
     transferDc.onmessage = (ev) => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       if (typeof ev.data === "string" || ev.data instanceof ArrayBuffer) {
         this.callbacks.onTransferMessage?.(this.remotePeerId, ev.data);
       }
     };
 
     pc.onicecandidate = (ev) => {
-      if (this.disposed || this.generation !== gen || !ev.candidate) return;
+      if (!this.isCurrentOwner(pc, gen) || !ev.candidate) return;
       const candidateInit =
         typeof ev.candidate.toJSON === "function"
           ? ev.candidate.toJSON()
@@ -581,41 +756,41 @@ export class PeerLink {
     };
 
     pc.ontrack = (ev) => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       this.callbacks.onRemoteStream(this.remotePeerId, stream);
       const notifyEnded = () => {
-        if (!this.disposed && this.generation === gen) {
+        if (this.isCurrentOwner(pc, gen)) {
           this.callbacks.onRemoteTrackEnded(this.remotePeerId, ev.track);
         }
       };
       ev.track.onended = notifyEnded;
       stream.onremovetrack = (rmEv) => {
-        if (!this.disposed && this.generation === gen) {
+        if (this.isCurrentOwner(pc, gen)) {
           this.callbacks.onRemoteTrackEnded(this.remotePeerId, rmEv.track);
         }
       };
     };
 
     pc.onnegotiationneeded = () => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       void this.negotiateOffer(pc, gen);
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       void this.emitTelemetry(pc, gen);
 
       if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
         this.recoveryAttempts = 0;
+        this.unrecoverable = false;
         this.clearTimers();
       } else if (pc.iceConnectionState === "disconnected") {
         if (!this.disconnectTimer) {
           this.disconnectTimer = setTimeout(() => {
             this.disconnectTimer = null;
             if (
-              !this.disposed &&
-              this.generation === gen &&
+              this.isCurrentOwner(pc, gen) &&
               (pc.iceConnectionState === "disconnected" ||
                 pc.iceConnectionState === "failed")
             ) {
@@ -629,18 +804,18 @@ export class PeerLink {
     };
 
     pc.onconnectionstatechange = () => {
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       void this.emitTelemetry(pc, gen);
       if (pc.connectionState === "connected") {
         this.recoveryAttempts = 0;
+        this.unrecoverable = false;
         this.clearTimers();
       } else if (pc.connectionState === "disconnected") {
         if (!this.disconnectTimer) {
           this.disconnectTimer = setTimeout(() => {
             this.disconnectTimer = null;
             if (
-              !this.disposed &&
-              this.generation === gen &&
+              this.isCurrentOwner(pc, gen) &&
               (pc.connectionState === "disconnected" ||
                 pc.connectionState === "failed" ||
                 pc.iceConnectionState === "disconnected" ||
@@ -655,16 +830,13 @@ export class PeerLink {
       }
     };
 
-    // Attach all local streams BEFORE triggering initial offer
-    const localStreams = this.callbacks.getLocalStreams();
-    for (const [tag, stream] of localStreams.entries()) {
-      this.attachStream(tag, stream);
-    }
+    onCommitted?.();
 
     // Impolite peer initiates first offer cleanly even when listening-only (0 tracks)
     if (initiateOffer && localStreams.size === 0) {
       void this.negotiateOffer(pc, gen);
     }
+    return true;
   }
 
   private async negotiateOffer(pc: RTCPeerConnection, gen: number): Promise<void> {
@@ -704,22 +876,166 @@ export class PeerLink {
     }
   }
 
+  /**
+   * P2-04 (v0.4.12): Prunes expired and obsolete-generation ICE candidates.
+   */
+  private pruneIceBuffers(nowMs = Date.now()): void {
+    const cutoff = nowMs - MAX_FUTURE_ICE_AGE_MS;
+    if (this.pendingIce.length > 0) {
+      this.pendingIce = this.pendingIce.filter((e) => e.addedAtMs >= cutoff);
+    }
+    for (const [g, list] of Array.from(this.futureIceByGen.entries())) {
+      if (g <= this.generation) {
+        this.futureIceByGen.delete(g);
+        continue;
+      }
+      const alive = list.filter((e) => e.addedAtMs >= cutoff);
+      if (alive.length === 0) {
+        this.futureIceByGen.delete(g);
+      } else if (alive.length !== list.length) {
+        this.futureIceByGen.set(g, alive);
+      }
+    }
+  }
+
+  private totalIceCounts(): { count: number; bytes: number } {
+    let count = this.pendingIce.length;
+    let bytes = 0;
+    for (const e of this.pendingIce) bytes += e.bytes;
+    for (const list of this.futureIceByGen.values()) {
+      count += list.length;
+      for (const e of list) bytes += e.bytes;
+    }
+    return { count, bytes };
+  }
+
+  private evictOneFutureIce(protectGen?: number): boolean {
+    const gens = Array.from(this.futureIceByGen.keys()).sort((a, b) => a - b);
+    for (const g of gens) {
+      if (protectGen !== undefined && g === protectGen) continue;
+      const list = this.futureIceByGen.get(g);
+      if (list && list.length > 0) {
+        list.shift();
+        if (list.length === 0) {
+          this.futureIceByGen.delete(g);
+        }
+        return true;
+      }
+    }
+    if (protectGen !== undefined) {
+      const list = this.futureIceByGen.get(protectGen);
+      if (list && list.length > 0) {
+        list.shift();
+        if (list.length === 0) {
+          this.futureIceByGen.delete(protectGen);
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private enforceTotalIceBudget(incomingBytes: number, protectGen?: number): void {
+    let totals = this.totalIceCounts();
+    while (
+      totals.count >= MAX_TOTAL_ICE_CANDIDATES ||
+      totals.bytes + incomingBytes > MAX_TOTAL_ICE_BYTES
+    ) {
+      if (this.evictOneFutureIce(protectGen)) {
+        totals = this.totalIceCounts();
+        continue;
+      }
+      if (this.pendingIce.length > 0) {
+        this.pendingIce.shift();
+        totals = this.totalIceCounts();
+        continue;
+      }
+      break;
+    }
+  }
+
+  private storePendingIce(candidate: RTCIceCandidateInit): void {
+    const nowMs = Date.now();
+    this.pruneIceBuffers(nowMs);
+    const bytes = estimateIceBytes(candidate);
+    if (bytes > MAX_SINGLE_ICE_BYTES) {
+      return;
+    }
+    const key = makeIceKey(candidate);
+    if (this.pendingIce.some((e) => e.key === key)) {
+      return;
+    }
+    let droppedCurrent = false;
+    if (this.pendingIce.length >= MAX_PENDING_ICE_CURRENT_GEN) {
+      this.pendingIce.shift();
+      droppedCurrent = true;
+    }
+    this.enforceTotalIceBudget(bytes);
+    this.pendingIce.push({ candidate, bytes, addedAtMs: nowMs, key });
+    if (droppedCurrent && !this.isDataChannelOpen) {
+      this.scheduleRecovery("pending-ice-overflow");
+    }
+  }
+
+  private storeFutureIce(sigGen: number, candidate: RTCIceCandidateInit): void {
+    if (sigGen <= this.generation) return;
+    const nowMs = Date.now();
+    this.pruneIceBuffers(nowMs);
+    const bytes = estimateIceBytes(candidate);
+    if (bytes > MAX_SINGLE_ICE_BYTES) {
+      return;
+    }
+    const key = makeIceKey(candidate);
+
+    let list = this.futureIceByGen.get(sigGen);
+    if (!list) {
+      // Bound distinct future generations by evicting lowest generation buckets first
+      while (this.futureIceByGen.size >= MAX_FUTURE_ICE_GENERATIONS) {
+        const sortedGens = Array.from(this.futureIceByGen.keys()).sort((a, b) => a - b);
+        const lowestGen = sortedGens[0];
+        if (lowestGen === undefined) break;
+        this.futureIceByGen.delete(lowestGen);
+      }
+      list = [];
+      this.futureIceByGen.set(sigGen, list);
+    }
+
+    if (list.some((e) => e.key === key)) {
+      return;
+    }
+    if (list.length >= MAX_FUTURE_ICE_PER_GEN) {
+      list.shift();
+    }
+    this.enforceTotalIceBudget(bytes, sigGen);
+    // Re-fetch list in case enforceTotalIceBudget pruned it
+    list = this.futureIceByGen.get(sigGen) ?? [];
+    list.push({ candidate, bytes, addedAtMs: nowMs, key });
+    this.futureIceByGen.set(sigGen, list);
+  }
+
   private async flushPendingIce(pc: RTCPeerConnection, gen: number): Promise<void> {
+    this.pruneIceBuffers();
     if (this.pendingIce.length === 0 || !this.isCurrentOwner(pc, gen)) return;
     const queued = this.pendingIce.splice(0, this.pendingIce.length);
-    for (const candidate of queued) {
+    for (const entry of queued) {
       if (!this.isCurrentOwner(pc, gen)) return;
       try {
-        await pc.addIceCandidate(candidate);
+        await pc.addIceCandidate(entry.candidate);
       } catch {
         // ignore individual candidate failures
       }
     }
   }
 
-  private scheduleRecovery(reason: string): void {
-    if (this.disposed || this.recoveryTimer !== null) return;
-    if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) return;
+  private scheduleRecovery(reason: string): boolean {
+    if (this.disposed) return false;
+    if (this.recoveryTimer !== null || this.awaitingIceRefreshRecovery !== null) {
+      return true;
+    }
+    if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+      this.markRecoveryExhausted(reason);
+      return false;
+    }
 
     const baseMs = Math.min(10_000, 1500 * 2 ** this.recoveryAttempts);
     const jitterMs = this.role === "polite" ? 600 : 0;
@@ -728,11 +1044,12 @@ export class PeerLink {
       this.recoveryTimer = null;
       this.triggerRecovery(reason);
     }, baseMs + jitterMs);
+    return true;
   }
 
   private async emitTelemetry(pc: RTCPeerConnection, gen: number): Promise<void> {
     const { routeClass, rttMs } = await inspectCandidateRoute(pc);
-    if (this.disposed || this.generation !== gen) return;
+    if (!this.isCurrentOwner(pc, gen)) return;
     this.callbacks.onTelemetryChange({
       peerId: this.remotePeerId,
       generation: gen,

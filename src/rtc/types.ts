@@ -103,7 +103,19 @@ export interface ReconcileDiff {
 }
 
 export type SignalType = "offer" | "answer" | "ice" | "renegotiate" | "bye";
-export type SignalHandleResult = "handled" | "obsolete" | "deferred" | "retry_required";
+export type SignalHandleResult =
+  | "handled"
+  | "obsolete"
+  | "deferred"
+  | "retry_required"
+  | "unrecoverable";
+
+export interface PeerIceBufferStats {
+  pendingCount: number;
+  futureGenCount: number;
+  totalCandidateCount: number;
+  totalBytes: number;
+}
 
 export interface SdpSignalPayload {
   sdp: string;

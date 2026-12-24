@@ -1363,6 +1363,15 @@ final class SignalingService
             if (array_key_exists('credential', $entry) && !is_string($entry['credential'])) {
                 throw new ApiException('Invalid credential type inside config.php ice_servers.', 503, 'NETWORK_POLICY_CORRUPT');
             }
+            if (array_key_exists('credentialType', $entry)) {
+                if (!is_string($entry['credentialType']) || $entry['credentialType'] !== 'password') {
+                    throw new ApiException(
+                        'Invalid credentialType inside config.php ice_servers (only "password" is supported).',
+                        503,
+                        'NETWORK_POLICY_CORRUPT'
+                    );
+                }
+            }
 
             $entryNonStuns = [];
             foreach ($uList as $u) {
@@ -1383,8 +1392,37 @@ final class SignalingService
                 }
             }
             if ($entryNonStuns !== []) {
-                $copy = $entry;
-                $copy['urls'] = $entryNonStuns;
+                // P2-05 (v0.4.12): Static TURN entries in config.php MUST include valid non-empty
+                // username and credential so browsers never fail PeerConnection creation or bypass relay!
+                $staticUser = array_key_exists('username', $entry) ? trim((string) $entry['username']) : '';
+                $staticCred = array_key_exists('credential', $entry) ? trim((string) $entry['credential']) : '';
+                if ($staticUser === '' || $staticCred === '') {
+                    throw new ApiException(
+                        'Static TURN entry in config.php ice_servers requires non-empty string username and credential.',
+                        503,
+                        'NETWORK_POLICY_CORRUPT'
+                    );
+                }
+                if (
+                    strlen($staticUser) > 512
+                    || strlen($staticCred) > 512
+                    || preg_match('/[\x00-\x1F\x7F]/', $staticUser) === 1
+                    || preg_match('/[\x00-\x1F\x7F]/', $staticCred) === 1
+                ) {
+                    throw new ApiException(
+                        'Static TURN username/credential in config.php ice_servers contains invalid control characters or exceeds length limit.',
+                        503,
+                        'NETWORK_POLICY_CORRUPT'
+                    );
+                }
+                $copy = [
+                    'urls'       => $entryNonStuns,
+                    'username'   => $staticUser,
+                    'credential' => $staticCred,
+                ];
+                if (array_key_exists('credentialType', $entry)) {
+                    $copy['credentialType'] = $entry['credentialType'];
+                }
                 $staticExtraIce[] = $copy;
             }
         }
@@ -1752,10 +1790,28 @@ final class SignalingService
         }
 
         if ($mode === 'closed' && $forceRelay) {
-            $hasTurn = ($turnEnabled && $turnUrls !== []) || $staticExtraIce !== [];
-            if (!$hasTurn) {
+            $hasAuthenticatedTurn = false;
+            foreach ($servers as $srv) {
+                $srvUrls = is_array($srv['urls'] ?? null) ? $srv['urls'] : [];
+                $hasTurnUrl = false;
+                foreach ($srvUrls as $u) {
+                    if (is_string($u) && preg_match('/^turns?:/i', $u) === 1) {
+                        $hasTurnUrl = true;
+                        break;
+                    }
+                }
+                if (
+                    $hasTurnUrl
+                    && is_string($srv['username'] ?? null) && trim($srv['username']) !== ''
+                    && is_string($srv['credential'] ?? null) && trim($srv['credential']) !== ''
+                ) {
+                    $hasAuthenticatedTurn = true;
+                    break;
+                }
+            }
+            if (!$hasAuthenticatedTurn) {
                 throw new ApiException(
-                    'Closed Intranet forced TURN relay requires TURN to be configured.',
+                    'Closed Intranet forced TURN relay requires at least one authenticated TURN server.',
                     503,
                     'NETWORK_POLICY_CORRUPT'
                 );

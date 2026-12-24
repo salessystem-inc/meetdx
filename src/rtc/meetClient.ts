@@ -40,6 +40,18 @@ function isCriticalSdpSignal(sig: IncomingSignal): boolean {
   );
 }
 
+function extractSignalGeneration(sig: IncomingSignal): number {
+  const raw = (sig.payload as Record<string, unknown> | undefined)?.generation;
+  return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+}
+
+interface RecoveryAckBarrier {
+  minSignalId: number;
+  maxDeferredSignalId: number;
+  requiredGeneration: number;
+  unrecoverable: boolean;
+}
+
 export interface MeetClientEvents {
   onPeersChanged?: (peers: PeerState[]) => void;
   onCadenceChanged?: (cadence: PollCadence) => void;
@@ -52,6 +64,7 @@ export interface MeetClientEvents {
   onTransferPeerDisconnected?: (peerId: string, reason: string) => void;
   onPeerTelemetry?: (telemetry: PeerTelemetry) => void;
   onPeerRecovery?: (peerId: string, generation: number, reason: string) => void;
+  onPeerUnrecoverable?: (peerId: string, reason: string) => void;
   onRoomLockedChanged?: (locked: boolean) => void;
   onSessionTerminated?: (reason: SessionTerminationReason, message: string) => void;
   onError?: (err: Error) => void;
@@ -148,7 +161,7 @@ export class MeetClient {
   private bufferedSignalsByPeer = new Map<string, IncomingSignal[]>();
   private flushingPeers = new Set<string>();
   private flushingSignalIds = new Set<number>();
-  private overflowUnackedMinIdByPeer = new Map<string, number>();
+  private recoveryAckBarrierByPeer = new Map<string, RecoveryAckBarrier>();
   private highestHandledSignalId = 0;
   private pollIntervalMs = 400;
   private heartbeatIntervalMs = 5000;
@@ -283,7 +296,7 @@ export class MeetClient {
     this.bufferedSignalsByPeer.clear();
     this.flushingPeers.clear();
     this.flushingSignalIds.clear();
-    this.overflowUnackedMinIdByPeer.clear();
+    this.recoveryAckBarrierByPeer.clear();
     this.serverClockOffsetMs =
       typeof joined.server_time === "number" ? joined.server_time * 1000 - Date.now() : 0;
     this.iceServers = filterIceServersForPolicy(joined.ice_servers, this.iceTransportPolicy);
@@ -553,7 +566,7 @@ export class MeetClient {
     this.bufferedSignalsByPeer.clear();
     this.flushingPeers.clear();
     this.flushingSignalIds.clear();
-    this.overflowUnackedMinIdByPeer.clear();
+    this.recoveryAckBarrierByPeer.clear();
     this.highestHandledSignalId = 0;
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
@@ -703,8 +716,21 @@ export class MeetClient {
               const outcome = await link.handleSignal(sig);
               if (outcome === "handled" || outcome === "obsolete") {
                 this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
+              } else if (outcome === "deferred") {
+                this.recordRecoveryAckBarrier(
+                  sig.from_peer_id,
+                  sig.id,
+                  link.currentGeneration + 1,
+                  false
+                );
+              } else if (outcome === "unrecoverable") {
+                this.recordRecoveryAckBarrier(
+                  sig.from_peer_id,
+                  sig.id,
+                  Number.POSITIVE_INFINITY,
+                  true
+                );
               } else {
-                // P2-01 (v0.4.9): "deferred" or "retry_required" -> retain in buffer & NEVER ACK!
                 this.bufferSignalForPeer(sig);
               }
             } catch (sigErr) {
@@ -809,7 +835,7 @@ export class MeetClient {
       this.pendingPeerCreations.delete(removedId);
       this.bufferedSignalsByPeer.delete(removedId);
       this.flushingPeers.delete(removedId);
-      this.overflowUnackedMinIdByPeer.delete(removedId);
+      this.recoveryAckBarrierByPeer.delete(removedId);
       this.dropPeerConnection(removedId, "Peer left the room");
     }
 
@@ -827,12 +853,36 @@ export class MeetClient {
     return diff.added_peer_ids;
   }
 
+  private recordRecoveryAckBarrier(
+    peerId: string,
+    signalId: number,
+    requiredGeneration: number,
+    unrecoverable: boolean
+  ): void {
+    const existing = this.recoveryAckBarrierByPeer.get(peerId);
+    if (!existing) {
+      this.recoveryAckBarrierByPeer.set(peerId, {
+        minSignalId: signalId,
+        maxDeferredSignalId: signalId,
+        requiredGeneration,
+        unrecoverable,
+      });
+      return;
+    }
+    this.recoveryAckBarrierByPeer.set(peerId, {
+      minSignalId: Math.min(existing.minSignalId, signalId),
+      maxDeferredSignalId: Math.max(existing.maxDeferredSignalId, signalId),
+      requiredGeneration: Math.max(existing.requiredGeneration, requiredGeneration),
+      unrecoverable: existing.unrecoverable || unrecoverable,
+    });
+  }
+
   /**
-   * P2-01 (v0.4.9): Priority-preserving per-peer signal buffer.
-   * - Never evicts critical SDP signals (`offer` / `renegotiate` / `answer` / `bye`) to make room for `ice`.
-   * - When full, evicts the oldest non-critical `ice` candidate first.
-   * - Only if all slots are critical SDP does it evict an older-generation SDP, recording
-   *   `overflowUnackedMinIdByPeer` so ACK never skips over unprocessed critical signals.
+   * P2-01 & P2-02 (v0.4.12): Generation-aware, priority-preserving per-peer signal buffer.
+   * - Evicts the lowest-generation, oldest non-critical `ice` candidate first.
+   * - Only if all 64 slots hold critical SDP does it evict the lowest-generation oldest SDP,
+   *   arming a `recoveryAckBarrierByPeer` that stays locked until a NEW recovered generation
+   *   (`>= currentGen + 1`) actually establishes!
    */
   private bufferSignalForPeer(sig: IncomingSignal): void {
     const peerId = sig.from_peer_id;
@@ -842,19 +892,37 @@ export class MeetClient {
     }
 
     if (list.length >= MAX_BUFFERED_SIGNALS_PER_PEER) {
-      const oldestIceIdx = list.findIndex((s) => !isCriticalSdpSignal(s));
-      if (oldestIceIdx !== -1) {
-        list.splice(oldestIceIdx, 1);
-      } else if (isCriticalSdpSignal(sig)) {
-        const dropped = list.shift();
-        if (dropped) {
-          const prevMin = this.overflowUnackedMinIdByPeer.get(peerId);
-          if (prevMin === undefined || dropped.id < prevMin) {
-            this.overflowUnackedMinIdByPeer.set(peerId, dropped.id);
+      let evictIceIdx = -1;
+      let lowestIceGen = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < list.length; i += 1) {
+        if (!isCriticalSdpSignal(list[i])) {
+          const g = extractSignalGeneration(list[i]);
+          if (evictIceIdx === -1 || g < lowestIceGen) {
+            evictIceIdx = i;
+            lowestIceGen = g;
           }
         }
+      }
+
+      if (evictIceIdx !== -1) {
+        list.splice(evictIceIdx, 1);
+      } else if (isCriticalSdpSignal(sig)) {
+        let evictSdpIdx = 0;
+        let lowestSdpGen = extractSignalGeneration(list[0]);
+        for (let i = 1; i < list.length; i += 1) {
+          const g = extractSignalGeneration(list[i]);
+          if (g < lowestSdpGen) {
+            evictSdpIdx = i;
+            lowestSdpGen = g;
+          }
+        }
+        const [dropped] = list.splice(evictSdpIdx, 1);
+        if (dropped) {
+          const currentGen = this.peerLinks.get(peerId)?.currentGeneration ?? 0;
+          const requiredGen = Math.max(1, currentGen + 1, extractSignalGeneration(dropped) + 1);
+          this.recordRecoveryAckBarrier(peerId, dropped.id, requiredGen, false);
+        }
       } else {
-        // Incoming is non-critical ICE and all 64 slots hold critical SDP -> drop incoming ICE only
         return;
       }
     }
@@ -865,9 +933,8 @@ export class MeetClient {
   }
 
   /**
-   * P2-01 (v0.4.9): Strictly advances `pendingAckId` ONLY up to confirmed `highestHandledSignalId`
-   * bounded below any buffered, in-flight flushing, or overflowed-unhandled signal ID.
-   * Never uses `highestObservedSignalId` as a substitute for processing completion!
+   * P2-01 & P2-02 (v0.4.12): Strictly advances `pendingAckId` ONLY up to confirmed
+   * `highestHandledSignalId` bounded below every buffered, flushing, and recovery-barrier signal ID.
    */
   private advancePendingAckSafely(): void {
     let minUnprocessedId: number | null = null;
@@ -883,9 +950,9 @@ export class MeetClient {
         minUnprocessedId = sigId;
       }
     }
-    for (const droppedId of this.overflowUnackedMinIdByPeer.values()) {
-      if (minUnprocessedId === null || droppedId < minUnprocessedId) {
-        minUnprocessedId = droppedId;
+    for (const barrier of this.recoveryAckBarrierByPeer.values()) {
+      if (minUnprocessedId === null || barrier.minSignalId < minUnprocessedId) {
+        minUnprocessedId = barrier.minSignalId;
       }
     }
     const safeTarget =
@@ -901,7 +968,6 @@ export class MeetClient {
     if (!this.running || this.bufferedSignalsByPeer.size === 0) {
       return;
     }
-    // If TURN refresh is currently in backoff, wait for backoff timer to fire & resume all peers cleanly
     if (
       this.needsTurnRefresh() &&
       this.nextTurnRefreshAllowedAtMs > 0 &&
@@ -910,9 +976,11 @@ export class MeetClient {
       return;
     }
     for (const peerId of Array.from(this.bufferedSignalsByPeer.keys())) {
+      const link = this.peerLinks.get(peerId);
       if (
         this.activeRemotePeerIds.has(peerId) &&
-        this.peerLinks.has(peerId) &&
+        link &&
+        !link.isUnrecoverable &&
         !this.flushingPeers.has(peerId)
       ) {
         this.flushBufferedSignalsForPeer(peerId);
@@ -933,7 +1001,6 @@ export class MeetClient {
       return;
     }
 
-    // P2-01 (v0.4.9): Check server signal TTL expiry; if buffered SDP is stale, recover via fresh handshake
     const serverNow = this.estimatedServerNowSec();
     const hasExpiredCritical = queued.some(
       (s) =>
@@ -942,8 +1009,12 @@ export class MeetClient {
         serverNow - s.created_at > MAX_BUFFERED_SIGNAL_AGE_SEC
     );
     if (hasExpiredCritical) {
+      const minExpiredId = queued.reduce((min, s) => Math.min(min, s.id), queued[0].id);
+      const maxExpiredId = queued.reduce((max, s) => Math.max(max, s.id), queued[0].id);
       this.bufferedSignalsByPeer.delete(peerId);
-      this.overflowUnackedMinIdByPeer.delete(peerId);
+      this.recordRecoveryAckBarrier(peerId, minExpiredId, Math.max(1, link.currentGeneration + 1), false);
+      const b = this.recoveryAckBarrierByPeer.get(peerId);
+      if (b) b.maxDeferredSignalId = Math.max(b.maxDeferredSignalId, maxExpiredId);
       link.triggerRecovery("buffered-signal-expired");
       this.advancePendingAckSafely();
       return;
@@ -968,8 +1039,18 @@ export class MeetClient {
             if (outcome === "handled" || outcome === "obsolete") {
               this.flushingSignalIds.delete(sig.id);
               this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
+            } else if (outcome === "deferred") {
+              this.flushingSignalIds.delete(sig.id);
+              this.recordRecoveryAckBarrier(peerId, sig.id, link.currentGeneration + 1, false);
+              for (let j = i + 1; j < queued.length; j += 1) {
+                this.bufferSignalForPeer(queued[j]);
+              }
+              return;
+            } else if (outcome === "unrecoverable") {
+              this.flushingSignalIds.delete(sig.id);
+              this.recordRecoveryAckBarrier(peerId, sig.id, Number.POSITIVE_INFINITY, true);
+              return;
             } else {
-              // Deferred / retry_required: re-queue this signal and all subsequent signals preserving order
               for (let j = i; j < queued.length; j += 1) {
                 this.bufferSignalForPeer(queued[j]);
               }
@@ -983,9 +1064,14 @@ export class MeetClient {
             return;
           }
         }
-        // If overflow had occurred earlier for this peer, trigger a clean handshake rebuild once buffer drains
-        if (this.overflowUnackedMinIdByPeer.has(peerId)) {
-          this.overflowUnackedMinIdByPeer.delete(peerId);
+        // P2-02 (v0.4.12): Trigger recovery WITHOUT clearing the ACK barrier;
+        // barrier clears ONLY when onDataChannelState(true) establishes requiredGeneration!
+        const barrier = this.recoveryAckBarrierByPeer.get(peerId);
+        if (barrier && !barrier.unrecoverable && link.currentGeneration < barrier.requiredGeneration) {
+          barrier.requiredGeneration = Math.max(
+            barrier.requiredGeneration,
+            link.currentGeneration + 1
+          );
           link.triggerRecovery("signal-buffer-overflow");
         }
       } finally {
@@ -1011,7 +1097,7 @@ export class MeetClient {
         this.peersAwaitingLink.delete(peerId);
         this.pendingPeerCreations.delete(peerId);
         this.bufferedSignalsByPeer.delete(peerId);
-        this.overflowUnackedMinIdByPeer.delete(peerId);
+        this.recoveryAckBarrierByPeer.delete(peerId);
         continue;
       }
       if (this.peerLinks.has(peerId)) {
@@ -1101,12 +1187,33 @@ export class MeetClient {
           onRecoveryDeferredForIce: () => {
             this.wakeFastSignaling();
           },
+          onRecoveryExhausted: (peerId, reason) => {
+            this.events.onPeerUnrecoverable?.(peerId, reason);
+            this.events.onError?.(
+              new Error(
+                `Peer ${peerId.slice(0, 6)} connection could not recover automatically (${reason}). Please rejoin the meeting.`
+              )
+            );
+          },
           onDataChannelState: (peerId, connected) => {
             this.sessionCore?.setDcConnected(peerId, connected);
             this.events.onPeersChanged?.(this.getPeersSnapshot());
             if (connected) {
-              this.overflowUnackedMinIdByPeer.delete(peerId);
-              this.advancePendingAckSafely();
+              const activeLink = this.peerLinks.get(peerId);
+              const barrier = this.recoveryAckBarrierByPeer.get(peerId);
+              if (
+                barrier &&
+                !barrier.unrecoverable &&
+                activeLink &&
+                activeLink.currentGeneration >= barrier.requiredGeneration
+              ) {
+                this.highestHandledSignalId = Math.max(
+                  this.highestHandledSignalId,
+                  barrier.maxDeferredSignalId
+                );
+                this.recoveryAckBarrierByPeer.delete(peerId);
+                this.advancePendingAckSafely();
+              }
               this.syncLocalMetadataToPeer(peerId);
             } else {
               this.wakeFastSignaling();

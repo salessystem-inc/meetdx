@@ -1096,6 +1096,8 @@ export const App: React.FC = () => {
             }));
             setNotice(`Peer ${peerId.slice(0, 6)} recovery #${gen} (${reason})`);
           },
+          onPeerUnrecoverable: (peerId, reason) =>
+            setError(t("peerUnrecoverableError", { peer: peerId.slice(0, 6), reason })),
           onError: (err) => setError(err.message),
         },
       });
