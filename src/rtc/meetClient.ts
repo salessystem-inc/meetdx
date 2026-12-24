@@ -118,6 +118,7 @@ export class MeetClient {
   private serverClockOffsetMs = 0;
   private turnRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private refreshIceInFlight: Promise<boolean> | null = null;
+  private refreshIceSeq = 0;
   private pendingPeerCreations = new Set<string>();
   private pollIntervalMs = 400;
   private heartbeatIntervalMs = 5000;
@@ -492,6 +493,7 @@ export class MeetClient {
       clearTimeout(this.turnRefreshTimer);
       this.turnRefreshTimer = null;
     }
+    this.refreshIceSeq += 1;
     this.refreshIceInFlight = null;
     this.pendingPeerCreations.clear();
     this.inFlightAbort?.abort();
@@ -838,6 +840,7 @@ export class MeetClient {
       return this.refreshIceInFlight;
     }
 
+    const runId = ++this.refreshIceSeq;
     const work = (async (): Promise<boolean> => {
       try {
         const res = await this.signaling.refreshIce({
@@ -897,7 +900,7 @@ export class MeetClient {
         this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
         return false;
       } finally {
-        if (this.refreshIceInFlight === work) {
+        if (this.refreshIceSeq === runId) {
           this.refreshIceInFlight = null;
         }
       }

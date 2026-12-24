@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.4 (2026-12-24)
+- **TypeScript 型チェックエラー（TS2454）修正 (`src/rtc/meetClient.ts`)**: `refreshIceCredentials()` の `finally` 節で自己参照していた `work` をシーケンス番号（`refreshIceSeq` / `runId`）判定へ置き換え、`tsc --noEmit` の `Variable 'work' is used before being assigned.` エラーを解消。
+- **CI 実 `coturn` E2E の安定性補強 (`.github/workflows/ci.yml`, `e2e/meeting.spec.ts`)**: Ubuntu の既定 `coturn` サービスによるポート 3478 競合を防ぐため起動前に `systemctl stop coturn` を実行し、Playwright リトライ時にも 1 回限りセットアップトークン消費済みエラーで落ちないよう `X-MeetDX-Admin-Secret` フォールバックを追加。
+
 ## v0.4.3 (2026-12-24)
 v0.4.2 徹底レビューで指摘された通信ポリシー管理の **P1 全 3 件・P2 全 4 件** をすべて根本修正し、さらに GitHub Actions CI 上へ実 `coturn` サーバーを構築して実ブラウザによる強制 TURN 中継 E2E 検証を追加したセキュリティ強化リリースです。
 

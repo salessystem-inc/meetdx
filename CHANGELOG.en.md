@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.4.4 (2026-12-24)
+- **Fix TypeScript TS2454 error (`src/rtc/meetClient.ts`)**: Replaced the self-referencing `work` check inside `refreshIceCredentials()`'s `finally` block with a monotonic sequence guard (`refreshIceSeq` / `runId`) to satisfy `tsc --noEmit`.
+- **Harden CI local `coturn` E2E stability (`.github/workflows/ci.yml`, `e2e/meeting.spec.ts`)**: Stopped any default systemd `coturn` service before launching the test `turnserver` on port 3478, and made the forced-TURN E2E test retry-safe when Playwright retries after consuming the one-time setup token.
+
 ## v0.4.3 (2026-12-24)
 Security hardening release resolving all **3 P1 and 4 P2 issues** from the v0.4.2 review, plus a real local `coturn` Playwright WebRTC E2E test in GitHub Actions CI verifying forced TURN relay traffic end-to-end.
 

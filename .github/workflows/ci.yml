@@ -218,6 +218,7 @@ jobs:
           COTURN_SECRET="meetdx-ci-coturn-secret-key-2026-test"
           E2E_SETUP_TOKEN="meetdx-ci-e2e-setup-token-2026"
 
+          sudo systemctl stop coturn 2>/dev/null || true
           turnserver \
             --listening-ip=127.0.0.1 \
             --relay-ip=127.0.0.1 \
