@@ -4,6 +4,33 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.5 (2026-12-24)
+v0.4.4 徹底レビューで指摘された通信ポリシー強制力と TURN 認証更新の異常系 **P1 全 1 件・P2 全 5 件** をすべて根本修正し、さらに短命 TTL（60 秒）の自動更新後に遅着参加者が実 `coturn` 経由で接続できる実通信 E2E テストを追加したリリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 通信ポリシーの厳格なスキーマ検証 (`server-php/api/SignalingService.php`, `server-php/api/index.php`)**:
+  - `inspectDbNetworkConfig()` で `mode`・`force_turn_relay`（必須 bool）・`turn_enabled`（必須 bool）・`stun_urls`（必須文字列リスト）・`turn_urls`（必須文字列リスト）・`turn_ttl_sec`（必須整数 60〜86400）・`turn_shared_secret`（必須文字列）・`policy_version`（正の整数）を厳格検証。`force_turn_relay` の欠落や `null`・配列内の非文字列要素等を 503 `NETWORK_POLICY_CORRUPT` として Fail-Closed 拒否し、強制 TURN 中継が `all` へ緩和されないことを保証。
+  - `schema_version => 2` を導入し、過去 v0.4.0〜v0.4.2 の正常な DB レコード（必須 7 項目がすべて厳格型一致＋`updated_at` あり）のみを安全に移行。`config.php` 側の不正型・矛盾設定も暗黙緩和せず 503 Fail-Closed 化。
+  - あわせて `index.php` の 503 応答ステータス参照（`$e->httpStatus` → `$e->statusCode`）のバグを修正。
+
+### P2：重要な不具合の修正
+- **P2-01 静的 TURN・認証情報変更を含む完全な `policy_revision` (`server-php/api/SignalingService.php`)**:
+  - `computePolicyRevision()` に `static_extra_ice` の全 URL およびサーバー専用ランダムソルト（`meta.policy_revision_salt`・非公開）による `turn_shared_secret` / 静的認証情報の鍵付き HMAC フィンガープリントを含め、秘密情報を一切露出せず静的 TURN や認証鍵の変更を即座に検知可能化。
+- **P2-02 TURN 更新失敗後の新規参加者再接続＆未処理シグナル保護 (`src/rtc/meetClient.ts`)**:
+  - 参加者の登録状態（`activeRemotePeerIds`）・PeerLink 生成待ち（`peersAwaitingLink`）・接続確立済み（`peerLinks`）を分離。TURN 更新失敗後も次回ポーリングおよび更新成功時に自動で PeerLink 生成を再試行し、待機中に到着した `offer` / `answer` / `ice` を `bufferedSignalsByPeer` へ保留して処理完了まで ACK しないよう保護。退室済み参加者への遅延 PeerLink 生成も `sessionEpoch` と `activeRemotePeerIds` で遮断。
+- **P2-03 リモート起因の ICE 再接続前 TURN 更新＆世代競合防止 (`src/rtc/peerLink.ts`)**:
+  - ローカル起因（`triggerRecovery`）とリモート起因（`handleSignal` の新世代 `offer` / `renegotiate`）を共通の `startGenerationRebuild()` へ統一し、双方で `prepareIceForRecovery` を必ず実行。`targetGeneration` / `rebuildSeq` により更新中の新世代到着時に古い処理が最新接続を上書きしないことを保証。
+- **P2-04 TURN 認証更新間隔の適正化・指数バックオフ再試行・企業共有 IP 対応 (`src/rtc/iceConfig.ts`, `src/rtc/meetClient.ts`, `server-php/api/SignalingService.php`, `server-php/api/index.php`)**:
+  - TTL 比例の `computeTurnRefreshLeadSec()` / `computeTurnRefreshDelayMs()` を導入し、最小 TTL 60 秒時でも 1 秒連打にならず **45 秒間隔** で更新するよう修正。更新失敗時は `computeTurnRetryBackoffMs()` による指数バックオフ＋ジッターで自動再試行（強制 TURN モードで直接通信へ非フォールバック）。
+  - サーバー側 `refresh_ice` に認証済み参加者単位のレート制限（20 回/300 秒/peer）と企業 NAT/VPN 共有 IP 向け上限（300 回/300 秒/IP）を導入。
+- **P2-05 保存後の 503 異常表示と確認状態の明示分離 (`src/rtc/networkPolicySync.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - `NetworkPolicySyncState` に `verificationStatus`（`idle | verified | unverified | corrupt`）を追加。保存後の再確認で 503 `NETWORK_POLICY_CORRUPT` / `NETWORK_POLICY_IO_ERROR` が返った場合は握り潰さず `policy: null`・`corruptInfo` を即時反映してエラー送出し、一時通信障害時は「再確認待ち（未確定）」バッジで明示。
+
+### CI・回帰テスト＆実 `coturn` E2E 拡充（代表 OS 計 212 件）
+- **PHP 8.2 / SQLite 結合テスト（46 件 / +3 件）**: `force_turn_relay` 欠落・`null`・非 bool `turn_enabled`・範囲外 TTL・配列内非文字列の 503 Fail-Closed＆レガシー移行、静的 TURN ホスト／認証鍵変更時の `policy_revision` 変化、共有 IP 下の認証済み参加者単位 `refresh_ice` レート制限を検証。
+- **Vitest ユニットテスト（118 件 / +7 件）**: `networkPolicySync.test.ts`（+2 件：保存後 503 反映・一時失敗 `unverified`）、`iceConfig.test.ts`（+5 件：TURN 更新失敗後の PeerLink 再試行＆シグナル保留非 ACK、退室済みピア非生成、リモート新世代更新＆世代競合防止、TTL 60 秒の 45 秒計算、失敗時バックオフ自動復旧）を追加。
+- **Playwright WebRTC E2E（7 件 / +1 件）**: 実 `coturn` に対し最小 TTL=60 秒の強制 TURN 中継を設定し、約 45 秒後に自動 `refresh_ice` が過剰連打なく実行された後、遅着参加ゲストが `turn-relay` 経路でチャット疎通する実通信テストを追加。
+
 ## v0.4.4 (2026-12-24)
 - **TypeScript 型チェックエラー（TS2454）修正 (`src/rtc/meetClient.ts`)**: `refreshIceCredentials()` の `finally` 節で自己参照していた `work` をシーケンス番号（`refreshIceSeq` / `runId`）判定へ置き換え、`tsc --noEmit` の `Variable 'work' is used before being assigned.` エラーを解消。
 - **CI 実 `coturn` E2E の安定性補強 (`.github/workflows/ci.yml`, `e2e/meeting.spec.ts`)**: Ubuntu の既定 `coturn` サービスによるポート 3478 競合を防ぐため起動前に `systemctl stop coturn` を実行し、Playwright リトライ時にも 1 回限りセットアップトークン消費済みエラーで落ちないよう `X-MeetDX-Admin-Secret` フォールバックを追加。

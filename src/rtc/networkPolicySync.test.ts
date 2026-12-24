@@ -135,4 +135,66 @@ describe("NetworkPolicySyncController (P2-03 v0.4.3 get/save/server-change race 
     expect(ctrl.snapshot.corruptInfo?.admin_configured).toBe(true);
     expect(ctrl.snapshot.corruptInfo?.ui_editable).toBe(true);
   });
+  it("P2-05 (v0.4.5): post-save 503 NETWORK_POLICY_CORRUPT clears policy, surfaces corruptInfo, and rejects save()", async () => {
+    const ctrl = new NetworkPolicySyncController({
+      onStateChange: () => {},
+      createClient: () => ({
+        saveNetworkConfig: vi.fn(async () => makePolicy("closed", "db-v4-saved")),
+        getNetworkConfig: vi.fn(async () => {
+          throw new SignalingHttpError(
+            "Stored network routing policy is corrupted.",
+            503,
+            "NETWORK_POLICY_CORRUPT",
+            {
+              ui_editable: true,
+              admin_configured: true,
+              admin_managed_by_config: false,
+              admin_setup_available: false,
+            }
+          );
+        }),
+      }),
+    });
+
+    await expect(
+      ctrl.save("https://meet.corp.local/api", {
+        mode: "closed",
+        force_turn_relay: true,
+        turn_enabled: true,
+        turn_urls: ["turn:turn.corp.local:3478?transport=udp"],
+        admin_secret: "AdminPass123!",
+      })
+    ).rejects.toThrow("corrupted");
+
+    expect(ctrl.snapshot.policy).toBeNull();
+    expect(ctrl.snapshot.verificationStatus).toBe("corrupt");
+    expect(ctrl.snapshot.corruptInfo?.error).toBe("NETWORK_POLICY_CORRUPT");
+    expect(ctrl.snapshot.error).toContain("corrupted");
+  });
+
+  it("P2-05 (v0.4.5): post-save transient network error marks verificationStatus='unverified' instead of 'verified'", async () => {
+    const ctrl = new NetworkPolicySyncController({
+      onStateChange: () => {},
+      createClient: () => ({
+        saveNetworkConfig: vi.fn(async () => makePolicy("private", "db-v5-saved")),
+        getNetworkConfig: vi.fn(async () => {
+          throw new Error("Temporary timeout during post-save check");
+        }),
+      }),
+    });
+
+    const out = await ctrl.save("https://meet.corp.local/api", {
+      mode: "private",
+      stun_urls: ["stun:turn.corp.local:3478"],
+      turn_enabled: false,
+      turn_urls: [],
+      admin_secret: "AdminPass123!",
+    });
+
+    expect(out.mode).toBe("private");
+    expect(ctrl.snapshot.policy?.mode).toBe("private");
+    expect(ctrl.snapshot.corruptInfo).toBeNull();
+    expect(ctrl.snapshot.verificationStatus).toBe("unverified");
+    expect(ctrl.snapshot.error).toContain("Temporary timeout");
+  });
 });

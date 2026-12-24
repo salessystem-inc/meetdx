@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildPhpConfigSnippet, filterIceServersForPolicy } from "./iceConfig";
+import {
+  buildPhpConfigSnippet,
+  computeTurnRefreshDelayMs,
+  computeTurnRefreshLeadSec,
+  computeTurnRetryBackoffMs,
+  filterIceServersForPolicy,
+} from "./iceConfig";
 import { MeetClient } from "./meetClient";
 import { PeerLink } from "./peerLink";
 import { SignalingClient } from "./signalingClient";
@@ -489,5 +495,453 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
     expect(errors.some((e) => e.includes("Transient TURN refresh outage"))).toBe(true);
 
     await client.leave();
+  });
+  it("P2-02 (v0.4.5): retries PeerLink creation after transient TURN refresh failure, preserves buffered signals without premature ACK, and delivers them on recovery", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const createdPeerConfigs: RTCConfiguration[] = [];
+    const appliedRemoteSdps: string[] = [];
+    const seenAckIds: number[] = [];
+
+    const fakePcFactory = vi.fn((cfg: RTCConfiguration) => {
+      createdPeerConfigs.push(cfg);
+      const pc = {
+        signalingState: "stable",
+        connectionState: "new",
+        iceConnectionState: "new",
+        remoteDescription: null as RTCSessionDescriptionInit | null,
+        localDescription: null as RTCSessionDescriptionInit | null,
+        createDataChannel: vi.fn(() => ({
+          readyState: "connecting",
+          bufferedAmount: 0,
+          close: vi.fn(),
+          send: vi.fn(),
+        })),
+        setRemoteDescription: vi.fn(async (desc: RTCSessionDescriptionInit) => {
+          pc.remoteDescription = desc;
+          if (desc.sdp) appliedRemoteSdps.push(desc.sdp);
+        }),
+        createAnswer: vi.fn(async () => ({ type: "answer" as const, sdp: "v=0-ans" })),
+        setLocalDescription: vi.fn(async (desc: RTCSessionDescriptionInit) => {
+          pc.localDescription = desc;
+        }),
+        addIceCandidate: vi.fn(async () => {}),
+        close: vi.fn(),
+        getStats: vi.fn(async () => new Map()),
+      };
+      return pc as unknown as RTCPeerConnection;
+    });
+
+    let refreshAttempts = 0;
+    let pollCalls = 0;
+
+    const fakeSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true as const,
+        room_id: "abc-1234-xyz",
+        title: "Retry Peer Room",
+        peer_id: "peer-a",
+        token: "tok-a",
+        role: "host" as const,
+        mode: "p2p" as const,
+        locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "Alice", role: "host" as const },
+          { peer_id: "peer-b", display_name: "Bob", role: "participant" as const },
+        ],
+        ice_servers: [
+          {
+            urls: ["turn:turn.corp.local:3478?transport=udp"],
+            username: `${nowSec + 5}:peer-a`,
+            credential: "expiring-hmac",
+          },
+        ],
+        ice_transport_policy: "relay" as const,
+        policy_revision: "db-v1-relay",
+        turn_expires_at: nowSec + 5,
+        sfu: { enabled: false },
+        poll_interval_ms: 200,
+        heartbeat_interval_ms: 5000,
+        server_time: nowSec,
+      })),
+      refreshIce: vi.fn(async () => {
+        refreshAttempts += 1;
+        if (refreshAttempts === 1) {
+          throw new Error("Transient refresh outage #1");
+        }
+        return {
+          ok: true as const,
+          ice_servers: [
+            {
+              urls: ["turn:turn.corp.local:3478?transport=udp"],
+              username: `${nowSec + 600}:peer-a`,
+              credential: "recovered-hmac",
+            },
+          ],
+          ice_transport_policy: "relay" as const,
+          policy_revision: "db-v1-relay",
+          turn_expires_at: nowSec + 600,
+          server_time: nowSec,
+        };
+      }),
+      pollSignals: vi.fn(async (p: { ackId: number }) => {
+        pollCalls += 1;
+        seenAckIds.push(p.ackId);
+        return {
+          ok: true as const,
+          signals:
+            pollCalls === 1
+              ? [
+                  {
+                    id: 10,
+                    from_peer_id: "peer-b",
+                    type: "offer" as const,
+                    payload: { sdp: "v=0-buffered-offer-from-bob", type: "offer", generation: 0, protocol_version: 2 },
+                    created_at: nowSec,
+                  },
+                ]
+              : [],
+          last_id: 10,
+          peers: [
+            { peer_id: "peer-a", display_name: "Alice", role: "host" as const },
+            { peer_id: "peer-b", display_name: "Bob", role: "participant" as const },
+          ],
+          locked: false,
+          policy_revision: "db-v1-relay",
+          server_time: nowSec,
+        };
+      }),
+      sendSignal: vi.fn(async () => ({ ok: true as const, signal_id: 11, server_time: nowSec })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "http://localhost/api",
+      signalingClient: fakeSignaling,
+      pcFactory: fakePcFactory,
+    });
+
+    await client.join({ roomId: "abc-1234-xyz", displayName: "Alice" });
+    // Wait for first poll + failed refresh #1 -> PeerLink not created yet, signal #10 buffered & NOT ACKed!
+    await new Promise((r) => setTimeout(r, 40));
+    expect(refreshAttempts).toBe(1);
+    expect(createdPeerConfigs.length).toBe(0);
+
+    // Next poll tick triggers retry of peer-b -> refresh #2 succeeds -> PeerLink created & buffered offer #10 delivered!
+    await new Promise((r) => setTimeout(r, 260));
+    expect(refreshAttempts).toBeGreaterThanOrEqual(2);
+    expect(createdPeerConfigs.length).toBe(1);
+    expect(createdPeerConfigs[0].iceServers?.[0].credential).toBe("recovered-hmac");
+    expect(appliedRemoteSdps).toContain("v=0-buffered-offer-from-bob");
+    // Poll #2 sent BEFORE signal #10 was delivered must NOT have ACKed 10
+    expect(seenAckIds[0]).toBe(0);
+
+    await client.leave();
+  });
+
+  it("P2-02 (v0.4.5): never creates a PeerLink for a peer that already left while TURN refresh was in flight", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    let resolveRefresh!: (v: unknown) => void;
+    const fakePcFactory = vi.fn();
+
+    const fakeSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true as const,
+        room_id: "abc-1234-xyz",
+        title: "Departed Peer Room",
+        peer_id: "peer-a",
+        token: "tok-a",
+        role: "host" as const,
+        mode: "p2p" as const,
+        locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "Alice", role: "host" as const },
+          { peer_id: "peer-departed", display_name: "Gone", role: "participant" as const },
+        ],
+        ice_servers: [
+          {
+            urls: ["turn:turn.corp.local:3478?transport=udp"],
+            username: `${nowSec + 5}:peer-a`,
+            credential: "expiring-hmac",
+          },
+        ],
+        ice_transport_policy: "relay" as const,
+        policy_revision: "db-v1-relay",
+        turn_expires_at: nowSec + 5,
+        sfu: { enabled: false },
+        poll_interval_ms: 200,
+        heartbeat_interval_ms: 5000,
+        server_time: nowSec,
+      })),
+      refreshIce: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          })
+      ),
+      pollSignals: vi.fn(async () => ({
+        ok: true as const,
+        signals: [],
+        last_id: 0,
+        // peer-departed has already left the room!
+        peers: [{ peer_id: "peer-a", display_name: "Alice", role: "host" as const }],
+        locked: false,
+        policy_revision: "db-v1-relay",
+        server_time: nowSec,
+      })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "http://localhost/api",
+      signalingClient: fakeSignaling,
+      pcFactory: fakePcFactory as unknown as (cfg: RTCConfiguration) => RTCPeerConnection,
+    });
+
+    await client.join({ roomId: "abc-1234-xyz", displayName: "Alice" });
+    // Let poll #1 run and remove peer-departed from activeRemotePeerIds
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Now the slow TURN refresh completes -> peer-departed MUST NOT get a PeerLink!
+    resolveRefresh({
+      ok: true,
+      ice_servers: [
+        {
+          urls: ["turn:turn.corp.local:3478?transport=udp"],
+          username: `${nowSec + 600}:peer-a`,
+          credential: "fresh-hmac",
+        },
+      ],
+      ice_transport_policy: "relay",
+      policy_revision: "db-v1-relay",
+      turn_expires_at: nowSec + 600,
+      server_time: nowSec,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(fakePcFactory).not.toHaveBeenCalled();
+    await client.leave();
+  });
+
+  it("P2-03 (v0.4.5): remote-initiated generation offer calls prepareIceForRecovery and newer generation supersedes in-flight older rebuild", async () => {
+    const prepReasons: string[] = [];
+    const builtGenerations: number[] = [];
+    const resolvers: Array<(ok: boolean) => void> = [];
+
+    const fakePcFactory = vi.fn(() => {
+      const pc = {
+        signalingState: "stable",
+        connectionState: "new",
+        iceConnectionState: "new",
+        remoteDescription: null as RTCSessionDescriptionInit | null,
+        localDescription: null as RTCSessionDescriptionInit | null,
+        createDataChannel: vi.fn(() => ({
+          readyState: "connecting",
+          bufferedAmount: 0,
+          close: vi.fn(),
+          send: vi.fn(),
+        })),
+        setRemoteDescription: vi.fn(async (d: RTCSessionDescriptionInit) => {
+          pc.remoteDescription = d;
+        }),
+        createAnswer: vi.fn(async () => ({ type: "answer" as const, sdp: "v=0-ans" })),
+        setLocalDescription: vi.fn(async (d: RTCSessionDescriptionInit) => {
+          pc.localDescription = d;
+        }),
+        addIceCandidate: vi.fn(async () => {}),
+        close: vi.fn(),
+        getStats: vi.fn(async () => new Map()),
+      };
+      return pc as unknown as RTCPeerConnection;
+    });
+
+    const link = new PeerLink({
+      remotePeerId: "peer-remote",
+      role: "polite",
+      iceServers: [],
+      iceTransportPolicy: "relay",
+      pcFactory: fakePcFactory,
+      callbacks: {
+        prepareIceForRecovery: (_peerId, reason) => {
+          prepReasons.push(reason);
+          return new Promise<boolean>((resolve) => {
+            resolvers.push(resolve);
+          });
+        },
+        sendSignal: vi.fn(async () => {}),
+        onRemoteStream: vi.fn(),
+        onRemoteTrackEnded: vi.fn(),
+        onDataChannelState: vi.fn(),
+        onDataChannelMessage: vi.fn(),
+        onRecoveryStarted: (_peerId, gen) => {
+          builtGenerations.push(gen);
+        },
+        onTelemetryChange: vi.fn(),
+        getLocalStreams: () => new Map(),
+      },
+    });
+
+    // Remote sends generation 2 offer -> triggers prepareIceForRecovery (in flight)
+    const pGen2 = link.handleSignal({
+      id: 1,
+      from_peer_id: "peer-remote",
+      type: "offer",
+      payload: { sdp: "v=0-gen2", type: "offer", generation: 2, protocol_version: 2 },
+      created_at: 1000,
+    });
+    expect(prepReasons).toEqual(["remote-generation"]);
+
+    // While gen 2 refresh is still pending, newer generation 3 offer arrives!
+    const pGen3 = link.handleSignal({
+      id: 2,
+      from_peer_id: "peer-remote",
+      type: "offer",
+      payload: { sdp: "v=0-gen3", type: "offer", generation: 3, protocol_version: 2 },
+      created_at: 1001,
+    });
+    expect(prepReasons).toEqual(["remote-generation", "remote-generation"]);
+
+    // Resolve gen 3 FIRST, then stale gen 2 AFTER -> gen 2 MUST NOT overwrite gen 3!
+    resolvers[1](true);
+    await pGen3;
+    expect(link.currentGeneration).toBe(3);
+
+    resolvers[0](true);
+    await pGen2;
+    expect(link.currentGeneration).toBe(3);
+    expect(builtGenerations).toEqual([3]);
+
+    link.dispose();
+  });
+
+  it("P2-04 (v0.4.5): TTL=60s schedules refresh at 45s (never 1s) and retry backoff scales exponentially with jitter", () => {
+    expect(computeTurnRefreshLeadSec(60)).toBe(15);
+    expect(computeTurnRefreshLeadSec(120)).toBe(30);
+    expect(computeTurnRefreshLeadSec(600)).toBe(60);
+
+    expect(computeTurnRefreshDelayMs(60, 60)).toBe(45_000);
+    expect(computeTurnRefreshDelayMs(120, 120)).toBe(90_000);
+    expect(computeTurnRefreshDelayMs(600, 600)).toBe(450_000);
+    expect(computeTurnRefreshDelayMs(3600, 3600)).toBe(2_700_000);
+    // Even if remainingSec is tiny, floor is 5,000 ms (never 1,000 ms spam!)
+    expect(computeTurnRefreshDelayMs(3, 60)).toBe(5_000);
+
+    // Deterministic midpoint jitter (rand = 0.5 -> factor = 1.0)
+    expect(computeTurnRetryBackoffMs(1, 300, () => 0.5)).toBe(2_000);
+    expect(computeTurnRetryBackoffMs(2, 300, () => 0.5)).toBe(4_000);
+    expect(computeTurnRetryBackoffMs(3, 300, () => 0.5)).toBe(8_000);
+    expect(computeTurnRetryBackoffMs(4, 300, () => 0.5)).toBe(16_000);
+    expect(computeTurnRetryBackoffMs(5, 300, () => 0.5)).toBe(30_000);
+    // Short remaining validity caps retry wait while keeping >= 2s floor
+    expect(computeTurnRetryBackoffMs(4, 10, () => 0.5)).toBe(5_000);
+  });
+
+  it("P2-04 (v0.4.5): transient TURN refresh failure automatically schedules backoff retry and recovers cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      let refreshCount = 0;
+
+      const fakeSignaling = {
+        joinRoom: vi.fn(async () => ({
+          ok: true as const,
+          room_id: "abc-1234-xyz",
+          title: "Backoff Room",
+          peer_id: "peer-1",
+          token: "tok-1",
+          role: "host" as const,
+          mode: "p2p" as const,
+          locked: false,
+          peers: [{ peer_id: "peer-1", display_name: "Alice", role: "host" as const }],
+          ice_servers: [
+            {
+              urls: ["turn:turn.corp.local:3478?transport=udp"],
+              username: `${nowSec + 60}:peer-1`,
+              credential: "initial-hmac",
+            },
+          ],
+          ice_transport_policy: "relay" as const,
+          policy_revision: "db-v1-relay",
+          turn_expires_at: nowSec + 60,
+          network_policy: {
+            mode: "closed" as const,
+            policy_revision: "db-v1-relay",
+            ice_transport_policy: "relay" as const,
+            force_turn_relay: true,
+            external_stun_used: false,
+            external_stun_urls: [],
+            stun_urls: [],
+            turn_enabled: true,
+            turn_urls: ["turn:turn.corp.local:3478?transport=udp"],
+            turn_ttl_sec: 60,
+            turn_secret_configured: true,
+            source: "database" as const,
+            admin_configured: true,
+            admin_managed_by_config: false,
+            summary: { signaling: "self_hosted" as const, stun: "disabled" as const, media: "turn_relay_forced" as const },
+          },
+          sfu: { enabled: false },
+          poll_interval_ms: 60_000,
+          heartbeat_interval_ms: 60_000,
+          server_time: nowSec,
+        })),
+        pollSignals: vi.fn(async () => ({
+          ok: true as const,
+          signals: [],
+          last_id: 0,
+          peers: [{ peer_id: "peer-1", display_name: "Alice", role: "host" as const }],
+          locked: false,
+          policy_revision: "db-v1-relay",
+          server_time: nowSec,
+        })),
+        refreshIce: vi.fn(async () => {
+          refreshCount += 1;
+          if (refreshCount === 1) {
+            throw new Error("Transient 502 on refresh #1");
+          }
+          return {
+            ok: true as const,
+            ice_servers: [
+              {
+                urls: ["turn:turn.corp.local:3478?transport=udp"],
+                username: `${nowSec + 120}:peer-1`,
+                credential: "retried-fresh-hmac",
+              },
+            ],
+            ice_transport_policy: "relay" as const,
+            policy_revision: "db-v1-relay",
+            turn_expires_at: nowSec + 120,
+            server_time: nowSec + 47,
+          };
+        }),
+        leaveRoom: vi.fn(async () => {}),
+      } as unknown as SignalingClient;
+
+      const client = new MeetClient({
+        apiBaseUrl: "http://localhost/api",
+        signalingClient: fakeSignaling,
+        turnRetryRandom: () => 0.5,
+      });
+
+      await client.join({ roomId: "abc-1234-xyz", displayName: "Alice" });
+
+      // Advance 44s: NO refresh yet (proves TTL=60s does NOT spam at 1s!)
+      await vi.advanceTimersByTimeAsync(44_000);
+      expect(refreshCount).toBe(0);
+
+      // At 45s: proactive refresh #1 fires and fails -> MUST stay in relay & schedule 2s backoff retry
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(refreshCount).toBe(1);
+      expect(client.currentIceTransportPolicy).toBe("relay");
+
+      // Advance 2.5s: automatic backoff retry #2 fires and succeeds!
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(refreshCount).toBe(2);
+      expect(client.currentIceTransportPolicy).toBe("relay");
+      expect(client.currentTurnExpiresAtSec).toBe(nowSec + 120);
+
+      await client.leave();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

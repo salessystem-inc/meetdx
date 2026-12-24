@@ -197,3 +197,55 @@ export function buildPhpConfigSnippet(params: {
     "",
   ].join("\n");
 }
+
+
+/**
+ * P2-04 (v0.4.5): Computes proportional pre-expiry lead time (seconds) for ephemeral TURN credentials.
+ * Ensures short TTLs (e.g., 60s) refresh at ~75% of TTL (45s) instead of spinning every 1s.
+ */
+export function computeTurnRefreshLeadSec(ttlSec: number): number {
+  const safeTtl = Math.max(10, Math.floor(Number.isFinite(ttlSec) ? ttlSec : 600));
+  return Math.max(10, Math.min(60, Math.floor(safeTtl * 0.25)));
+}
+
+/**
+ * P2-04 (v0.4.5): Computes next proactive TURN refresh delay in milliseconds.
+ * - TTL=60s   -> ~45,000 ms (never 1,000 ms!)
+ * - TTL=120s  -> ~90,000 ms
+ * - TTL=600s  -> ~450,000 ms
+ * - TTL=3600s -> ~2,700,000 ms
+ */
+export function computeTurnRefreshDelayMs(
+  remainingSec: number,
+  ttlSec: number
+): number {
+  const safeTtl = Math.max(60, Math.floor(Number.isFinite(ttlSec) ? ttlSec : 600));
+  const safeRemaining = Math.max(0, Math.floor(Number.isFinite(remainingSec) ? remainingSec : 0));
+  const leadSec = computeTurnRefreshLeadSec(safeTtl);
+  const targetSec = Math.min(
+    Math.floor(safeRemaining * 0.75),
+    safeRemaining - leadSec
+  );
+  // Enforce at least 5s minimum delay on proactive scheduling so short TTLs never spam the server
+  return Math.max(5_000, targetSec * 1000);
+}
+
+/**
+ * P2-04 (v0.4.5): Exponential backoff with jitter for transient TURN credential refresh failures.
+ * Respects remaining validity window while avoiding tight retry loops.
+ */
+export function computeTurnRetryBackoffMs(
+  failureCount: number,
+  remainingSec: number,
+  rand: () => number = Math.random
+): number {
+  const step = Math.max(0, Math.min(Math.floor(failureCount) - 1, 4));
+  const baseMs = Math.min(30_000, 2_000 * Math.pow(2, step));
+  const jitterFactor = 0.8 + Math.max(0, Math.min(1, rand())) * 0.4;
+  let delayMs = Math.round(baseMs * jitterFactor);
+  if (Number.isFinite(remainingSec) && remainingSec > 0) {
+    const remainingCapMs = Math.max(2_000, Math.floor((remainingSec * 1000) / 2));
+    delayMs = Math.min(delayMs, remainingCapMs);
+  }
+  return Math.max(2_000, delayMs);
+}

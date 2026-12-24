@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.4)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.5)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.4)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.4.4 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.4.5 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.4)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.4.4): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.4.5): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -408,7 +408,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.4)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.4.4): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.4.5): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -547,7 +547,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.4)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.4.4): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.4.5): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -731,7 +731,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.4)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.4.4 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.4.5 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -876,6 +876,130 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.4)", () => {
         }
       }
 
+      await expect(hostPage.locator('[data-testid="remote-video-tile"]')).toContainText(
+        "turn-relay",
+        { timeout: 15_000 }
+      );
+    } finally {
+      await ctx1.close();
+      await ctx2.close();
+      await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+        headers: { "X-MeetDX-Admin-Secret": adminPass },
+        data: { reset_to_config: true },
+      });
+    }
+  });
+  test("v0.4.5 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+    browser,
+    request,
+  }) => {
+    test.setTimeout(120_000);
+
+    const coturnEnabled = process.env.MEETDX_E2E_COTURN_ENABLED === "1";
+    const coturnSecret =
+      process.env.MEETDX_E2E_COTURN_SECRET ?? "meetdx-ci-coturn-secret-key-2026-test";
+    const setupToken =
+      process.env.MEETDX_E2E_SETUP_TOKEN ?? "meetdx-ci-e2e-setup-token-2026";
+    const adminPass = "E2eCoturnAdmin2026!";
+
+    test.skip(!coturnEnabled, "Local coturn not enabled in this environment");
+
+    const shortTtlBody = {
+      mode: "closed",
+      stun_urls: [],
+      turn_enabled: true,
+      turn_urls: [
+        "turn:127.0.0.1:3478?transport=udp",
+        "turn:127.0.0.1:3478?transport=tcp",
+      ],
+      turn_shared_secret: coturnSecret,
+      turn_ttl_sec: 60,
+      force_turn_relay: true,
+    };
+
+    // Authenticate with adminPass (from Test 6) or fallback to setupToken if run standalone
+    let saveRes = await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+      headers: { "X-MeetDX-Admin-Secret": adminPass },
+      data: shortTtlBody,
+    });
+    if (saveRes.status() === 401 || saveRes.status() === 403) {
+      saveRes = await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+        headers: { "X-MeetDX-Setup-Token": setupToken },
+        data: { ...shortTtlBody, new_admin_secret: adminPass },
+      });
+    }
+    expect(saveRes.ok()).toBe(true);
+
+    const ctx1 = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctx2 = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctx1.newPage();
+    const guestPage = await ctx2.newPage();
+
+    const refreshPayloads: Array<{
+      ice_transport_policy?: string;
+      turn_expires_at?: number;
+      ice_servers?: RTCIceServer[];
+    }> = [];
+
+    hostPage.on("response", async (res) => {
+      if (res.url().includes("action=refresh_ice") && res.status() === 200) {
+        try {
+          const json = (await res.json()) as {
+            ice_transport_policy?: string;
+            turn_expires_at?: number;
+            ice_servers?: RTCIceServer[];
+          };
+          refreshPayloads.push(json);
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    try {
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("network-route-card")).toHaveAttribute(
+        "data-network-mode",
+        "closed",
+        { timeout: 10_000 }
+      );
+      await hostPage.getByTestId("display-name-input").fill("RefreshHost");
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      // Wait for the automatic ~45s TURN credential refresh (proves TTL=60s does NOT spam at 1s!)
+      await expect
+        .poll(() => refreshPayloads.length, { timeout: 60_000, intervals: [1000] })
+        .toBeGreaterThanOrEqual(1);
+
+      expect(refreshPayloads.length).toBeLessThanOrEqual(2);
+      expect(refreshPayloads[0].ice_transport_policy).toBe("relay");
+      const refreshedUrls = (refreshPayloads[0].ice_servers ?? []).flatMap((s) =>
+        Array.isArray(s.urls) ? s.urls : [s.urls]
+      );
+      expect(refreshedUrls.length).toBeGreaterThan(0);
+      for (const u of refreshedUrls) {
+        expect(u.startsWith("turn:127.0.0.1:3478")).toBe(true);
+      }
+
+      // Now connect a late-joining Guest AFTER Host refreshed credentials!
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await guestPage.getByTestId("display-name-input").fill("LateGuest");
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 25_000 });
+      await hostPage.getByTestId("chat-input").fill("Connected after short-TTL TURN refresh!");
+      await hostPage.getByTestId("chat-send-btn").click();
+      await expect(guestPage.getByTestId("chat-messages")).toContainText(
+        "Connected after short-TTL TURN refresh!",
+        { timeout: 15_000 }
+      );
       await expect(hostPage.locator('[data-testid="remote-video-tile"]')).toContainText(
         "turn-relay",
         { timeout: 15_000 }

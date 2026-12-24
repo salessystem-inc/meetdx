@@ -4,6 +4,26 @@
 
 # Changelog
 
+## v0.4.5 (2026-12-24)
+Resolved all **1 P1 and 5 P2 issues** from the v0.4.4 review—hardening network policy schema enforcement, revision fingerprinting, TURN credential refresh & retry reliability, and adding a real `coturn` short-TTL (60s) automatic refresh + late-joiner Playwright E2E test.
+
+### Critical Security Fix (P1)
+- **P1-01 Strict Network Policy Schema Validation (`server-php/api/SignalingService.php`, `server-php/api/index.php`)**:
+  - Updated `inspectDbNetworkConfig()` to strictly require exact types and presence for `mode`, `force_turn_relay` (bool), `turn_enabled` (bool), `stun_urls` (string list), `turn_urls` (string list), `turn_ttl_sec` (int 60..86400), `turn_shared_secret` (string), and `policy_version` (positive int). Missing or `null` `force_turn_relay` and malformed elements now fail closed with HTTP 503 `NETWORK_POLICY_CORRUPT` instead of relaxing `relay` to `all`.
+  - Introduced `schema_version => 2` with explicit safe migration for valid legacy v0.4.0–v0.4.2 DB rows, hardened `config.php` policy type checks, and fixed `$e->httpStatus` → `$e->statusCode` in `index.php`.
+
+### Quality & Reliability Fixes (P2)
+- **P2-01 Complete `policy_revision` Fingerprinting (`server-php/api/SignalingService.php`)**: Included `static_extra_ice` URLs and a server-salted HMAC digest (`meta.policy_revision_salt`, never exposed) of `turn_shared_secret` and static ICE credentials so any static TURN or credential change updates `policy_revision` without leaking secrets.
+- **P2-02 PeerLink Retry & Signal Buffering After TURN Refresh Failure (`src/rtc/meetClient.ts`)**: Decoupled peer registration (`activeRemotePeerIds`) from `PeerLink` creation (`peersAwaitingLink` / `peerLinks`), automatically retrying awaiting peers on subsequent polls and refresh recovery, buffering incoming signals without premature ACK until delivered, and guarding against creating links for departed peers via `sessionEpoch`.
+- **P2-03 Remote-Initiated ICE Recovery TURN Refresh (`src/rtc/peerLink.ts`)**: Unified local `triggerRecovery()` and remote `handleSignal()` new-generation `offer`/`renegotiate` rebuilds through `startGenerationRebuild()`, ensuring `prepareIceForRecovery` always runs and newer generations supersede older in-flight refreshes.
+- **P2-04 Proportional TURN Refresh Interval, Backoff Retry & Enterprise Shared-IP Rate Limit (`src/rtc/iceConfig.ts`, `src/rtc/meetClient.ts`, `server-php/api/SignalingService.php`, `server-php/api/index.php`)**: Replaced the hardcoded `- 60s` formula with `computeTurnRefreshLeadSec()` / `computeTurnRefreshDelayMs()` (TTL=60s now refreshes at 45s instead of 1s), added exponential backoff with jitter (`computeTurnRetryBackoffMs()`) while keeping `relay` fail-closed, and paired a per-peer authenticated rate limit (20/300s) with an enterprise shared-IP ceiling (300/300s).
+- **P2-05 Surface Post-Save 503 Errors & Verification State (`src/rtc/networkPolicySync.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**: Added `verificationStatus` (`idle | verified | unverified | corrupt`) so post-save 503 `NETWORK_POLICY_CORRUPT` / `NETWORK_POLICY_IO_ERROR` clears `policy`, surfaces `corruptInfo`, and rejects `save()`, while transient post-save network errors are visibly marked `unverified`.
+
+### CI, Regression Tests & Real `coturn` E2E (212 Representative-OS Tests)
+- **PHP 8.2 / SQLite integration tests (46 / +3)**: Added tests for missing/null `force_turn_relay` & strict schema fail-closed + legacy migration, static TURN host/credential `policy_revision` updates, and per-peer `refresh_ice` rate limiting under shared corporate IP.
+- **Vitest unit tests (118 / +7)**: Added 2 tests in `networkPolicySync.test.ts` (post-save 503 fail-closed & transient `unverified`) and 5 tests in `iceConfig.test.ts` (PeerLink retry + signal buffering without premature ACK, departed-peer guard, remote-generation refresh + race guard, TTL=60s 45s scheduling, and backoff retry recovery).
+- **Playwright WebRTC E2E (7 / +1)**: Added a real local `coturn` short-TTL (60s) test confirming automatic ~45s `refresh_ice` without spam followed by a late-joining guest connecting over `turn-relay`.
+
 ## v0.4.4 (2026-12-24)
 - **Fix TypeScript TS2454 error (`src/rtc/meetClient.ts`)**: Replaced the self-referencing `work` check inside `refreshIceCredentials()`'s `finally` block with a monotonic sequence guard (`refreshIceSeq` / `runId`) to satisfy `tsc --noEmit`.
 - **Harden CI local `coturn` E2E stability (`.github/workflows/ci.yml`, `e2e/meeting.spec.ts`)**: Stopped any default systemd `coturn` service before launching the test `turnserver` on port 3478, and made the forced-TURN E2E test retry-safe when Playwright retries after consuming the one-time setup token.

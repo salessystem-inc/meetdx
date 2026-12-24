@@ -100,7 +100,7 @@ try {
                         'message'      => $e->getMessage(),
                         'policy_state' => $e->errorCode === 'NETWORK_POLICY_IO_ERROR' ? 'io_error' : 'corrupt',
                         'server_time'  => time(),
-                    ], $adminStatus), $e->httpStatus);
+                    ], $adminStatus), $e->statusCode);
                 }
                 throw $e;
             }
@@ -124,7 +124,8 @@ try {
             if ($method !== 'POST') {
                 throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
             }
-            $limiter->enforce('refresh_ice', 30, 300);
+            // Enterprise shared-NAT/VPN IP ceiling (300/5m); authenticated per-peer limit (20/5m) is enforced inside SignalingService.
+            $limiter->enforce('refresh_ice', 300, 300);
             $body = meetdx_read_json_body();
             meetdx_json_response($service->refreshIceCredentials(
                 roomId: (string) ($body['room_id'] ?? ''),

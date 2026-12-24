@@ -5,9 +5,16 @@ import type {
   SaveNetworkConfigRequest,
 } from "./types";
 
+export type NetworkPolicyVerificationStatus =
+  | "idle"
+  | "verified"
+  | "unverified"
+  | "corrupt";
+
 export interface NetworkPolicySyncState {
   policy: NetworkPolicyPublic | null;
   corruptInfo: NetworkPolicyCorruptInfo | null;
+  verificationStatus: NetworkPolicyVerificationStatus;
   loading: boolean;
   saving: boolean;
   error: string;
@@ -28,17 +35,18 @@ export interface NetworkPolicySyncClient {
 }
 
 /**
- * P2-03 (v0.4.3): Unified generation-guarded state coordinator for network policy
- * `refresh()`, `save()`, and `setApiBaseUrl()`.
+ * P2-03 (v0.4.3) & P2-05 (v0.4.5): Unified generation-guarded state coordinator for
+ * network policy `refresh()`, `save()`, and `setApiBaseUrl()`.
  *
  * Guarantees:
  *  - Starting `save()` immediately increments the shared epoch and aborts any in-flight `refresh()`.
  *  - Changing `apiBaseUrl` immediately increments the shared epoch, aborts in-flight requests,
  *    and discards any late response from the previous server.
- *  - After `save()` succeeds on server S, authoritatively re-fetches from S under the same epoch
- *    so the UI displays only the confirmed latest policy.
- *  - Preserves structured 503 `NETWORK_POLICY_CORRUPT` / `NETWORK_POLICY_IO_ERROR` recovery metadata
- *    without ever displaying a false `standard` / Google STUN fallback.
+ *  - After `save()` succeeds on server S, authoritatively re-fetches from S under the same epoch:
+ *      * 200 OK -> `verificationStatus: "verified"`
+ *      * 503 NETWORK_POLICY_CORRUPT / NETWORK_POLICY_IO_ERROR -> NEVER swallowed! Clears `policy: null`,
+ *        surfaces `corruptInfo` + `verificationStatus: "corrupt"`, and throws so UI stays fail-closed.
+ *      * Transient non-503 verification failure -> marks `verificationStatus: "unverified"` explicitly.
  */
 export class NetworkPolicySyncController {
   private readonly createClient: (apiBaseUrl: string) => NetworkPolicySyncClient;
@@ -50,6 +58,7 @@ export class NetworkPolicySyncController {
   private state: NetworkPolicySyncState = {
     policy: null,
     corruptInfo: null,
+    verificationStatus: "idle",
     loading: false,
     saving: false,
     error: "",
@@ -81,6 +90,7 @@ export class NetworkPolicySyncController {
     this.emit({
       policy: null,
       corruptInfo: null,
+      verificationStatus: "idle",
       loading: false,
       saving: false,
       error: "",
@@ -96,6 +106,7 @@ export class NetworkPolicySyncController {
       ...this.state,
       policy,
       corruptInfo: null,
+      verificationStatus: "verified",
       error: "",
     });
   }
@@ -111,6 +122,7 @@ export class NetworkPolicySyncController {
       this.emit({
         policy: null,
         corruptInfo: null,
+        verificationStatus: "idle",
         loading: false,
         saving: false,
         error: "",
@@ -137,6 +149,7 @@ export class NetworkPolicySyncController {
       this.emit({
         policy,
         corruptInfo: null,
+        verificationStatus: "verified",
         loading: false,
         saving: false,
         error: "",
@@ -151,6 +164,7 @@ export class NetworkPolicySyncController {
         this.emit({
           policy: null,
           corruptInfo,
+          verificationStatus: "corrupt",
           loading: false,
           saving: false,
           error: corruptInfo.message,
@@ -160,6 +174,7 @@ export class NetworkPolicySyncController {
       this.emit({
         policy: null,
         corruptInfo: null,
+        verificationStatus: "idle",
         loading: false,
         saving: false,
         error: "",
@@ -181,7 +196,6 @@ export class NetworkPolicySyncController {
       throw new Error("API URL is required.");
     }
     this.currentUrl = targetUrl;
-    // CRITICAL P2-03: Invalidate and abort any in-flight refresh BEFORE starting save!
     const myEpoch = ++this.epoch;
     this.activeAbort?.abort();
     const abortCtrl = new AbortController();
@@ -203,41 +217,74 @@ export class NetworkPolicySyncController {
         throw new Error("Target server changed while saving network configuration.");
       }
 
-      // Authoritatively confirm latest persisted state from the exact same server
-      let confirmed = saved;
       try {
         const verified = await api.getNetworkConfig({
           signal: abortCtrl.signal,
           timeoutMs: 6000,
         });
-        if (this.epoch === myEpoch && this.currentUrl === targetUrl) {
-          confirmed = verified;
+        if (this.epoch !== myEpoch || this.currentUrl !== targetUrl) {
+          throw new Error("Target server changed while verifying saved network configuration.");
         }
-      } catch {
-        // Keep `saved` response if post-save verification transiently fails
-      }
-
-      if (this.epoch !== myEpoch || this.currentUrl !== targetUrl) {
-        throw new Error("Target server changed while verifying saved network configuration.");
-      }
-
-      this.emit({
-        policy: confirmed,
-        corruptInfo: null,
-        loading: false,
-        saving: false,
-        error: "",
-      });
-      return confirmed;
-    } catch (err) {
-      if (this.epoch === myEpoch && this.currentUrl === targetUrl) {
-        const msg = err instanceof Error ? err.message : String(err);
         this.emit({
-          ...this.state,
+          policy: verified,
+          corruptInfo: null,
+          verificationStatus: "verified",
           loading: false,
           saving: false,
-          error: msg,
+          error: "",
         });
+        return verified;
+      } catch (verifyErr) {
+        if (this.epoch !== myEpoch || this.currentUrl !== targetUrl) {
+          throw new Error("Target server changed while verifying saved network configuration.");
+        }
+
+        const corruptInfo = extractCorruptInfo(verifyErr);
+        if (corruptInfo) {
+          this.emit({
+            policy: null,
+            corruptInfo,
+            verificationStatus: "corrupt",
+            loading: false,
+            saving: false,
+            error: corruptInfo.message,
+          });
+          throw verifyErr;
+        }
+
+        const verifyMsg =
+          verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+        this.emit({
+          policy: saved,
+          corruptInfo: null,
+          verificationStatus: "unverified",
+          loading: false,
+          saving: false,
+          error: verifyMsg,
+        });
+        return saved;
+      }
+    } catch (err) {
+      if (this.epoch === myEpoch && this.currentUrl === targetUrl) {
+        const corruptInfo = extractCorruptInfo(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (corruptInfo) {
+          this.emit({
+            policy: null,
+            corruptInfo,
+            verificationStatus: "corrupt",
+            loading: false,
+            saving: false,
+            error: corruptInfo.message,
+          });
+        } else {
+          this.emit({
+            ...this.state,
+            loading: false,
+            saving: false,
+            error: msg,
+          });
+        }
       }
       throw err;
     } finally {

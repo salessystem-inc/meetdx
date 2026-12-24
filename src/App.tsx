@@ -304,6 +304,7 @@ export const App: React.FC = () => {
   const [netSyncState, setNetSyncState] = useState<NetworkPolicySyncState>({
     policy: null,
     corruptInfo: null,
+    verificationStatus: "idle",
     loading: false,
     saving: false,
     error: "",
@@ -317,6 +318,7 @@ export const App: React.FC = () => {
   }
   const networkPolicy = netSyncState.policy;
   const networkCorruptInfo = netSyncState.corruptInfo;
+  const networkVerificationStatus = netSyncState.verificationStatus;
   const networkPolicyLoading = netSyncState.loading;
   const networkModalSaving = netSyncState.saving;
   const networkModalError = netSyncState.error;
@@ -734,9 +736,11 @@ export const App: React.FC = () => {
       const updated = await sync.save(apiBaseUrl, payload);
       setNetworkModalOpen(false);
       setNotice(
-        payload.reset_to_config
-          ? t("networkResetDoneNotice")
-          : t("networkSavedNotice", { mode: networkModeLabel(updated.mode) })
+        sync.snapshot.verificationStatus === "unverified"
+          ? t("networkSavedUnverifiedNotice")
+          : payload.reset_to_config
+            ? t("networkResetDoneNotice")
+            : t("networkSavedNotice", { mode: networkModeLabel(updated.mode) })
       );
     } catch {
       // Error is already surfaced in netSyncState.error inside the modal
@@ -1594,6 +1598,11 @@ export const App: React.FC = () => {
                       data-testid="network-current-mode-pill"
                     >
                       {networkModeLabel(networkPolicy.mode)}
+                    </span>
+                  )}
+                  {networkPolicy && networkVerificationStatus === "unverified" && (
+                    <span className="net-mode-tag is-warn" data-testid="network-unverified-badge">
+                      {t("networkUnverifiedBadge")}
                     </span>
                   )}
                   {networkPolicy && (

@@ -56,6 +56,8 @@ export class PeerLink {
   private sendersByTag = new Map<string, Array<{ kind: "audio" | "video"; sender: RTCRtpSender }>>();
 
   private generation = 0;
+  private targetGeneration = 0;
+  private rebuildSeq = 0;
   private recoveryAttempts = 0;
   private makingOffer = false;
   private pendingNegotiation = false;
@@ -188,9 +190,12 @@ export class PeerLink {
         return;
       }
       if (signal.type === "offer" || signal.type === "renegotiate") {
-        this.clearTimers();
-        this.callbacks.onRecoveryStarted(this.remotePeerId, sigGen, "remote-generation");
-        this.buildPeerConnection(sigGen, false);
+        // P2-03 (v0.4.5): Remote-initiated generation upgrade goes through the EXACT SAME
+        // TURN refresh & generation-race guard as local recovery!
+        const rebuilt = await this.rebuildForGeneration(sigGen, false, "remote-generation");
+        if (!rebuilt || this.disposed || this.generation !== sigGen) {
+          return;
+        }
       } else {
         return;
       }
@@ -298,34 +303,83 @@ export class PeerLink {
     if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
       return;
     }
-    this.clearTimers();
     this.recoveryAttempts += 1;
-    const nextGen = this.generation + 1;
+    const nextGen = Math.max(this.generation, this.targetGeneration) + 1;
+    this.startGenerationRebuild(nextGen, true, reason);
+  }
 
-    const finalizeRecovery = () => {
-      if (this.disposed) return;
-      this.callbacks.onRecoveryStarted(this.remotePeerId, nextGen, reason);
-      this.buildPeerConnection(nextGen, true);
+  /**
+   * P2-03 (v0.4.5): Shared synchronous-or-async generation rebuild guard used by BOTH
+   * local recovery (`triggerRecovery`) and remote generation upgrades (`handleSignal`).
+   * Guarantees:
+   *  - `prepareIceForRecovery` always runs before building a new RTCPeerConnection.
+   *  - A newer generation arriving while an older refresh is in flight supersedes the older rebuild.
+   *  - Preserves synchronous execution when `prepareIceForRecovery` is absent or returns sync `true`.
+   */
+  private startGenerationRebuild(
+    targetGen: number,
+    initiateOffer: boolean,
+    reason: string
+  ): boolean | Promise<boolean> {
+    if (this.disposed || targetGen <= this.generation || targetGen < this.targetGeneration) {
+      return false;
+    }
+    this.clearTimers();
+    this.targetGeneration = targetGen;
+    const mySeq = ++this.rebuildSeq;
+
+    const commitRebuild = (): boolean => {
+      if (
+        this.disposed ||
+        this.rebuildSeq !== mySeq ||
+        targetGen < this.targetGeneration ||
+        targetGen <= this.generation
+      ) {
+        return false;
+      }
+      this.callbacks.onRecoveryStarted(this.remotePeerId, targetGen, reason);
+      this.buildPeerConnection(targetGen, initiateOffer);
+      return true;
     };
 
     if (this.callbacks.prepareIceForRecovery) {
       const prep = this.callbacks.prepareIceForRecovery(this.remotePeerId, reason);
       if (prep === false) {
-        return;
+        if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
+          this.targetGeneration = this.generation;
+        }
+        return false;
       }
       if (prep !== true) {
-        void prep
+        return prep
           .then((ok) => {
-            if (ok) finalizeRecovery();
+            if (!ok) {
+              if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
+                this.targetGeneration = this.generation;
+              }
+              return false;
+            }
+            return commitRebuild();
           })
           .catch(() => {
-            // Do not rebuild with stale credentials if refresh aborted/failed closed
+            if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
+              this.targetGeneration = this.generation;
+            }
+            return false;
           });
-        return;
       }
     }
 
-    finalizeRecovery();
+    return commitRebuild();
+  }
+
+  private async rebuildForGeneration(
+    targetGen: number,
+    initiateOffer: boolean,
+    reason: string
+  ): Promise<boolean> {
+    const res = this.startGenerationRebuild(targetGen, initiateOffer, reason);
+    return typeof res === "boolean" ? res : await res;
   }
 
   public dispose(): void {
@@ -340,6 +394,7 @@ export class PeerLink {
     this.teardownCurrentPc();
 
     this.generation = gen;
+    if (gen > this.targetGeneration) this.targetGeneration = gen;
     this.makingOffer = false;
     this.pendingNegotiation = false;
     this.ignoreOffer = false;

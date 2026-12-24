@@ -827,6 +827,8 @@ final class SignalingService
     private const META_NETWORK_CONFIG_KEY = 'network_routing_config';
     private const META_ADMIN_SECRET_HASH_KEY = 'admin_secret_hash';
     private const META_CONSUMED_SETUP_TOKEN_HASH_KEY = 'consumed_setup_token_hash';
+    private const META_POLICY_REVISION_SALT_KEY = 'policy_revision_salt';
+    private const NETWORK_CONFIG_SCHEMA_VERSION = 2;
 
     /**
      * Public-safe summary of the active 3-mode network routing policy.
@@ -900,6 +902,9 @@ final class SignalingService
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
         $this->authenticatePeer($roomId, $peerId, $token);
+        // P2-04 (v0.4.5): Authenticated per-peer rate limit (20 per 5 min) so enterprise shared-NAT/VPN IPs
+        // do not starve legitimate peers while still preventing single-peer abuse.
+        $this->rateLimiter->enforce('refresh_ice_peer', 20, 300, $roomId . ':' . $peerId, $now);
         $iceBundle = $this->buildIceConfig($peerId, $now);
 
         return [
@@ -1046,6 +1051,7 @@ final class SignalingService
 
             $nextVersion = $prevVersion + 1;
             $stored = [
+                'schema_version'     => self::NETWORK_CONFIG_SCHEMA_VERSION,
                 'mode'               => $mode,
                 'stun_urls'          => $stunUrls,
                 'turn_enabled'       => $turnEnabled,
@@ -1181,43 +1187,73 @@ final class SignalingService
             return ['state' => 'corrupt', 'error' => 'Corrupted JSON in network_routing_config: ' . $e->getMessage()];
         }
 
-        if (!is_array($decoded)) {
+        if (!is_array($decoded) || array_is_list($decoded)) {
             return ['state' => 'corrupt', 'error' => 'network_routing_config JSON root must be an object.'];
         }
 
-        $modeRaw = $decoded['mode'] ?? null;
-        if (!is_string($modeRaw) || !in_array($modeRaw, ['standard', 'private', 'closed'], true)) {
-            return ['state' => 'corrupt', 'error' => 'Unknown or missing mode in stored network_routing_config.'];
+        // P1-01 (v0.4.5): Strict required-key and exact-type validation on ALL security-critical fields.
+        // Missing keys, null values, or wrong types NEVER silently relax relay/closed restrictions!
+        if (!array_key_exists('mode', $decoded) || !is_string($decoded['mode']) || !in_array($decoded['mode'], ['standard', 'private', 'closed'], true)) {
+            return ['state' => 'corrupt', 'error' => 'Missing or invalid mode in stored network_routing_config.'];
         }
-        $mode = $modeRaw;
+        $mode = $decoded['mode'];
 
-        if (!isset($decoded['stun_urls']) || !is_array($decoded['stun_urls'])) {
-            return ['state' => 'corrupt', 'error' => 'Missing or invalid stun_urls array in stored network_routing_config.'];
+        if (!array_key_exists('force_turn_relay', $decoded) || !is_bool($decoded['force_turn_relay'])) {
+            return ['state' => 'corrupt', 'error' => 'Missing, null, or non-boolean force_turn_relay in stored network_routing_config.'];
         }
-        if (!isset($decoded['turn_urls']) || !is_array($decoded['turn_urls'])) {
-            return ['state' => 'corrupt', 'error' => 'Missing or invalid turn_urls array in stored network_routing_config.'];
+        $forceTurnRelay = $decoded['force_turn_relay'];
+
+        if (!array_key_exists('turn_enabled', $decoded) || !is_bool($decoded['turn_enabled'])) {
+            return ['state' => 'corrupt', 'error' => 'Missing, null, or non-boolean turn_enabled in stored network_routing_config.'];
         }
-        if (isset($decoded['turn_enabled']) && !is_bool($decoded['turn_enabled']) && !is_int($decoded['turn_enabled'])) {
-            return ['state' => 'corrupt', 'error' => 'Invalid turn_enabled type in stored network_routing_config.'];
+        $turnEnabled = $decoded['turn_enabled'];
+
+        if (!array_key_exists('stun_urls', $decoded) || !is_array($decoded['stun_urls']) || !array_is_list($decoded['stun_urls'])) {
+            return ['state' => 'corrupt', 'error' => 'Missing or invalid stun_urls list in stored network_routing_config.'];
         }
-        if (isset($decoded['force_turn_relay']) && !is_bool($decoded['force_turn_relay']) && !is_int($decoded['force_turn_relay'])) {
-            return ['state' => 'corrupt', 'error' => 'Invalid force_turn_relay type in stored network_routing_config.'];
+        if (!array_key_exists('turn_urls', $decoded) || !is_array($decoded['turn_urls']) || !array_is_list($decoded['turn_urls'])) {
+            return ['state' => 'corrupt', 'error' => 'Missing or invalid turn_urls list in stored network_routing_config.'];
+        }
+
+        if (!array_key_exists('turn_ttl_sec', $decoded) || !is_int($decoded['turn_ttl_sec']) || $decoded['turn_ttl_sec'] < 60 || $decoded['turn_ttl_sec'] > 86400) {
+            return ['state' => 'corrupt', 'error' => 'Missing or out-of-range integer turn_ttl_sec (60..86400) in stored network_routing_config.'];
+        }
+        $turnTtl = $decoded['turn_ttl_sec'];
+
+        if (!array_key_exists('turn_shared_secret', $decoded) || !is_string($decoded['turn_shared_secret'])) {
+            return ['state' => 'corrupt', 'error' => 'Missing or non-string turn_shared_secret in stored network_routing_config.'];
+        }
+        $turnSecret = $decoded['turn_shared_secret'];
+
+        // Explicit schema_version & policy_version validation (safe migration for legacy v0.4.0-v0.4.2 rows)
+        $schemaVersion = 1;
+        if (array_key_exists('schema_version', $decoded)) {
+            if (!is_int($decoded['schema_version']) || $decoded['schema_version'] < 1 || $decoded['schema_version'] > self::NETWORK_CONFIG_SCHEMA_VERSION) {
+                return ['state' => 'corrupt', 'error' => 'Unsupported or invalid schema_version in stored network_routing_config.'];
+            }
+            $schemaVersion = $decoded['schema_version'];
+        }
+
+        if (array_key_exists('policy_version', $decoded)) {
+            if (!is_int($decoded['policy_version']) || $decoded['policy_version'] < 1) {
+                return ['state' => 'corrupt', 'error' => 'Invalid policy_version (must be positive integer) in stored network_routing_config.'];
+            }
+            $policyVersion = $decoded['policy_version'];
+        } elseif ($schemaVersion >= 2) {
+            return ['state' => 'corrupt', 'error' => 'Missing required policy_version for schema_version >= 2.'];
+        } elseif (array_key_exists('updated_at', $decoded) && is_int($decoded['updated_at'])) {
+            // Explicit legacy v0.4.0-v0.4.2 schema migration (all 7 required fields already verified above)
+            $policyVersion = 1;
+        } else {
+            return ['state' => 'corrupt', 'error' => 'Missing required policy_version in stored network_routing_config.'];
         }
 
         try {
-            $stunUrls = $this->sanitizeIceUrlList($decoded['stun_urls'], ['stun', 'stuns'], 'STUN');
-            $turnUrls = $this->sanitizeIceUrlList($decoded['turn_urls'], ['turn', 'turns'], 'TURN');
+            $stunUrls = $this->sanitizeIceUrlList($decoded['stun_urls'], ['stun', 'stuns'], 'STUN', true);
+            $turnUrls = $this->sanitizeIceUrlList($decoded['turn_urls'], ['turn', 'turns'], 'TURN', true);
         } catch (ApiException $e) {
             return ['state' => 'corrupt', 'error' => 'Invalid ICE URI in stored network_routing_config: ' . $e->getMessage()];
         }
-
-        $turnEnabled = !empty($decoded['turn_enabled']);
-        $forceTurnRelay = !empty($decoded['force_turn_relay']);
-        $turnSecret = isset($decoded['turn_shared_secret']) && is_string($decoded['turn_shared_secret'])
-            ? $decoded['turn_shared_secret']
-            : '';
-        $turnTtl = max(60, min(86400, (int) ($decoded['turn_ttl_sec'] ?? 600)));
-        $policyVersion = max(1, (int) ($decoded['policy_version'] ?? 1));
 
         if ($mode === 'closed' && $stunUrls !== []) {
             return ['state' => 'corrupt', 'error' => 'Closed mode policy in DB illegally contains STUN URLs.'];
@@ -1296,27 +1332,36 @@ final class SignalingService
     }
 
     /**
+     * P1-01 (v0.4.5): Strictly validates config.php policy fields as well so invalid types or
+     * contradictory force_turn_relay settings fail closed with 503 instead of relaxing restrictions.
+     *
      * @return array<string, mixed>
      */
     private function resolveNetworkConfigFromPhpConfig(): array
     {
+        if (array_key_exists('ice_servers', $this->config) && $this->config['ice_servers'] !== null && !is_array($this->config['ice_servers'])) {
+            throw new ApiException('Invalid ice_servers type in config.php (expected array or null).', 503, 'NETWORK_POLICY_CORRUPT');
+        }
         $rawIce = is_array($this->config['ice_servers'] ?? null) ? $this->config['ice_servers'] : [];
+
         $allConfigStunUrls = [];
         $staticExtraIce = [];
         foreach ($rawIce as $entry) {
             if (!is_array($entry) || !isset($entry['urls'])) {
-                continue;
+                throw new ApiException('Invalid entry in config.php ice_servers (expected array with urls).', 503, 'NETWORK_POLICY_CORRUPT');
             }
             $uList = is_array($entry['urls']) ? $entry['urls'] : [$entry['urls']];
             $entryNonStuns = [];
             foreach ($uList as $u) {
                 if (!is_string($u) || trim($u) === '') {
-                    continue;
+                    throw new ApiException('Invalid empty or non-string URL inside config.php ice_servers.', 503, 'NETWORK_POLICY_CORRUPT');
                 }
                 $trimmed = trim($u);
                 if (preg_match('/^stuns?:/i', $trimmed) === 1) {
+                    $this->parseAndValidateIceUri($trimmed, ['stun', 'stuns'], 'STUN');
                     $allConfigStunUrls[] = $trimmed;
                 } else {
+                    $this->parseAndValidateIceUri($trimmed, ['turn', 'turns'], 'TURN');
                     $entryNonStuns[] = $trimmed;
                 }
             }
@@ -1328,12 +1373,31 @@ final class SignalingService
         }
         $allConfigStunUrls = array_values(array_unique($allConfigStunUrls));
 
+        if (array_key_exists('turn', $this->config) && !is_array($this->config['turn'])) {
+            throw new ApiException('Invalid turn configuration type in config.php (expected array).', 503, 'NETWORK_POLICY_CORRUPT');
+        }
         $turn = is_array($this->config['turn'] ?? null) ? $this->config['turn'] : [];
-        $turnEnabled = !empty($turn['enabled']);
-        $turnUrls = $this->extractSafeUrlsFromArray($turn['urls'] ?? [], ['turn', 'turns']);
-        $turnSecret = (string) ($turn['shared_secret'] ?? '');
-        $turnTtl = max(60, min(86400, (int) ($turn['ttl_sec'] ?? 600)));
+        if (array_key_exists('enabled', $turn) && !is_bool($turn['enabled'])) {
+            throw new ApiException('Invalid turn.enabled type in config.php (expected boolean).', 503, 'NETWORK_POLICY_CORRUPT');
+        }
+        $turnEnabled = (bool) ($turn['enabled'] ?? false);
 
+        if (array_key_exists('ttl_sec', $turn)) {
+            if (!is_int($turn['ttl_sec']) || $turn['ttl_sec'] < 60 || $turn['ttl_sec'] > 86400) {
+                throw new ApiException('Invalid turn.ttl_sec in config.php (expected integer 60..86400).', 503, 'NETWORK_POLICY_CORRUPT');
+            }
+            $turnTtl = $turn['ttl_sec'];
+        } else {
+            $turnTtl = 600;
+        }
+        $turnUrls = $this->extractSafeUrlsFromArray($turn['urls'] ?? [], ['turn', 'turns']);
+        $turnSecret = isset($turn['shared_secret']) && is_string($turn['shared_secret'])
+            ? $turn['shared_secret']
+            : '';
+
+        if (array_key_exists('network_mode', $this->config) && !is_string($this->config['network_mode'])) {
+            throw new ApiException('Invalid network_mode type in config.php (expected string).', 503, 'NETWORK_POLICY_CORRUPT');
+        }
         $explicitMode = strtolower(trim((string) ($this->config['network_mode'] ?? '')));
         if ($explicitMode !== '' && !in_array($explicitMode, ['standard', 'private', 'closed'], true)) {
             throw new ApiException(
@@ -1342,6 +1406,11 @@ final class SignalingService
                 'NETWORK_POLICY_CORRUPT'
             );
         }
+
+        if (array_key_exists('force_turn_relay', $this->config) && !is_bool($this->config['force_turn_relay'])) {
+            throw new ApiException('Invalid force_turn_relay type in config.php (expected boolean).', 503, 'NETWORK_POLICY_CORRUPT');
+        }
+        $forceTurnRelay = (bool) ($this->config['force_turn_relay'] ?? false);
 
         $hasExternalStun = false;
         foreach ($allConfigStunUrls as $u) {
@@ -1355,6 +1424,14 @@ final class SignalingService
             $mode = 'closed';
         } elseif ($explicitMode === 'private') {
             $mode = 'private';
+        } elseif ($explicitMode === 'standard') {
+            if ($allConfigStunUrls === [] && $staticExtraIce === [] && !$turnEnabled) {
+                $mode = 'closed';
+            } elseif (!$hasExternalStun && ($allConfigStunUrls !== [] || $turnEnabled || $staticExtraIce !== [])) {
+                $mode = 'private';
+            } else {
+                $mode = 'standard';
+            }
         } elseif ($allConfigStunUrls === [] && $staticExtraIce === [] && !$turnEnabled) {
             $mode = 'closed';
         } elseif (!$hasExternalStun && ($allConfigStunUrls !== [] || $turnEnabled || $staticExtraIce !== [])) {
@@ -1363,9 +1440,23 @@ final class SignalingService
             $mode = 'standard';
         }
 
-        $forceTurnRelay = !empty($this->config['force_turn_relay']);
-        if ($mode !== 'closed' && $forceTurnRelay) {
+        if ($forceTurnRelay) {
+            if ($explicitMode !== '' && $explicitMode !== 'closed') {
+                throw new ApiException(
+                    'force_turn_relay=true in config.php is only valid when network_mode is closed.',
+                    503,
+                    'NETWORK_POLICY_CORRUPT'
+                );
+            }
             $mode = 'closed';
+            $hasTurnServer = ($turnEnabled && $turnUrls !== []) || $staticExtraIce !== [];
+            if (!$hasTurnServer) {
+                throw new ApiException(
+                    'force_turn_relay=true in config.php requires at least one configured TURN server.',
+                    503,
+                    'NETWORK_POLICY_CORRUPT'
+                );
+            }
         }
 
         $customStunUrls = array_values(array_filter(
@@ -1390,13 +1481,71 @@ final class SignalingService
         ];
     }
 
+    private function getOrCreatePolicyRevisionSalt(): string
+    {
+        $existing = $this->tryReadMetaValue(self::META_POLICY_REVISION_SALT_KEY);
+        if ($existing !== null && strlen($existing) >= 32) {
+            return $existing;
+        }
+        $generated = bin2hex(random_bytes(32));
+        try {
+            $stmt = $this->pdo->prepare(
+                'INSERT OR IGNORE INTO meta (key, value) VALUES (:k, :v)'
+            );
+            $stmt->execute([':k' => self::META_POLICY_REVISION_SALT_KEY, ':v' => $generated]);
+            $stored = $this->tryReadMetaValue(self::META_POLICY_REVISION_SALT_KEY);
+            if ($stored !== null && strlen($stored) >= 32) {
+                return $stored;
+            }
+        } catch (Throwable) {
+            // Fall back to process-local generated salt if DB is read-only
+        }
+        return $generated;
+    }
+
     /**
+     * P2-01 (v0.4.5): Fingerprints the COMPLETE effective ICE configuration—including static_extra_ice
+     * entries and keyed HMAC digests of TURN secrets/credentials—using a server-only random salt so
+     * any TURN/STUN/credential change is immediately detected without exposing secret material.
+     *
      * @param array<string, mixed> $resolved
      */
     private function computePolicyRevision(array $resolved): string
     {
+        $salt = $this->getOrCreatePolicyRevisionSalt();
         $source = (string) ($resolved['source'] ?? 'config');
         $ver = (int) ($resolved['policy_version'] ?? 0);
+
+        $staticExtraNorm = [];
+        $secretMaterial = [
+            'turn_shared_secret' => (string) ($resolved['turn_shared_secret'] ?? ''),
+            'static_creds'       => [],
+        ];
+        $rawStatic = is_array($resolved['static_extra_ice'] ?? null) ? $resolved['static_extra_ice'] : [];
+        foreach ($rawStatic as $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $urls = isset($entry['urls'])
+                ? array_values(array_map('strval', is_array($entry['urls']) ? $entry['urls'] : [$entry['urls']]))
+                : [];
+            $staticExtraNorm[] = [
+                'urls'            => $urls,
+                'credential_type' => isset($entry['credentialType']) ? (string) $entry['credentialType'] : '',
+            ];
+            $secretMaterial['static_creds'][] = [
+                'urls'       => $urls,
+                'username'   => isset($entry['username']) ? (string) $entry['username'] : '',
+                'credential' => isset($entry['credential']) ? (string) $entry['credential'] : '',
+            ];
+        }
+
+        $secretHmac = hash_hmac(
+            'sha256',
+            (string) json_encode($secretMaterial, JSON_UNESCAPED_SLASHES),
+            $salt
+        );
+
         $fingerprintInput = json_encode([
             'source'           => $source,
             'policy_version'   => $ver,
@@ -1406,8 +1555,11 @@ final class SignalingService
             'turn_enabled'     => (bool) $resolved['turn_enabled'],
             'turn_urls'        => array_values((array) $resolved['turn_urls']),
             'turn_ttl_sec'     => (int) $resolved['turn_ttl_sec'],
+            'static_extra_ice' => $staticExtraNorm,
+            'secret_hmac'      => $secretHmac,
         ], JSON_UNESCAPED_SLASHES);
-        $hash = substr(hash('sha256', (string) $fingerprintInput), 0, 12);
+
+        $hash = substr(hash_hmac('sha256', (string) $fingerprintInput, $salt), 0, 12);
         return ($source === 'database' ? 'db-v' . $ver : 'cfg') . '-' . $hash;
     }
 
@@ -1427,6 +1579,8 @@ final class SignalingService
         $turnEnabled = (bool) $resolved['turn_enabled'];
         $stunUrls = array_values((array) $resolved['stun_urls']);
         $turnUrls = array_values((array) $resolved['turn_urls']);
+        $staticExtraIce = is_array($resolved['static_extra_ice'] ?? null) ? $resolved['static_extra_ice'] : [];
+        $hasTurnServer = ($turnEnabled && $turnUrls !== []) || $staticExtraIce !== [];
         $externalStunUsed = $mode === 'standard';
         $externalStunUrls = $externalStunUsed ? [self::DEFAULT_GOOGLE_STUN_URL] : [];
 
@@ -1437,7 +1591,7 @@ final class SignalingService
             : ($mode === 'private' && $stunUrls !== [] ? 'self_hosted' : 'disabled');
         $mediaRoute = $iceTransportPolicy === 'relay'
             ? 'turn_relay_forced'
-            : ($turnEnabled && $turnUrls !== [] ? 'p2p_with_turn' : 'p2p_direct');
+            : ($hasTurnServer ? 'p2p_with_turn' : 'p2p_direct');
 
         $adminStatus = $this->getAdminStatusPublic();
         $policyRevision = $this->computePolicyRevision($resolved);
@@ -1544,11 +1698,12 @@ final class SignalingService
         }
 
         if ($mode === 'closed' && $forceRelay) {
-            if (!$turnEnabled || $turnUrls === []) {
+            $hasTurn = ($turnEnabled && $turnUrls !== []) || $staticExtraIce !== [];
+            if (!$hasTurn) {
                 throw new ApiException(
                     'Closed Intranet forced TURN relay requires TURN to be configured.',
-                    500,
-                    'CONFIG_ERROR'
+                    503,
+                    'NETWORK_POLICY_CORRUPT'
                 );
             }
             $iceTransportPolicy = 'relay';
@@ -1622,21 +1777,36 @@ final class SignalingService
      * @param array<int, string> $allowedSchemes
      * @return array<int, string>
      */
-    private function sanitizeIceUrlList(mixed $raw, array $allowedSchemes, string $label): array
-    {
+    private function sanitizeIceUrlList(
+        mixed $raw,
+        array $allowedSchemes,
+        string $label,
+        bool $strictArrayElements = false
+    ): array {
         $items = [];
         if (is_string($raw)) {
+            if ($strictArrayElements) {
+                throw new ApiException(sprintf('%s URLs must be a list of strings.', $label), 400, 'INVALID_NETWORK_CONFIG');
+            }
             $items = preg_split('/[\r\n,]+/', $raw) ?: [];
         } elseif (is_array($raw)) {
             $items = $raw;
+        } elseif ($strictArrayElements) {
+            throw new ApiException(sprintf('%s URLs must be a list of strings.', $label), 400, 'INVALID_NETWORK_CONFIG');
         }
         $clean = [];
         foreach ($items as $item) {
             if (!is_string($item)) {
+                if ($strictArrayElements) {
+                    throw new ApiException(sprintf('Non-string element in %s URLs list.', $label), 400, 'INVALID_NETWORK_CONFIG');
+                }
                 continue;
             }
             $u = trim($item);
             if ($u === '') {
+                if ($strictArrayElements) {
+                    throw new ApiException(sprintf('Empty string element in %s URLs list.', $label), 400, 'INVALID_NETWORK_CONFIG');
+                }
                 continue;
             }
             $this->parseAndValidateIceUri($u, $allowedSchemes, $label);
@@ -1654,6 +1824,11 @@ final class SignalingService
         return $clean;
     }
 
+    /**
+     * @param mixed $raw
+     * @param array<int, string> $allowedSchemes
+     * @return array<int, string>
+     */
     /**
      * @param mixed $raw
      * @param array<int, string> $allowedSchemes

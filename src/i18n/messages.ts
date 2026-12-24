@@ -190,6 +190,8 @@ export const MESSAGES = {
     networkCorruptHint: "DB 内の通信ポリシーが破損しているため、新規入室を安全に停止しています（Google STUN へ自動フォールバックしません）。管理者が正しい設定を再保存するか config.php へ戻してください。",
     networkClosedInfraNote: "※ アプリ側の STUN 無効化／TURN 強制中継に加え、外部通信の完全遮断には社内 LAN・VPN・ファイアウォール・社内 DNS 等のネットワーク制御を併用してください。",
     networkActiveMeetingNote: "※ 通信ポリシーを変更すると、新規入室に即時適用され、すでに参加中の会議は最新ポリシーでの再入室が求められます。",
+    networkUnverifiedBadge: "再確認待ち（未確定）",
+    networkSavedUnverifiedNotice: "設定を保存しましたが、最新状態の再確認に失敗しました。サーバー診断または再読込で確認してください。",
   },
   en: {
     appTitle: "MeetDX",
@@ -379,6 +381,8 @@ export const MESSAGES = {
     networkCorruptHint: "Stored network policy in SQLite is corrupted. New room joins are blocked (no fallback to Google STUN). An administrator must save a valid policy or reset to config.php.",
     networkClosedInfraNote: "Note: Disabling STUN or forcing TURN relay controls WebRTC routing at the app layer; full network isolation also requires LAN/VPN, firewall egress rules, and internal DNS.",
     networkActiveMeetingNote: "Note: Policy changes apply immediately to new joins; active meetings will be prompted to rejoin under the new policy.",
+    networkUnverifiedBadge: "Pending Verification",
+    networkSavedUnverifiedNotice: "Settings were saved, but post-save verification failed. Please recheck server status.",
   },
 } as const;
 

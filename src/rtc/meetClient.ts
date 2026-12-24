@@ -1,5 +1,10 @@
 import { loadCoreRuntime, type CoreRuntime, type RoomSessionCore } from "./coreAdapter";
-import { filterIceServersForPolicy } from "./iceConfig";
+import {
+  computeTurnRefreshDelayMs,
+  computeTurnRefreshLeadSec,
+  computeTurnRetryBackoffMs,
+  filterIceServersForPolicy,
+} from "./iceConfig";
 import { PeerLink } from "./peerLink";
 import {
   SignalingClient,
@@ -9,6 +14,7 @@ import {
 import type {
   DataChannelMessage,
   IceTransportPolicyMode,
+  IncomingSignal,
   JoinRoomResponse,
   NetworkPolicyPublic,
   LocalMediaFlags,
@@ -48,6 +54,7 @@ export interface MeetClientOptions {
   pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   signalRetryBaseMs?: number;
   signalRequestTimeoutMs?: number;
+  turnRetryRandom?: () => number;
 }
 
 /**
@@ -97,6 +104,7 @@ export class MeetClient {
   private readonly pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   private readonly signalRetryBaseMs: number;
   private readonly signalRequestTimeoutMs: number;
+  private readonly turnRetryRandom: () => number;
 
   private coreRuntime: CoreRuntime | null;
   private sessionCore: RoomSessionCore | null = null;
@@ -113,13 +121,20 @@ export class MeetClient {
   private iceServers: RTCIceServer[] = [];
   private iceTransportPolicy: IceTransportPolicyMode = "all";
   private networkPolicy: NetworkPolicyPublic | null = null;
+  private sessionEpoch = 0;
   private policyRevision = "";
   private turnExpiresAtSec: number | null = null;
+  private turnTtlSec = 600;
+  private turnRefreshFailures = 0;
   private serverClockOffsetMs = 0;
   private turnRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private refreshIceInFlight: Promise<boolean> | null = null;
   private refreshIceSeq = 0;
+  private activeRemotePeerIds = new Set<string>();
+  private peersAwaitingLink = new Set<string>();
   private pendingPeerCreations = new Set<string>();
+  private bufferedSignalsByPeer = new Map<string, IncomingSignal[]>();
+  private highestObservedSignalId = 0;
   private pollIntervalMs = 400;
   private heartbeatIntervalMs = 5000;
   private locked = false;
@@ -149,6 +164,7 @@ export class MeetClient {
     this.pcFactory = options.pcFactory;
     this.signalRetryBaseMs = Math.max(5, options.signalRetryBaseMs ?? 300);
     this.signalRequestTimeoutMs = Math.max(250, options.signalRequestTimeoutMs ?? 8000);
+    this.turnRetryRandom = options.turnRetryRandom ?? Math.random;
   }
 
   public get peerId(): string {
@@ -233,8 +249,22 @@ export class MeetClient {
     this.token = joined.token;
     this.iceTransportPolicy = joined.ice_transport_policy === "relay" ? "relay" : "all";
     this.networkPolicy = joined.network_policy ?? null;
+    this.sessionEpoch += 1;
     this.policyRevision = joined.policy_revision ?? joined.network_policy?.policy_revision ?? "";
     this.turnExpiresAtSec = typeof joined.turn_expires_at === "number" ? joined.turn_expires_at : null;
+    const inferredTtl =
+      typeof joined.network_policy?.turn_ttl_sec === "number"
+        ? joined.network_policy.turn_ttl_sec
+        : this.turnExpiresAtSec !== null && typeof joined.server_time === "number"
+          ? Math.max(10, this.turnExpiresAtSec - joined.server_time)
+          : 600;
+    this.turnTtlSec = inferredTtl;
+    this.turnRefreshFailures = 0;
+    this.highestObservedSignalId = 0;
+    this.activeRemotePeerIds.clear();
+    this.peersAwaitingLink.clear();
+    this.pendingPeerCreations.clear();
+    this.bufferedSignalsByPeer.clear();
     this.serverClockOffsetMs =
       typeof joined.server_time === "number" ? joined.server_time * 1000 - Date.now() : 0;
     this.iceServers = filterIceServersForPolicy(joined.ice_servers, this.iceTransportPolicy);
@@ -493,9 +523,14 @@ export class MeetClient {
       clearTimeout(this.turnRefreshTimer);
       this.turnRefreshTimer = null;
     }
+    this.sessionEpoch += 1;
     this.refreshIceSeq += 1;
     this.refreshIceInFlight = null;
+    this.turnRefreshFailures = 0;
+    this.activeRemotePeerIds.clear();
+    this.peersAwaitingLink.clear();
     this.pendingPeerCreations.clear();
+    this.bufferedSignalsByPeer.clear();
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
     this.sessionAbort?.abort();
@@ -530,6 +565,10 @@ export class MeetClient {
 
     const coreCadence = this.sessionCore.recommendedCadence();
     if (coreCadence === "fast_signaling") {
+      return "fast_signaling";
+    }
+
+    if (this.peersAwaitingLink.size > 0 || this.pendingPeerCreations.size > 0) {
       return "fast_signaling";
     }
 
@@ -622,16 +661,23 @@ export class MeetClient {
           );
         }
 
+        this.highestObservedSignalId = Math.max(this.highestObservedSignalId, res.last_id);
+
         for (const sig of res.signals) {
           const link = this.peerLinks.get(sig.from_peer_id);
           if (link) {
             await link.handleSignal(sig);
+          } else if (
+            this.activeRemotePeerIds.has(sig.from_peer_id) ||
+            this.peersAwaitingLink.has(sig.from_peer_id) ||
+            this.pendingPeerCreations.has(sig.from_peer_id)
+          ) {
+            // P2-02 (v0.4.5): Buffer signals arriving while PeerLink awaits TURN refresh!
+            this.bufferSignalForPeer(sig);
           }
         }
 
-        if (res.last_id > this.pendingAckId) {
-          this.pendingAckId = res.last_id;
-        }
+        this.advancePendingAckSafely();
       } else {
         const res = await this.signaling.heartbeat({
           roomId: this.roomId,
@@ -689,36 +735,161 @@ export class MeetClient {
     if (!this.sessionCore || !this.coreRuntime) return [];
     const diff = this.sessionCore.reconcilePeers(snapshots);
 
+    const nextActiveRemotes = new Set<string>();
+    for (const snap of snapshots) {
+      if (snap.peer_id !== this.localPeerId) {
+        nextActiveRemotes.add(snap.peer_id);
+      }
+    }
+    this.activeRemotePeerIds = nextActiveRemotes;
+
     for (const removedId of diff.removed_peer_ids) {
+      this.peersAwaitingLink.delete(removedId);
+      this.pendingPeerCreations.delete(removedId);
+      this.bufferedSignalsByPeer.delete(removedId);
       this.dropPeerConnection(removedId, "Peer left the room");
     }
 
-    for (const addedId of diff.added_peer_ids) {
-      if (
-        addedId === this.localPeerId ||
-        this.peerLinks.has(addedId) ||
-        this.pendingPeerCreations.has(addedId)
-      ) {
-        continue;
+    // P2-02 (v0.4.5): Reconcile ALL active remote peers lacking a PeerLink (not only diff.added_peer_ids),
+    // so peers whose initial TURN refresh failed are automatically retried!
+    for (const peerId of this.activeRemotePeerIds) {
+      if (!this.peerLinks.has(peerId)) {
+        this.peersAwaitingLink.add(peerId);
       }
-      if (this.needsTurnRefresh()) {
-        this.pendingPeerCreations.add(addedId);
-        void this.refreshIceCredentials(true)
-          .then((ok) => {
-            this.pendingPeerCreations.delete(addedId);
-            if (!ok || !this.running || this.peerLinks.has(addedId)) return;
-            this.createAndRegisterPeerLink(addedId);
-          })
-          .catch(() => {
-            this.pendingPeerCreations.delete(addedId);
-          });
-        continue;
-      }
-      this.createAndRegisterPeerLink(addedId);
     }
+
+    this.ensureAwaitingPeerLinks();
+    this.advancePendingAckSafely();
 
     this.events.onPeersChanged?.(this.getPeersSnapshot());
     return diff.added_peer_ids;
+  }
+
+  private bufferSignalForPeer(sig: IncomingSignal): void {
+    const list = this.bufferedSignalsByPeer.get(sig.from_peer_id) ?? [];
+    if (list.some((existing) => existing.id === sig.id)) {
+      return;
+    }
+    list.push(sig);
+    if (list.length > 64) {
+      list.shift();
+    }
+    this.bufferedSignalsByPeer.set(sig.from_peer_id, list);
+  }
+
+  /**
+   * P2-02 (v0.4.5): Only advances `pendingAckId` strictly below the lowest unconsumed buffered signal ID,
+   * guaranteeing buffered offers/answers/ICE are NEVER prematurely ACKed & deleted on the server.
+   */
+  private advancePendingAckSafely(): void {
+    let minBufferedId: number | null = null;
+    for (const list of this.bufferedSignalsByPeer.values()) {
+      for (const sig of list) {
+        if (minBufferedId === null || sig.id < minBufferedId) {
+          minBufferedId = sig.id;
+        }
+      }
+    }
+    const safeTarget =
+      minBufferedId !== null
+        ? Math.max(0, minBufferedId - 1)
+        : this.highestObservedSignalId;
+    if (safeTarget > this.pendingAckId) {
+      this.pendingAckId = safeTarget;
+    }
+  }
+
+  private flushBufferedSignalsForPeer(peerId: string): void {
+    const queued = this.bufferedSignalsByPeer.get(peerId);
+    if (!queued || queued.length === 0) {
+      return;
+    }
+    this.bufferedSignalsByPeer.delete(peerId);
+    const link = this.peerLinks.get(peerId);
+    if (!link) {
+      this.advancePendingAckSafely();
+      return;
+    }
+    const myEpoch = this.sessionEpoch;
+    void (async () => {
+      for (const sig of queued) {
+        if (!this.running || this.sessionEpoch !== myEpoch || this.peerLinks.get(peerId) !== link) {
+          return;
+        }
+        await link.handleSignal(sig);
+      }
+      if (this.running && this.sessionEpoch === myEpoch) {
+        this.advancePendingAckSafely();
+      }
+    })();
+  }
+
+  private ensureAwaitingPeerLinks(): void {
+    if (!this.running || !this.coreRuntime || this.peersAwaitingLink.size === 0) {
+      return;
+    }
+
+    const candidates: string[] = [];
+    for (const peerId of Array.from(this.peersAwaitingLink)) {
+      if (!this.activeRemotePeerIds.has(peerId)) {
+        this.peersAwaitingLink.delete(peerId);
+        this.pendingPeerCreations.delete(peerId);
+        this.bufferedSignalsByPeer.delete(peerId);
+        continue;
+      }
+      if (this.peerLinks.has(peerId)) {
+        this.peersAwaitingLink.delete(peerId);
+        continue;
+      }
+      if (!this.pendingPeerCreations.has(peerId)) {
+        candidates.push(peerId);
+      }
+    }
+
+    if (candidates.length === 0) {
+      return;
+    }
+
+    if (!this.needsTurnRefresh()) {
+      for (const peerId of candidates) {
+        this.peersAwaitingLink.delete(peerId);
+        this.createAndRegisterPeerLink(peerId);
+        this.flushBufferedSignalsForPeer(peerId);
+      }
+      return;
+    }
+
+    const myEpoch = this.sessionEpoch;
+    for (const peerId of candidates) {
+      this.pendingPeerCreations.add(peerId);
+    }
+
+    void this.refreshIceCredentials(true)
+      .then((ok) => {
+        for (const peerId of candidates) {
+          this.pendingPeerCreations.delete(peerId);
+        }
+        if (!ok || !this.running || this.sessionEpoch !== myEpoch) {
+          return;
+        }
+        for (const peerId of candidates) {
+          if (
+            !this.activeRemotePeerIds.has(peerId) ||
+            this.peerLinks.has(peerId)
+          ) {
+            this.peersAwaitingLink.delete(peerId);
+            continue;
+          }
+          this.peersAwaitingLink.delete(peerId);
+          this.createAndRegisterPeerLink(peerId);
+          this.flushBufferedSignalsForPeer(peerId);
+        }
+      })
+      .catch(() => {
+        for (const peerId of candidates) {
+          this.pendingPeerCreations.delete(peerId);
+        }
+      });
   }
 
   private createAndRegisterPeerLink(addedId: string): void {
@@ -787,9 +958,10 @@ export class MeetClient {
     return Math.floor((Date.now() + this.serverClockOffsetMs) / 1000);
   }
 
-  private needsTurnRefresh(leadSec = 60): boolean {
+  private needsTurnRefresh(leadSec?: number): boolean {
     if (this.turnExpiresAtSec === null) return false;
-    return this.estimatedServerNowSec() >= this.turnExpiresAtSec - leadSec;
+    const effectiveLead = leadSec ?? computeTurnRefreshLeadSec(this.turnTtlSec);
+    return this.estimatedServerNowSec() >= this.turnExpiresAtSec - effectiveLead;
   }
 
   private checkPolicyRevisionOrTerminate(remoteRevision?: string): boolean {
@@ -815,12 +987,34 @@ export class MeetClient {
     if (!this.running || this.turnExpiresAtSec === null) {
       return;
     }
-    const remainingSec = Math.max(1, this.turnExpiresAtSec - this.estimatedServerNowSec());
-    const refreshAfterSec = Math.max(1, Math.min(remainingSec - 60, Math.floor(remainingSec * 0.75)));
-    const delayMs = Math.max(1000, refreshAfterSec * 1000);
+    const remainingSec = Math.max(0, this.turnExpiresAtSec - this.estimatedServerNowSec());
+    const delayMs = computeTurnRefreshDelayMs(remainingSec, this.turnTtlSec);
+    const myEpoch = this.sessionEpoch;
     this.turnRefreshTimer = setTimeout(() => {
       this.turnRefreshTimer = null;
-      if (!this.running) return;
+      if (!this.running || this.sessionEpoch !== myEpoch) return;
+      void this.refreshIceCredentials(true);
+    }, delayMs);
+  }
+
+  private scheduleTurnRefreshRetry(): void {
+    if (this.turnRefreshTimer) {
+      clearTimeout(this.turnRefreshTimer);
+      this.turnRefreshTimer = null;
+    }
+    if (!this.running || this.turnExpiresAtSec === null) {
+      return;
+    }
+    const remainingSec = Math.max(0, this.turnExpiresAtSec - this.estimatedServerNowSec());
+    const delayMs = computeTurnRetryBackoffMs(
+      this.turnRefreshFailures,
+      remainingSec,
+      this.turnRetryRandom
+    );
+    const myEpoch = this.sessionEpoch;
+    this.turnRefreshTimer = setTimeout(() => {
+      this.turnRefreshTimer = null;
+      if (!this.running || this.sessionEpoch !== myEpoch) return;
       void this.refreshIceCredentials(true);
     }, delayMs);
   }
@@ -865,6 +1059,8 @@ export class MeetClient {
         }
         const filtered = filterIceServersForPolicy(res.ice_servers, nextPolicy);
         if (nextPolicy === "relay" && filtered.length === 0) {
+          this.turnRefreshFailures += 1;
+          this.scheduleTurnRefreshRetry();
           this.events.onError?.(
             new Error(
               "Closed Intranet TURN credential refresh returned no valid TURN servers; refusing direct fallback."
@@ -882,12 +1078,21 @@ export class MeetClient {
         }
         if (res.network_policy) {
           this.networkPolicy = res.network_policy;
+          if (typeof res.network_policy.turn_ttl_sec === "number") {
+            this.turnTtlSec = res.network_policy.turn_ttl_sec;
+          }
+        } else if (this.turnExpiresAtSec !== null && typeof res.server_time === "number") {
+          this.turnTtlSec = Math.max(10, this.turnExpiresAtSec - res.server_time);
         }
+        this.turnRefreshFailures = 0;
 
         for (const link of this.peerLinks.values()) {
           link.updateIceConfig(this.iceServers, this.iceTransportPolicy);
         }
         this.scheduleTurnRefresh();
+        if (this.peersAwaitingLink.size > 0) {
+          this.ensureAwaitingPeerLinks();
+        }
         return true;
       } catch (err) {
         if (!this.running) return false;
@@ -896,7 +1101,8 @@ export class MeetClient {
           this.terminateSession(terminal.reason, terminal.message);
           return false;
         }
-        // Fail-closed in relay mode: NEVER downgrade iceTransportPolicy to "all"!
+        this.turnRefreshFailures += 1;
+        this.scheduleTurnRefreshRetry();
         this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
         return false;
       } finally {

@@ -51,6 +51,16 @@ function run_test(string $name, callable $fn, int &$passed, int &$failed, array 
     $config['room_idle_ttl_sec']    = 120;
     if ($configOverrides !== []) {
         $config = array_replace_recursive($config, $configOverrides);
+        if (array_key_exists('ice_servers', $configOverrides)) {
+            $config['ice_servers'] = is_array($configOverrides['ice_servers'])
+                ? array_values($configOverrides['ice_servers'])
+                : $configOverrides['ice_servers'];
+        }
+        if (isset($configOverrides['turn']) && is_array($configOverrides['turn']) && array_key_exists('urls', $configOverrides['turn'])) {
+            $config['turn']['urls'] = is_array($configOverrides['turn']['urls'])
+                ? array_values($configOverrides['turn']['urls'])
+                : $configOverrides['turn']['urls'];
+        }
     }
 
     $pdo = null;
@@ -2268,6 +2278,163 @@ run_test('v0.4.3 P2-01 & P2-04: policy_revision updates on heartbeat/poll AND re
     $poll = $svc->pollSignals('room-refresh', $joined['peer_id'], $joined['token'], 0, 0, $t1 + 7);
     assert_same($saved2['policy_revision'], $poll['policy_revision'], 'pollSignals returns updated policy_revision');
 }, $passed, $failed, ['admin_secret' => 'OpsAdmin2026!']);
+
+run_test('v0.4.5 P1-01: missing or null force_turn_relay / turn_enabled / turn_ttl_sec / non-string array element fails closed (503) and NEVER relaxes relay to all', function (SignalingService $svc, PDO $pdo): void {
+    $room = $svc->createRoom('StrictSchema Room');
+    $stmt = $pdo->prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (:k, :v)');
+
+    $baseValid = [
+        'schema_version'     => 2,
+        'mode'               => 'closed',
+        'stun_urls'          => [],
+        'turn_enabled'       => true,
+        'turn_urls'          => ['turns:turn.corp.internal:5349?transport=tcp'],
+        'turn_shared_secret' => 'StrictSchemaSecretKey_2026_MeetDX!',
+        'turn_ttl_sec'       => 600,
+        'force_turn_relay'   => true,
+        'policy_version'     => 2,
+        'updated_at'         => time(),
+    ];
+
+    // Baseline valid closed+relay succeeds with relay
+    $stmt->execute([':k' => 'network_routing_config', ':v' => json_encode($baseValid)]);
+    $okJoin = $svc->joinRoom($room['room_id'], 'BaselineUser');
+    assert_same('relay', $okJoin['ice_transport_policy'], 'valid closed+relay returns relay');
+
+    // Case 1: force_turn_relay missing -> MUST fail closed 503 (NEVER downgrade to all!)
+    $missingForce = $baseValid;
+    unset($missingForce['force_turn_relay']);
+    $stmt->execute([':k' => 'network_routing_config', ':v' => json_encode($missingForce)]);
+    assert_api_error(
+        fn () => $svc->joinRoom($room['room_id'], 'Alice'),
+        'NETWORK_POLICY_CORRUPT',
+        503,
+        'missing force_turn_relay fails closed with 503'
+    );
+
+    // Case 2: force_turn_relay === null -> MUST fail closed 503
+    $nullForce = $baseValid;
+    $nullForce['force_turn_relay'] = null;
+    $stmt->execute([':k' => 'network_routing_config', ':v' => json_encode($nullForce)]);
+    assert_api_error(
+        fn () => $svc->getNetworkConfigPublic(),
+        'NETWORK_POLICY_CORRUPT',
+        503,
+        'null force_turn_relay fails closed with 503'
+    );
+
+    // Case 3: turn_enabled missing / int instead of bool -> MUST fail closed 503
+    $badTurnEnabled = $baseValid;
+    $badTurnEnabled['turn_enabled'] = 1;
+    $stmt->execute([':k' => 'network_routing_config', ':v' => json_encode($badTurnEnabled)]);
+    assert_api_error(
+        fn () => $svc->getNetworkConfigPublic(),
+        'NETWORK_POLICY_CORRUPT',
+        503,
+        'non-boolean turn_enabled fails closed with 503'
+    );
+
+    // Case 4: out-of-range turn_ttl_sec -> MUST fail closed 503
+    $badTtl = $baseValid;
+    $badTtl['turn_ttl_sec'] = 5;
+    $stmt->execute([':k' => 'network_routing_config', ':v' => json_encode($badTtl)]);
+    assert_api_error(
+        fn () => $svc->getNetworkConfigPublic(),
+        'NETWORK_POLICY_CORRUPT',
+        503,
+        'out-of-range turn_ttl_sec fails closed with 503'
+    );
+
+    // Case 5: non-string element inside turn_urls -> MUST fail closed 503
+    $badElem = $baseValid;
+    $badElem['turn_urls'] = ['turns:turn.corp.internal:5349?transport=tcp', 12345];
+    $stmt->execute([':k' => 'network_routing_config', ':v' => json_encode($badElem)]);
+    assert_api_error(
+        fn () => $svc->getNetworkConfigPublic(),
+        'NETWORK_POLICY_CORRUPT',
+        503,
+        'non-string element in turn_urls fails closed with 503'
+    );
+
+    // Case 6: Legacy v0.4.0-v0.4.2 row (all 7 required fields valid, no schema_version/policy_version, has updated_at) migrates safely!
+    $legacyRow = $baseValid;
+    unset($legacyRow['schema_version'], $legacyRow['policy_version']);
+    $stmt->execute([':k' => 'network_routing_config', ':v' => json_encode($legacyRow)]);
+    $migrated = $svc->getNetworkConfigPublic();
+    assert_same('closed', $migrated['mode'], 'legacy v0.4.0-v0.4.2 row migrates cleanly');
+    assert_same('relay', $migrated['ice_transport_policy'], 'legacy row preserves forced relay');
+}, $passed, $failed);
+
+run_test('v0.4.5 P2-01: changing static config.php TURN server or credentials changes policy_revision without leaking secrets', function (SignalingService $_unused, PDO $pdo): void {
+    $baseCfg = meetdx_load_config(dirname(__DIR__));
+    $baseCfg['allow_ui_network_config'] = false;
+    $baseCfg['network_mode'] = 'closed';
+    $baseCfg['force_turn_relay'] = true;
+    $baseCfg['turn'] = ['enabled' => false, 'urls' => [], 'shared_secret' => '', 'ttl_sec' => 600];
+
+    $cfgOld = $baseCfg;
+    $cfgOld['ice_servers'] = [
+        [
+            'urls'       => ['turns:old-turn.corp.internal:5349?transport=tcp'],
+            'username'   => 'corp-user',
+            'credential' => 'OldStaticSecretCredential_1',
+        ],
+    ];
+    $svcOld = new SignalingService($pdo, $cfgOld);
+    $pubOld = $svcOld->getNetworkConfigPublic();
+
+    // 1. Static TURN hostname change MUST change policy_revision!
+    $cfgNewHost = $baseCfg;
+    $cfgNewHost['ice_servers'] = [
+        [
+            'urls'       => ['turns:new-turn.corp.internal:5349?transport=tcp'],
+            'username'   => 'corp-user',
+            'credential' => 'OldStaticSecretCredential_1',
+        ],
+    ];
+    $svcNewHost = new SignalingService($pdo, $cfgNewHost);
+    $pubNewHost = $svcNewHost->getNetworkConfigPublic();
+    assert_true($pubOld['policy_revision'] !== $pubNewHost['policy_revision'], 'static TURN host change updates policy_revision');
+
+    // 2. Static TURN credential rotation MUST also change policy_revision!
+    $cfgNewCred = $cfgNewHost;
+    $cfgNewCred['ice_servers'][0]['credential'] = 'RotatedStaticSecretCredential_2';
+    $svcNewCred = new SignalingService($pdo, $cfgNewCred);
+    $pubNewCred = $svcNewCred->getNetworkConfigPublic();
+    assert_true($pubNewHost['policy_revision'] !== $pubNewCred['policy_revision'], 'static TURN credential change updates policy_revision');
+    assert_true(!str_contains(json_encode($pubNewCred), 'RotatedStaticSecretCredential_2'), 'static credential never exposed in public policy');
+}, $passed, $failed);
+
+run_test('v0.4.5 P2-04: refreshIceCredentials enforces per-peer rate limit (20/300s) without blocking sibling peers on shared corporate IP', function (SignalingService $svc): void {
+    $t0 = 1700001000;
+    $svc->saveNetworkConfig([
+        'mode'               => 'closed',
+        'force_turn_relay'   => true,
+        'turn_enabled'       => true,
+        'turn_urls'          => ['turn:turn.corp.local:3478?transport=udp'],
+        'turn_shared_secret' => 'EnterpriseTurnSecretKey_2026_MeetDX!',
+        'turn_ttl_sec'       => 60,
+    ], 'CorpAdmin2026!', $t0);
+
+    $svc->createRoom('Corp Room', null, 8, 'room-corp-rl', $t0);
+    $peerA = $svc->joinRoom('room-corp-rl', 'PeerA', null, null, $t0);
+    $peerB = $svc->joinRoom('room-corp-rl', 'PeerB', null, null, $t0);
+
+    // Exhaust PeerA's per-peer quota (20 requests inside 300s)
+    for ($i = 0; $i < 20; $i++) {
+        $svc->refreshIceCredentials('room-corp-rl', $peerA['peer_id'], $peerA['token'], $t0 + $i);
+    }
+    assert_api_error(
+        fn () => $svc->refreshIceCredentials('room-corp-rl', $peerA['peer_id'], $peerA['token'], $t0 + 25),
+        'RATE_LIMITED',
+        429,
+        'PeerA 21st refresh inside 300s is rate-limited'
+    );
+
+    // PeerB on the SAME corporate IP MUST STILL SUCCEED!
+    $resB = $svc->refreshIceCredentials('room-corp-rl', $peerB['peer_id'], $peerB['token'], $t0 + 25);
+    assert_same('relay', $resB['ice_transport_policy'], 'PeerB on same IP is not blocked by PeerA');
+}, $passed, $failed, ['admin_secret' => 'CorpAdmin2026!']);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);
