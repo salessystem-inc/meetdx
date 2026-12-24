@@ -631,7 +631,26 @@ export class PeerLink {
     pc.onconnectionstatechange = () => {
       if (this.disposed || this.generation !== gen) return;
       void this.emitTelemetry(pc, gen);
-      if (pc.connectionState === "failed") {
+      if (pc.connectionState === "connected") {
+        this.recoveryAttempts = 0;
+        this.clearTimers();
+      } else if (pc.connectionState === "disconnected") {
+        if (!this.disconnectTimer) {
+          this.disconnectTimer = setTimeout(() => {
+            this.disconnectTimer = null;
+            if (
+              !this.disposed &&
+              this.generation === gen &&
+              (pc.connectionState === "disconnected" ||
+                pc.connectionState === "failed" ||
+                pc.iceConnectionState === "disconnected" ||
+                pc.iceConnectionState === "failed")
+            ) {
+              this.scheduleRecovery("pc-disconnected-timeout");
+            }
+          }, DISCONNECT_GRACE_MS);
+        }
+      } else if (pc.connectionState === "failed") {
         this.scheduleRecovery("pc-failed");
       }
     };

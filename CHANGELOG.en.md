@@ -4,6 +4,12 @@
 
 # Changelog
 
+## v0.4.11 (2026-12-25)
+- **Fix real `coturn` stop/restart E2E recovery synchronization & UI telemetry reset (`src/App.tsx`, `src/rtc/peerLink.ts`, `e2e/meeting.spec.ts`)**:
+  - Cleared stale previous-generation `remoteStreams` and `telemetry` inside `App.tsx`'s `onPeerRecovery` handler and exposed `data-peer-generation` / `data-peer-dc-connected` on remote video tiles so in-progress recovery is clearly distinguished from completed reconnection.
+  - Added disconnect grace-timer handling for `pc.connectionState === "disconnected"` in `PeerLink`.
+  - Updated the real `coturn` stop/restart E2E test to wait until BOTH peers genuinely advance to `data-peer-generation >= 1` with `data-peer-dc-connected="true"` over `turn-relay` before sending post-recovery chat (preventing premature sends into the dead `gen=0` DataChannel before Chromium's RFC 7675 ICE consent timeout).
+
 ## v0.4.10 (2026-12-25)
 - **Fix microtask synchronization in P2-03 Vitest test (`src/rtc/iceConfig.test.ts`)**: Replaced two bare `await Promise.resolve()` ticks with an explicit `oldAnswerStarted` promise resolved inside `pc0.createAnswer()`, ensuring `resolveOldAnswer` is deterministically initialized before the newer generation offer runs.
 

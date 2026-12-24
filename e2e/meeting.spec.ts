@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.11)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.4.10 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.4.11 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.4.10): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.4.11): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.4.10): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.4.11): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.4.10): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.4.11): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.4.10 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.4.11 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       });
     }
   });
-  test("v0.4.10 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.4.11 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,11 +1026,11 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       });
     }
   });
-  test("v0.4.10 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.4.11 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(150_000);
 
     const coturnEnabled = process.env.MEETDX_E2E_COTURN_ENABLED === "1";
     const coturnSecret =
@@ -1145,29 +1145,45 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.10)", () => {
       await exited;
       turnProc = null;
 
-      // Keep coturn offline long enough for Chromium ICE disconnect/failure detection, then restart it
-      await new Promise((r) => setTimeout(r, 6_500));
+      // Restart coturn after 3s: all prior gen=0 TURN allocations are permanently wiped by the restart,
+      // so Chromium's RFC 7675 ICE consent checks MUST fail and trigger automatic PeerLink recovery (gen >= 1).
+      await new Promise((r) => setTimeout(r, 3_000));
       turnProc = spawnTurn();
       await new Promise((r) => setTimeout(r, 1_000));
 
-      // 3. Verify BOTH peers automatically recover over turn-relay WITHOUT rejoining & exchange chat #2!
+      // 3. Wait until BOTH peers have genuinely advanced to recovery generation >= 1 (NOT stale gen=0!),
+      //    re-opened their DataChannel over turn-relay, and settled back to idle_heartbeat!
       await expect(hostPage.getByTestId("call-screen")).toBeVisible();
       await expect(guestPage.getByTestId("call-screen")).toBeVisible();
-      await expect(hostPage.locator('[data-testid="remote-video-tile"]')).toContainText(
-        "turn-relay",
-        { timeout: 35_000 }
-      );
+
+      const hostRemoteTile = hostPage.locator('[data-testid="remote-video-tile"]');
+      const guestRemoteTile = guestPage.locator('[data-testid="remote-video-tile"]');
+
+      await expect(hostRemoteTile).toHaveAttribute("data-peer-generation", /^[1-9]\d*$/, {
+        timeout: 60_000,
+      });
+      await expect(guestRemoteTile).toHaveAttribute("data-peer-generation", /^[1-9]\d*$/, {
+        timeout: 45_000,
+      });
+      await expect(hostRemoteTile).toHaveAttribute("data-peer-dc-connected", "true", {
+        timeout: 30_000,
+      });
+      await expect(guestRemoteTile).toHaveAttribute("data-peer-dc-connected", "true", {
+        timeout: 30_000,
+      });
+      await expect(hostRemoteTile).toContainText("turn-relay", { timeout: 30_000 });
       await expect(hostPage.getByTestId("cadence-chip")).toHaveAttribute(
         "data-cadence",
         "idle_heartbeat",
-        { timeout: 35_000 }
+        { timeout: 30_000 }
       );
       await expect(guestPage.getByTestId("cadence-chip")).toHaveAttribute(
         "data-cadence",
         "idle_heartbeat",
-        { timeout: 35_000 }
+        { timeout: 30_000 }
       );
 
+      // 4. Now send chat #2 over the genuinely recovered gen >= 1 turn-relay DataChannel!
       await hostPage.getByTestId("chat-input").fill("Auto-recovered after coturn restart!");
       await hostPage.getByTestId("chat-send-btn").click();
       await expect(guestPage.getByTestId("chat-messages")).toContainText(

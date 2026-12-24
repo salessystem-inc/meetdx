@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.11 (2026-12-25)
+- **実 `coturn` 停止・再起動 E2E の復旧世代完了待機と UI 状態同期の修正 (`src/App.tsx`, `src/rtc/peerLink.ts`, `e2e/meeting.spec.ts`)**:
+  - `App.tsx` の `onPeerRecovery` で旧世代の `remoteStreams` と `telemetry`（旧 `turn-relay` 表示）を即時リセットし、リモートビデオタイルへ `data-peer-generation` および `data-peer-dc-connected` を付与して復旧中と復旧完了を正確に区別できるよう改善。
+  - `PeerLink` の `pc.onconnectionstatechange` でも `disconnected` 検知時にグレースタイマーを始動するよう補強。
+  - `e2e/meeting.spec.ts` の実 `coturn` 停止・再起動 E2E で、旧世代（`gen = 0`）の残留表示を通過して死んだ DataChannel へチャット送信してしまっていたタイミング問題を修正し、双方のブラウザが新世代（`data-peer-generation >= 1`）・`data-peer-dc-connected="true"`・`turn-relay` へ完全に自動復旧した後にチャット疎通を検証するよう改善。
+
 ## v0.4.10 (2026-12-25)
 - **P2-03 Vitest テストのマイクロタスク同期修正 (`src/rtc/iceConfig.test.ts`)**: `P2-03 (v0.4.9)` テストで `await Promise.resolve()` 2 回では `enqueueSdpWork`・`setRemoteDescription`・`flushPendingIce` 経由の `pc0.createAnswer()` 到達前に新世代 `offer` へ進み `resolveOldAnswer is not a function` が発生していた問題を、明示的な `oldAnswerStarted` Promise 待機へ置き換えて解消。
 

@@ -137,6 +137,8 @@ const VideoTile: React.FC<{
   label: string;
   placeholderText: string;
   tileTestId?: string;
+  peerGeneration?: number;
+  peerDcConnected?: boolean;
   isScreen?: boolean;
   muted?: boolean;
   forceVideoOff?: boolean;
@@ -151,6 +153,8 @@ const VideoTile: React.FC<{
   label,
   placeholderText,
   tileTestId,
+  peerGeneration,
+  peerDcConnected,
   isScreen = false,
   muted = false,
   forceVideoOff = false,
@@ -191,6 +195,8 @@ const VideoTile: React.FC<{
       className={`video-tile${isScreen ? " video-tile--screen" : ""}`}
       data-testid={tileTestId}
       data-tile-kind={isScreen ? "screen" : "camera"}
+      data-peer-generation={peerGeneration !== undefined ? String(peerGeneration) : undefined}
+      data-peer-dc-connected={peerDcConnected !== undefined ? String(peerDcConnected) : undefined}
     >
       {stream ? (
         <video
@@ -1071,8 +1077,25 @@ export const App: React.FC = () => {
           },
           onPeerTelemetry: (tm) =>
             setTelemetry((prev) => ({ ...prev, [tm.peerId]: tm })),
-          onPeerRecovery: (peerId, gen, reason) =>
-            setNotice(`Peer ${peerId.slice(0, 6)} recovery #${gen} (${reason})`),
+          onPeerRecovery: (peerId, gen, reason) => {
+            setRemoteStreams((prev) => {
+              if (!prev[peerId] || prev[peerId].length === 0) return prev;
+              return { ...prev, [peerId]: [] };
+            });
+            setTelemetry((prev) => ({
+              ...prev,
+              [peerId]: {
+                peerId,
+                generation: gen,
+                connectionState: "connecting",
+                iceConnectionState: "checking",
+                dcConnected: false,
+                routeClass: "unknown",
+                currentRoundTripTimeMs: null,
+              },
+            }));
+            setNotice(`Peer ${peerId.slice(0, 6)} recovery #${gen} (${reason})`);
+          },
           onError: (err) => setError(err.message),
         },
       });
@@ -1940,6 +1963,8 @@ export const App: React.FC = () => {
                   label={peer.display_name}
                   placeholderText={t("videoOff")}
                   tileTestId="remote-video-tile"
+                  peerGeneration={tm?.generation ?? 0}
+                  peerDcConnected={peer.dc_connected}
                   speakerId={selectedSpeakerId}
                   badges={badges}
                   actionLabel={isHost ? t("kickPeer") : undefined}
@@ -1963,6 +1988,8 @@ export const App: React.FC = () => {
                   }
                   placeholderText={t("videoOff")}
                   tileTestId={isScreen ? "remote-screen-tile" : "remote-video-tile"}
+                  peerGeneration={!isScreen ? (tm?.generation ?? 0) : undefined}
+                  peerDcConnected={!isScreen ? peer.dc_connected : undefined}
                   isScreen={isScreen}
                   forceVideoOff={!isScreen && peer.video_muted}
                   speakerId={selectedSpeakerId}
