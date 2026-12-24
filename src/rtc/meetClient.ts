@@ -28,6 +28,17 @@ import type {
 } from "./types";
 
 const SIGNALING_GRACE_MS = 6000;
+const MAX_BUFFERED_SIGNALS_PER_PEER = 64;
+const MAX_BUFFERED_SIGNAL_AGE_SEC = 90;
+
+function isCriticalSdpSignal(sig: IncomingSignal): boolean {
+  return (
+    sig.type === "offer" ||
+    sig.type === "renegotiate" ||
+    sig.type === "answer" ||
+    sig.type === "bye"
+  );
+}
 
 export interface MeetClientEvents {
   onPeersChanged?: (peers: PeerState[]) => void;
@@ -135,8 +146,9 @@ export class MeetClient {
   private peersAwaitingLink = new Set<string>();
   private pendingPeerCreations = new Set<string>();
   private bufferedSignalsByPeer = new Map<string, IncomingSignal[]>();
+  private flushingPeers = new Set<string>();
   private flushingSignalIds = new Set<number>();
-  private highestObservedSignalId = 0;
+  private overflowUnackedMinIdByPeer = new Map<string, number>();
   private highestHandledSignalId = 0;
   private pollIntervalMs = 400;
   private heartbeatIntervalMs = 5000;
@@ -264,13 +276,14 @@ export class MeetClient {
     this.turnTtlSec = inferredTtl;
     this.turnRefreshFailures = 0;
     this.nextTurnRefreshAllowedAtMs = 0;
-    this.highestObservedSignalId = 0;
     this.highestHandledSignalId = 0;
     this.activeRemotePeerIds.clear();
     this.peersAwaitingLink.clear();
     this.pendingPeerCreations.clear();
     this.bufferedSignalsByPeer.clear();
+    this.flushingPeers.clear();
     this.flushingSignalIds.clear();
+    this.overflowUnackedMinIdByPeer.clear();
     this.serverClockOffsetMs =
       typeof joined.server_time === "number" ? joined.server_time * 1000 - Date.now() : 0;
     this.iceServers = filterIceServersForPolicy(joined.ice_servers, this.iceTransportPolicy);
@@ -538,7 +551,9 @@ export class MeetClient {
     this.peersAwaitingLink.clear();
     this.pendingPeerCreations.clear();
     this.bufferedSignalsByPeer.clear();
+    this.flushingPeers.clear();
     this.flushingSignalIds.clear();
+    this.overflowUnackedMinIdByPeer.clear();
     this.highestHandledSignalId = 0;
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
@@ -577,7 +592,12 @@ export class MeetClient {
       return "fast_signaling";
     }
 
-    if (this.peersAwaitingLink.size > 0 || this.pendingPeerCreations.size > 0) {
+    if (
+      this.peersAwaitingLink.size > 0 ||
+      this.pendingPeerCreations.size > 0 ||
+      this.bufferedSignalsByPeer.size > 0 ||
+      this.flushingPeers.size > 0
+    ) {
       return "fast_signaling";
     }
 
@@ -671,19 +691,46 @@ export class MeetClient {
           );
         }
 
-        this.highestObservedSignalId = Math.max(this.highestObservedSignalId, res.last_id);
-
-        for (const sig of res.signals) {
+        for (let i = 0; i < res.signals.length; i += 1) {
+          const sig = res.signals[i];
           const link = this.peerLinks.get(sig.from_peer_id);
-          if (link) {
-            await link.handleSignal(sig);
-            this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
+          const hasQueuedForPeer =
+            (this.bufferedSignalsByPeer.get(sig.from_peer_id)?.length ?? 0) > 0 ||
+            this.flushingPeers.has(sig.from_peer_id);
+
+          if (link && !hasQueuedForPeer) {
+            try {
+              const outcome = await link.handleSignal(sig);
+              if (outcome === "handled" || outcome === "obsolete") {
+                this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
+              } else {
+                // P2-01 (v0.4.9): "deferred" or "retry_required" -> retain in buffer & NEVER ACK!
+                this.bufferSignalForPeer(sig);
+              }
+            } catch (sigErr) {
+              // P2-01 (v0.4.9): Exception during signal handling -> preserve failing signal AND
+              // all remaining signals in this batch without advancing ACK past them!
+              this.bufferSignalForPeer(sig);
+              for (let j = i + 1; j < res.signals.length; j += 1) {
+                const rem = res.signals[j];
+                if (
+                  this.peerLinks.has(rem.from_peer_id) ||
+                  this.activeRemotePeerIds.has(rem.from_peer_id) ||
+                  this.peersAwaitingLink.has(rem.from_peer_id) ||
+                  this.pendingPeerCreations.has(rem.from_peer_id)
+                ) {
+                  this.bufferSignalForPeer(rem);
+                }
+              }
+              this.events.onError?.(sigErr instanceof Error ? sigErr : new Error(String(sigErr)));
+              break;
+            }
           } else if (
+            link ||
             this.activeRemotePeerIds.has(sig.from_peer_id) ||
             this.peersAwaitingLink.has(sig.from_peer_id) ||
             this.pendingPeerCreations.has(sig.from_peer_id)
           ) {
-            // P2-02 (v0.4.5): Buffer signals arriving while PeerLink awaits TURN refresh!
             this.bufferSignalForPeer(sig);
           } else {
             // Signal from an already-departed peer: safe to consider handled
@@ -761,11 +808,11 @@ export class MeetClient {
       this.peersAwaitingLink.delete(removedId);
       this.pendingPeerCreations.delete(removedId);
       this.bufferedSignalsByPeer.delete(removedId);
+      this.flushingPeers.delete(removedId);
+      this.overflowUnackedMinIdByPeer.delete(removedId);
       this.dropPeerConnection(removedId, "Peer left the room");
     }
 
-    // P2-02 (v0.4.5): Reconcile ALL active remote peers lacking a PeerLink (not only diff.added_peer_ids),
-    // so peers whose initial TURN refresh failed are automatically retried!
     for (const peerId of this.activeRemotePeerIds) {
       if (!this.peerLinks.has(peerId)) {
         this.peersAwaitingLink.add(peerId);
@@ -773,28 +820,54 @@ export class MeetClient {
     }
 
     this.ensureAwaitingPeerLinks();
+    this.retryBufferedSignalsForReadyLinks();
     this.advancePendingAckSafely();
 
     this.events.onPeersChanged?.(this.getPeersSnapshot());
     return diff.added_peer_ids;
   }
 
+  /**
+   * P2-01 (v0.4.9): Priority-preserving per-peer signal buffer.
+   * - Never evicts critical SDP signals (`offer` / `renegotiate` / `answer` / `bye`) to make room for `ice`.
+   * - When full, evicts the oldest non-critical `ice` candidate first.
+   * - Only if all slots are critical SDP does it evict an older-generation SDP, recording
+   *   `overflowUnackedMinIdByPeer` so ACK never skips over unprocessed critical signals.
+   */
   private bufferSignalForPeer(sig: IncomingSignal): void {
-    const list = this.bufferedSignalsByPeer.get(sig.from_peer_id) ?? [];
+    const peerId = sig.from_peer_id;
+    const list = this.bufferedSignalsByPeer.get(peerId) ?? [];
     if (list.some((existing) => existing.id === sig.id)) {
       return;
     }
-    list.push(sig);
-    if (list.length > 64) {
-      list.shift();
+
+    if (list.length >= MAX_BUFFERED_SIGNALS_PER_PEER) {
+      const oldestIceIdx = list.findIndex((s) => !isCriticalSdpSignal(s));
+      if (oldestIceIdx !== -1) {
+        list.splice(oldestIceIdx, 1);
+      } else if (isCriticalSdpSignal(sig)) {
+        const dropped = list.shift();
+        if (dropped) {
+          const prevMin = this.overflowUnackedMinIdByPeer.get(peerId);
+          if (prevMin === undefined || dropped.id < prevMin) {
+            this.overflowUnackedMinIdByPeer.set(peerId, dropped.id);
+          }
+        }
+      } else {
+        // Incoming is non-critical ICE and all 64 slots hold critical SDP -> drop incoming ICE only
+        return;
+      }
     }
-    this.bufferedSignalsByPeer.set(sig.from_peer_id, list);
+
+    list.push(sig);
+    list.sort((a, b) => a.id - b.id);
+    this.bufferedSignalsByPeer.set(peerId, list);
   }
 
   /**
-   * P2-02 (v0.4.7): Only advances `pendingAckId` up to the minimum of `highestHandledSignalId`
-   * and `(lowest unconsumed/flushing signal ID - 1)`, guaranteeing buffered or in-flight
-   * offers/answers/ICE are NEVER prematurely ACKed and unprocessed IDs are never speculatively ACKed.
+   * P2-01 (v0.4.9): Strictly advances `pendingAckId` ONLY up to confirmed `highestHandledSignalId`
+   * bounded below any buffered, in-flight flushing, or overflowed-unhandled signal ID.
+   * Never uses `highestObservedSignalId` as a substitute for processing completion!
    */
   private advancePendingAckSafely(): void {
     let minUnprocessedId: number | null = null;
@@ -810,41 +883,113 @@ export class MeetClient {
         minUnprocessedId = sigId;
       }
     }
+    for (const droppedId of this.overflowUnackedMinIdByPeer.values()) {
+      if (minUnprocessedId === null || droppedId < minUnprocessedId) {
+        minUnprocessedId = droppedId;
+      }
+    }
     const safeTarget =
       minUnprocessedId !== null
         ? Math.max(0, Math.min(this.highestHandledSignalId, minUnprocessedId - 1))
-        : this.highestObservedSignalId;
+        : this.highestHandledSignalId;
     if (safeTarget > this.pendingAckId) {
       this.pendingAckId = safeTarget;
     }
   }
 
+  private retryBufferedSignalsForReadyLinks(): void {
+    if (!this.running || this.bufferedSignalsByPeer.size === 0) {
+      return;
+    }
+    // If TURN refresh is currently in backoff, wait for backoff timer to fire & resume all peers cleanly
+    if (
+      this.needsTurnRefresh() &&
+      this.nextTurnRefreshAllowedAtMs > 0 &&
+      Date.now() < this.nextTurnRefreshAllowedAtMs
+    ) {
+      return;
+    }
+    for (const peerId of Array.from(this.bufferedSignalsByPeer.keys())) {
+      if (
+        this.activeRemotePeerIds.has(peerId) &&
+        this.peerLinks.has(peerId) &&
+        !this.flushingPeers.has(peerId)
+      ) {
+        this.flushBufferedSignalsForPeer(peerId);
+      }
+    }
+  }
+
   private flushBufferedSignalsForPeer(peerId: string): void {
+    if (this.flushingPeers.has(peerId)) {
+      return;
+    }
     const queued = this.bufferedSignalsByPeer.get(peerId);
     if (!queued || queued.length === 0) {
       return;
     }
-    this.bufferedSignalsByPeer.delete(peerId);
     const link = this.peerLinks.get(peerId);
     if (!link) {
+      return;
+    }
+
+    // P2-01 (v0.4.9): Check server signal TTL expiry; if buffered SDP is stale, recover via fresh handshake
+    const serverNow = this.estimatedServerNowSec();
+    const hasExpiredCritical = queued.some(
+      (s) =>
+        isCriticalSdpSignal(s) &&
+        s.created_at > 0 &&
+        serverNow - s.created_at > MAX_BUFFERED_SIGNAL_AGE_SEC
+    );
+    if (hasExpiredCritical) {
+      this.bufferedSignalsByPeer.delete(peerId);
+      this.overflowUnackedMinIdByPeer.delete(peerId);
+      link.triggerRecovery("buffered-signal-expired");
       this.advancePendingAckSafely();
       return;
     }
+
+    this.bufferedSignalsByPeer.delete(peerId);
+    this.flushingPeers.add(peerId);
     for (const sig of queued) {
       this.flushingSignalIds.add(sig.id);
     }
+
     const myEpoch = this.sessionEpoch;
     void (async () => {
       try {
-        for (const sig of queued) {
+        for (let i = 0; i < queued.length; i += 1) {
+          const sig = queued[i];
           if (!this.running || this.sessionEpoch !== myEpoch || this.peerLinks.get(peerId) !== link) {
             return;
           }
-          await link.handleSignal(sig);
-          this.flushingSignalIds.delete(sig.id);
-          this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
+          try {
+            const outcome = await link.handleSignal(sig);
+            if (outcome === "handled" || outcome === "obsolete") {
+              this.flushingSignalIds.delete(sig.id);
+              this.highestHandledSignalId = Math.max(this.highestHandledSignalId, sig.id);
+            } else {
+              // Deferred / retry_required: re-queue this signal and all subsequent signals preserving order
+              for (let j = i; j < queued.length; j += 1) {
+                this.bufferSignalForPeer(queued[j]);
+              }
+              return;
+            }
+          } catch (sigErr) {
+            for (let j = i; j < queued.length; j += 1) {
+              this.bufferSignalForPeer(queued[j]);
+            }
+            this.events.onError?.(sigErr instanceof Error ? sigErr : new Error(String(sigErr)));
+            return;
+          }
+        }
+        // If overflow had occurred earlier for this peer, trigger a clean handshake rebuild once buffer drains
+        if (this.overflowUnackedMinIdByPeer.has(peerId)) {
+          this.overflowUnackedMinIdByPeer.delete(peerId);
+          link.triggerRecovery("signal-buffer-overflow");
         }
       } finally {
+        this.flushingPeers.delete(peerId);
         for (const sig of queued) {
           this.flushingSignalIds.delete(sig.id);
         }
@@ -866,6 +1011,7 @@ export class MeetClient {
         this.peersAwaitingLink.delete(peerId);
         this.pendingPeerCreations.delete(peerId);
         this.bufferedSignalsByPeer.delete(peerId);
+        this.overflowUnackedMinIdByPeer.delete(peerId);
         continue;
       }
       if (this.peerLinks.has(peerId)) {
@@ -890,7 +1036,6 @@ export class MeetClient {
       return;
     }
 
-    // Respect P2-04 exponential backoff after a TURN refresh failure instead of spamming on every poll tick
     if (this.nextTurnRefreshAllowedAtMs > 0 && Date.now() < this.nextTurnRefreshAllowedAtMs) {
       return;
     }
@@ -953,10 +1098,15 @@ export class MeetClient {
             this.events.onRemoteStream?.(peerId, stream),
           onRemoteTrackEnded: (peerId, track) =>
             this.events.onRemoteTrackEnded?.(peerId, track),
+          onRecoveryDeferredForIce: () => {
+            this.wakeFastSignaling();
+          },
           onDataChannelState: (peerId, connected) => {
             this.sessionCore?.setDcConnected(peerId, connected);
             this.events.onPeersChanged?.(this.getPeersSnapshot());
             if (connected) {
+              this.overflowUnackedMinIdByPeer.delete(peerId);
+              this.advancePendingAckSafely();
               this.syncLocalMetadataToPeer(peerId);
             } else {
               this.wakeFastSignaling();
@@ -1053,7 +1203,7 @@ export class MeetClient {
       this.turnRefreshTimer = null;
       this.nextTurnRefreshAllowedAtMs = 0;
       if (!this.running || this.sessionEpoch !== myEpoch) return;
-      void this.refreshIceCredentials(true);
+      void this.refreshIceCredentials(true, { bypassBackoff: true });
     }, delayMs);
   }
 
@@ -1061,7 +1211,10 @@ export class MeetClient {
    * P2-04 (v0.4.3): Refreshes ephemeral TURN credentials for the active peer and pushes them
    * into all PeerLinks. Never downgrades `relay` to `all` on failure.
    */
-  public async refreshIceCredentials(force = false): Promise<boolean> {
+  public async refreshIceCredentials(
+    force = false,
+    options?: { bypassBackoff?: boolean }
+  ): Promise<boolean> {
     if (!this.running || !this.roomId || !this.localPeerId || !this.token) {
       return false;
     }
@@ -1070,6 +1223,15 @@ export class MeetClient {
     }
     if (this.refreshIceInFlight) {
       return this.refreshIceInFlight;
+    }
+    // P2-04 (v0.4.9): Unified backoff gate enforced at entry for ALL callers
+    // (periodic timer, new PeerLink creation, local recovery, remote recovery, and direct calls).
+    if (
+      !options?.bypassBackoff &&
+      this.nextTurnRefreshAllowedAtMs > 0 &&
+      Date.now() < this.nextTurnRefreshAllowedAtMs
+    ) {
+      return false;
     }
 
     const runId = ++this.refreshIceSeq;
@@ -1125,13 +1287,19 @@ export class MeetClient {
         this.turnRefreshFailures = 0;
         this.nextTurnRefreshAllowedAtMs = 0;
 
-        for (const link of this.peerLinks.values()) {
+        for (const [peerId, link] of this.peerLinks.entries()) {
           link.updateIceConfig(this.iceServers, this.iceTransportPolicy);
+          // P2-02 (v0.4.9): Resume existing PeerLinks that were waiting for TURN refresh!
+          if (this.activeRemotePeerIds.has(peerId) && link.isAwaitingIceRefresh) {
+            link.resumePendingRecovery();
+          }
         }
         this.scheduleTurnRefresh();
         if (this.peersAwaitingLink.size > 0) {
           this.ensureAwaitingPeerLinks();
         }
+        // P2-01 (v0.4.9): Flush buffered/deferred signals (e.g. remote offers) for existing PeerLinks!
+        this.retryBufferedSignalsForReadyLinks();
         return true;
       } catch (err) {
         if (!this.running) return false;

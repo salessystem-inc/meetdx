@@ -4,6 +4,29 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.9 (2026-12-24)
+v0.4.8 徹底レビュー（P0: 0 件・P1: 0 件）で指摘された通信復旧・TURN 認証更新・SDP 世代競合・シグナル ACK・`config.php` 厳格検証の **P2 全 5 件** を共通の復旧アーキテクチャで根本修正し、さらに実 `coturn` 停止・再起動後の自動復旧 E2E テストを追加したリリースです。
+
+### P2：重要な不具合の修正
+- **P2-01 未処理シグナルの破棄・誤 ACK 防止 (`src/rtc/types.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**:
+  - `PeerLink.handleSignal()` の戻り値を明示的な `SignalHandleResult`（`"handled" | "obsolete" | "deferred" | "retry_required"`）へ拡張。TURN 更新失敗等で未処理のまま戻った `offer` / `renegotiate` を `MeetClient` が誤って ACK せず、`bufferedSignalsByPeer` へ保留して再試行する構造へ刷新。
+  - 保留シグナル上限（64 件）到達時は最古の `ice` 候補から優先的に追い出し、重要な `offer` / `answer` / `renegotiate` を破棄しない優先度制御を実装。さらに `highestObservedSignalId` による代替 ACK を廃止し、処理完了した `highestHandledSignalId` と保留・フラッシュ・超過下限の厳密な最小値のみで ACK を進行。
+  - シグナル処理中に例外が発生した場合も、当該シグナルおよび同一バッチの残りシグナルをすべて保留して ACK を保護。保留シグナルが有効期限（90 秒）を超過した場合は古いシグナルを破棄し、`triggerRecovery("buffered-signal-expired")` で新規ハンドシェイク復旧を実行。
+- **P2-02 既存 `PeerLink` の TURN 更新失敗後の再接続保証 (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**:
+  - `PeerLink` に `awaitingIceRefreshRecovery`・`isAwaitingIceRefresh`・`resumePendingRecovery()` を導入し、再接続試行回数（`recoveryAttempts`）を実際の `PeerConnection` 再構築時のみ加算するよう分離。TURN 更新失敗時に待機状態として保持し、`MeetClient.refreshIceCredentials()` の成功時に新規参加者待ちだけでなく既存 `PeerLink` の再構築と保留シグナルのフラッシュを自動再開。
+- **P2-03 SDP 処理中の接続世代競合防止 (`src/rtc/peerLink.ts`)**:
+  - 同一 `PeerLink` 内の SDP/ICE 処理を `enqueueSdpWork()`（`sdpChain`）で直列化し、`handleSignal()`・`flushPendingIce()`・`negotiateOffer()` のすべての重要な `await` 後に `isCurrentOwner(pc, gen)`（`!disposed && this.pc === pc && this.generation === gen`）を再検証。`sendSignal("answer", ...)` も処理開始時に固定した `gen` を使用し、旧世代 `PeerConnection` の遅延 `answer` が新世代として送信・状態汚染することを完全に遮断。
+- **P2-04 TURN 認証更新バックオフの一元管理 (`src/rtc/meetClient.ts`)**:
+  - バックオフ期限チェック（`nextTurnRefreshAllowedAtMs`）を `refreshIceCredentials()` の入口へ集約。定期更新・新規参加者生成・ローカル再接続・リモート再接続・直接呼び出しのすべての経路が同一のバックオフ制限を遵守（バックオフタイマー満了時のみ `bypassBackoff: true` で実行）。
+- **P2-05 `config.php` を含む通信ポリシーの共通厳格検証 (`server-php/api/SignalingService.php`, `server-php/api/bootstrap.php`)**:
+  - `bootstrap.php` で `config.php` の不正なスカラー `ice_servers` / `turn.urls` を空配列 `[]` へ暗黙変換していた処理を廃止し、生の値をそのまま `SignalingService` へ渡すよう修正。
+  - `SignalingService.php` の緩い `extractSafeUrlsFromArray()` を完全撤廃し、`config.php` の `turn.urls`・`ice_servers`・`shared_secret`・`private` モード公開 STUN 禁止についても SQLite / UI と同一の `sanitizeIceUrlList(..., true)` / `parseAndValidateIceUri()` で厳格検証（不正時は 503 `NETWORK_POLICY_CORRUPT` で Fail-Closed）。
+
+### CI・回帰テスト＆実 `coturn` 障害復旧 E2E 拡充（代表 OS 計 221 件）
+- **PHP 8.2 / SQLite 結合テスト（48 件 / +2 件）**: `config.php` の不正 TURN URI（空白ホスト・`https://`・整数混入・範囲外ポート・非配列）・24 文字未満の `shared_secret`・非文字列の `shared_secret` 拒否、および `meetdx_load_config()` が不正スカラー型を隠蔽せず 503 Fail-Closed させる回帰テストを追加。
+- **Vitest ユニットテスト（124 件 / +6 件）**: ① 65 件保留時の `offer` #1 保持＆非 ACK、② リモート再接続時 TURN 失敗による `retry_required` 非 ACK＆バックオフ後自動復旧、③ 既存 `PeerLink` ローカル再接続の TURN 失敗→成功時自動再開、④ 旧世代 `createAnswer` 遅延後の `OLD_ANSWER` 非送信、⑤ バックオフ中の直接／再接続呼び出し迂回防止、⑥ シグナル処理中例外時の残バッチ保護＆再処理の 6 テストを追加。
+- **Playwright WebRTC E2E（8 件 / +1 件、`e2e/meeting.spec.ts`）**: 専用 `coturn`（ポート 3479）で強制 TURN 中継通話中にプロセスを `SIGTERM` で強制停止し、再起動後に利用者操作なしで `turn-relay` 接続とチャット送受信が自動復旧する実通信 E2E テストを追加。
+
 ## v0.4.8 (2026-12-24)
 - **実 `coturn` 短命 TTL（60 秒）E2E テストの接続待機順序修正 (`e2e/meeting.spec.ts`)**: 遅着参加ゲストの入室直後に `participants-chip`（HTTP シグナリング検知）だけでチャット送信してしまい、WebRTC TURN 中継と DataChannel 開通前にメッセージが送出されていたタイミング不具合を修正。`remote-video-tile` の `turn-relay` 確認および双方の `cadence-chip`（`idle_heartbeat`）到達を待ってからチャット送信を検証する順序へ改善。
 - **ハートビート復帰時の即時ポーリング改善 (`src/rtc/meetClient.ts`)**: `heartbeat` が遅着参加者または未読シグナルを検知した際の 0ms 即時ポーリング指定が `finally` 節の `scheduleNextTick()` に上書きされないよう `nextDelayOverrideMs` で保持し、遅着参加時のハンドシェイク初動を高速化。

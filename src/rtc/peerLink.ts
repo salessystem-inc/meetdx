@@ -5,6 +5,7 @@ import type {
   NegotiationRole,
   PeerTelemetry,
   SdpSignalPayload,
+  SignalHandleResult,
   SignalPayload,
   SignalType,
 } from "./types";
@@ -36,6 +37,7 @@ export interface PeerLinkCallbacks {
   onTransferChannelState?: (peerId: string, open: boolean) => void;
   onTransferMessage?: (peerId: string, data: string | ArrayBuffer) => void;
   onRecoveryStarted: (peerId: string, newGeneration: number, reason: string) => void;
+  onRecoveryDeferredForIce?: (peerId: string, reason: string) => void;
   prepareIceForRecovery?: (peerId: string, reason: string) => boolean | Promise<boolean>;
   onTelemetryChange: (telemetry: PeerTelemetry) => void;
   getLocalStreams: () => Map<string, MediaStream>;
@@ -59,6 +61,8 @@ export class PeerLink {
   private targetGeneration = 0;
   private rebuildSeq = 0;
   private recoveryAttempts = 0;
+  private awaitingIceRefreshRecovery: { reason: string } | null = null;
+  private sdpChain: Promise<void> = Promise.resolve();
   private makingOffer = false;
   private pendingNegotiation = false;
   private ignoreOffer = false;
@@ -97,8 +101,16 @@ export class PeerLink {
     return this.controlChannel?.readyState === "open";
   }
 
+  public get isAwaitingIceRefresh(): boolean {
+    return this.awaitingIceRefreshRecovery !== null;
+  }
+
   public get isRecovering(): boolean {
-    return this.recoveryTimer !== null || !this.isDataChannelOpen;
+    return (
+      this.recoveryTimer !== null ||
+      this.awaitingIceRefreshRecovery !== null ||
+      !this.isDataChannelOpen
+    );
   }
 
   public getTransferChannel(): RTCDataChannel | null {
@@ -166,8 +178,30 @@ export class PeerLink {
     return true;
   }
 
-  public async handleSignal(signal: IncomingSignal): Promise<void> {
-    if (this.disposed) return;
+  private isCurrentOwner(pc: RTCPeerConnection, gen: number): boolean {
+    return !this.disposed && this.pc === pc && this.generation === gen;
+  }
+
+  /**
+   * P2-03 (v0.4.9): Serializes SDP/ICE operations within the same PeerLink so concurrent
+   * buffered flushes and regular poll ticks never interleave SDP state transitions.
+   */
+  private enqueueSdpWork<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.sdpChain.then(fn, fn);
+    this.sdpChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  /**
+   * P2-01 & P2-03 (v0.4.9): Explicitly returns a `SignalHandleResult` so callers never ACK
+   * signals that failed pre-rebuild TURN refresh (`retry_required`) or were deferred (`deferred`).
+   * Captures `(pc, gen)` at SDP entry and re-verifies ownership after EVERY await.
+   */
+  public async handleSignal(signal: IncomingSignal): Promise<SignalHandleResult> {
+    if (this.disposed) return "obsolete";
 
     const payload = signal.payload as Record<string, unknown>;
     const sigGen =
@@ -176,7 +210,7 @@ export class PeerLink {
         : 0;
 
     if (sigGen < this.generation) {
-      return;
+      return "obsolete";
     }
 
     if (sigGen > this.generation) {
@@ -187,103 +221,147 @@ export class PeerLink {
           list.push(ice);
           this.futureIceByGen.set(sigGen, list);
         }
-        return;
+        return "handled";
       }
       if (signal.type === "offer" || signal.type === "renegotiate") {
-        // P2-03 (v0.4.5): Remote-initiated generation upgrade goes through the EXACT SAME
-        // TURN refresh & generation-race guard as local recovery!
-        const rebuilt = await this.rebuildForGeneration(sigGen, false, "remote-generation");
-        if (!rebuilt || this.disposed || this.generation !== sigGen) {
-          return;
+        // Generation upgrade runs outside `sdpChain` so a newer generation immediately supersedes
+        // an older pending refresh without deadlocking.
+        const outcome = await this.rebuildForGenerationDetailed(
+          sigGen,
+          false,
+          "remote-generation"
+        );
+        if (outcome === "retry_required") {
+          return "retry_required";
+        }
+        if (outcome === "obsolete" || this.disposed || this.generation !== sigGen) {
+          return "obsolete";
         }
       } else {
-        return;
+        return "obsolete";
       }
     }
 
-    const pc = this.pc;
-    if (!pc) return;
-
-    if (signal.type === "offer" || signal.type === "renegotiate" || signal.type === "answer") {
-      const sdpPayload = payload as unknown as SdpSignalPayload;
-      const descType: RTCSdpType = signal.type === "answer" ? "answer" : "offer";
-      const description: RTCSessionDescriptionInit = {
-        type: descType,
-        sdp: sdpPayload.sdp,
-      };
-
-      const isOffer = descType === "offer";
-      const readyForOffer =
-        !this.makingOffer &&
-        (pc.signalingState === "stable" || this.isSettingRemoteAnswerPending);
-      const offerCollision = isOffer && !readyForOffer;
-
-      this.ignoreOffer = this.role === "impolite" && offerCollision;
-      if (this.ignoreOffer) {
-        return;
+    return this.enqueueSdpWork(async (): Promise<SignalHandleResult> => {
+      if (this.disposed || sigGen < this.generation) {
+        return "obsolete";
+      }
+      if (sigGen > this.generation) {
+        return "retry_required";
       }
 
-      try {
-        // Explicit rollback for WebKit / older WebViews on polite offer collision
-        if (offerCollision && this.role === "polite" && pc.signalingState !== "stable") {
-          try {
-            await pc.setLocalDescription({ type: "rollback" });
-          } catch {
-            // Browser handles implicit rollback
-          }
-        }
+      const pc = this.pc;
+      const gen = this.generation;
+      if (!pc) return "retry_required";
 
-        this.isSettingRemoteAnswerPending = !isOffer;
-        await pc.setRemoteDescription(description);
-        this.isSettingRemoteAnswerPending = false;
+      if (signal.type === "offer" || signal.type === "renegotiate" || signal.type === "answer") {
+        const sdpPayload = payload as unknown as SdpSignalPayload;
+        const descType: RTCSdpType = signal.type === "answer" ? "answer" : "offer";
+        const description: RTCSessionDescriptionInit = {
+          type: descType,
+          sdp: sdpPayload.sdp,
+        };
 
-        await this.flushPendingIce(pc);
-
-        if (isOffer) {
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          const localSdp = pc.localDescription?.sdp ?? answer.sdp;
-          if (localSdp) {
-            await this.callbacks.sendSignal(this.remotePeerId, "answer", {
-              sdp: localSdp,
-              type: "answer",
-              generation: this.generation,
-              protocol_version: PROTOCOL_VERSION,
-              capabilities: PROTOCOL_CAPABILITIES,
-            });
-          }
-        }
-
-        // Flush any queued local track change after returning to stable state
-        if (
-          this.pendingNegotiation &&
-          pc.signalingState === "stable" &&
+        const isOffer = descType === "offer";
+        const readyForOffer =
           !this.makingOffer &&
-          !this.disposed
-        ) {
-          this.pendingNegotiation = false;
-          void this.negotiateOffer(pc, this.generation);
-        }
-      } catch (err) {
-        this.isSettingRemoteAnswerPending = false;
-        this.scheduleRecovery(`sdp-error:${String(err)}`);
-      }
-      return;
-    }
+          (pc.signalingState === "stable" || this.isSettingRemoteAnswerPending);
+        const offerCollision = isOffer && !readyForOffer;
 
-    if (signal.type === "ice") {
-      const icePayload = payload as unknown as IceSignalPayload;
-      if (!icePayload.candidate) return;
-      try {
-        if (pc.remoteDescription) {
-          await pc.addIceCandidate(icePayload.candidate);
-        } else {
-          this.pendingIce.push(icePayload.candidate);
+        this.ignoreOffer = this.role === "impolite" && offerCollision;
+        if (this.ignoreOffer) {
+          return "obsolete";
         }
-      } catch {
-        // ignore transient candidate timing errors
+
+        try {
+          if (offerCollision && this.role === "polite" && pc.signalingState !== "stable") {
+            try {
+              await pc.setLocalDescription({ type: "rollback" });
+            } catch {
+              // Browser handles implicit rollback
+            }
+            if (!this.isCurrentOwner(pc, gen)) {
+              return "obsolete";
+            }
+          }
+
+          this.isSettingRemoteAnswerPending = !isOffer;
+          await pc.setRemoteDescription(description);
+          if (!this.isCurrentOwner(pc, gen)) {
+            return "obsolete";
+          }
+          this.isSettingRemoteAnswerPending = false;
+
+          await this.flushPendingIce(pc, gen);
+          if (!this.isCurrentOwner(pc, gen)) {
+            return "obsolete";
+          }
+
+          if (isOffer) {
+            const answer = await pc.createAnswer();
+            if (!this.isCurrentOwner(pc, gen)) {
+              return "obsolete";
+            }
+            await pc.setLocalDescription(answer);
+            if (!this.isCurrentOwner(pc, gen)) {
+              return "obsolete";
+            }
+            const localSdp = pc.localDescription?.sdp ?? answer.sdp;
+            if (localSdp) {
+              // P2-03 (v0.4.9): ALWAYS send captured `gen` (never mutable `this.generation`)!
+              await this.callbacks.sendSignal(this.remotePeerId, "answer", {
+                sdp: localSdp,
+                type: "answer",
+                generation: gen,
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: PROTOCOL_CAPABILITIES,
+              });
+              if (!this.isCurrentOwner(pc, gen)) {
+                return "obsolete";
+              }
+            }
+          }
+
+          if (
+            this.pendingNegotiation &&
+            this.isCurrentOwner(pc, gen) &&
+            pc.signalingState === "stable" &&
+            !this.makingOffer
+          ) {
+            this.pendingNegotiation = false;
+            void this.negotiateOffer(pc, gen);
+          }
+          return "handled";
+        } catch (err) {
+          if (!this.isCurrentOwner(pc, gen)) {
+            return "obsolete";
+          }
+          this.isSettingRemoteAnswerPending = false;
+          this.scheduleRecovery(`sdp-error:${String(err)}`);
+          return "handled";
+        }
       }
-    }
+
+      if (signal.type === "ice") {
+        const icePayload = payload as unknown as IceSignalPayload;
+        if (!icePayload.candidate) return "handled";
+        try {
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(icePayload.candidate);
+            if (!this.isCurrentOwner(pc, gen)) {
+              return "obsolete";
+            }
+          } else {
+            this.pendingIce.push(icePayload.candidate);
+          }
+        } catch {
+          // ignore transient candidate timing errors
+        }
+        return "handled";
+      }
+
+      return "handled";
+    });
   }
 
   /**
@@ -298,93 +376,112 @@ export class PeerLink {
     this.iceTransportPolicy = iceTransportPolicy;
   }
 
+  /**
+   * P2-02 (v0.4.9): Resumes a local ICE recovery that was deferred waiting for TURN credential refresh.
+   */
+  public resumePendingRecovery(): boolean {
+    if (this.disposed || !this.awaitingIceRefreshRecovery) {
+      return false;
+    }
+    const { reason } = this.awaitingIceRefreshRecovery;
+    this.awaitingIceRefreshRecovery = null;
+    this.triggerRecovery(reason);
+    return true;
+  }
+
   public triggerRecovery(reason: string): void {
     if (this.disposed) return;
     if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
       return;
     }
-    this.recoveryAttempts += 1;
     const nextGen = Math.max(this.generation, this.targetGeneration) + 1;
-    this.startGenerationRebuild(nextGen, true, reason);
+    void this.startGenerationRebuildDetailed(nextGen, true, reason);
   }
 
   /**
-   * P2-03 (v0.4.5): Shared synchronous-or-async generation rebuild guard used by BOTH
-   * local recovery (`triggerRecovery`) and remote generation upgrades (`handleSignal`).
-   * Guarantees:
-   *  - `prepareIceForRecovery` always runs before building a new RTCPeerConnection.
-   *  - A newer generation arriving while an older refresh is in flight supersedes the older rebuild.
-   *  - Preserves synchronous execution when `prepareIceForRecovery` is absent or returns sync `true`.
+   * P2-02 & P2-03 (v0.4.9): Shared generation rebuild coordinator used by BOTH local recovery
+   * (`triggerRecovery`) and remote generation upgrades (`handleSignal`).
+   * - Separates "waiting for TURN credential refresh" from actual `recoveryAttempts`.
+   * - On local recovery TURN refresh failure, preserves `awaitingIceRefreshRecovery` so recovery
+   *   automatically resumes when TURN credentials recover.
    */
-  private startGenerationRebuild(
+  private startGenerationRebuildDetailed(
     targetGen: number,
     initiateOffer: boolean,
     reason: string
-  ): boolean | Promise<boolean> {
+  ): "rebuilt" | "obsolete" | "retry_required" | Promise<"rebuilt" | "obsolete" | "retry_required"> {
     if (this.disposed || targetGen <= this.generation || targetGen < this.targetGeneration) {
-      return false;
+      return "obsolete";
     }
     this.clearTimers();
     this.targetGeneration = targetGen;
     const mySeq = ++this.rebuildSeq;
 
-    const commitRebuild = (): boolean => {
+    const markDeferredOnRefreshFailure = (): "retry_required" | "obsolete" => {
+      if (this.disposed || this.generation >= targetGen) {
+        return "obsolete";
+      }
+      if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
+        this.targetGeneration = this.generation;
+      }
+      if (initiateOffer && !this.disposed && this.generation < targetGen) {
+        this.awaitingIceRefreshRecovery = { reason };
+        this.callbacks.onRecoveryDeferredForIce?.(this.remotePeerId, reason);
+      }
+      return "retry_required";
+    };
+
+    const commitRebuild = (): "rebuilt" | "obsolete" => {
       if (
         this.disposed ||
         this.rebuildSeq !== mySeq ||
         targetGen < this.targetGeneration ||
         targetGen <= this.generation
       ) {
-        return false;
+        return "obsolete";
+      }
+      this.awaitingIceRefreshRecovery = null;
+      if (initiateOffer) {
+        this.recoveryAttempts += 1;
       }
       this.callbacks.onRecoveryStarted(this.remotePeerId, targetGen, reason);
       this.buildPeerConnection(targetGen, initiateOffer);
-      return true;
+      return "rebuilt";
     };
 
     if (this.callbacks.prepareIceForRecovery) {
       const prep = this.callbacks.prepareIceForRecovery(this.remotePeerId, reason);
       if (prep === false) {
-        if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
-          this.targetGeneration = this.generation;
-        }
-        return false;
+        return markDeferredOnRefreshFailure();
       }
       if (prep !== true) {
         return prep
           .then((ok) => {
             if (!ok) {
-              if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
-                this.targetGeneration = this.generation;
-              }
-              return false;
+              return markDeferredOnRefreshFailure();
             }
             return commitRebuild();
           })
-          .catch(() => {
-            if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
-              this.targetGeneration = this.generation;
-            }
-            return false;
-          });
+          .catch(() => markDeferredOnRefreshFailure());
       }
     }
 
     return commitRebuild();
   }
 
-  private async rebuildForGeneration(
+  private async rebuildForGenerationDetailed(
     targetGen: number,
     initiateOffer: boolean,
     reason: string
-  ): Promise<boolean> {
-    const res = this.startGenerationRebuild(targetGen, initiateOffer, reason);
-    return typeof res === "boolean" ? res : await res;
+  ): Promise<"rebuilt" | "obsolete" | "retry_required"> {
+    const res = this.startGenerationRebuildDetailed(targetGen, initiateOffer, reason);
+    return typeof res === "string" ? res : await res;
   }
 
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.awaitingIceRefreshRecovery = null;
     this.clearTimers();
     this.teardownCurrentPc();
     this.futureIceByGen.clear();
@@ -392,6 +489,7 @@ export class PeerLink {
 
   private buildPeerConnection(gen: number, initiateOffer: boolean): void {
     this.teardownCurrentPc();
+    this.sdpChain = Promise.resolve();
 
     this.generation = gen;
     if (gen > this.targetGeneration) this.targetGeneration = gen;
@@ -551,19 +649,18 @@ export class PeerLink {
   }
 
   private async negotiateOffer(pc: RTCPeerConnection, gen: number): Promise<void> {
-    if (this.disposed || this.generation !== gen) return;
+    if (!this.isCurrentOwner(pc, gen)) return;
     if (this.makingOffer || pc.signalingState !== "stable") {
-      // Never drop a mid-call track addition (e.g. screen share) during an in-flight offer
       this.pendingNegotiation = true;
       return;
     }
     try {
       this.makingOffer = true;
       const offer = await pc.createOffer();
-      if (this.disposed || this.generation !== gen) return;
+      if (!this.isCurrentOwner(pc, gen)) return;
       await pc.setLocalDescription(offer);
       const localSdp = pc.localDescription?.sdp ?? offer.sdp;
-      if (this.disposed || this.generation !== gen || !localSdp) {
+      if (!this.isCurrentOwner(pc, gen) || !localSdp) {
         return;
       }
       await this.callbacks.sendSignal(this.remotePeerId, "offer", {
@@ -574,28 +671,25 @@ export class PeerLink {
         capabilities: PROTOCOL_CAPABILITIES,
       });
     } catch (err) {
-      // P2-06: If offer delivery failed even after retries, schedule bounded recovery
-      if (!this.disposed && this.generation === gen) {
+      if (this.isCurrentOwner(pc, gen)) {
         this.scheduleRecovery(`offer-send-failed:${String(err)}`);
       }
     } finally {
-      this.makingOffer = false;
-      if (
-        this.pendingNegotiation &&
-        !this.disposed &&
-        this.generation === gen &&
-        pc.signalingState === "stable"
-      ) {
-        this.pendingNegotiation = false;
-        void this.negotiateOffer(pc, gen);
+      if (this.isCurrentOwner(pc, gen)) {
+        this.makingOffer = false;
+        if (this.pendingNegotiation && pc.signalingState === "stable") {
+          this.pendingNegotiation = false;
+          void this.negotiateOffer(pc, gen);
+        }
       }
     }
   }
 
-  private async flushPendingIce(pc: RTCPeerConnection): Promise<void> {
-    if (this.pendingIce.length === 0) return;
+  private async flushPendingIce(pc: RTCPeerConnection, gen: number): Promise<void> {
+    if (this.pendingIce.length === 0 || !this.isCurrentOwner(pc, gen)) return;
     const queued = this.pendingIce.splice(0, this.pendingIce.length);
     for (const candidate of queued) {
+      if (!this.isCurrentOwner(pc, gen)) return;
       try {
         await pc.addIceCandidate(candidate);
       } catch {

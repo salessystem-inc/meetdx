@@ -20,9 +20,11 @@ function meetdx_load_config(?string $baseDir = null, ?string $documentRoot = nul
             // v0.4.0: Prevent array_replace_recursive() from preserving default Google STUN / example TURN URLs
             // when config.php explicitly specifies `'ice_servers' => []`, `null`, or a custom list!
             if (array_key_exists('ice_servers', $custom)) {
+                // Preserve null (explicit empty) and arrays (list-reindexed); pass invalid scalar types untouched
+                // so SignalingService strict validation rejects them with 503 NETWORK_POLICY_CORRUPT!
                 $defaults['ice_servers'] = is_array($custom['ice_servers'])
                     ? array_values($custom['ice_servers'])
-                    : [];
+                    : $custom['ice_servers'];
             }
             if (
                 isset($custom['turn'])
@@ -31,7 +33,7 @@ function meetdx_load_config(?string $baseDir = null, ?string $documentRoot = nul
             ) {
                 $defaults['turn']['urls'] = is_array($custom['turn']['urls'])
                     ? array_values($custom['turn']['urls'])
-                    : [];
+                    : $custom['turn']['urls'];
             }
         }
     }

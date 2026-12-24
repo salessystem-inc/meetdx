@@ -1347,22 +1347,39 @@ final class SignalingService
         $allConfigStunUrls = [];
         $staticExtraIce = [];
         foreach ($rawIce as $entry) {
-            if (!is_array($entry) || !isset($entry['urls'])) {
+            if (!is_array($entry) || !array_key_exists('urls', $entry)) {
                 throw new ApiException('Invalid entry in config.php ice_servers (expected array with urls).', 503, 'NETWORK_POLICY_CORRUPT');
             }
-            $uList = is_array($entry['urls']) ? $entry['urls'] : [$entry['urls']];
+            if (is_string($entry['urls'])) {
+                $uList = [$entry['urls']];
+            } elseif (is_array($entry['urls']) && array_is_list($entry['urls'])) {
+                $uList = $entry['urls'];
+            } else {
+                throw new ApiException('Invalid urls field inside config.php ice_servers (expected string or list of strings).', 503, 'NETWORK_POLICY_CORRUPT');
+            }
+            if (array_key_exists('username', $entry) && !is_string($entry['username'])) {
+                throw new ApiException('Invalid username type inside config.php ice_servers.', 503, 'NETWORK_POLICY_CORRUPT');
+            }
+            if (array_key_exists('credential', $entry) && !is_string($entry['credential'])) {
+                throw new ApiException('Invalid credential type inside config.php ice_servers.', 503, 'NETWORK_POLICY_CORRUPT');
+            }
+
             $entryNonStuns = [];
             foreach ($uList as $u) {
                 if (!is_string($u) || trim($u) === '') {
                     throw new ApiException('Invalid empty or non-string URL inside config.php ice_servers.', 503, 'NETWORK_POLICY_CORRUPT');
                 }
                 $trimmed = trim($u);
-                if (preg_match('/^stuns?:/i', $trimmed) === 1) {
-                    $this->parseAndValidateIceUri($trimmed, ['stun', 'stuns'], 'STUN');
-                    $allConfigStunUrls[] = $trimmed;
-                } else {
-                    $this->parseAndValidateIceUri($trimmed, ['turn', 'turns'], 'TURN');
-                    $entryNonStuns[] = $trimmed;
+                try {
+                    if (preg_match('/^stuns?:/i', $trimmed) === 1) {
+                        $this->parseAndValidateIceUri($trimmed, ['stun', 'stuns'], 'STUN');
+                        $allConfigStunUrls[] = $trimmed;
+                    } else {
+                        $this->parseAndValidateIceUri($trimmed, ['turn', 'turns'], 'TURN');
+                        $entryNonStuns[] = $trimmed;
+                    }
+                } catch (ApiException $e) {
+                    throw new ApiException('Invalid ICE URI in config.php ice_servers: ' . $e->getMessage(), 503, 'NETWORK_POLICY_CORRUPT');
                 }
             }
             if ($entryNonStuns !== []) {
@@ -1390,10 +1407,33 @@ final class SignalingService
         } else {
             $turnTtl = 600;
         }
-        $turnUrls = $this->extractSafeUrlsFromArray($turn['urls'] ?? [], ['turn', 'turns']);
-        $turnSecret = isset($turn['shared_secret']) && is_string($turn['shared_secret'])
-            ? $turn['shared_secret']
-            : '';
+
+        // P2-05 (v0.4.9): Strictly validate config.php turn.urls using the SAME validator as DB & UI!
+        $turnUrls = [];
+        if (array_key_exists('urls', $turn)) {
+            if (!is_array($turn['urls']) || !array_is_list($turn['urls'])) {
+                throw new ApiException('Invalid turn.urls type in config.php (expected list of TURN URL strings).', 503, 'NETWORK_POLICY_CORRUPT');
+            }
+            try {
+                $turnUrls = $this->sanitizeIceUrlList($turn['urls'], ['turn', 'turns'], 'TURN', true);
+            } catch (ApiException $e) {
+                throw new ApiException('Invalid turn.urls entry in config.php: ' . $e->getMessage(), 503, 'NETWORK_POLICY_CORRUPT');
+            }
+        }
+
+        if (array_key_exists('shared_secret', $turn) && !is_string($turn['shared_secret'])) {
+            throw new ApiException('Invalid turn.shared_secret type in config.php (expected string).', 503, 'NETWORK_POLICY_CORRUPT');
+        }
+        $turnSecret = (string) ($turn['shared_secret'] ?? '');
+
+        if ($turnEnabled) {
+            if ($turnUrls === []) {
+                throw new ApiException('Enabled TURN in config.php requires at least one valid TURN URL.', 503, 'NETWORK_POLICY_CORRUPT');
+            }
+            if (strlen($turnSecret) < 24) {
+                throw new ApiException('Enabled TURN in config.php requires shared_secret of at least 24 characters.', 503, 'NETWORK_POLICY_CORRUPT');
+            }
+        }
 
         if (array_key_exists('network_mode', $this->config) && !is_string($this->config['network_mode'])) {
             throw new ApiException('Invalid network_mode type in config.php (expected string).', 503, 'NETWORK_POLICY_CORRUPT');
@@ -1423,6 +1463,20 @@ final class SignalingService
         if ($explicitMode === 'closed') {
             $mode = 'closed';
         } elseif ($explicitMode === 'private') {
+            if ($hasExternalStun) {
+                throw new ApiException(
+                    'Private mode in config.php cannot include external public STUN servers.',
+                    503,
+                    'NETWORK_POLICY_CORRUPT'
+                );
+            }
+            if ($allConfigStunUrls === [] && !$turnEnabled && $staticExtraIce === []) {
+                throw new ApiException(
+                    'Private mode in config.php requires at least one self-hosted STUN or TURN server.',
+                    503,
+                    'NETWORK_POLICY_CORRUPT'
+                );
+            }
             $mode = 'private';
         } elseif ($explicitMode === 'standard') {
             if ($allConfigStunUrls === [] && $staticExtraIce === [] && !$turnEnabled) {
@@ -1822,35 +1876,6 @@ final class SignalingService
             }
         }
         return $clean;
-    }
-
-    /**
-     * @param mixed $raw
-     * @param array<int, string> $allowedSchemes
-     * @return array<int, string>
-     */
-    /**
-     * @param mixed $raw
-     * @param array<int, string> $allowedSchemes
-     * @return array<int, string>
-     */
-    private function extractSafeUrlsFromArray(mixed $raw, array $allowedSchemes): array
-    {
-        if (!is_array($raw)) {
-            return [];
-        }
-        $out = [];
-        $schemePattern = '/^(?:' . implode('|', $allowedSchemes) . '):/i';
-        foreach ($raw as $item) {
-            if (!is_string($item)) {
-                continue;
-            }
-            $u = trim($item);
-            if ($u !== '' && preg_match($schemePattern, $u) === 1 && !in_array($u, $out, true)) {
-                $out[] = $u;
-            }
-        }
-        return $out;
     }
 
     private function extractIceHost(string $url): string

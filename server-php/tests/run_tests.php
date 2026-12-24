@@ -2436,5 +2436,127 @@ run_test('v0.4.5 P2-04: refreshIceCredentials enforces per-peer rate limit (20/3
     assert_same('relay', $resB['ice_transport_policy'], 'PeerB on same IP is not blocked by PeerA');
 }, $passed, $failed, ['admin_secret' => 'CorpAdmin2026!']);
 
+run_test('v0.4.9 P2-05 (1/2): config.php rejects malformed TURN URI, non-TURN scheme, non-string element, bad port & short TURN secret with 503 NETWORK_POLICY_CORRUPT', function (SignalingService $_unused, PDO $pdo): void {
+    $baseCfg = meetdx_load_config(dirname(__DIR__));
+    $baseCfg['allow_ui_network_config'] = false;
+
+    $cases = [
+        'space in TURN host' => [
+            'turn' => [
+                'enabled'       => true,
+                'urls'          => ['turn:turn.corp.local:3478?transport=udp', 'turn:bad host'],
+                'shared_secret' => 'ValidSharedSecretKey_24CharsPlus!',
+                'ttl_sec'       => 600,
+            ],
+        ],
+        'non-TURN https scheme in turn.urls' => [
+            'turn' => [
+                'enabled'       => true,
+                'urls'          => ['turn:turn.corp.local:3478?transport=udp', 'https://bad.invalid'],
+                'shared_secret' => 'ValidSharedSecretKey_24CharsPlus!',
+                'ttl_sec'       => 600,
+            ],
+        ],
+        'integer element in turn.urls' => [
+            'turn' => [
+                'enabled'       => true,
+                'urls'          => ['turn:turn.corp.local:3478?transport=udp', 123],
+                'shared_secret' => 'ValidSharedSecretKey_24CharsPlus!',
+                'ttl_sec'       => 600,
+            ],
+        ],
+        'out-of-range port in turn.urls' => [
+            'turn' => [
+                'enabled'       => true,
+                'urls'          => ['turn:turn.corp.local:70000?transport=udp'],
+                'shared_secret' => 'ValidSharedSecretKey_24CharsPlus!',
+                'ttl_sec'       => 600,
+            ],
+        ],
+        'non-array turn.urls scalar' => [
+            'turn' => [
+                'enabled'       => false,
+                'urls'          => 'turn:turn.corp.local:3478',
+                'shared_secret' => '',
+                'ttl_sec'       => 600,
+            ],
+        ],
+        'enabled TURN with short shared_secret' => [
+            'turn' => [
+                'enabled'       => true,
+                'urls'          => ['turn:turn.corp.local:3478?transport=udp'],
+                'shared_secret' => 'too-short-secret',
+                'ttl_sec'       => 600,
+            ],
+        ],
+        'non-string shared_secret' => [
+            'turn' => [
+                'enabled'       => false,
+                'urls'          => [],
+                'shared_secret' => 123456,
+                'ttl_sec'       => 600,
+            ],
+        ],
+    ];
+
+    foreach ($cases as $label => $override) {
+        $cfg = $baseCfg;
+        $cfg['turn'] = $override['turn'];
+        $svc = new SignalingService($pdo, $cfg);
+        assert_api_error(
+            fn () => $svc->getNetworkConfigPublic(),
+            'NETWORK_POLICY_CORRUPT',
+            503,
+            'config.php rejects ' . $label
+        );
+    }
+}, $passed, $failed);
+
+run_test('v0.4.9 P2-05 (2/2): meetdx_load_config preserves invalid scalar ice_servers / turn.urls from config.php so SignalingService rejects them fail-closed', function (SignalingService $_unused, PDO $pdo): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_p205_cfg_' . bin2hex(random_bytes(5));
+    $webDir = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    mkdir($webDir, 0750, true);
+    copy(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'config.example.php', $webDir . DIRECTORY_SEPARATOR . 'config.example.php');
+
+    try {
+        file_put_contents($webDir . DIRECTORY_SEPARATOR . 'config.php', "<?php\nreturn [\n    'allow_ui_network_config' => false,\n    'turn' => ['enabled' => true, 'urls' => 'not-a-list', 'shared_secret' => 'ValidSharedSecretKey_24CharsPlus!'],\n];\n");
+        $loaded = meetdx_load_config($webDir, $webDir);
+        assert_same('not-a-list', $loaded['turn']['urls'], 'meetdx_load_config does not hide invalid scalar turn.urls');
+        $svc = new SignalingService($pdo, $loaded);
+        assert_api_error(
+            fn () => $svc->getNetworkConfigPublic(),
+            'NETWORK_POLICY_CORRUPT',
+            503,
+            'invalid scalar turn.urls from config.php fails closed with 503'
+        );
+
+        file_put_contents($webDir . DIRECTORY_SEPARATOR . 'config.php', "<?php\nreturn [\n    'allow_ui_network_config' => false,\n    'ice_servers' => 999,\n];\n");
+        $loaded2 = meetdx_load_config($webDir, $webDir);
+        assert_same(999, $loaded2['ice_servers'], 'meetdx_load_config does not hide invalid scalar ice_servers');
+        $svc2 = new SignalingService($pdo, $loaded2);
+        assert_api_error(
+            fn () => $svc2->getNetworkConfigPublic(),
+            'NETWORK_POLICY_CORRUPT',
+            503,
+            'invalid scalar ice_servers from config.php fails closed with 503'
+        );
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

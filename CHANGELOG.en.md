@@ -4,6 +4,27 @@
 
 # Changelog
 
+## v0.4.9 (2026-12-24)
+Resolved all **5 P2 issues** from the v0.4.8 review (0 P0 / 0 P1) with a unified recovery, signaling ACK, SDP generation ownership, and policy validation architecture—plus a real `coturn` stop/restart automatic recovery Playwright E2E test.
+
+### Quality, Reliability & Security Fixes (P2)
+- **P2-01 Prevent dropped signals & premature ACK (`src/rtc/types.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**:
+  - Changed `PeerLink.handleSignal()` to return explicit `SignalHandleResult` (`"handled" | "obsolete" | "deferred" | "retry_required"`) so offers deferred by failed TURN refresh are retained and retried instead of being prematurely ACKed.
+  - Upgraded `bufferSignalForPeer()` to prioritize critical SDP (`offer`/`renegotiate`/`answer`/`bye`) over `ice` on 64-entry overflow, removed `highestObservedSignalId` as an ACK substitute, protected remaining poll-batch signals on exceptions, and added stale-buffer expiry recovery (`buffered-signal-expired`).
+- **P2-02 Guarantee recovery for existing `PeerLink` after TURN refresh failure (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**:
+  - Added `awaitingIceRefreshRecovery`, `isAwaitingIceRefresh`, and `resumePendingRecovery()` on `PeerLink`, counting `recoveryAttempts` only on actual `PeerConnection` rebuilds and automatically resuming deferred existing `PeerLink` recoveries + buffered signals when `refreshIceCredentials()` succeeds.
+- **P2-03 Eliminate SDP generation races (`src/rtc/peerLink.ts`)**:
+  - Serialized per-PeerLink SDP/ICE execution via `enqueueSdpWork()` (`sdpChain`), verified `isCurrentOwner(pc, gen)` after every `await` across `handleSignal()`, `flushPendingIce()`, and `negotiateOffer()`, and sent the captured `gen` in `answer` signals so delayed old-PC answers can never leak into newer generations.
+- **P2-04 Centralize TURN refresh backoff (`src/rtc/meetClient.ts`)**:
+  - Enforced `nextTurnRefreshAllowedAtMs` at the entry of `refreshIceCredentials()` across all callers (periodic refresh, new peer creation, local recovery, remote recovery, and direct calls), reserving `bypassBackoff: true` exclusively for the scheduled retry timer.
+- **P2-05 Unified strict validation for `config.php`, SQLite & UI (`server-php/api/SignalingService.php`, `server-php/api/bootstrap.php`)**:
+  - Removed silent scalar-to-`[]` coercion in `bootstrap.php` and deleted loose `extractSafeUrlsFromArray()`. `config.php` `turn.urls`, `ice_servers`, `shared_secret`, and `private`-mode rules now run through the same strict URI/type validator, failing closed with HTTP 503 `NETWORK_POLICY_CORRUPT`.
+
+### CI, Regression Tests & Real `coturn` Recovery E2E (221 Representative-OS Tests)
+- **PHP 8.2 / SQLite integration tests (48 / +2)**: Added tests rejecting invalid `config.php` TURN URIs, non-TURN schemes, non-string elements, bad ports, short/non-string secrets, and invalid scalar `ice_servers`/`turn.urls` loaded via `meetdx_load_config()`.
+- **Vitest unit tests (124 / +6)**: Added tests for 65-signal buffer preservation of offer #1 without premature ACK, remote-generation `retry_required` preservation & replay, existing `PeerLink` local recovery resume after TURN outage, delayed old-PC `OLD_ANSWER` suppression, centralized backoff across callers, and mid-batch signal exception protection.
+- **Playwright WebRTC E2E (8 / +1, `e2e/meeting.spec.ts`)**: Added a real dedicated `coturn` (port 3479) stop-and-restart E2E test verifying automatic `turn-relay` reconnection and post-recovery chat delivery without user rejoin.
+
 ## v0.4.8 (2026-12-24)
 - **Fix chat send synchronization in real `coturn` short-TTL E2E test (`e2e/meeting.spec.ts`)**: Waited for `turn-relay` telemetry on `remote-video-tile` and `idle_heartbeat` cadence on both peers before sending the DataChannel chat message, preventing premature send while ICE/DTLS was still negotiating after a late join.
 - **Preserve immediate 0ms poll wake on heartbeat peer/signal detection (`src/rtc/meetClient.ts`)**: Passed `nextDelayOverrideMs` into the `finally` `scheduleNextTick()` call so waking from `idle_heartbeat` on late joiners does not get reset to the 400ms poll interval.
