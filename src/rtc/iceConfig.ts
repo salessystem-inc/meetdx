@@ -1,4 +1,4 @@
-import type { CandidateRouteClass } from "./types";
+import type { CandidateRouteClass, IceTransportPolicyMode, NetworkRoutingMode } from "./types";
 
 function iceUrlPriority(url: string): number {
   const lower = url.trim().toLowerCase();
@@ -107,4 +107,93 @@ export async function inspectCandidateRoute(
   } catch {
     return { routeClass: "unknown", rttMs: null };
   }
+}
+
+
+/**
+ * Filters and normalizes ICE servers according to the active WebRTC iceTransportPolicy.
+ * In `relay` mode (Closed Intranet forced TURN relay), strictly strips non-TURN entries so
+ * no STUN server is ever queried even as a fallback.
+ */
+export function filterIceServersForPolicy(
+  servers: RTCIceServer[],
+  policy: IceTransportPolicyMode = "all"
+): RTCIceServer[] {
+  const normalized = normalizeIceServers(servers);
+  if (policy !== "relay") {
+    return normalized;
+  }
+
+  const relayOnly: RTCIceServer[] = [];
+  for (const server of normalized) {
+    const rawList = Array.isArray(server.urls) ? server.urls : [server.urls];
+    const turnUrls = rawList.filter((u) => {
+      const lower = u.trim().toLowerCase();
+      return lower.startsWith("turn:") || lower.startsWith("turns:");
+    });
+    if (turnUrls.length > 0) {
+      relayOnly.push({
+        ...server,
+        urls: turnUrls,
+      });
+    }
+  }
+  return relayOnly;
+}
+
+export function buildPhpConfigSnippet(params: {
+  mode: NetworkRoutingMode;
+  stunUrls: string[];
+  turnEnabled: boolean;
+  turnUrls: string[];
+  turnTtlSec: number;
+  forceTurnRelay: boolean;
+}): string {
+  const esc = (v: string) => v.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  const uniqueStuns = Array.from(
+    new Set(params.stunUrls.map((u) => u.trim()).filter((u) => u.length > 0))
+  );
+  const stunLines =
+    params.mode === "standard"
+      ? Array.from(new Set(["stun:stun.l.google.com:19302", ...uniqueStuns])).map(
+          (u) => `'${esc(u)}'`
+        )
+      : params.mode === "private"
+        ? uniqueStuns.map((u) => `'${esc(u)}'`)
+        : [];
+
+  const iceBlock =
+    stunLines.length === 0
+      ? "    'ice_servers' => [],"
+      : `    'ice_servers' => [\n        ['urls' => [\n${stunLines.map((u) => `            ${u},`).join("\n")}\n        ]],\n    ],`;
+
+  const turnUrlsBlock =
+    params.turnUrls.length === 0
+      ? "        'urls'          => [],"
+      : `        'urls'          => [\n${params.turnUrls.map((u) => `            '${esc(u)}',`).join("\n")}\n        ],`;
+
+  const forceRelayBool = params.mode === "closed" && params.forceTurnRelay ? "true" : "false";
+  const turnEnabledBool = params.turnEnabled && params.turnUrls.length > 0 ? "true" : "false";
+
+  return [
+    "<?php",
+    "declare(strict_types=1);",
+    "",
+    "return [",
+    `    'network_mode'     => '${params.mode}',`,
+    `    'force_turn_relay' => ${forceRelayBool},`,
+    "",
+    iceBlock,
+    "",
+    "    'turn' => [",
+    `        'enabled'       => ${turnEnabledBool},`,
+    turnUrlsBlock,
+    turnEnabledBool === "true"
+      ? "        'shared_secret' => 'REPLACE_WITH_24+_CHAR_RANDOM_SECRET',"
+      : "        'shared_secret' => '',",
+    `        'ttl_sec'       => ${Math.max(60, Math.min(86400, Math.round(params.turnTtlSec || 600)))},`,
+    "    ],",
+    "];",
+    "",
+  ].join("\n");
 }

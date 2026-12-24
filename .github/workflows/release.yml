@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.3.4). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.4.1). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:

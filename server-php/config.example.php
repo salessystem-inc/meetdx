@@ -47,6 +47,19 @@ return [
     'poll_interval_ms'      => 400,
     'heartbeat_interval_ms' => 5000,
 
+    // Admin password for editing network routing policy from the MeetDX UI.
+    // Leave empty to configure an initial admin password from the UI on first save.
+    // Set 'allow_ui_network_config' => false to lock network routing strictly to config.php.
+    'allow_ui_network_config' => true,
+    'admin_secret'            => '',
+
+    // Communication routing mode:
+    //   'standard' : Uses Google STUN by default (+ optional TURN)
+    //   'private'  : No external/Google STUN; self-hosted STUN & TURN only
+    //   'closed'   : Closed intranet mode (no external STUN; optional forced self-hosted TURN relay)
+    'network_mode'     => 'standard',
+    'force_turn_relay' => false,
+
     'ice_servers' => [
         ['urls' => ['stun:stun.l.google.com:19302']],
     ],

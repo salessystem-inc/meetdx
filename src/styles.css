@@ -1420,3 +1420,450 @@ button.theme-seg-btn.is-active {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.12);
 }
+
+
+/* ---------------- v0.4.0 3-Mode Network Routing Card & Admin Modal ---------------- */
+.net-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.net-status-card.is-private {
+  border-color: var(--ok-border);
+  background: linear-gradient(180deg, var(--ok-soft) 0%, var(--surface-muted) 100%);
+}
+
+.net-status-card.is-closed {
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, var(--accent-soft) 0%, var(--surface-muted) 100%);
+}
+
+.net-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.net-status-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.net-mode-pill {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.net-mode-pill.is-standard {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.net-mode-pill.is-private {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.net-mode-pill.is-closed {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.net-status-foot,
+.net-status-empty {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.net-header-chip.is-private {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.net-header-chip.is-closed {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.modal-card--wide {
+  max-width: 740px;
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.modal-title-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.modal-title-stack h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.net-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.net-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+@media (max-width: 700px) {
+  .net-mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+button.net-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 13px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border);
+  background: var(--surface-muted);
+  text-align: left;
+  min-height: 126px;
+}
+
+button.net-mode-card:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+button.net-mode-card.is-selected {
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+button.net-mode-card.is-selected.is-standard {
+  border-color: var(--warn);
+}
+
+button.net-mode-card.is-selected.is-private {
+  border-color: var(--ok);
+}
+
+button.net-mode-card.is-selected.is-closed {
+  border-color: var(--accent);
+}
+
+.net-mode-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.net-mode-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.net-mode-icon.is-standard {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.net-mode-icon.is-private {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.net-mode-icon.is-closed {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.net-rec-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--ok);
+  color: #ffffff;
+}
+
+.net-mode-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.net-mode-tag {
+  margin-top: auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.net-mode-tag.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.net-mode-tag.is-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.net-mode-tag.is-closed {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.net-preview-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.net-preview-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.net-flow-row {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .net-flow-row {
+    grid-template-columns: 1fr;
+  }
+  .net-flow-arrow {
+    display: none;
+  }
+}
+
+.net-flow-node {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.net-flow-row--compact .net-flow-node {
+  padding: 6px 8px;
+}
+
+.net-flow-node.is-external {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.net-flow-node.is-safe {
+  border-color: var(--ok-border);
+}
+
+.net-flow-node.is-relay {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.net-flow-k {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.net-flow-v {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.net-flow-arrow {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--muted);
+  text-align: center;
+}
+
+.net-config-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.net-closed-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.net-field-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.net-textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--surface-muted);
+  color: var(--text);
+  resize: vertical;
+}
+
+.net-textarea:focus {
+  outline: none;
+  background: var(--surface);
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.net-turn-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.net-turn-row {
+  display: grid;
+  grid-template-columns: 1fr 140px;
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .net-turn-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.net-admin-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.net-admin-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.net-snippet-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.net-snippet-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.net-snippet-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  color: var(--text);
+}
+
+.net-turn-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.modal-footer--split {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.modal-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}

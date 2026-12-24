@@ -11,6 +11,7 @@ import {
   MessageSquareIcon,
   MicIcon,
   MicOffIcon,
+  NetworkIcon,
   PaperclipIcon,
   PhoneOffIcon,
   PlusIcon,
@@ -28,6 +29,7 @@ import {
   XIcon,
 } from "./components/Icons";
 import { LanguageThemeBar } from "./components/LanguageThemeBar";
+import { NetworkPolicyModal } from "./components/NetworkPolicyModal";
 import {
   exportLanguageTemplate,
   importLanguagePackJson,
@@ -94,9 +96,12 @@ import { MeetClient } from "./rtc/meetClient";
 import { SignalingClient } from "./rtc/signalingClient";
 import type {
   DataChannelMessage,
+  NetworkPolicyPublic,
+  NetworkRoutingMode,
   PeerState,
   PeerTelemetry,
   PollCadence,
+  SaveNetworkConfigRequest,
   SessionTerminationReason,
   StreamKind,
 } from "./rtc/types";
@@ -293,6 +298,11 @@ export const App: React.FC = () => {
   const [screenSharePhase, setScreenSharePhase] = useState<ScreenSharePhase>("idle");
   const [sharePickerOpen, setSharePickerOpen] = useState(false);
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
+  const [networkPolicy, setNetworkPolicy] = useState<NetworkPolicyPublic | null>(null);
+  const [networkPolicyLoading, setNetworkPolicyLoading] = useState(false);
+  const [networkModalOpen, setNetworkModalOpen] = useState(false);
+  const [networkModalSaving, setNetworkModalSaving] = useState(false);
+  const [networkModalError, setNetworkModalError] = useState("");
   const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
   const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
   const [recordingPhase, setRecordingPhase] = useState<RecordingPhase>("idle");
@@ -646,16 +656,105 @@ export const App: React.FC = () => {
   }, [inCall]);
 
   useEffect(() => {
-    if (!sharePickerOpen && !devicesModalOpen) return;
+    if (!sharePickerOpen && !devicesModalOpen && !networkModalOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setSharePickerOpen(false);
         setDevicesModalOpen(false);
+        setNetworkModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [sharePickerOpen, devicesModalOpen]);
+  }, [sharePickerOpen, devicesModalOpen, networkModalOpen]);
+
+  const networkPolicyReqSeqRef = useRef(0);
+  const networkPolicyAbortRef = useRef<AbortController | null>(null);
+
+  const refreshNetworkPolicy = useCallback(async (baseUrl: string) => {
+    const seq = ++networkPolicyReqSeqRef.current;
+    networkPolicyAbortRef.current?.abort();
+    const trimmed = baseUrl.trim();
+    if (!trimmed) {
+      networkPolicyAbortRef.current = null;
+      setNetworkPolicy(null);
+      setNetworkPolicyLoading(false);
+      return;
+    }
+    const abortCtrl = new AbortController();
+    networkPolicyAbortRef.current = abortCtrl;
+    setNetworkPolicyLoading(true);
+    try {
+      const api = new SignalingClient({ apiBaseUrl: trimmed });
+      const res = await api.getNetworkConfig({
+        signal: abortCtrl.signal,
+        timeoutMs: 6000,
+      });
+      if (networkPolicyReqSeqRef.current !== seq) return;
+      setNetworkPolicy(res);
+    } catch {
+      if (networkPolicyReqSeqRef.current !== seq) return;
+      setNetworkPolicy(null);
+    } finally {
+      if (networkPolicyReqSeqRef.current === seq) {
+        setNetworkPolicyLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (inCall) return;
+    const trimmed = apiBaseUrl.trim();
+    if (!trimmed) {
+      setNetworkPolicy(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void refreshNetworkPolicy(trimmed);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [apiBaseUrl, inCall, refreshNetworkPolicy]);
+
+  const networkModeLabel = useCallback(
+    (mode: NetworkRoutingMode): string => {
+      if (mode === "private") return t("networkModePrivate");
+      if (mode === "closed") return t("networkModeClosed");
+      return t("networkModeStandard");
+    },
+    [t]
+  );
+
+  const handleOpenNetworkModal = () => {
+    setNetworkModalError("");
+    setNetworkModalOpen(true);
+    if (apiBaseUrl.trim()) {
+      void refreshNetworkPolicy(apiBaseUrl);
+    }
+  };
+
+  const handleSaveNetworkPolicy = async (payload: SaveNetworkConfigRequest) => {
+    if (!apiBaseUrl.trim()) {
+      setNetworkModalError(t("missingFieldsError"));
+      return;
+    }
+    setNetworkModalError("");
+    setNetworkModalSaving(true);
+    try {
+      const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
+      const updated = await api.saveNetworkConfig(payload);
+      setNetworkPolicy(updated);
+      setNetworkModalOpen(false);
+      setNotice(
+        payload.reset_to_config
+          ? t("networkResetDoneNotice")
+          : t("networkSavedNotice", { mode: networkModeLabel(updated.mode) })
+      );
+    } catch (err) {
+      setNetworkModalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNetworkModalSaving(false);
+    }
+  };
 
   useEffect(() => {
     void fetchRuntimeInfo().then(setRuntime);
@@ -793,6 +892,9 @@ export const App: React.FC = () => {
     try {
       const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
       const res = await api.preflight();
+      if (res.network_policy) {
+        setNetworkPolicy(res.network_policy);
+      }
       if (res.ready) {
         setNotice(t("serverReady", { php: res.checks.php_version.value }));
         persistCurrentSettings();
@@ -1002,6 +1104,9 @@ export const App: React.FC = () => {
 
       clientRef.current = client;
       setCoreIsWasm(client.isCoreWasm);
+      if (joined.network_policy) {
+        setNetworkPolicy(joined.network_policy);
+      }
       setRoomLocked(joined.locked);
       setIsHost(joined.role === "host");
       setInCall(true);
@@ -1482,6 +1587,92 @@ export const App: React.FC = () => {
               </div>
             </label>
 
+            <div
+              className={`net-status-card${networkPolicy ? ` is-${networkPolicy.mode}` : ""}`}
+              data-testid="network-route-card"
+              data-network-mode={networkPolicy?.mode ?? "unknown"}
+            >
+              <div className="net-status-head">
+                <div className="net-status-title-row">
+                  <NetworkIcon size={15} />
+                  <strong>{t("networkCardTitle")}</strong>
+                  {networkPolicy && (
+                    <span
+                      className={`net-mode-pill is-${networkPolicy.mode}`}
+                      data-testid="network-current-mode-pill"
+                    >
+                      {networkModeLabel(networkPolicy.mode)}
+                    </span>
+                  )}
+                  {networkPolicy && (
+                    <span className={`net-mode-tag ${networkPolicy.external_stun_used ? "is-warn" : "is-ok"}`}>
+                      {networkPolicy.ice_transport_policy === "relay"
+                        ? t("networkRelayForcedBadge")
+                        : networkPolicy.external_stun_used
+                          ? t("networkGoogleStunBadge")
+                          : t("networkNoExternalBadge")}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="small-btn"
+                  data-testid="network-config-btn"
+                  disabled={!apiBaseUrl.trim() || busy}
+                  onClick={handleOpenNetworkModal}
+                >
+                  <SlidersIcon size={13} />
+                  {t("networkConfigureBtn")}
+                </button>
+              </div>
+
+              {networkPolicy ? (
+                <>
+                  <div className="net-flow-row net-flow-row--compact">
+                    <div className="net-flow-node">
+                      <span className="net-flow-k">{t("networkRouteSignalingLabel")}</span>
+                      <strong className="net-flow-v">{t("networkValSelfHosted")}</strong>
+                    </div>
+                    <span className="net-flow-arrow" aria-hidden="true">→</span>
+                    <div className={`net-flow-node${networkPolicy.summary.stun === "google" ? " is-external" : " is-safe"}`}>
+                      <span className="net-flow-k">{t("networkRouteStunLabel")}</span>
+                      <strong className="net-flow-v">
+                        {networkPolicy.summary.stun === "google"
+                          ? t("networkValGoogleStun")
+                          : networkPolicy.summary.stun === "self_hosted"
+                            ? t("networkValSelfStun")
+                            : t("networkValDisabled")}
+                      </strong>
+                    </div>
+                    <span className="net-flow-arrow" aria-hidden="true">→</span>
+                    <div className={`net-flow-node${networkPolicy.summary.media === "turn_relay_forced" ? " is-relay" : " is-safe"}`}>
+                      <span className="net-flow-k">{t("networkRouteMediaLabel")}</span>
+                      <strong className="net-flow-v">
+                        {networkPolicy.summary.media === "turn_relay_forced"
+                          ? t("networkValTurnForced")
+                          : networkPolicy.summary.media === "p2p_with_turn"
+                            ? t("networkValP2pWithTurn")
+                            : t("networkValP2pDirect")}
+                      </strong>
+                    </div>
+                  </div>
+                  <div className="net-status-foot">
+                    <span>
+                      {networkPolicy.source === "database"
+                        ? t("networkSourceDb")
+                        : t("networkSourceConfig")}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="net-status-empty">
+                  {networkPolicyLoading
+                    ? t("networkLoadPending")
+                    : t("networkLoadUnavailable")}
+                </div>
+              )}
+            </div>
+
             <label className="field">
               <span>{t("displayNameLabel")}</span>
               <input
@@ -1543,6 +1734,15 @@ export const App: React.FC = () => {
             </div>
           </section>
         </div>
+        <NetworkPolicyModal
+          open={networkModalOpen}
+          policy={networkPolicy}
+          saving={networkModalSaving}
+          error={networkModalError}
+          t={t}
+          onClose={() => setNetworkModalOpen(false)}
+          onSave={handleSaveNetworkPolicy}
+        />
       </div>
     );
   }
@@ -1605,6 +1805,22 @@ export const App: React.FC = () => {
             <span className="status-chip locked">
               <LockIcon size={13} />
               {t("roomLockedBadge")}
+            </span>
+          )}
+          {networkPolicy && (
+            <span
+              className={`status-chip net-header-chip is-${networkPolicy.mode}`}
+              data-testid="network-mode-chip"
+              data-network-mode={networkPolicy.mode}
+              data-ice-policy={networkPolicy.ice_transport_policy}
+            >
+              {networkPolicy.mode === "closed" ? (
+                <LockIcon size={12} />
+              ) : (
+                <ShieldCheckIcon size={12} />
+              )}
+              {networkModeLabel(networkPolicy.mode)}
+              {networkPolicy.ice_transport_policy === "relay" ? " (Relay)" : ""}
             </span>
           )}
           <span

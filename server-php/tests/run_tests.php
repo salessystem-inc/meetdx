@@ -1831,5 +1831,227 @@ run_test('P2-04 / CI (v0.2.33): Steady-state meetdx_open_db() uses read-only own
     }
 }, $passed, $failed);
 
+run_test('v0.4.0 Network Policy (1/3): config.php ice_servers=[] completely removes default Google STUN (array_replace_recursive fix)', function (SignalingService $_svc): void {
+    $sandbox = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_net_cfg_' . bin2hex(random_bytes(5));
+    $webDir = $sandbox . DIRECTORY_SEPARATOR . 'httpdocs';
+    mkdir($webDir, 0750, true);
+    copy(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'config.example.php', $webDir . DIRECTORY_SEPARATOR . 'config.example.php');
+
+    try {
+        file_put_contents($webDir . DIRECTORY_SEPARATOR . 'config.php', "<?php\nreturn [\n    'ice_servers' => [],\n    'turn' => ['enabled' => false, 'urls' => []],\n];\n");
+        $loaded = meetdx_load_config($webDir, $webDir);
+        assert_same([], $loaded['ice_servers'], 'explicit empty ice_servers array removes default Google STUN');
+        assert_same([], $loaded['turn']['urls'], 'explicit empty turn.urls removes default example URLs');
+    } finally {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($sandbox, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isDir()) {
+                @chmod($entry->getPathname(), 0755);
+                @rmdir($entry->getPathname());
+            } else {
+                @chmod($entry->getPathname(), 0644);
+                @unlink($entry->getPathname());
+            }
+        }
+        @rmdir($sandbox);
+    }
+}, $passed, $failed);
+
+run_test('v0.4.0 Network Policy (2/3): UI admin config persists Private mode in SQLite, blocks Google STUN, enforces admin password & never leaks turn_shared_secret', function (SignalingService $svc): void {
+    $pub0 = $svc->getNetworkConfigPublic();
+    assert_same('standard', $pub0['mode'], 'default mode is standard');
+    assert_true($pub0['external_stun_used'], 'standard mode reports external STUN used');
+    assert_true(!array_key_exists('turn_shared_secret', $pub0), 'plaintext turn_shared_secret is never exposed');
+
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'new_admin_secret' => 'AdminPass123!',
+            'mode'             => 'private',
+            'stun_urls'        => ['stun:stun.l.google.com:19302'],
+            'turn_enabled'     => false,
+        ]),
+        'INVALID_NETWORK_CONFIG',
+        400,
+        'private mode rejects Google STUN'
+    );
+
+    $turnSecret = 'SuperSecretCoturnKeyForMeetDXv040!';
+    $saved = $svc->saveNetworkConfig([
+        'new_admin_secret'   => 'AdminPass123!',
+        'mode'               => 'private',
+        'stun_urls'          => ['stun:turn.example.local:3478'],
+        'turn_enabled'       => true,
+        'turn_urls'          => [
+            'turn:turn.example.local:3478?transport=udp',
+            'turns:turn.example.local:5349?transport=tcp',
+        ],
+        'turn_shared_secret' => $turnSecret,
+        'turn_ttl_sec'       => 600,
+    ]);
+    assert_same('private', $saved['mode'], 'mode persisted as private');
+    assert_same('all', $saved['ice_transport_policy'], 'private mode uses all transport policy');
+    assert_same(false, $saved['external_stun_used'], 'private mode disables external STUN');
+    assert_same(true, $saved['turn_secret_configured'], 'turn secret flag set');
+    assert_same(true, $saved['admin_configured'], 'admin password bootstrapped');
+    assert_true(!array_key_exists('turn_shared_secret', $saved), 'plaintext secret never returned');
+
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'mode' => 'standard',
+        ], 'WrongPassword!'),
+        'ADMIN_UNAUTHORIZED',
+        401,
+        'wrong admin password rejected with 401'
+    );
+
+    $room = $svc->createRoom('Private Room');
+    $joined = $svc->joinRoom($room['room_id'], 'Alice');
+    assert_same('all', $joined['ice_transport_policy'], 'joinRoom includes ice_transport_policy=all');
+    assert_same('private', $joined['network_policy']['mode'], 'joinRoom includes network_policy.mode=private');
+    $allUrls = [];
+    foreach ($joined['ice_servers'] as $srv) {
+        foreach ((array) $srv['urls'] as $u) {
+            $allUrls[] = $u;
+        }
+    }
+    foreach ($allUrls as $u) {
+        assert_true(!str_contains($u, 'google.com'), 'Google STUN completely absent in private mode: ' . $u);
+    }
+    assert_true(in_array('stun:turn.example.local:3478', $allUrls, true), 'self-hosted STUN included');
+    assert_true(in_array('turn:turn.example.local:3478?transport=udp', $allUrls, true), 'self-hosted TURN included');
+}, $passed, $failed);
+
+run_test('v0.4.0 Network Policy (3/3): Closed Intranet mode supports LAN-only (empty ICE) AND Forced Self-Hosted TURN Relay (ice_transport_policy=relay)', function (SignalingService $svc): void {
+    $closedLan = $svc->saveNetworkConfig([
+        'new_admin_secret' => 'ClosedAdmin99!',
+        'mode'             => 'closed',
+        'force_turn_relay' => false,
+        'turn_enabled'     => false,
+    ]);
+    assert_same('closed', $closedLan['mode'], 'closed LAN mode saved');
+    assert_same('all', $closedLan['ice_transport_policy'], 'LAN-only closed mode uses all');
+    assert_same('disabled', $closedLan['summary']['stun'], 'STUN disabled in closed mode');
+
+    $room1 = $svc->createRoom('Intranet LAN');
+    $j1 = $svc->joinRoom($room1['room_id'], 'LanUser');
+    assert_same([], $j1['ice_servers'], 'closed LAN-only mode returns zero ICE servers');
+    assert_same('all', $j1['ice_transport_policy'], 'closed LAN-only policy is all');
+
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'mode'             => 'closed',
+            'force_turn_relay' => true,
+            'turn_enabled'     => false,
+        ], 'ClosedAdmin99!'),
+        'INVALID_NETWORK_CONFIG',
+        400,
+        'forced TURN relay without TURN enabled is rejected'
+    );
+
+    $closedRelay = $svc->saveNetworkConfig([
+        'mode'               => 'closed',
+        'force_turn_relay'   => true,
+        'turn_enabled'       => true,
+        'turn_urls'          => ['turns:turn.corp.internal:5349?transport=tcp'],
+        'turn_shared_secret' => 'CorpClosedNetworkSecretKey_2026!',
+        'turn_ttl_sec'       => 300,
+    ], 'ClosedAdmin99!');
+    assert_same('relay', $closedRelay['ice_transport_policy'], 'closed forced relay reports relay');
+    assert_same('turn_relay_forced', $closedRelay['summary']['media'], 'media summary is turn_relay_forced');
+
+    $room2 = $svc->createRoom('Intranet Relay');
+    $j2 = $svc->joinRoom($room2['room_id'], 'RelayUser');
+    assert_same('relay', $j2['ice_transport_policy'], 'joinRoom returns ice_transport_policy=relay');
+    assert_same(1, count($j2['ice_servers']), 'only self-hosted TURN server returned (no STUN)');
+    assert_same(['turns:turn.corp.internal:5349?transport=tcp'], $j2['ice_servers'][0]['urls'], 'exact TURN URL returned');
+    assert_true(!empty($j2['ice_servers'][0]['username']) && !empty($j2['ice_servers'][0]['credential']), 'ephemeral HMAC credentials generated');
+}, $passed, $failed);
+
+run_test('v0.4.1 Network Policy Hardening (4/5): authenticates admin BEFORE validation, enforces strict STUN/TURN URI syntax & blocks bare google.com', function (SignalingService $svc): void {
+    // Bootstrap admin password with a valid save
+    $svc->saveNetworkConfig([
+        'new_admin_secret' => 'InitialAdminPass1!',
+        'mode'             => 'standard',
+    ]);
+
+    // Wrong password + invalid mode MUST return 401 ADMIN_UNAUTHORIZED (never leak 400 validation details)
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'mode' => 'totally_invalid_mode',
+        ], 'WrongPass'),
+        'ADMIN_UNAUTHORIZED',
+        401,
+        'unauthenticated caller gets 401 before validation'
+    );
+
+    // Malformed STUN/TURN URIs & bare public STUN host MUST be rejected with 400
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'mode'      => 'private',
+            'stun_urls' => ['stun:?invalid=1'],
+        ], 'InitialAdminPass1!'),
+        'INVALID_NETWORK_CONFIG',
+        400,
+        'empty-host STUN URI rejected'
+    );
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'mode'      => 'private',
+            'stun_urls' => ['stun:turn.corp.local:99999'],
+        ], 'InitialAdminPass1!'),
+        'INVALID_NETWORK_CONFIG',
+        400,
+        'out-of-range port rejected'
+    );
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'mode'      => 'private',
+            'stun_urls' => ['stun:google.com:19302'],
+        ], 'InitialAdminPass1!'),
+        'INVALID_NETWORK_CONFIG',
+        400,
+        'bare google.com STUN rejected in private mode'
+    );
+
+    // Password rotation works, old password stops working, and reset_to_config restores config.php defaults
+    $rotated = $svc->saveNetworkConfig([
+        'new_admin_secret' => 'RotatedAdminPass2!',
+        'mode'             => 'closed',
+        'force_turn_relay' => false,
+        'turn_enabled'     => false,
+    ], 'InitialAdminPass1!');
+    assert_same('closed', $rotated['mode'], 'closed mode saved with password rotation');
+    assert_same('database', $rotated['source'], 'source is database');
+
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig(['mode' => 'standard'], 'InitialAdminPass1!'),
+        'ADMIN_UNAUTHORIZED',
+        401,
+        'old password rejected after rotation'
+    );
+
+    $reset = $svc->saveNetworkConfig(['reset_to_config' => true], 'RotatedAdminPass2!');
+    assert_same('config', $reset['source'], 'reset_to_config reverts source to config');
+    assert_same('standard', $reset['mode'], 'reset_to_config restores default standard mode');
+}, $passed, $failed);
+
+run_test('v0.4.1 Network Policy Hardening (5/5): allow_ui_network_config=false locks policy strictly to config.php with HTTP 403', function (SignalingService $svc): void {
+    $pub = $svc->getNetworkConfigPublic();
+    assert_same(false, $pub['ui_editable'], 'ui_editable reports false when locked by config.php');
+
+    assert_api_error(
+        fn () => $svc->saveNetworkConfig([
+            'new_admin_secret' => 'LockedOutPass123!',
+            'mode'             => 'closed',
+        ]),
+        'UI_CONFIG_DISABLED',
+        403,
+        'UI network config save rejected with 403 when allow_ui_network_config=false'
+    );
+}, $passed, $failed, ['allow_ui_network_config' => false]);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

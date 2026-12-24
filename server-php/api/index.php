@@ -85,6 +85,22 @@ try {
             );
             meetdx_json_response($res);
 
+        case 'get_network_config':
+            if ($method !== 'GET') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            meetdx_json_response($service->getNetworkConfigPublic());
+
+        case 'save_network_config':
+            if ($method !== 'POST') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $limiter->enforce('save_network_config', 10, 300);
+            $body = meetdx_read_json_body();
+            meetdx_json_response(
+                $service->saveNetworkConfig($body, meetdx_extract_admin_secret())
+            );
+
         default:
             throw new ApiException('Unknown action', 404, 'UNKNOWN_ACTION');
     }

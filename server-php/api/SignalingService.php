@@ -104,9 +104,10 @@ final class SignalingService
         $mode = (string) $modeStmt->fetchColumn();
         $modeStmt->closeCursor();
         return [
-            'ok'           => true,
-            'journal_mode' => strtolower($mode),
-            'server_time'  => time(),
+            'ok'             => true,
+            'journal_mode'   => strtolower($mode),
+            'network_policy' => $this->getNetworkConfigPublic(),
+            'server_time'    => time(),
         ];
     }
 
@@ -299,6 +300,8 @@ final class SignalingService
 
             $this->touchRoom($roomId, $now);
 
+            $iceBundle = $this->buildIceConfig($peerId, $now);
+
             return [
                 'ok'                    => true,
                 'room_id'               => $roomId,
@@ -309,7 +312,9 @@ final class SignalingService
                 'mode'                  => $room['mode'],
                 'locked'                => ((int) $room['locked']) === 1,
                 'peers'                 => $this->listPeers($roomId),
-                'ice_servers'           => $this->buildIceServers($peerId, $now),
+                'ice_servers'           => $iceBundle['ice_servers'],
+                'ice_transport_policy'  => $iceBundle['ice_transport_policy'],
+                'network_policy'        => $iceBundle['network_policy'],
                 'sfu'                   => $this->config['sfu'] ?? ['enabled' => false],
                 'poll_interval_ms'      => (int) ($this->config['poll_interval_ms'] ?? 400),
                 'heartbeat_interval_ms' => (int) ($this->config['heartbeat_interval_ms'] ?? 5000),
@@ -794,33 +799,630 @@ final class SignalingService
         return $result;
     }
 
-    /**
-     * @return array<int, array<string, mixed>>
-     */
-    private function buildIceServers(string $peerId, int $now): array
-    {
-        $servers = $this->config['ice_servers'] ?? [];
-        $turn = $this->config['turn'] ?? [];
+    private const DEFAULT_GOOGLE_STUN_URL = 'stun:stun.l.google.com:19302';
+    private const META_NETWORK_CONFIG_KEY = 'network_routing_config';
+    private const META_ADMIN_SECRET_HASH_KEY = 'admin_secret_hash';
 
-        if (!empty($turn['enabled']) && !empty($turn['urls'])) {
-            $secret = (string) ($turn['shared_secret'] ?? '');
-            if (strlen($secret) < 24) {
-                throw new ApiException('TURN shared_secret must contain at least 24 characters', 500, 'CONFIG_ERROR');
+    /**
+     * Public-safe summary of the active 3-mode network routing policy (NEVER exposes turn_shared_secret).
+     *
+     * @return array<string, mixed>
+     */
+    public function getNetworkConfigPublic(?int $now = null): array
+    {
+        $now ??= time();
+        $resolved = $this->resolveNetworkConfig();
+        return $this->formatNetworkPolicyPublic($resolved, $now);
+    }
+
+    /**
+     * Persists (or resets) 3-mode network routing configuration in SQLite `meta`.
+     * Authenticates the administrator BEFORE validating or mutating configuration.
+     *
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    public function saveNetworkConfig(
+        array $input,
+        string $headerAdminSecret = '',
+        ?int $now = null
+    ): array {
+        $now ??= time();
+
+        if (($this->config['allow_ui_network_config'] ?? true) === false) {
+            throw new ApiException(
+                'Network routing configuration via UI is disabled by server config.php.',
+                403,
+                'UI_CONFIG_DISABLED'
+            );
+        }
+
+        $providedSecret = trim($headerAdminSecret !== '' ? $headerAdminSecret : (string) ($input['admin_secret'] ?? ''));
+        $newAdminSecret = trim((string) ($input['new_admin_secret'] ?? ''));
+        $resetToConfig = !empty($input['reset_to_config']);
+
+        return $this->runImmediateTransaction(function () use (
+            $input,
+            $providedSecret,
+            $newAdminSecret,
+            $resetToConfig,
+            $now
+        ): array {
+            // 1. Authenticate administrator FIRST (fail-closed before any validation or write)
+            $this->verifyOrBootstrapAdminSecret($providedSecret, $newAdminSecret);
+
+            // 2. Optional reset back to config.php defaults
+            if ($resetToConfig) {
+                $this->deleteMetaValue(self::META_NETWORK_CONFIG_KEY);
+                $resolved = $this->resolveNetworkConfig();
+                return $this->formatNetworkPolicyPublic($resolved, $now);
             }
-            $ttl = max(60, (int) ($turn['ttl_sec'] ?? 600));
+
+            // 3. Validate mode and ICE URIs strictly
+            $mode = strtolower(trim((string) ($input['mode'] ?? '')));
+            if (!in_array($mode, ['standard', 'private', 'closed'], true)) {
+                throw new ApiException(
+                    'Invalid network mode. Expected standard, private, or closed.',
+                    400,
+                    'INVALID_NETWORK_CONFIG'
+                );
+            }
+
+            $stunUrls = $this->sanitizeIceUrlList($input['stun_urls'] ?? [], ['stun', 'stuns'], 'STUN');
+            $turnEnabled = !empty($input['turn_enabled']);
+            $turnUrls = $this->sanitizeIceUrlList($input['turn_urls'] ?? [], ['turn', 'turns'], 'TURN');
+            $turnTtl = max(60, min(86400, (int) ($input['turn_ttl_sec'] ?? 600)));
+            $forceTurnRelay = $mode === 'closed' && !empty($input['force_turn_relay']);
+            $clearTurnSecret = !empty($input['clear_turn_secret']);
+            $incomingTurnSecret = isset($input['turn_shared_secret'])
+                ? trim((string) $input['turn_shared_secret'])
+                : '';
+
+            if ($mode === 'closed') {
+                $stunUrls = [];
+            }
+
+            if ($mode === 'private') {
+                foreach ($stunUrls as $u) {
+                    if ($this->isExternalPublicStunUrl($u)) {
+                        throw new ApiException(
+                            'Private mode cannot use external public STUN servers such as Google STUN.',
+                            400,
+                            'INVALID_NETWORK_CONFIG'
+                        );
+                    }
+                }
+                if ($stunUrls === [] && (!$turnEnabled || $turnUrls === [])) {
+                    throw new ApiException(
+                        'Private mode requires at least one self-hosted STUN URL or self-hosted TURN server.',
+                        400,
+                        'INVALID_NETWORK_CONFIG'
+                    );
+                }
+            }
+
+            $existing = $this->resolveNetworkConfig();
+            $effectiveSecret = $clearTurnSecret
+                ? ''
+                : ($incomingTurnSecret !== '' ? $incomingTurnSecret : (string) $existing['turn_shared_secret']);
+
+            if ($forceTurnRelay && (!$turnEnabled || $turnUrls === [])) {
+                throw new ApiException(
+                    'Forced TURN relay in Closed Intranet mode requires TURN to be enabled with at least one TURN URL.',
+                    400,
+                    'INVALID_NETWORK_CONFIG'
+                );
+            }
+
+            if ($turnEnabled) {
+                if ($turnUrls === []) {
+                    throw new ApiException(
+                        'At least one TURN URL (turn: or turns:) is required when TURN is enabled.',
+                        400,
+                        'INVALID_NETWORK_CONFIG'
+                    );
+                }
+                if (strlen($effectiveSecret) < 24) {
+                    throw new ApiException(
+                        'TURN shared_secret must contain at least 24 characters.',
+                        400,
+                        'INVALID_NETWORK_CONFIG'
+                    );
+                }
+            }
+
+            $stored = [
+                'mode'               => $mode,
+                'stun_urls'          => $stunUrls,
+                'turn_enabled'       => $turnEnabled,
+                'turn_urls'          => $turnUrls,
+                'turn_shared_secret' => $effectiveSecret,
+                'turn_ttl_sec'       => $turnTtl,
+                'force_turn_relay'   => $forceTurnRelay,
+                'updated_at'         => $now,
+            ];
+
+            $encoded = json_encode($stored, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            $this->writeMetaValue(self::META_NETWORK_CONFIG_KEY, $encoded);
+
+            $resolved = $this->resolveNetworkConfig();
+            return $this->formatNetworkPolicyPublic($resolved, $now);
+        });
+    }
+
+    private function verifyOrBootstrapAdminSecret(string $providedSecret, string $newAdminSecret): void
+    {
+        $configAdminSecret = trim((string) ($this->config['admin_secret'] ?? ''));
+        $dbAdminHash = $this->readMetaValue(self::META_ADMIN_SECRET_HASH_KEY);
+
+        if ($configAdminSecret !== '') {
+            if ($providedSecret === '' || !hash_equals($configAdminSecret, $providedSecret)) {
+                throw new ApiException('Invalid administrator password', 401, 'ADMIN_UNAUTHORIZED');
+            }
+            return;
+        }
+
+        if ($dbAdminHash !== null && $dbAdminHash !== '') {
+            if ($providedSecret === '' || !password_verify($providedSecret, $dbAdminHash)) {
+                throw new ApiException('Invalid administrator password', 401, 'ADMIN_UNAUTHORIZED');
+            }
+            if ($newAdminSecret !== '') {
+                if (strlen($newAdminSecret) < 8) {
+                    throw new ApiException(
+                        'New administrator password must be at least 8 characters.',
+                        400,
+                        'INVALID_ADMIN_SECRET'
+                    );
+                }
+                $this->writeMetaValue(
+                    self::META_ADMIN_SECRET_HASH_KEY,
+                    password_hash($newAdminSecret, PASSWORD_DEFAULT)
+                );
+            }
+            return;
+        }
+
+        // First-time bootstrap (only when neither config.php admin_secret nor DB hash is set yet)
+        $initialSecret = $newAdminSecret !== '' ? $newAdminSecret : $providedSecret;
+        if (strlen($initialSecret) < 8) {
+            throw new ApiException(
+                'Initial administrator password must be at least 8 characters.',
+                400,
+                'ADMIN_SETUP_REQUIRED'
+            );
+        }
+        $this->writeMetaValue(
+            self::META_ADMIN_SECRET_HASH_KEY,
+            password_hash($initialSecret, PASSWORD_DEFAULT)
+        );
+    }
+
+    /**
+     * Resolves active network policy from SQLite `meta` (UI-managed) or `config.php` defaults.
+     *
+     * @return array<string, mixed>
+     */
+    private function resolveNetworkConfig(): array
+    {
+        $rawDb = $this->readMetaValue(self::META_NETWORK_CONFIG_KEY);
+        if ($rawDb !== null && $rawDb !== '') {
+            try {
+                $decoded = json_decode($rawDb, true, 16, JSON_THROW_ON_ERROR);
+                if (is_array($decoded)) {
+                    $mode = in_array($decoded['mode'] ?? '', ['standard', 'private', 'closed'], true)
+                        ? (string) $decoded['mode']
+                        : 'standard';
+                    $stunUrls = $this->extractSafeUrlsFromArray($decoded['stun_urls'] ?? [], ['stun', 'stuns']);
+                    if ($mode === 'closed') {
+                        $stunUrls = [];
+                    }
+                    $turnEnabled = !empty($decoded['turn_enabled']);
+                    $turnUrls = $this->extractSafeUrlsFromArray($decoded['turn_urls'] ?? [], ['turn', 'turns']);
+                    $turnSecret = (string) ($decoded['turn_shared_secret'] ?? '');
+                    $turnTtl = max(60, min(86400, (int) ($decoded['turn_ttl_sec'] ?? 600)));
+                    $forceTurnRelay = $mode === 'closed' && !empty($decoded['force_turn_relay']);
+
+                    return [
+                        'mode'               => $mode,
+                        'stun_urls'          => $stunUrls,
+                        'turn_enabled'       => $turnEnabled,
+                        'turn_urls'          => $turnUrls,
+                        'turn_shared_secret' => $turnSecret,
+                        'turn_ttl_sec'       => $turnTtl,
+                        'force_turn_relay'   => $forceTurnRelay,
+                        'source'             => 'database',
+                        'static_extra_ice'   => [],
+                    ];
+                }
+            } catch (JsonException) {
+                // Fall back to config.php defaults
+            }
+        }
+
+        $rawIce = is_array($this->config['ice_servers'] ?? null) ? $this->config['ice_servers'] : [];
+        $allConfigStunUrls = [];
+        $staticExtraIce = [];
+        foreach ($rawIce as $entry) {
+            if (!is_array($entry) || !isset($entry['urls'])) {
+                continue;
+            }
+            $uList = is_array($entry['urls']) ? $entry['urls'] : [$entry['urls']];
+            $entryStuns = [];
+            $entryNonStuns = [];
+            foreach ($uList as $u) {
+                if (!is_string($u) || trim($u) === '') {
+                    continue;
+                }
+                $trimmed = trim($u);
+                if (preg_match('/^stuns?:/i', $trimmed) === 1) {
+                    $entryStuns[] = $trimmed;
+                    $allConfigStunUrls[] = $trimmed;
+                } else {
+                    $entryNonStuns[] = $trimmed;
+                }
+            }
+            if ($entryNonStuns !== []) {
+                $copy = $entry;
+                $copy['urls'] = $entryNonStuns;
+                $staticExtraIce[] = $copy;
+            }
+        }
+        $allConfigStunUrls = array_values(array_unique($allConfigStunUrls));
+
+        $turn = is_array($this->config['turn'] ?? null) ? $this->config['turn'] : [];
+        $turnEnabled = !empty($turn['enabled']);
+        $turnUrls = $this->extractSafeUrlsFromArray($turn['urls'] ?? [], ['turn', 'turns']);
+        $turnSecret = (string) ($turn['shared_secret'] ?? '');
+        $turnTtl = max(60, min(86400, (int) ($turn['ttl_sec'] ?? 600)));
+
+        $explicitMode = strtolower(trim((string) ($this->config['network_mode'] ?? '')));
+        $hasExternalStun = false;
+        foreach ($allConfigStunUrls as $u) {
+            if ($this->isExternalPublicStunUrl($u)) {
+                $hasExternalStun = true;
+                break;
+            }
+        }
+
+        if ($allConfigStunUrls === [] && $staticExtraIce === [] && !$turnEnabled) {
+            $mode = 'closed';
+        } elseif ($explicitMode === 'closed') {
+            $mode = 'closed';
+        } elseif ($explicitMode === 'private' || (!$hasExternalStun && ($allConfigStunUrls !== [] || $turnEnabled || $staticExtraIce !== []))) {
+            $mode = 'private';
+        } else {
+            $mode = 'standard';
+        }
+
+        $forceTurnRelay = !empty($this->config['force_turn_relay']);
+        if ($mode !== 'closed' && $forceTurnRelay) {
+            $mode = 'closed';
+        }
+
+        $customStunUrls = array_values(array_filter(
+            $allConfigStunUrls,
+            fn (string $u): bool => !$this->isExternalPublicStunUrl($u)
+        ));
+        if ($mode === 'closed') {
+            $customStunUrls = [];
+        }
+
+        return [
+            'mode'               => $mode,
+            'stun_urls'          => $customStunUrls,
+            'turn_enabled'       => $turnEnabled,
+            'turn_urls'          => $turnUrls,
+            'turn_shared_secret' => $turnSecret,
+            'turn_ttl_sec'       => $turnTtl,
+            'force_turn_relay'   => $mode === 'closed' && $forceTurnRelay,
+            'source'             => 'config',
+            'static_extra_ice'   => $staticExtraIce,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $resolved
+     * @return array<string, mixed>
+     */
+    private function formatNetworkPolicyPublic(array $resolved, int $now): array
+    {
+        $mode = (string) $resolved['mode'];
+        $forceRelay = (bool) $resolved['force_turn_relay'];
+        $turnEnabled = (bool) $resolved['turn_enabled'];
+        $stunUrls = array_values((array) $resolved['stun_urls']);
+        $turnUrls = array_values((array) $resolved['turn_urls']);
+        $externalStunUsed = $mode === 'standard';
+        $externalStunUrls = $externalStunUsed ? [self::DEFAULT_GOOGLE_STUN_URL] : [];
+
+        $iceTransportPolicy = ($mode === 'closed' && $forceRelay) ? 'relay' : 'all';
+
+        $stunRoute = $mode === 'standard'
+            ? 'google'
+            : ($mode === 'private' && $stunUrls !== [] ? 'self_hosted' : 'disabled');
+        $mediaRoute = $iceTransportPolicy === 'relay'
+            ? 'turn_relay_forced'
+            : ($turnEnabled && $turnUrls !== [] ? 'p2p_with_turn' : 'p2p_direct');
+
+        $configAdminSecret = trim((string) ($this->config['admin_secret'] ?? ''));
+        $dbAdminHash = $this->readMetaValue(self::META_ADMIN_SECRET_HASH_KEY);
+        $adminManagedByConfig = $configAdminSecret !== '';
+        $adminConfigured = $adminManagedByConfig || ($dbAdminHash !== null && $dbAdminHash !== '');
+        $uiEditable = ($this->config['allow_ui_network_config'] ?? true) !== false;
+
+        return [
+            'ok'                      => true,
+            'mode'                    => $mode,
+            'ice_transport_policy'    => $iceTransportPolicy,
+            'force_turn_relay'        => $forceRelay,
+            'external_stun_used'      => $externalStunUsed,
+            'external_stun_urls'      => $externalStunUrls,
+            'stun_urls'               => $stunUrls,
+            'turn_enabled'            => $turnEnabled,
+            'turn_urls'               => $turnUrls,
+            'turn_ttl_sec'            => (int) $resolved['turn_ttl_sec'],
+            'turn_secret_configured'  => strlen((string) $resolved['turn_shared_secret']) >= 24,
+            'source'                  => (string) $resolved['source'],
+            'ui_editable'             => $uiEditable,
+            'admin_configured'        => $adminConfigured,
+            'admin_managed_by_config' => $adminManagedByConfig,
+            'summary'                 => [
+                'signaling' => 'self_hosted',
+                'stun'      => $stunRoute,
+                'media'     => $mediaRoute,
+            ],
+            'server_time'             => $now,
+        ];
+    }
+
+    /**
+     * Builds authoritative ICE servers + `ice_transport_policy` for `joinRoom()`.
+     *
+     * @return array{ice_servers: array<int, array<string, mixed>>, ice_transport_policy: string, network_policy: array<string, mixed>}
+     */
+    private function buildIceConfig(string $peerId, int $now): array
+    {
+        $resolved = $this->resolveNetworkConfig();
+        $mode = (string) $resolved['mode'];
+        $forceRelay = (bool) $resolved['force_turn_relay'];
+        $turnEnabled = (bool) $resolved['turn_enabled'];
+        $stunUrls = array_values((array) $resolved['stun_urls']);
+        $turnUrls = array_values((array) $resolved['turn_urls']);
+        $secret = (string) $resolved['turn_shared_secret'];
+        $ttl = max(60, (int) $resolved['turn_ttl_sec']);
+        $staticExtraIce = is_array($resolved['static_extra_ice'] ?? null) ? $resolved['static_extra_ice'] : [];
+
+        $servers = [];
+
+        if ($mode === 'standard') {
+            $standardStuns = [self::DEFAULT_GOOGLE_STUN_URL];
+            foreach ($stunUrls as $u) {
+                if (!in_array($u, $standardStuns, true)) {
+                    $standardStuns[] = $u;
+                }
+            }
+            $servers[] = ['urls' => $standardStuns];
+        } elseif ($mode === 'private') {
+            $privateStuns = array_values(array_filter(
+                $stunUrls,
+                fn (string $u): bool => !$this->isExternalPublicStunUrl($u)
+            ));
+            if ($privateStuns !== []) {
+                $servers[] = ['urls' => $privateStuns];
+            }
+        }
+
+        // Preserve any static non-STUN (e.g. static TURN) entries from config.php unless overridden in DB
+        if (($resolved['source'] ?? '') === 'config' && $staticExtraIce !== []) {
+            foreach ($staticExtraIce as $extra) {
+                $servers[] = $extra;
+            }
+        }
+
+        $iceTransportPolicy = 'all';
+        if ($turnEnabled && $turnUrls !== []) {
+            if (strlen($secret) < 24) {
+                throw new ApiException(
+                    'TURN shared_secret must contain at least 24 characters',
+                    500,
+                    'CONFIG_ERROR'
+                );
+            }
             $expires = $now + $ttl;
             $safePeer = preg_replace('/[^A-Za-z0-9._-]/', '_', substr($peerId, 0, 80)) ?: 'meetdx';
             $username = $expires . ':' . $safePeer;
             $credential = base64_encode(hash_hmac('sha1', $username, $secret, true));
 
             $servers[] = [
-                'urls'       => array_values((array) $turn['urls']),
+                'urls'       => $turnUrls,
                 'username'   => $username,
                 'credential' => $credential,
             ];
         }
 
-        return $servers;
+        if ($mode === 'closed' && $forceRelay) {
+            if (!$turnEnabled || $turnUrls === []) {
+                throw new ApiException(
+                    'Closed Intranet forced TURN relay requires TURN to be configured.',
+                    500,
+                    'CONFIG_ERROR'
+                );
+            }
+            $iceTransportPolicy = 'relay';
+        }
+
+        return [
+            'ice_servers'          => $servers,
+            'ice_transport_policy' => $iceTransportPolicy,
+            'network_policy'       => $this->formatNetworkPolicyPublic($resolved, $now),
+        ];
+    }
+
+    /**
+     * Validates a STUN/TURN URI per RFC 7064 / RFC 7065 and returns its normalized host.
+     *
+     * @param array<int, string> $allowedSchemes
+     */
+    private function parseAndValidateIceUri(string $uri, array $allowedSchemes, string $label): string
+    {
+        if (strlen($uri) > 256 || preg_match('/[\x00-\x20\x7F]/', $uri) === 1) {
+            throw new ApiException(
+                sprintf('Invalid %s URL syntax: %s', $label, $uri),
+                400,
+                'INVALID_NETWORK_CONFIG'
+            );
+        }
+
+        $schemeRegex = implode('|', $allowedSchemes);
+        // Format: <scheme>:<host|ipv4|[ipv6]>[:<port>][?transport=udp|tcp]
+        $pattern = '/^(' . $schemeRegex . '):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::(\d{1,5}))?(?:\?(transport=(?:udp|tcp)))?$/i';
+        if (preg_match($pattern, $uri, $m) !== 1) {
+            throw new ApiException(
+                sprintf('Invalid %s URL (%s). Example: %s:host.example.com:3478', $label, $uri, $allowedSchemes[0]),
+                400,
+                'INVALID_NETWORK_CONFIG'
+            );
+        }
+
+        $scheme = strtolower($m[1]);
+        $host = strtolower($m[2]);
+        $portStr = $m[3] ?? '';
+        $query = $m[4] ?? '';
+
+        if ($portStr !== '') {
+            $port = (int) $portStr;
+            if ($port < 1 || $port > 65535) {
+                throw new ApiException(
+                    sprintf('Invalid port in %s URL: %s', $label, $uri),
+                    400,
+                    'INVALID_NETWORK_CONFIG'
+                );
+            }
+        }
+
+        if ($query !== '' && ($scheme === 'stun' || $scheme === 'stuns')) {
+            throw new ApiException(
+                sprintf('STUN URL does not accept ?transport= query parameter: %s', $uri),
+                400,
+                'INVALID_NETWORK_CONFIG'
+            );
+        }
+
+        return trim($host, '[]');
+    }
+
+    /**
+     * @param mixed $raw
+     * @param array<int, string> $allowedSchemes
+     * @return array<int, string>
+     */
+    private function sanitizeIceUrlList(mixed $raw, array $allowedSchemes, string $label): array
+    {
+        $items = [];
+        if (is_string($raw)) {
+            $items = preg_split('/[\r\n,]+/', $raw) ?: [];
+        } elseif (is_array($raw)) {
+            $items = $raw;
+        }
+        $clean = [];
+        foreach ($items as $item) {
+            if (!is_string($item)) {
+                continue;
+            }
+            $u = trim($item);
+            if ($u === '') {
+                continue;
+            }
+            $this->parseAndValidateIceUri($u, $allowedSchemes, $label);
+            if (!in_array($u, $clean, true)) {
+                $clean[] = $u;
+            }
+            if (count($clean) > 10) {
+                throw new ApiException(
+                    sprintf('Too many %s URLs (max 10).', $label),
+                    400,
+                    'INVALID_NETWORK_CONFIG'
+                );
+            }
+        }
+        return $clean;
+    }
+
+    /**
+     * @param mixed $raw
+     * @param array<int, string> $allowedSchemes
+     * @return array<int, string>
+     */
+    private function extractSafeUrlsFromArray(mixed $raw, array $allowedSchemes): array
+    {
+        if (!is_array($raw)) {
+            return [];
+        }
+        $out = [];
+        $schemePattern = '/^(?:' . implode('|', $allowedSchemes) . '):/i';
+        foreach ($raw as $item) {
+            if (!is_string($item)) {
+                continue;
+            }
+            $u = trim($item);
+            if ($u !== '' && preg_match($schemePattern, $u) === 1 && !in_array($u, $out, true)) {
+                $out[] = $u;
+            }
+        }
+        return $out;
+    }
+
+    private function extractIceHost(string $url): string
+    {
+        if (preg_match('/^(?:stuns?|turns?):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)/i', trim($url), $m) === 1) {
+            return strtolower(trim($m[1], '[]'));
+        }
+        return '';
+    }
+
+    private function isExternalPublicStunUrl(string $url): bool
+    {
+        $host = $this->extractIceHost($url);
+        if ($host === '') {
+            return false;
+        }
+        $publicDomains = [
+            'google.com',
+            'cloudflare.com',
+            'stunprotocol.org',
+            'twilio.com',
+            'mozilla.com',
+            'nextcloud.com',
+            'sipgate.net',
+        ];
+        foreach ($publicDomains as $domain) {
+            if ($host === $domain || str_ends_with($host, '.' . $domain)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function readMetaValue(string $key): ?string
+    {
+        $stmt = $this->pdo->prepare('SELECT value FROM meta WHERE key = :k');
+        $stmt->execute([':k' => $key]);
+        $val = $stmt->fetchColumn();
+        $stmt->closeCursor();
+        return is_string($val) ? $val : null;
+    }
+
+    private function writeMetaValue(string $key, string $value): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO meta (key, value) VALUES (:k, :v) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+        );
+        $stmt->execute([':k' => $key, ':v' => $value]);
+    }
+
+    private function deleteMetaValue(string $key): void
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM meta WHERE key = :k');
+        $stmt->execute([':k' => $key]);
     }
 
     /**

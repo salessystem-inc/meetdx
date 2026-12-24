@@ -4,6 +4,43 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.1 (2026-12-24)
+v0.4.0 で新設した 3 モード通信経路設定・管理 UI・WebRTC 強制 TURN 中継を徹底監査し、フォーム競合・認証順序・URI 検証・設定リセット／ロックなど全 6 件の品質・セキュリティ補強を行ったリリースです。
+
+### セキュリティ・品質改善（v0.4.0 徹底監査による補強）
+- **モーダル編集中のバックグラウンド再読込競合を修正 (`src/components/NetworkPolicyModal.tsx`, `src/App.tsx`)**: モーダルを開いた直後に裏で走る `refreshNetworkPolicy()` の応答が到着しても、ユーザーが編集開始（`dirty`）したモード・URL・パスワード入力を絶対に上書きリセットしないよう `wasOpenRef` / `dirtyRef` 制御を導入。あわせて `App.tsx` のポリシー取得へ `AbortController`＋シーケンス番号ガードを追加し、API URL 連続編集時の古い応答による上書きを防止。
+- **管理者認証の先行実行・UI ロックオプション・`config.php` 初期化 (`server-php/api/SignalingService.php`, `server-php/api/index.php`, `server-php/config.example.php`)**:
+  - `saveNetworkConfig()` でモードや URL のバリデーションより**先**に管理者認証を実施するよう順序を刷新（未認証リクエストに 400 詳細を返さず即 401 `ADMIN_UNAUTHORIZED` を返却、レート制限も 10 回/300 秒へ強化）。
+  - `config.php` へ `'allow_ui_network_config' => false`（管理 UI 変更禁止・403 `UI_CONFIG_DISABLED`＋閲覧専用表示）を追加し、UI 側へパスワード変更欄および `config.php` 既定へ戻す `reset_to_config` ボタンを追加。
+  - `config.php` の `ice_servers` に静的な非 STUN エントリが含まれている場合も `config` モード時にそのまま保持するよう改善。
+- **RFC 7064 / 7065 準拠の厳格な STUN/TURN URI 検証＆公開 STUN 判定強化 (`server-php/api/SignalingService.php`)**: ホスト空（`stun:?...`）・ポート範囲外（`1..65535` 外）・STUN への `?transport=` 指定を厳格に拒否し、ホスト名抽出により `google.com` 単体や主要公開 STUN プロバイダ（Google / Cloudflare / Twilio / Mozilla / Nextcloud / StunProtocol / Sipgate）のプライベートモード登録を確実に遮断。
+- **誤設定防止 UX＆`config.php` スニペット改善 (`src/components/NetworkPolicyModal.tsx`, `src/rtc/iceConfig.ts`)**: モード切替時にダミーの `example.com` / `corp.internal` を入力値へ自動混入させず、プレースホルダ＋明示的な「coturn 設定例を入力」ボタンへ変更。`turnEnabled` と `forceTurnRelay` を分離し、送信前のクライアント側入力チェックを追加。`buildPhpConfigSnippet()` の Google STUN 重複出力および TURN 無効時のダミー秘密鍵出力も解消。
+- **強制 TURN 中継時のクライアント側フェイルファスト (`src/rtc/meetClient.ts`)**: `ice_transport_policy: "relay"` 指定にもかかわらず有効な TURN サーバーが 0 件の場合は、ICE ハングを待たずに明確なエラーで即座に検知。
+
+### CI・回帰テスト拡充（代表 OS 計 190 件）
+- **PHP 8.2 / SQLite 結合テスト（39 件 / +2 件）**: 未認証時の 401 先行返却、不正 STUN URI・範囲外ポート・裸の `google.com` 拒否、管理者パスワードローテーション、`reset_to_config` 復帰、`allow_ui_network_config => false` での 403 拒否を検証。
+- **Vitest ユニットテスト（105 件 / +3 件）**: `buildPhpConfigSnippet()` の重複排除、`SignalingClient.saveNetworkConfig()` が `admin_secret` を JSON 本文へ含めず `X-MeetDX-Admin-Secret` ヘッダーのみで送信する検証、`MeetClient.join()` の `relay`＋TURN 0 件時フェイルファストを検証。
+
+## v0.4.0 (2026-12-24)
+「Google にも Zoom にも依存しない自社運用型オンライン会議 OSS」として、**3 種類の通信モード（標準モード／プライベートモード／完全閉域モード）** を現在の通信経路プレビュー付きで UI から直感的に設定・運用できる機能と、WebRTC 強制 TURN 中継（`iceTransportPolicy: "relay"`）を実装したマイルストーンリリースです。
+
+### 3 種類の通信モード＆管理 UI（PHP 編集不要）
+- **ロビー「現在の通信経路」ステータスカード＆通話ヘッダーモード表示 (`src/App.tsx`, `src/styles.css`)**:
+  - サーバーから現在の通信ポリシーを自動取得し、ロビー画面で「入退室・接続管理（自社サーバー）→ IP確認 STUN（Google STUN / 自社 STUN / 無効）→ 音声・映像・ファイル（P2P 直接 / P2P + 自社 TURN / 自社 TURN 強制中継）」の 3 ステップ経路と `Google通信なし` / `Google STUN利用` / `TURN強制中継` バッジを一覧表示。
+  - 通話画面ヘッダーにもアクティブな通信モードチップ（`data-testid="network-mode-chip"`）を表示。
+- **3 モード直感設定モーダル (`src/components/NetworkPolicyModal.tsx`, `src/i18n/messages.ts`)**:
+  - **標準モード**（Google STUN 利用）・**プライベートモード**（推奨・Google 非依存・自社 STUN/TURN のみ）・**完全閉域モード**（外部 STUN 完全無効・社内 LAN/VPN 限定または自社 TURN 強制中継）を 3 枚のビジュアルカードで選択でき、選択中のモードに応じた通信経路プレビューがリアルタイム更新。
+  - 初回保存時に管理者パスワード（8 文字以上）を設定するだけで SQLite `meta` へ安全に永続化でき、固定運用したい管理者向けに `config.php` スニペットの自動生成・ワンクリックコピー機能も搭載。
+- **WebRTC `iceTransportPolicy: "relay"` 強制中継実装 (`src/rtc/types.ts`, `src/rtc/iceConfig.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/rtc/signalingClient.ts`)**:
+  - 完全閉域モードで強制 TURN 中継が有効な場合、`RTCPeerConnection` に `iceTransportPolicy: "relay"` を適用し、`filterIceServersForPolicy()` で非 TURN URL（STUN）をクライアント側でも厳格除外。
+- **PHP バックエンド API＆`array_replace_recursive` 修正 (`server-php/api/SignalingService.php`, `server-php/api/bootstrap.php`, `server-php/api/index.php`, `server-php/api/preflight.php`, `server-php/config.example.php`)**:
+  - `get_network_config` / `save_network_config` API を新設（`password_hash` / `hash_equals` による管理者認証、プライベートモードでの Google STUN 登録拒否、平文 `turn_shared_secret` の非返却、レート制限対応）。
+  - `meetdx_load_config()` で `config.php` に `'ice_servers' => []` や `null` を指定した際に既定の Google STUN が残ってしまう `array_replace_recursive()` のマージ挙動を修正。
+
+### CI・回帰テスト拡充（代表 OS 計 185 件）
+- **PHP 8.2 / SQLite 結合テスト（37 件 / +3 件）**: ① `config.php` の `'ice_servers' => []` で既定 Google STUN が完全に除外される検証、② UI 管理 API によるプライベートモード保存・Google STUN 拒否・管理者認証 401・`turn_shared_secret` 非漏洩検証、③ 完全閉域モードの LAN 限定（ICE 空）および自社 TURN 強制中継（`ice_transport_policy: "relay"`）検証を追加。
+- **Vitest ユニットテスト（102 件 / +4 件）**: 新設 `src/rtc/iceConfig.test.ts` で `filterIceServersForPolicy("relay")` による STUN 除外、`PeerLink` への `iceTransportPolicy: "relay"` 伝達と既定 `"all"` 互換、および 3 モードの `config.php` スニペット生成を検証。
+
 ## v0.3.4 (2026-12-24)
 MeetDX 公式ブランドロゴ（ライト／ダークモード別）および公式アプリアイコン・ファビコンを全プラットフォーム（Web / Windows / macOS / Linux）へ適用したリリースです。
 

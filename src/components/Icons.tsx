@@ -209,3 +209,20 @@ export const ChevronDownIcon: React.FC<IconProps> = (p) => (
     <path d="m6 9 6 6 6-6" />
   </BaseSvg>
 );
+
+export const ServerIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <rect x="2.5" y="3" width="19" height="7" rx="2" />
+    <rect x="2.5" y="14" width="19" height="7" rx="2" />
+    <path d="M6.5 6.5h.01M6.5 17.5h.01" />
+  </BaseSvg>
+);
+
+export const NetworkIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <rect x="9" y="2.5" width="6" height="5" rx="1" />
+    <rect x="2.5" y="16.5" width="6" height="5" rx="1" />
+    <rect x="15.5" y="16.5" width="6" height="5" rx="1" />
+    <path d="M12 7.5v4.5M5.5 16.5v-2.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v2.5" />
+  </BaseSvg>
+);

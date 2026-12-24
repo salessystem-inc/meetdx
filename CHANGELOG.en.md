@@ -4,6 +4,43 @@
 
 # Changelog
 
+## v0.4.1 (2026-12-24)
+Hardening release following a thorough end-to-end audit of v0.4.0's 3-mode network routing, admin UI, and forced TURN relay—resolving 6 quality, UX, and security edge cases.
+
+### Security, Reliability & UX Hardening
+- **Fix modal form-reset race & stale API responses (`src/components/NetworkPolicyModal.tsx`, `src/App.tsx`)**: Added `wasOpenRef` / `dirtyRef` guards so background `refreshNetworkPolicy()` responses never overwrite user edits or password inputs while the modal is open, and added `AbortController` + request sequence tracking in `App.tsx` to discard stale responses when editing `apiBaseUrl`.
+- **Auth-before-validation, UI config lock & reset-to-config (`server-php/api/SignalingService.php`, `server-php/api/index.php`, `server-php/config.example.php`)**:
+  - Moved administrator authentication ahead of config validation so unauthenticated callers immediately receive `401 ADMIN_UNAUTHORIZED` (rate-limited to 10/300s).
+  - Added `'allow_ui_network_config' => false` support (`403 UI_CONFIG_DISABLED` + read-only modal notice), UI admin password rotation, and a one-click `reset_to_config` option to revert SQLite overrides back to `config.php`.
+  - Preserved static non-STUN entries from `config.php`'s `ice_servers` when running in `config` mode.
+- **Strict RFC 7064/7065 STUN/TURN URI & public STUN host validation (`server-php/api/SignalingService.php`)**: Enforced valid host/IPv4/IPv6, port range `1..65535`, and transport query rules while blocking bare `google.com` and major public STUN providers in Private mode via exact host parsing.
+- **Safer modal UX & snippet generation (`src/components/NetworkPolicyModal.tsx`, `src/rtc/iceConfig.ts`)**: Stopped auto-filling placeholder `example.com`/`corp.internal` domains into form values (replaced with an explicit "Insert coturn Example" button), decoupled `turnEnabled` from `forceTurnRelay`, added client-side pre-submit validation, deduplicated Google STUN in `buildPhpConfigSnippet()`, and omitted placeholder secret text when TURN is disabled.
+- **Client fail-fast for misconfigured forced relay (`src/rtc/meetClient.ts`)**: Rejects `join()` immediately with a clear error if the server requests `ice_transport_policy: "relay"` without any valid TURN servers.
+
+### CI & Regression Tests (190 Representative-OS Tests)
+- **PHP 8.2 / SQLite integration tests (39 / +2)**: Added tests verifying auth-before-validation (401), strict URI & port rejection, bare `google.com` rejection, admin password rotation, `reset_to_config`, and `allow_ui_network_config => false` (403).
+- **Vitest unit tests (105 / +3)**: Added tests verifying snippet Google STUN deduplication, `SignalingClient.saveNetworkConfig()` sending `X-MeetDX-Admin-Secret` header without leaking `admin_secret` into JSON body, and `MeetClient.join()` fail-fast on empty-TURN `relay`.
+
+## v0.4.0 (2026-12-24)
+Milestone release introducing **3 built-in Network Routing Modes (Standard / Private / Closed Intranet)** configurable directly from the MeetDX UI with live routing visualization and WebRTC forced TURN relay (`iceTransportPolicy: "relay"`), enabling zero-Google self-hosted deployments without editing PHP files.
+
+### 3-Mode Network Routing & Admin UI
+- **Lobby "Current Network Route" Status Card & Call Header Mode Chip (`src/App.tsx`, `src/styles.css`)**:
+  - Automatically queries the active routing policy from the server and displays the live 3-stage path (`Signaling & Rooms` → `IP Lookup (STUN)` → `Audio / Video / Files`) alongside status badges (`No Google Traffic`, `Google STUN Active`, `Forced TURN Relay`).
+  - Displays an active mode chip (`data-testid="network-mode-chip"`) in the Call header during meetings.
+- **Intuitive 3-Mode Configuration Modal (`src/components/NetworkPolicyModal.tsx`, `src/i18n/messages.ts`)**:
+  - Provides visual cards for **Standard Mode** (Google STUN), **Private Mode** (Recommended, self-hosted STUN & TURN only), and **Closed Intranet Mode** (external STUN disabled, LAN/VPN direct or forced self-hosted TURN relay) with a real-time communication path preview.
+  - Persists settings in SQLite `meta` protected by an administrator password (bootstrapped on first save or overridden via `config.php`'s `admin_secret`), plus an optional copyable `config.php` snippet generator.
+- **WebRTC `iceTransportPolicy: "relay"` Support (`src/rtc/types.ts`, `src/rtc/iceConfig.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/rtc/signalingClient.ts`)**:
+  - Propagates `ice_transport_policy` from `join_room` directly into `RTCPeerConnection` and strips non-TURN entries via `filterIceServersForPolicy()` whenever `relay` mode is active.
+- **PHP Backend API & `array_replace_recursive` Fix (`server-php/api/SignalingService.php`, `server-php/api/bootstrap.php`, `server-php/api/index.php`, `server-php/api/preflight.php`, `server-php/config.example.php`)**:
+  - Added `get_network_config` and rate-limited `save_network_config` endpoints with admin password verification, external STUN rejection in Private mode, and strict non-exposure of `turn_shared_secret`.
+  - Fixed `meetdx_load_config()` so setting `'ice_servers' => []` or `null` in `config.php` cleanly clears default Google STUN instead of retaining it via `array_replace_recursive()`.
+
+### CI & Regression Tests (185 Representative-OS Tests)
+- **PHP 8.2 / SQLite integration tests (37 / +3)**: Added tests verifying explicit empty `ice_servers` override, Private mode persistence/Google STUN blocking/admin 401/secret redaction, and Closed Intranet LAN-only vs. forced TURN relay (`ice_transport_policy: "relay"`).
+- **Vitest unit tests (102 / +4)**: Added `src/rtc/iceConfig.test.ts` verifying `filterIceServersForPolicy("relay")`, `PeerLink` `iceTransportPolicy` propagation, and 3-mode `config.php` snippet generation.
+
 ## v0.3.4 (2026-12-24)
 Applied official MeetDX brand logos (Light/Dark variants), app icons, and favicons across Web, Windows, macOS, and Linux.
 

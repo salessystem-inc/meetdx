@@ -2,8 +2,10 @@ import type {
   CreateRoomResponse,
   HeartbeatResponse,
   JoinRoomResponse,
+  NetworkPolicyPublic,
   PollSignalsResponse,
   PreflightResponse,
+  SaveNetworkConfigRequest,
   SignalPayload,
   SignalType,
 } from "./types";
@@ -63,6 +65,34 @@ export class SignalingClient {
       throw new SignalingHttpError(`HTTP ${status}`, status, "PREFLIGHT_ERROR");
     }
     return data;
+  }
+
+  public async getNetworkConfig(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<NetworkPolicyPublic> {
+    return this.request<NetworkPolicyPublic>("index.php?action=get_network_config", {
+      method: "GET",
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+
+  public async saveNetworkConfig(
+    payload: SaveNetworkConfigRequest,
+    options?: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }
+  ): Promise<NetworkPolicyPublic> {
+    const { admin_secret, ...rest } = payload;
+    return this.request<NetworkPolicyPublic>("index.php?action=save_network_config", {
+      method: "POST",
+      adminSecret: admin_secret,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      body: rest as unknown as Record<string, unknown>,
+    });
   }
 
   public async createRoom(params: {
@@ -309,6 +339,7 @@ export class SignalingClient {
     init: {
       method: "GET" | "POST";
       token?: string;
+      adminSecret?: string;
       body?: Record<string, unknown>;
       signal?: AbortSignal;
       keepalive?: boolean;
@@ -322,6 +353,9 @@ export class SignalingClient {
     if (init.token) {
       headers["Authorization"] = `Bearer ${init.token}`;
       headers["X-MeetDX-Token"] = init.token;
+    }
+    if (init.adminSecret) {
+      headers["X-MeetDX-Admin-Secret"] = init.adminSecret;
     }
 
     const { ok, status, data } = await this.fetchJsonWithTimeout<

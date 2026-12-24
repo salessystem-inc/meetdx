@@ -45,6 +45,7 @@ export class PeerLink {
   public readonly role: NegotiationRole;
 
   private readonly iceServers: RTCIceServer[];
+  private readonly iceTransportPolicy: RTCIceTransportPolicy;
   private readonly callbacks: PeerLinkCallbacks;
   private readonly pcFactory: (config: RTCConfiguration) => RTCPeerConnection;
 
@@ -70,12 +71,14 @@ export class PeerLink {
     remotePeerId: string;
     role: NegotiationRole;
     iceServers: RTCIceServer[];
+    iceTransportPolicy?: RTCIceTransportPolicy;
     callbacks: PeerLinkCallbacks;
     pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   }) {
     this.remotePeerId = options.remotePeerId;
     this.role = options.role;
     this.iceServers = options.iceServers;
+    this.iceTransportPolicy = options.iceTransportPolicy ?? "all";
     this.callbacks = options.callbacks;
     this.pcFactory =
       options.pcFactory ?? ((cfg) => new RTCPeerConnection(cfg));
@@ -310,6 +313,7 @@ export class PeerLink {
 
     const pc = this.pcFactory({
       iceServers: this.iceServers,
+      iceTransportPolicy: this.iceTransportPolicy,
       iceCandidatePoolSize: 2,
     });
     this.pc = pc;

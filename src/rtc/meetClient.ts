@@ -1,5 +1,5 @@
 import { loadCoreRuntime, type CoreRuntime, type RoomSessionCore } from "./coreAdapter";
-import { normalizeIceServers } from "./iceConfig";
+import { filterIceServersForPolicy } from "./iceConfig";
 import { PeerLink } from "./peerLink";
 import {
   SignalingClient,
@@ -8,7 +8,9 @@ import {
 } from "./signalingClient";
 import type {
   DataChannelMessage,
+  IceTransportPolicyMode,
   JoinRoomResponse,
+  NetworkPolicyPublic,
   LocalMediaFlags,
   PeerRole,
   PeerSnapshot,
@@ -105,6 +107,8 @@ export class MeetClient {
   private localRole: PeerRole = "participant";
   private token = "";
   private iceServers: RTCIceServer[] = [];
+  private iceTransportPolicy: IceTransportPolicyMode = "all";
+  private networkPolicy: NetworkPolicyPublic | null = null;
   private pollIntervalMs = 400;
   private heartbeatIntervalMs = 5000;
   private locked = false;
@@ -138,6 +142,14 @@ export class MeetClient {
 
   public get peerId(): string {
     return this.localPeerId;
+  }
+
+  public get currentIceTransportPolicy(): IceTransportPolicyMode {
+    return this.iceTransportPolicy;
+  }
+
+  public get currentNetworkPolicy(): NetworkPolicyPublic | null {
+    return this.networkPolicy;
   }
 
   public get role(): PeerRole {
@@ -200,7 +212,14 @@ export class MeetClient {
     this.localPeerId = joined.peer_id;
     this.localRole = joined.role;
     this.token = joined.token;
-    this.iceServers = normalizeIceServers(joined.ice_servers);
+    this.iceTransportPolicy = joined.ice_transport_policy === "relay" ? "relay" : "all";
+    this.networkPolicy = joined.network_policy ?? null;
+    this.iceServers = filterIceServersForPolicy(joined.ice_servers, this.iceTransportPolicy);
+    if (this.iceTransportPolicy === "relay" && this.iceServers.length === 0) {
+      throw new Error(
+        "Closed Intranet forced TURN relay is enabled, but no valid TURN server was provided by the server."
+      );
+    }
     this.pollIntervalMs = Math.max(200, joined.poll_interval_ms || 400);
     this.heartbeatIntervalMs = Math.max(2000, joined.heartbeat_interval_ms || 5000);
     this.locked = joined.locked;
@@ -647,6 +666,7 @@ export class MeetClient {
         remotePeerId: addedId,
         role,
         iceServers: this.iceServers,
+        iceTransportPolicy: this.iceTransportPolicy,
         pcFactory: this.pcFactory,
         callbacks: {
           sendSignal: async (toPeerId, type, payload) => {

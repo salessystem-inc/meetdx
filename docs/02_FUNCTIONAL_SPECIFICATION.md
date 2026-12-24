@@ -54,3 +54,16 @@
 - **Web 版:**
   - 録画中（Active）・停止処理中（Finalizing）・保持済み（Retained）の合算容量を 512 MiB（最大 3 件）以内で一元管理し、未保存の保持録画を無通知で削除しません。
   - 終了時は「ダウンロード開始（`download_started` / `partial_download_started`）」として通知し、ブラウザダイアログをキャンセルした場合でもバナーから「再ダウンロード」および確認ダイアログ付き「解放」を行えます。未保存録画保持中のタブ離脱時は `beforeunload` 警告を表示します。
+
+
+---
+
+## 6. 通信経路・3 モード管理（v0.4.0〜）
+
+ロビー画面の「現在の通信経路」カードおよび設定モーダルから、PHP ファイルを直接編集せず以下の 3 モードを切り替えられます（SQLite `meta` へ管理者認証付きで永続化、`config.php` で `allow_ui_network_config => false` による固定運用も可能）。
+
+| モード | STUN | メディア経路 |
+| :--- | :--- | :--- |
+| **標準モード (`standard`)** | Google STUN 利用 | P2P 直接通信（＋任意で自社 TURN） |
+| **プライベートモード (`private`)** | 公開 STUN 拒否・自社 STUN のみ | P2P 直接通信＋自社 TURN（推奨） |
+| **完全閉域モード (`closed`)** | 外部 STUN 完全無効 | 社内 LAN/VPN 直接通信、または自社 TURN 強制中継（`iceTransportPolicy: "relay"`） |

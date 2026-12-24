@@ -1,3 +1,46 @@
+export type NetworkRoutingMode = "standard" | "private" | "closed";
+export type IceTransportPolicyMode = "all" | "relay";
+
+export interface NetworkPolicySummary {
+  signaling: "self_hosted";
+  stun: "google" | "self_hosted" | "disabled";
+  media: "p2p_direct" | "p2p_with_turn" | "turn_relay_forced";
+}
+
+export interface NetworkPolicyPublic {
+  ok?: boolean;
+  mode: NetworkRoutingMode;
+  ice_transport_policy: IceTransportPolicyMode;
+  force_turn_relay: boolean;
+  external_stun_used: boolean;
+  external_stun_urls: string[];
+  stun_urls: string[];
+  turn_enabled: boolean;
+  turn_urls: string[];
+  turn_ttl_sec: number;
+  turn_secret_configured: boolean;
+  source: "database" | "config";
+  ui_editable?: boolean;
+  admin_configured: boolean;
+  admin_managed_by_config: boolean;
+  summary: NetworkPolicySummary;
+  server_time?: number;
+}
+
+export interface SaveNetworkConfigRequest {
+  mode?: NetworkRoutingMode;
+  stun_urls?: string[];
+  turn_enabled?: boolean;
+  turn_urls?: string[];
+  turn_shared_secret?: string;
+  clear_turn_secret?: boolean;
+  turn_ttl_sec?: number;
+  force_turn_relay?: boolean;
+  reset_to_config?: boolean;
+  admin_secret?: string;
+  new_admin_secret?: string;
+}
+
 export type PeerRole = "host" | "participant";
 export type NegotiationRole = "polite" | "impolite";
 export type PollCadence = "fast_signaling" | "idle_heartbeat";
@@ -121,6 +164,7 @@ export interface PreflightResponse {
       note: string;
     };
   };
+  network_policy?: NetworkPolicyPublic | null;
   server_time: number;
 }
 
@@ -146,6 +190,8 @@ export interface JoinRoomResponse {
   locked: boolean;
   peers: PeerSnapshot[];
   ice_servers: RTCIceServer[];
+  ice_transport_policy?: IceTransportPolicyMode;
+  network_policy?: NetworkPolicyPublic;
   sfu: { enabled: boolean; endpoint?: string };
   poll_interval_ms: number;
   heartbeat_interval_ms: number;

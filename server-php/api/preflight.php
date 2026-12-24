@@ -19,9 +19,10 @@ try {
 
     $dbPath     = (string) $config['db_path'];
     $dataDir    = dirname($dbPath);
-    $dbWritable = false;
-    $walMode    = '';
-    $dbError    = '';
+    $dbWritable    = false;
+    $walMode       = '';
+    $dbError       = '';
+    $networkPolicy = null;
 
     // Only create/open SQLite DB when storage location is verified safe (fail closed)
     if ($pdoSqlite && $storageSafe) {
@@ -30,6 +31,7 @@ try {
             $service = new SignalingService($pdo, $config);
             $health = $service->health();
             $walMode = (string) ($health['journal_mode'] ?? '');
+            $networkPolicy = $health['network_policy'] ?? null;
             $dbWritable = is_writable($dataDir) && is_file($dbPath);
         } catch (Throwable $e) {
             $dbError = $e->getMessage();
@@ -53,7 +55,8 @@ try {
             'storage_protection' => $storageProtection,
             'db_migration'       => $config['_db_migration'] ?? ['migrated' => false, 'from' => null, 'error' => null],
         ],
-        'server_time' => time(),
+        'network_policy' => $networkPolicy,
+        'server_time'    => time(),
     ], $ready ? 200 : 503);
 } catch (Throwable $e) {
     meetdx_handle_exception($e);

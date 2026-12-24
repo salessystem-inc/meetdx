@@ -54,3 +54,16 @@
 - **Web Edition:**
   - Enforces a unified 512 MiB budget (max 3 retained recordings) across Active, Finalizing, and Retained recordings without silently evicting unsaved recordings.
   - Distinguishes `download_started` / `partial_download_started` from native disk save, retains Blob URLs idempotently for re-download until confirmed release, and warns on `beforeunload` while unsaved recordings remain.
+
+
+---
+
+## 6. 3-Mode Network Routing & Admin UI (v0.4.0+)
+
+Administrators can inspect the active communication path and switch between 3 modes directly from the Lobby UI without editing PHP files (persisted in SQLite `meta` behind administrator authentication, or lockable to `config.php` via `allow_ui_network_config => false`):
+
+| Mode | STUN | Media Path |
+| :--- | :--- | :--- |
+| **Standard (`standard`)** | Google STUN | Direct P2P (+ optional self-hosted TURN) |
+| **Private (`private`)** | Public STUN blocked; self-hosted STUN only | Direct P2P + self-hosted TURN (Recommended) |
+| **Closed Intranet (`closed`)** | External STUN disabled | LAN/VPN direct only, or forced self-hosted TURN relay (`iceTransportPolicy: "relay"`) |

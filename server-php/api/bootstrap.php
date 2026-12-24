@@ -17,6 +17,22 @@ function meetdx_load_config(?string $baseDir = null, ?string $documentRoot = nul
         $custom = require $customFile;
         if (is_array($custom)) {
             $defaults = array_replace_recursive($defaults, $custom);
+            // v0.4.0: Prevent array_replace_recursive() from preserving default Google STUN / example TURN URLs
+            // when config.php explicitly specifies `'ice_servers' => []`, `null`, or a custom list!
+            if (array_key_exists('ice_servers', $custom)) {
+                $defaults['ice_servers'] = is_array($custom['ice_servers'])
+                    ? array_values($custom['ice_servers'])
+                    : [];
+            }
+            if (
+                isset($custom['turn'])
+                && is_array($custom['turn'])
+                && array_key_exists('urls', $custom['turn'])
+            ) {
+                $defaults['turn']['urls'] = is_array($custom['turn']['urls'])
+                    ? array_values($custom['turn']['urls'])
+                    : [];
+            }
         }
     }
 
@@ -2406,7 +2422,7 @@ function meetdx_apply_http_headers(array $config): void
     header('X-Content-Type-Options: nosniff');
     header('Access-Control-Allow-Origin: ' . $origin);
     header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
-    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-MeetDX-Token');
+    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-MeetDX-Token, X-MeetDX-Admin-Secret');
 
     if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
         http_response_code(204);
@@ -2438,6 +2454,15 @@ function meetdx_read_json_body(int $maxBytes = 131072): array
     }
 
     return $decoded;
+}
+
+function meetdx_extract_admin_secret(): string
+{
+    $hdr = $_SERVER['HTTP_X_MEETDX_ADMIN_SECRET'] ?? '';
+    if (is_string($hdr) && trim($hdr) !== '') {
+        return trim($hdr);
+    }
+    return '';
 }
 
 function meetdx_extract_bearer_token(): string
