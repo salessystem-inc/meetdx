@@ -8,7 +8,7 @@
 
 MeetDX is a self-hosted open-source online meeting system that connects browser-based Web clients and native desktop applications (Tauri v2 + Rust) through a shared PHP 8.2+ and SQLite (WAL mode) signaling backend requiring no persistent server daemon.
 
-- **Current Version:** `v0.4.9`
+- **Current Version:** `v0.4.10`
 - **License:** MIT License
 - **Repository:** https://github.com/salessystem-inc/meetdx
 

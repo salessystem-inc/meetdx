@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.4.10 (2026-12-25)
+- **Fix microtask synchronization in P2-03 Vitest test (`src/rtc/iceConfig.test.ts`)**: Replaced two bare `await Promise.resolve()` ticks with an explicit `oldAnswerStarted` promise resolved inside `pc0.createAnswer()`, ensuring `resolveOldAnswer` is deterministically initialized before the newer generation offer runs.
+
 ## v0.4.9 (2026-12-24)
 Resolved all **5 P2 issues** from the v0.4.8 review (0 P0 / 0 P1) with a unified recovery, signaling ACK, SDP generation ownership, and policy validation architecture—plus a real `coturn` stop/restart automatic recovery Playwright E2E test.
 

@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.10 (2026-12-25)
+- **P2-03 Vitest テストのマイクロタスク同期修正 (`src/rtc/iceConfig.test.ts`)**: `P2-03 (v0.4.9)` テストで `await Promise.resolve()` 2 回では `enqueueSdpWork`・`setRemoteDescription`・`flushPendingIce` 経由の `pc0.createAnswer()` 到達前に新世代 `offer` へ進み `resolveOldAnswer is not a function` が発生していた問題を、明示的な `oldAnswerStarted` Promise 待機へ置き換えて解消。
+
 ## v0.4.9 (2026-12-24)
 v0.4.8 徹底レビュー（P0: 0 件・P1: 0 件）で指摘された通信復旧・TURN 認証更新・SDP 世代競合・シグナル ACK・`config.php` 厳格検証の **P2 全 5 件** を共通の復旧アーキテクチャで根本修正し、さらに実 `coturn` 停止・再起動後の自動復旧 E2E テストを追加したリリースです。
 

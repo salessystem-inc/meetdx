@@ -1373,6 +1373,10 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
 
   it("P2-03 (v0.4.9): delayed old-generation SDP createAnswer resolving AFTER newer generation completes NEVER sends OLD_ANSWER", async () => {
     let resolveOldAnswer!: (ans: RTCSessionDescriptionInit) => void;
+    let markOldAnswerStarted!: () => void;
+    const oldAnswerStarted = new Promise<void>((resolve) => {
+      markOldAnswerStarted = resolve;
+    });
     const sentAnswers: Array<{ sdp: string; generation: number }> = [];
     let pcIndex = 0;
 
@@ -1397,6 +1401,7 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
           if (myIdx === 0) {
             return new Promise<RTCSessionDescriptionInit>((resolve) => {
               resolveOldAnswer = resolve;
+              markOldAnswerStarted();
             });
           }
           return Promise.resolve({ type: "answer" as const, sdp: "NEW_ANSWER" });
@@ -1441,8 +1446,7 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
       payload: { sdp: "OLD_OFFER", type: "offer", generation: 0, protocol_version: 2 },
       created_at: 1000,
     });
-    await Promise.resolve();
-    await Promise.resolve();
+    await oldAnswerStarted;
 
     // 2. Newer gen=1 offer arrives -> rebuilds pc1 and sends NEW_ANSWER (gen=1)
     const newResult = await link.handleSignal({
