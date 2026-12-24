@@ -635,6 +635,7 @@ export class MeetClient {
 
     const abort = new AbortController();
     this.inFlightAbort = abort;
+    let nextDelayOverrideMs: number | undefined = undefined;
 
     try {
       if (cadence === "fast_signaling") {
@@ -717,7 +718,7 @@ export class MeetClient {
             this.signalingGraceUntil,
             Date.now() + SIGNALING_GRACE_MS
           );
-          this.scheduleNextTick(0);
+          nextDelayOverrideMs = 0;
           return;
         }
       }
@@ -739,7 +740,7 @@ export class MeetClient {
         this.inFlightAbort = null;
       }
       if (this.running) {
-        this.scheduleNextTick();
+        this.scheduleNextTick(nextDelayOverrideMs);
       }
     }
   }

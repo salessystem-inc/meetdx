@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.8 (2026-12-24)
+- **実 `coturn` 短命 TTL（60 秒）E2E テストの接続待機順序修正 (`e2e/meeting.spec.ts`)**: 遅着参加ゲストの入室直後に `participants-chip`（HTTP シグナリング検知）だけでチャット送信してしまい、WebRTC TURN 中継と DataChannel 開通前にメッセージが送出されていたタイミング不具合を修正。`remote-video-tile` の `turn-relay` 確認および双方の `cadence-chip`（`idle_heartbeat`）到達を待ってからチャット送信を検証する順序へ改善。
+- **ハートビート復帰時の即時ポーリング改善 (`src/rtc/meetClient.ts`)**: `heartbeat` が遅着参加者または未読シグナルを検知した際の 0ms 即時ポーリング指定が `finally` 節の `scheduleNextTick()` に上書きされないよう `nextDelayOverrideMs` で保持し、遅着参加時のハンドシェイク初動を高速化。
+
 ## v0.4.7 (2026-12-24)
 - **保留シグナル ACK 境界の厳格化 (`src/rtc/meetClient.ts`)**: `advancePendingAckSafely()` が `minUnprocessedId - 1` 単体ではなく `Math.min(highestHandledSignalId, minUnprocessedId - 1)` を使うよう修正し、未処理のシグナル ID を推測的に ACK しない動作を徹底。さらに `flushingSignalIds` を導入し、保留シグナルの非同期フラッシュ完了前に別ポーリングが先行 ACK してしまう競合窓も解消。
 

@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.4.8 (2026-12-24)
+- **Fix chat send synchronization in real `coturn` short-TTL E2E test (`e2e/meeting.spec.ts`)**: Waited for `turn-relay` telemetry on `remote-video-tile` and `idle_heartbeat` cadence on both peers before sending the DataChannel chat message, preventing premature send while ICE/DTLS was still negotiating after a late join.
+- **Preserve immediate 0ms poll wake on heartbeat peer/signal detection (`src/rtc/meetClient.ts`)**: Passed `nextDelayOverrideMs` into the `finally` `scheduleNextTick()` call so waking from `idle_heartbeat` on late joiners does not get reset to the 400ms poll interval.
+
 ## v0.4.7 (2026-12-24)
 - **Tighten buffered-signal ACK boundary (`src/rtc/meetClient.ts`)**: Updated `advancePendingAckSafely()` to cap `pendingAckId` at `Math.min(highestHandledSignalId, minUnprocessedId - 1)` so unreceived/unprocessed signal IDs are never speculatively ACKed, and tracked `flushingSignalIds` so signals remain protected against premature ACK while `flushBufferedSignalsForPeer()` awaits `handleSignal()`.
 
