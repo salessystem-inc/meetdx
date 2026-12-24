@@ -103,11 +103,27 @@ final class SignalingService
         $modeStmt = $this->pdo->query('PRAGMA journal_mode;');
         $mode = (string) $modeStmt->fetchColumn();
         $modeStmt->closeCursor();
+
+        $policyHealth = ['ok' => true, 'state' => 'valid', 'error' => ''];
+        $networkPolicy = null;
+        try {
+            $networkPolicy = $this->getNetworkConfigPublic();
+        } catch (ApiException $e) {
+            $state = $e->errorCode === 'NETWORK_POLICY_IO_ERROR' ? 'io_error' : 'corrupt';
+            $policyHealth = [
+                'ok'    => false,
+                'state' => $state,
+                'code'  => $e->errorCode,
+                'error' => $e->getMessage(),
+            ];
+        }
+
         return [
-            'ok'             => true,
-            'journal_mode'   => strtolower($mode),
-            'network_policy' => $this->getNetworkConfigPublic(),
-            'server_time'    => time(),
+            'ok'                    => $policyHealth['ok'],
+            'journal_mode'          => strtolower($mode),
+            'network_policy'        => $networkPolicy,
+            'network_policy_health' => $policyHealth,
+            'server_time'           => time(),
         ];
     }
 
@@ -314,6 +330,8 @@ final class SignalingService
                 'peers'                 => $this->listPeers($roomId),
                 'ice_servers'           => $iceBundle['ice_servers'],
                 'ice_transport_policy'  => $iceBundle['ice_transport_policy'],
+                'policy_revision'       => $iceBundle['policy_revision'],
+                'turn_expires_at'       => $iceBundle['turn_expires_at'],
                 'network_policy'        => $iceBundle['network_policy'],
                 'sfu'                   => $this->config['sfu'] ?? ['enabled' => false],
                 'poll_interval_ms'      => (int) ($this->config['poll_interval_ms'] ?? 400),
@@ -657,13 +675,16 @@ final class SignalingService
 
         $room = $this->fetchRoomOrFail($roomId);
 
+        $policyRevision = $this->getActivePolicyRevision();
+
         return [
-            'ok'          => true,
-            'signals'     => $signals,
-            'last_id'     => $lastId,
-            'peers'       => $this->listPeers($roomId),
-            'locked'      => ((int) $room['locked']) === 1,
-            'server_time' => $now,
+            'ok'              => true,
+            'signals'         => $signals,
+            'last_id'         => $lastId,
+            'peers'           => $this->listPeers($roomId),
+            'locked'          => ((int) $room['locked']) === 1,
+            'policy_revision' => $policyRevision,
+            'server_time'     => $now,
         ];
     }
 
@@ -699,11 +720,14 @@ final class SignalingService
         $pendingSignals = (int) $pendingStmt->fetchColumn();
         $pendingStmt->closeCursor();
 
+        $policyRevision = $this->getActivePolicyRevision();
+
         return [
             'ok'              => true,
             'peers'           => $this->listPeers($roomId),
             'locked'          => ((int) $room['locked']) === 1,
             'pending_signals' => $pendingSignals,
+            'policy_revision' => $policyRevision,
             'server_time'     => $now,
         ];
     }
@@ -802,22 +826,97 @@ final class SignalingService
     private const DEFAULT_GOOGLE_STUN_URL = 'stun:stun.l.google.com:19302';
     private const META_NETWORK_CONFIG_KEY = 'network_routing_config';
     private const META_ADMIN_SECRET_HASH_KEY = 'admin_secret_hash';
+    private const META_CONSUMED_SETUP_TOKEN_HASH_KEY = 'consumed_setup_token_hash';
 
     /**
-     * Public-safe summary of the active 3-mode network routing policy (NEVER exposes turn_shared_secret).
+     * Public-safe summary of the active 3-mode network routing policy.
+     * NEVER exposes admin_secret, admin_setup_token, or turn_shared_secret.
+     * Fails closed (503) if the persisted policy is corrupted or unreadable.
      *
      * @return array<string, mixed>
      */
     public function getNetworkConfigPublic(?int $now = null): array
     {
         $now ??= time();
-        $resolved = $this->resolveNetworkConfig();
+        $resolved = $this->resolveNetworkConfigStrict();
         return $this->formatNetworkPolicyPublic($resolved, $now);
     }
 
     /**
+     * Returns admin status metadata without resolving potentially corrupted policy JSON,
+     * allowing the UI to display safe recovery guidance when a 503 NETWORK_POLICY_CORRUPT occurs.
+     *
+     * @return array<string, mixed>
+     */
+    public function getAdminStatusPublic(): array
+    {
+        $allowUi = ($this->config['allow_ui_network_config'] ?? true) !== false;
+        $configAdminSecret = trim((string) ($this->config['admin_secret'] ?? ''));
+        $configSetupToken = trim((string) ($this->config['admin_setup_token'] ?? ''));
+
+        $dbAdminHash = $this->tryReadMetaValue(self::META_ADMIN_SECRET_HASH_KEY);
+        $consumedTokenHash = $this->tryReadMetaValue(self::META_CONSUMED_SETUP_TOKEN_HASH_KEY);
+
+        $adminManagedByConfig = $configAdminSecret !== '';
+        $adminConfigured = $adminManagedByConfig || ($dbAdminHash !== null && $dbAdminHash !== '');
+
+        $setupTokenConsumed = $configSetupToken !== ''
+            && $consumedTokenHash !== null
+            && hash_equals($consumedTokenHash, hash('sha256', $configSetupToken));
+
+        $adminSetupAvailable = !$adminConfigured
+            && strlen($configSetupToken) >= 16
+            && !$setupTokenConsumed;
+
+        $uiEditable = $allowUi && ($adminConfigured || $adminSetupAvailable);
+        $uiDisabledReason = null;
+        if (!$allowUi) {
+            $uiDisabledReason = 'config_locked';
+        } elseif (!$adminConfigured && !$adminSetupAvailable) {
+            $uiDisabledReason = $setupTokenConsumed ? 'setup_token_consumed' : 'admin_unconfigured';
+        }
+
+        return [
+            'ui_editable'             => $uiEditable,
+            'ui_disabled_reason'      => $uiDisabledReason,
+            'admin_configured'        => $adminConfigured,
+            'admin_managed_by_config' => $adminManagedByConfig,
+            'admin_setup_available'   => $adminSetupAvailable,
+        ];
+    }
+
+    /**
+     * P2-04 (v0.4.3): Authenticated ephemeral TURN credential refresh for active room peers.
+     * Also returns current policy_revision so clients detect mid-call policy changes.
+     *
+     * @return array<string, mixed>
+     */
+    public function refreshIceCredentials(
+        string $roomId,
+        string $peerId,
+        string $token,
+        ?int $now = null
+    ): array {
+        $now ??= time();
+        $roomId = $this->validateRoomId($roomId);
+        $this->authenticatePeer($roomId, $peerId, $token);
+        $iceBundle = $this->buildIceConfig($peerId, $now);
+
+        return [
+            'ok'                   => true,
+            'ice_servers'          => $iceBundle['ice_servers'],
+            'ice_transport_policy' => $iceBundle['ice_transport_policy'],
+            'policy_revision'      => $iceBundle['policy_revision'],
+            'turn_expires_at'      => $iceBundle['turn_expires_at'],
+            'network_policy'       => $iceBundle['network_policy'],
+            'server_time'          => $now,
+        ];
+    }
+
+    /**
      * Persists (or resets) 3-mode network routing configuration in SQLite `meta`.
-     * Authenticates the administrator BEFORE validating or mutating configuration.
+     * P1-01 (v0.4.3): Requires valid server-configured admin_secret, existing DB admin password,
+     * OR valid one-time admin_setup_token from config.php (open first-save registration abolished).
      *
      * @param array<string, mixed> $input
      * @return array<string, mixed>
@@ -825,7 +924,8 @@ final class SignalingService
     public function saveNetworkConfig(
         array $input,
         string $headerAdminSecret = '',
-        ?int $now = null
+        ?int $now = null,
+        string $headerSetupToken = ''
     ): array {
         $now ??= time();
 
@@ -838,23 +938,25 @@ final class SignalingService
         }
 
         $providedSecret = trim($headerAdminSecret !== '' ? $headerAdminSecret : (string) ($input['admin_secret'] ?? ''));
+        $providedSetupToken = trim($headerSetupToken !== '' ? $headerSetupToken : (string) ($input['setup_token'] ?? ''));
         $newAdminSecret = trim((string) ($input['new_admin_secret'] ?? ''));
         $resetToConfig = !empty($input['reset_to_config']);
 
         return $this->runImmediateTransaction(function () use (
             $input,
             $providedSecret,
+            $providedSetupToken,
             $newAdminSecret,
             $resetToConfig,
             $now
         ): array {
-            // 1. Authenticate administrator FIRST (fail-closed before any validation or write)
-            $this->verifyOrBootstrapAdminSecret($providedSecret, $newAdminSecret);
+            // 1. Authenticate administrator FIRST (never allow unauthenticated claim or validation probing)
+            $this->verifyOrBootstrapAdminSecret($providedSecret, $newAdminSecret, $providedSetupToken);
 
-            // 2. Optional reset back to config.php defaults
+            // 2. Optional reset back to config.php defaults (also recovers from corrupted DB policy)
             if ($resetToConfig) {
                 $this->deleteMetaValue(self::META_NETWORK_CONFIG_KEY);
-                $resolved = $this->resolveNetworkConfig();
+                $resolved = $this->resolveNetworkConfigStrict();
                 return $this->formatNetworkPolicyPublic($resolved, $now);
             }
 
@@ -901,10 +1003,21 @@ final class SignalingService
                 }
             }
 
-            $existing = $this->resolveNetworkConfig();
+            // Safely read prior secret & policy_version (tolerates corrupted DB row so admin can recover!)
+            $existingSecret = '';
+            $prevVersion = 0;
+            $dbInspect = $this->inspectDbNetworkConfig();
+            if ($dbInspect['state'] === 'valid' && isset($dbInspect['config'])) {
+                $existingSecret = (string) ($dbInspect['config']['turn_shared_secret'] ?? '');
+                $prevVersion = (int) ($dbInspect['config']['policy_version'] ?? 0);
+            } elseif ($dbInspect['state'] === 'absent') {
+                $turnCfg = is_array($this->config['turn'] ?? null) ? $this->config['turn'] : [];
+                $existingSecret = (string) ($turnCfg['shared_secret'] ?? '');
+            }
+
             $effectiveSecret = $clearTurnSecret
                 ? ''
-                : ($incomingTurnSecret !== '' ? $incomingTurnSecret : (string) $existing['turn_shared_secret']);
+                : ($incomingTurnSecret !== '' ? $incomingTurnSecret : $existingSecret);
 
             if ($forceTurnRelay && (!$turnEnabled || $turnUrls === [])) {
                 throw new ApiException(
@@ -931,6 +1044,7 @@ final class SignalingService
                 }
             }
 
+            $nextVersion = $prevVersion + 1;
             $stored = [
                 'mode'               => $mode,
                 'stun_urls'          => $stunUrls,
@@ -939,19 +1053,23 @@ final class SignalingService
                 'turn_shared_secret' => $effectiveSecret,
                 'turn_ttl_sec'       => $turnTtl,
                 'force_turn_relay'   => $forceTurnRelay,
+                'policy_version'     => $nextVersion,
                 'updated_at'         => $now,
             ];
 
             $encoded = json_encode($stored, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
             $this->writeMetaValue(self::META_NETWORK_CONFIG_KEY, $encoded);
 
-            $resolved = $this->resolveNetworkConfig();
+            $resolved = $this->resolveNetworkConfigStrict();
             return $this->formatNetworkPolicyPublic($resolved, $now);
         });
     }
 
-    private function verifyOrBootstrapAdminSecret(string $providedSecret, string $newAdminSecret): void
-    {
+    private function verifyOrBootstrapAdminSecret(
+        string $providedSecret,
+        string $newAdminSecret,
+        string $providedSetupToken
+    ): void {
         $configAdminSecret = trim((string) ($this->config['admin_secret'] ?? ''));
         $dbAdminHash = $this->readMetaValue(self::META_ADMIN_SECRET_HASH_KEY);
 
@@ -982,7 +1100,34 @@ final class SignalingService
             return;
         }
 
-        // First-time bootstrap (only when neither config.php admin_secret nor DB hash is set yet)
+        // P1-01 (v0.4.3): No existing admin password -> require a valid one-time admin_setup_token in config.php!
+        $configSetupToken = trim((string) ($this->config['admin_setup_token'] ?? ''));
+        if (strlen($configSetupToken) < 16) {
+            throw new ApiException(
+                'Administrator authentication is not configured. Set admin_secret or a 16+ char one-time admin_setup_token in server-php/config.php.',
+                403,
+                'ADMIN_SETUP_DISABLED'
+            );
+        }
+
+        $consumedHash = $this->readMetaValue(self::META_CONSUMED_SETUP_TOKEN_HASH_KEY);
+        $expectedTokenHash = hash('sha256', $configSetupToken);
+        if ($consumedHash !== null && hash_equals($consumedHash, $expectedTokenHash)) {
+            throw new ApiException(
+                'This one-time setup token has already been used. Configure admin_secret or a new admin_setup_token in config.php.',
+                403,
+                'SETUP_TOKEN_CONSUMED'
+            );
+        }
+
+        if ($providedSetupToken === '' || !hash_equals($configSetupToken, $providedSetupToken)) {
+            throw new ApiException(
+                'Valid one-time setup token from server-php/config.php is required for initial administrator setup.',
+                401,
+                'SETUP_TOKEN_INVALID'
+            );
+        }
+
         $initialSecret = $newAdminSecret !== '' ? $newAdminSecret : $providedSecret;
         if (strlen($initialSecret) < 8) {
             throw new ApiException(
@@ -991,6 +1136,9 @@ final class SignalingService
                 'ADMIN_SETUP_REQUIRED'
             );
         }
+
+        // Consume one-time setup token & persist hashed administrator password atomically
+        $this->writeMetaValue(self::META_CONSUMED_SETUP_TOKEN_HASH_KEY, $expectedTokenHash);
         $this->writeMetaValue(
             self::META_ADMIN_SECRET_HASH_KEY,
             password_hash($initialSecret, PASSWORD_DEFAULT)
@@ -998,47 +1146,160 @@ final class SignalingService
     }
 
     /**
-     * Resolves active network policy from SQLite `meta` (UI-managed) or `config.php` defaults.
+     * P1-03 (v0.4.3): Classifies SQLite `meta.network_routing_config` strictly into:
+     *   - `absent`   : No DB override saved
+     *   - `valid`    : Strictly schema-verified policy
+     *   - `corrupt`  : Broken JSON, unknown mode, invalid URIs, or inconsistent TURN/closed constraints
+     *   - `io_error` : SQLite read failure
+     *
+     * @return array{state: string, config?: array<string, mixed>, error?: string}
+     */
+    private function inspectDbNetworkConfig(): array
+    {
+        try {
+            $stmt = $this->pdo->prepare('SELECT value FROM meta WHERE key = :k');
+            $stmt->execute([':k' => self::META_NETWORK_CONFIG_KEY]);
+            $rawDb = $stmt->fetchColumn();
+            $stmt->closeCursor();
+        } catch (Throwable $e) {
+            return [
+                'state' => 'io_error',
+                'error' => 'Database read failed while loading network policy: ' . $e->getMessage(),
+            ];
+        }
+
+        if ($rawDb === false || $rawDb === null) {
+            return ['state' => 'absent'];
+        }
+        if (!is_string($rawDb) || trim($rawDb) === '') {
+            return ['state' => 'corrupt', 'error' => 'Stored network_routing_config is empty.'];
+        }
+
+        try {
+            $decoded = json_decode($rawDb, true, 16, JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            return ['state' => 'corrupt', 'error' => 'Corrupted JSON in network_routing_config: ' . $e->getMessage()];
+        }
+
+        if (!is_array($decoded)) {
+            return ['state' => 'corrupt', 'error' => 'network_routing_config JSON root must be an object.'];
+        }
+
+        $modeRaw = $decoded['mode'] ?? null;
+        if (!is_string($modeRaw) || !in_array($modeRaw, ['standard', 'private', 'closed'], true)) {
+            return ['state' => 'corrupt', 'error' => 'Unknown or missing mode in stored network_routing_config.'];
+        }
+        $mode = $modeRaw;
+
+        if (!isset($decoded['stun_urls']) || !is_array($decoded['stun_urls'])) {
+            return ['state' => 'corrupt', 'error' => 'Missing or invalid stun_urls array in stored network_routing_config.'];
+        }
+        if (!isset($decoded['turn_urls']) || !is_array($decoded['turn_urls'])) {
+            return ['state' => 'corrupt', 'error' => 'Missing or invalid turn_urls array in stored network_routing_config.'];
+        }
+        if (isset($decoded['turn_enabled']) && !is_bool($decoded['turn_enabled']) && !is_int($decoded['turn_enabled'])) {
+            return ['state' => 'corrupt', 'error' => 'Invalid turn_enabled type in stored network_routing_config.'];
+        }
+        if (isset($decoded['force_turn_relay']) && !is_bool($decoded['force_turn_relay']) && !is_int($decoded['force_turn_relay'])) {
+            return ['state' => 'corrupt', 'error' => 'Invalid force_turn_relay type in stored network_routing_config.'];
+        }
+
+        try {
+            $stunUrls = $this->sanitizeIceUrlList($decoded['stun_urls'], ['stun', 'stuns'], 'STUN');
+            $turnUrls = $this->sanitizeIceUrlList($decoded['turn_urls'], ['turn', 'turns'], 'TURN');
+        } catch (ApiException $e) {
+            return ['state' => 'corrupt', 'error' => 'Invalid ICE URI in stored network_routing_config: ' . $e->getMessage()];
+        }
+
+        $turnEnabled = !empty($decoded['turn_enabled']);
+        $forceTurnRelay = !empty($decoded['force_turn_relay']);
+        $turnSecret = isset($decoded['turn_shared_secret']) && is_string($decoded['turn_shared_secret'])
+            ? $decoded['turn_shared_secret']
+            : '';
+        $turnTtl = max(60, min(86400, (int) ($decoded['turn_ttl_sec'] ?? 600)));
+        $policyVersion = max(1, (int) ($decoded['policy_version'] ?? 1));
+
+        if ($mode === 'closed' && $stunUrls !== []) {
+            return ['state' => 'corrupt', 'error' => 'Closed mode policy in DB illegally contains STUN URLs.'];
+        }
+        if ($mode !== 'closed' && $forceTurnRelay) {
+            return ['state' => 'corrupt', 'error' => 'force_turn_relay is only valid in closed mode.'];
+        }
+        if ($mode === 'private') {
+            foreach ($stunUrls as $u) {
+                if ($this->isExternalPublicStunUrl($u)) {
+                    return ['state' => 'corrupt', 'error' => 'Private mode policy in DB contains forbidden public STUN URL.'];
+                }
+            }
+            if ($stunUrls === [] && (!$turnEnabled || $turnUrls === [])) {
+                return ['state' => 'corrupt', 'error' => 'Private mode policy in DB has neither self-hosted STUN nor TURN.'];
+            }
+        }
+        if ($forceTurnRelay && (!$turnEnabled || $turnUrls === [])) {
+            return ['state' => 'corrupt', 'error' => 'Forced TURN relay in DB lacks enabled TURN URLs.'];
+        }
+        if ($turnEnabled && ($turnUrls === [] || strlen($turnSecret) < 24)) {
+            return ['state' => 'corrupt', 'error' => 'Enabled TURN policy in DB lacks valid URLs or 24+ char shared_secret.'];
+        }
+
+        return [
+            'state'  => 'valid',
+            'config' => [
+                'mode'               => $mode,
+                'stun_urls'          => $stunUrls,
+                'turn_enabled'       => $turnEnabled,
+                'turn_urls'          => $turnUrls,
+                'turn_shared_secret' => $turnSecret,
+                'turn_ttl_sec'       => $turnTtl,
+                'force_turn_relay'   => $forceTurnRelay,
+                'policy_version'     => $policyVersion,
+                'source'             => 'database',
+                'static_extra_ice'   => [],
+            ],
+        ];
+    }
+
+    /**
+     * P1-02 & P1-03 (v0.4.3): Strictly resolves active network policy with fail-closed guarantees:
+     *   - When `allow_ui_network_config === false`, ignores SQLite DB completely and uses `config.php` ONLY!
+     *   - When `allow_ui_network_config !== false`, inspects DB: `corrupt` or `io_error` throws 503 fail-closed
+     *     (NEVER falls back to Google STUN / Standard mode!).
      *
      * @return array<string, mixed>
      */
-    private function resolveNetworkConfig(): array
+    private function resolveNetworkConfigStrict(): array
     {
-        $rawDb = $this->readMetaValue(self::META_NETWORK_CONFIG_KEY);
-        if ($rawDb !== null && $rawDb !== '') {
-            try {
-                $decoded = json_decode($rawDb, true, 16, JSON_THROW_ON_ERROR);
-                if (is_array($decoded)) {
-                    $mode = in_array($decoded['mode'] ?? '', ['standard', 'private', 'closed'], true)
-                        ? (string) $decoded['mode']
-                        : 'standard';
-                    $stunUrls = $this->extractSafeUrlsFromArray($decoded['stun_urls'] ?? [], ['stun', 'stuns']);
-                    if ($mode === 'closed') {
-                        $stunUrls = [];
-                    }
-                    $turnEnabled = !empty($decoded['turn_enabled']);
-                    $turnUrls = $this->extractSafeUrlsFromArray($decoded['turn_urls'] ?? [], ['turn', 'turns']);
-                    $turnSecret = (string) ($decoded['turn_shared_secret'] ?? '');
-                    $turnTtl = max(60, min(86400, (int) ($decoded['turn_ttl_sec'] ?? 600)));
-                    $forceTurnRelay = $mode === 'closed' && !empty($decoded['force_turn_relay']);
+        $allowUiConfig = ($this->config['allow_ui_network_config'] ?? true) !== false;
 
-                    return [
-                        'mode'               => $mode,
-                        'stun_urls'          => $stunUrls,
-                        'turn_enabled'       => $turnEnabled,
-                        'turn_urls'          => $turnUrls,
-                        'turn_shared_secret' => $turnSecret,
-                        'turn_ttl_sec'       => $turnTtl,
-                        'force_turn_relay'   => $forceTurnRelay,
-                        'source'             => 'database',
-                        'static_extra_ice'   => [],
-                    ];
-                }
-            } catch (JsonException) {
-                // Fall back to config.php defaults
+        if ($allowUiConfig) {
+            $dbState = $this->inspectDbNetworkConfig();
+            if ($dbState['state'] === 'valid' && isset($dbState['config'])) {
+                return $dbState['config'];
+            }
+            if ($dbState['state'] === 'corrupt') {
+                throw new ApiException(
+                    ($dbState['error'] ?? 'Stored network routing policy is corrupted.') . ' Administrator recovery required.',
+                    503,
+                    'NETWORK_POLICY_CORRUPT'
+                );
+            }
+            if ($dbState['state'] === 'io_error') {
+                throw new ApiException(
+                    $dbState['error'] ?? 'Failed to read network routing policy from database.',
+                    503,
+                    'NETWORK_POLICY_IO_ERROR'
+                );
             }
         }
 
+        return $this->resolveNetworkConfigFromPhpConfig();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function resolveNetworkConfigFromPhpConfig(): array
+    {
         $rawIce = is_array($this->config['ice_servers'] ?? null) ? $this->config['ice_servers'] : [];
         $allConfigStunUrls = [];
         $staticExtraIce = [];
@@ -1047,7 +1308,6 @@ final class SignalingService
                 continue;
             }
             $uList = is_array($entry['urls']) ? $entry['urls'] : [$entry['urls']];
-            $entryStuns = [];
             $entryNonStuns = [];
             foreach ($uList as $u) {
                 if (!is_string($u) || trim($u) === '') {
@@ -1055,7 +1315,6 @@ final class SignalingService
                 }
                 $trimmed = trim($u);
                 if (preg_match('/^stuns?:/i', $trimmed) === 1) {
-                    $entryStuns[] = $trimmed;
                     $allConfigStunUrls[] = $trimmed;
                 } else {
                     $entryNonStuns[] = $trimmed;
@@ -1076,6 +1335,14 @@ final class SignalingService
         $turnTtl = max(60, min(86400, (int) ($turn['ttl_sec'] ?? 600)));
 
         $explicitMode = strtolower(trim((string) ($this->config['network_mode'] ?? '')));
+        if ($explicitMode !== '' && !in_array($explicitMode, ['standard', 'private', 'closed'], true)) {
+            throw new ApiException(
+                sprintf('Invalid network_mode "%s" in config.php. Expected standard, private, or closed.', $explicitMode),
+                503,
+                'NETWORK_POLICY_CORRUPT'
+            );
+        }
+
         $hasExternalStun = false;
         foreach ($allConfigStunUrls as $u) {
             if ($this->isExternalPublicStunUrl($u)) {
@@ -1084,11 +1351,13 @@ final class SignalingService
             }
         }
 
-        if ($allConfigStunUrls === [] && $staticExtraIce === [] && !$turnEnabled) {
+        if ($explicitMode === 'closed') {
             $mode = 'closed';
-        } elseif ($explicitMode === 'closed') {
+        } elseif ($explicitMode === 'private') {
+            $mode = 'private';
+        } elseif ($allConfigStunUrls === [] && $staticExtraIce === [] && !$turnEnabled) {
             $mode = 'closed';
-        } elseif ($explicitMode === 'private' || (!$hasExternalStun && ($allConfigStunUrls !== [] || $turnEnabled || $staticExtraIce !== []))) {
+        } elseif (!$hasExternalStun && ($allConfigStunUrls !== [] || $turnEnabled || $staticExtraIce !== [])) {
             $mode = 'private';
         } else {
             $mode = 'standard';
@@ -1115,9 +1384,36 @@ final class SignalingService
             'turn_shared_secret' => $turnSecret,
             'turn_ttl_sec'       => $turnTtl,
             'force_turn_relay'   => $mode === 'closed' && $forceTurnRelay,
+            'policy_version'     => 0,
             'source'             => 'config',
             'static_extra_ice'   => $staticExtraIce,
         ];
+    }
+
+    /**
+     * @param array<string, mixed> $resolved
+     */
+    private function computePolicyRevision(array $resolved): string
+    {
+        $source = (string) ($resolved['source'] ?? 'config');
+        $ver = (int) ($resolved['policy_version'] ?? 0);
+        $fingerprintInput = json_encode([
+            'source'           => $source,
+            'policy_version'   => $ver,
+            'mode'             => (string) $resolved['mode'],
+            'force_turn_relay' => (bool) $resolved['force_turn_relay'],
+            'stun_urls'        => array_values((array) $resolved['stun_urls']),
+            'turn_enabled'     => (bool) $resolved['turn_enabled'],
+            'turn_urls'        => array_values((array) $resolved['turn_urls']),
+            'turn_ttl_sec'     => (int) $resolved['turn_ttl_sec'],
+        ], JSON_UNESCAPED_SLASHES);
+        $hash = substr(hash('sha256', (string) $fingerprintInput), 0, 12);
+        return ($source === 'database' ? 'db-v' . $ver : 'cfg') . '-' . $hash;
+    }
+
+    private function getActivePolicyRevision(): string
+    {
+        return $this->computePolicyRevision($this->resolveNetworkConfigStrict());
     }
 
     /**
@@ -1143,15 +1439,13 @@ final class SignalingService
             ? 'turn_relay_forced'
             : ($turnEnabled && $turnUrls !== [] ? 'p2p_with_turn' : 'p2p_direct');
 
-        $configAdminSecret = trim((string) ($this->config['admin_secret'] ?? ''));
-        $dbAdminHash = $this->readMetaValue(self::META_ADMIN_SECRET_HASH_KEY);
-        $adminManagedByConfig = $configAdminSecret !== '';
-        $adminConfigured = $adminManagedByConfig || ($dbAdminHash !== null && $dbAdminHash !== '');
-        $uiEditable = ($this->config['allow_ui_network_config'] ?? true) !== false;
+        $adminStatus = $this->getAdminStatusPublic();
+        $policyRevision = $this->computePolicyRevision($resolved);
 
         return [
             'ok'                      => true,
             'mode'                    => $mode,
+            'policy_revision'         => $policyRevision,
             'ice_transport_policy'    => $iceTransportPolicy,
             'force_turn_relay'        => $forceRelay,
             'external_stun_used'      => $externalStunUsed,
@@ -1162,9 +1456,11 @@ final class SignalingService
             'turn_ttl_sec'            => (int) $resolved['turn_ttl_sec'],
             'turn_secret_configured'  => strlen((string) $resolved['turn_shared_secret']) >= 24,
             'source'                  => (string) $resolved['source'],
-            'ui_editable'             => $uiEditable,
-            'admin_configured'        => $adminConfigured,
-            'admin_managed_by_config' => $adminManagedByConfig,
+            'ui_editable'             => (bool) $adminStatus['ui_editable'],
+            'ui_disabled_reason'      => $adminStatus['ui_disabled_reason'],
+            'admin_configured'        => (bool) $adminStatus['admin_configured'],
+            'admin_managed_by_config' => (bool) $adminStatus['admin_managed_by_config'],
+            'admin_setup_available'   => (bool) $adminStatus['admin_setup_available'],
             'summary'                 => [
                 'signaling' => 'self_hosted',
                 'stun'      => $stunRoute,
@@ -1175,13 +1471,19 @@ final class SignalingService
     }
 
     /**
-     * Builds authoritative ICE servers + `ice_transport_policy` for `joinRoom()`.
+     * Builds authoritative ICE servers, `ice_transport_policy`, `policy_revision`, and `turn_expires_at`.
      *
-     * @return array{ice_servers: array<int, array<string, mixed>>, ice_transport_policy: string, network_policy: array<string, mixed>}
+     * @return array{
+     *   ice_servers: array<int, array<string, mixed>>,
+     *   ice_transport_policy: string,
+     *   policy_revision: string,
+     *   turn_expires_at: ?int,
+     *   network_policy: array<string, mixed>
+     * }
      */
     private function buildIceConfig(string $peerId, int $now): array
     {
-        $resolved = $this->resolveNetworkConfig();
+        $resolved = $this->resolveNetworkConfigStrict();
         $mode = (string) $resolved['mode'];
         $forceRelay = (bool) $resolved['force_turn_relay'];
         $turnEnabled = (bool) $resolved['turn_enabled'];
@@ -1211,7 +1513,7 @@ final class SignalingService
             }
         }
 
-        // Preserve any static non-STUN (e.g. static TURN) entries from config.php unless overridden in DB
+        // Preserve any static non-STUN entries from config.php unless overridden in DB
         if (($resolved['source'] ?? '') === 'config' && $staticExtraIce !== []) {
             foreach ($staticExtraIce as $extra) {
                 $servers[] = $extra;
@@ -1219,6 +1521,7 @@ final class SignalingService
         }
 
         $iceTransportPolicy = 'all';
+        $turnExpiresAt = null;
         if ($turnEnabled && $turnUrls !== []) {
             if (strlen($secret) < 24) {
                 throw new ApiException(
@@ -1228,6 +1531,7 @@ final class SignalingService
                 );
             }
             $expires = $now + $ttl;
+            $turnExpiresAt = $expires;
             $safePeer = preg_replace('/[^A-Za-z0-9._-]/', '_', substr($peerId, 0, 80)) ?: 'meetdx';
             $username = $expires . ':' . $safePeer;
             $credential = base64_encode(hash_hmac('sha1', $username, $secret, true));
@@ -1250,10 +1554,14 @@ final class SignalingService
             $iceTransportPolicy = 'relay';
         }
 
+        $publicPolicy = $this->formatNetworkPolicyPublic($resolved, $now);
+
         return [
             'ice_servers'          => $servers,
             'ice_transport_policy' => $iceTransportPolicy,
-            'network_policy'       => $this->formatNetworkPolicyPublic($resolved, $now),
+            'policy_revision'      => (string) $publicPolicy['policy_revision'],
+            'turn_expires_at'      => $turnExpiresAt,
+            'network_policy'       => $publicPolicy,
         ];
     }
 
@@ -1273,7 +1581,6 @@ final class SignalingService
         }
 
         $schemeRegex = implode('|', $allowedSchemes);
-        // Format: <scheme>:<host|ipv4|[ipv6]>[:<port>][?transport=udp|tcp]
         $pattern = '/^(' . $schemeRegex . '):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::(\d{1,5}))?(?:\?(transport=(?:udp|tcp)))?$/i';
         if (preg_match($pattern, $uri, $m) !== 1) {
             throw new ApiException(
@@ -1409,6 +1716,15 @@ final class SignalingService
         $val = $stmt->fetchColumn();
         $stmt->closeCursor();
         return is_string($val) ? $val : null;
+    }
+
+    private function tryReadMetaValue(string $key): ?string
+    {
+        try {
+            return $this->readMetaValue($key);
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     private function writeMetaValue(string $key, string $value): void

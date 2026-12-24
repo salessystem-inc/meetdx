@@ -89,7 +89,21 @@ try {
             if ($method !== 'GET') {
                 throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
             }
-            meetdx_json_response($service->getNetworkConfigPublic());
+            try {
+                meetdx_json_response($service->getNetworkConfigPublic());
+            } catch (ApiException $e) {
+                if (in_array($e->errorCode, ['NETWORK_POLICY_CORRUPT', 'NETWORK_POLICY_IO_ERROR'], true)) {
+                    $adminStatus = $service->getAdminStatusPublic();
+                    meetdx_json_response(array_merge([
+                        'ok'           => false,
+                        'error'        => $e->errorCode,
+                        'message'      => $e->getMessage(),
+                        'policy_state' => $e->errorCode === 'NETWORK_POLICY_IO_ERROR' ? 'io_error' : 'corrupt',
+                        'server_time'  => time(),
+                    ], $adminStatus), $e->httpStatus);
+                }
+                throw $e;
+            }
 
         case 'save_network_config':
             if ($method !== 'POST') {
@@ -98,8 +112,25 @@ try {
             $limiter->enforce('save_network_config', 10, 300);
             $body = meetdx_read_json_body();
             meetdx_json_response(
-                $service->saveNetworkConfig($body, meetdx_extract_admin_secret())
+                $service->saveNetworkConfig(
+                    $body,
+                    meetdx_extract_admin_secret(),
+                    null,
+                    meetdx_extract_setup_token()
+                )
             );
+
+        case 'refresh_ice':
+            if ($method !== 'POST') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $limiter->enforce('refresh_ice', 30, 300);
+            $body = meetdx_read_json_body();
+            meetdx_json_response($service->refreshIceCredentials(
+                roomId: (string) ($body['room_id'] ?? ''),
+                peerId: (string) ($body['peer_id'] ?? ''),
+                token: meetdx_extract_bearer_token()
+            ));
 
         default:
             throw new ApiException('Unknown action', 404, 'UNKNOWN_ACTION');

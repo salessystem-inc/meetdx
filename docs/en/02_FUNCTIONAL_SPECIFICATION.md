@@ -66,4 +66,10 @@ Administrators can inspect the active communication path and switch between 3 mo
 | :--- | :--- | :--- |
 | **Standard (`standard`)** | Google STUN | Direct P2P (+ optional self-hosted TURN) |
 | **Private (`private`)** | Public STUN blocked; self-hosted STUN only | Direct P2P + self-hosted TURN (Recommended) |
-| **Closed Intranet (`closed`)** | External STUN disabled | LAN/VPN direct only, or forced self-hosted TURN relay (`iceTransportPolicy: "relay"`) |
+| **Closed Intranet (`closed`)** | External STUN disabled | Direct LAN/VPN communication, or forced self-hosted TURN relay (`iceTransportPolicy: "relay"`) |
+
+> [!IMPORTANT]
+> **Application Policy vs. Network-Layer Isolation (P2-02)**
+> - MeetDX network modes enforce **application-layer WebRTC ICE / STUN / TURN routing policy**. Disabling STUN alone does not prevent an endpoint with public routing from reaching external networks.
+> - For strict air-gapped or closed-network operation, combine Closed Intranet mode (with forced self-hosted TURN relay) with infrastructure controls: corporate LAN/VPN, outbound firewall rules, internal DNS, and hosting both the PHP signaling server and coturn inside the closed network.
+> - UI policy management requires either `admin_secret` or a one-time `admin_setup_token` (16+ chars) in `server-php/config.php` (read-only by default). Setting `allow_ui_network_config => false` strictly ignores SQLite overrides in favor of `config.php`, and corrupted DB policies fail closed with HTTP 503 instead of falling back to Google STUN.

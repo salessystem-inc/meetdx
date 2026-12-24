@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { MessageKey } from "../i18n/messages";
 import { buildPhpConfigSnippet } from "../rtc/iceConfig";
 import type {
+  NetworkPolicyCorruptInfo,
   NetworkPolicyPublic,
   NetworkRoutingMode,
   SaveNetworkConfigRequest,
@@ -21,6 +22,7 @@ import {
 export interface NetworkPolicyModalProps {
   open: boolean;
   policy: NetworkPolicyPublic | null;
+  corruptInfo?: NetworkPolicyCorruptInfo | null;
   saving: boolean;
   error: string;
   t: (key: MessageKey, params?: Record<string, string | number>) => string;
@@ -38,6 +40,7 @@ function parseLines(raw: string): string[] {
 export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
   open,
   policy,
+  corruptInfo = null,
   saving,
   error,
   t,
@@ -51,13 +54,13 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
   const [turnSecret, setTurnSecret] = useState("");
   const [turnTtl, setTurnTtl] = useState(600);
   const [forceTurnRelay, setForceTurnRelay] = useState(false);
+  const [setupToken, setSetupToken] = useState("");
   const [adminSecret, setAdminSecret] = useState("");
   const [newAdminSecret, setNewAdminSecret] = useState("");
   const [localError, setLocalError] = useState("");
   const [showSnippet, setShowSnippet] = useState(false);
   const [snippetCopied, setSnippetCopied] = useState(false);
 
-  // Prevent background policy refreshes from wiping edits after the user has interacted
   const wasOpenRef = useRef(false);
   const dirtyRef = useRef(false);
 
@@ -86,18 +89,17 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
       return;
     }
     if (!wasOpenRef.current) {
-      // Freshly opened modal: initialize all fields once
       wasOpenRef.current = true;
       dirtyRef.current = false;
       hydrateFromPolicy(policy);
       setTurnSecret("");
+      setSetupToken("");
       setAdminSecret("");
       setNewAdminSecret("");
       setLocalError("");
       setSnippetCopied(false);
       return;
     }
-    // Policy arrived asynchronously while modal is open: sync ONLY if user has not edited yet
     if (!dirtyRef.current && policy) {
       hydrateFromPolicy(policy);
     }
@@ -141,12 +143,23 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
 
   if (!open) return null;
 
-  const uiEditable = policy?.ui_editable !== false;
-  const isFirstAdminSetup = !policy?.admin_configured;
-  const canRotatePassword = Boolean(
-    policy?.admin_configured && !policy?.admin_managed_by_config
-  );
-  const canResetToConfig = Boolean(uiEditable && policy?.source === "database");
+  const metaSource = policy ?? corruptInfo;
+  const uiEditable = Boolean(metaSource?.ui_editable);
+  const uiDisabledReason = metaSource?.ui_disabled_reason ?? null;
+  const adminConfigured = Boolean(metaSource?.admin_configured);
+  const adminManagedByConfig = Boolean(metaSource?.admin_managed_by_config);
+  const adminSetupAvailable = Boolean(metaSource?.admin_setup_available);
+  const isFirstAdminSetup = !adminConfigured && adminSetupAvailable;
+  const canRotatePassword = adminConfigured && !adminManagedByConfig;
+  const canResetToConfig =
+    uiEditable && (policy?.source === "database" || Boolean(corruptInfo));
+
+  const disabledBannerText =
+    uiDisabledReason === "config_locked"
+      ? t("networkUiLockedHint")
+      : uiDisabledReason === "setup_token_consumed"
+        ? t("networkSetupTokenConsumedHint")
+        : t("networkAdminUnconfiguredHint");
 
   const handleSelectMode = (nextMode: NetworkRoutingMode) => {
     if (nextMode === mode) return;
@@ -180,7 +193,11 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
     if (!uiEditable) return;
     setLocalError("");
 
-    if (mode === "private" && parsedStun.length === 0 && (!effectiveTurnOn || parsedTurn.length === 0)) {
+    if (
+      mode === "private" &&
+      parsedStun.length === 0 &&
+      (!effectiveTurnOn || parsedTurn.length === 0)
+    ) {
       setLocalError(t("networkErrPrivateRequiresServer"));
       return;
     }
@@ -204,8 +221,13 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
       }
     }
 
+    const trimmedSetup = setupToken.trim();
     const trimmedAdmin = adminSecret.trim();
     if (isFirstAdminSetup) {
+      if (trimmedSetup.length < 16) {
+        setLocalError(t("networkErrSetupTokenRequired"));
+        return;
+      }
       if (trimmedAdmin.length < 8) {
         setLocalError(t("networkErrAdminSecretShort"));
         return;
@@ -230,7 +252,10 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
       turn_ttl_sec: Math.max(60, Math.min(86400, Number(turnTtl) || 600)),
       force_turn_relay: mode === "closed" && forceTurnRelay,
       ...(isFirstAdminSetup
-        ? { new_admin_secret: trimmedAdmin }
+        ? {
+            setup_token: trimmedSetup,
+            new_admin_secret: trimmedAdmin,
+          }
         : {
             admin_secret: trimmedAdmin,
             ...(canRotatePassword && trimmedNewAdmin
@@ -244,7 +269,24 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
   const handleResetToConfig = async () => {
     if (!canResetToConfig) return;
     setLocalError("");
+    const trimmedSetup = setupToken.trim();
     const trimmedAdmin = adminSecret.trim();
+    if (isFirstAdminSetup) {
+      if (trimmedSetup.length < 16) {
+        setLocalError(t("networkErrSetupTokenRequired"));
+        return;
+      }
+      if (trimmedAdmin.length < 8) {
+        setLocalError(t("networkErrAdminSecretShort"));
+        return;
+      }
+      await onSave({
+        reset_to_config: true,
+        setup_token: trimmedSetup,
+        new_admin_secret: trimmedAdmin,
+      });
+      return;
+    }
     if (trimmedAdmin.length === 0) {
       setLocalError(t("networkErrAdminSecretRequired"));
       return;
@@ -295,9 +337,16 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
           </button>
         </div>
 
+        {corruptInfo && (
+          <div className="banner error" data-testid="network-corrupt-modal-banner">
+            <strong>{t("networkCorruptTitle")}</strong>
+            <div>{t("networkCorruptHint")}</div>
+          </div>
+        )}
+
         {!uiEditable && (
           <div className="banner info" data-testid="network-ui-locked-banner">
-            {t("networkUiLockedHint")}
+            {disabledBannerText}
           </div>
         )}
 
@@ -383,6 +432,7 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
                 <strong className="net-flow-v">{previewMediaText}</strong>
               </div>
             </div>
+            <p className="net-field-hint">{t("networkActiveMeetingNote")}</p>
           </div>
 
           <div className="net-config-fields">
@@ -422,6 +472,7 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
                 <p className="net-field-hint">
                   {forceTurnRelay ? t("networkForceRelayHint") : t("networkClosedLanHint")}
                 </p>
+                <p className="net-field-hint">{t("networkClosedInfraNote")}</p>
               </div>
             ) : (
               <div className="net-turn-toggle-row">
@@ -514,12 +565,29 @@ export const NetworkPolicyModal: React.FC<NetworkPolicyModalProps> = ({
                 <strong>{t("networkAdminSectionTitle")}</strong>
               </div>
               <p className="net-field-hint">
-                {policy?.admin_managed_by_config
+                {adminManagedByConfig
                   ? t("networkAdminConfigHint")
                   : isFirstAdminSetup
-                    ? t("networkAdminBootstrapHint")
+                    ? t("networkSetupTokenHint")
                     : t("networkAdminPasswordLabel")}
               </p>
+              {isFirstAdminSetup && (
+                <label className="field">
+                  <span>{t("networkSetupTokenLabel")}</span>
+                  <input
+                    type="password"
+                    data-testid="network-setup-token-input"
+                    value={setupToken}
+                    onChange={(e) => {
+                      markDirty();
+                      setSetupToken(e.target.value);
+                    }}
+                    placeholder={t("networkSetupTokenPlaceholder")}
+                    required
+                    minLength={16}
+                  />
+                </label>
+              )}
               <label className="field">
                 <span>
                   {isFirstAdminSetup

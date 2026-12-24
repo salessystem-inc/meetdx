@@ -5,6 +5,7 @@ import type {
   NetworkPolicyPublic,
   PollSignalsResponse,
   PreflightResponse,
+  RefreshIceResponse,
   SaveNetworkConfigRequest,
   SignalPayload,
   SignalType,
@@ -15,12 +16,19 @@ export const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 export class SignalingHttpError extends Error {
   public readonly status: number;
   public readonly errorCode: string;
+  public readonly payload: Record<string, unknown> | null;
 
-  constructor(message: string, status: number, errorCode: string) {
+  constructor(
+    message: string,
+    status: number,
+    errorCode: string,
+    payload: Record<string, unknown> | null = null
+  ) {
     super(message);
     this.name = "SignalingHttpError";
     this.status = status;
     this.errorCode = errorCode;
+    this.payload = payload;
   }
 }
 
@@ -85,13 +93,33 @@ export class SignalingClient {
       timeoutMs?: number;
     }
   ): Promise<NetworkPolicyPublic> {
-    const { admin_secret, ...rest } = payload;
+    const { admin_secret, setup_token, ...rest } = payload;
     return this.request<NetworkPolicyPublic>("index.php?action=save_network_config", {
       method: "POST",
       adminSecret: admin_secret,
+      setupToken: setup_token,
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
       body: rest as unknown as Record<string, unknown>,
+    });
+  }
+
+  public async refreshIce(params: {
+    roomId: string;
+    peerId: string;
+    token: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<RefreshIceResponse> {
+    return this.request<RefreshIceResponse>("index.php?action=refresh_ice", {
+      method: "POST",
+      token: params.token,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+      body: {
+        room_id: params.roomId,
+        peer_id: params.peerId,
+      },
     });
   }
 
@@ -340,6 +368,7 @@ export class SignalingClient {
       method: "GET" | "POST";
       token?: string;
       adminSecret?: string;
+      setupToken?: string;
       body?: Record<string, unknown>;
       signal?: AbortSignal;
       keepalive?: boolean;
@@ -356,6 +385,9 @@ export class SignalingClient {
     }
     if (init.adminSecret) {
       headers["X-MeetDX-Admin-Secret"] = init.adminSecret;
+    }
+    if (init.setupToken) {
+      headers["X-MeetDX-Setup-Token"] = init.setupToken;
     }
 
     const { ok, status, data } = await this.fetchJsonWithTimeout<
@@ -376,7 +408,8 @@ export class SignalingClient {
       throw new SignalingHttpError(
         String(data?.message ?? `HTTP ${status}`),
         status,
-        String(data?.error ?? "HTTP_ERROR")
+        String(data?.error ?? "HTTP_ERROR"),
+        data ?? null
       );
     }
 

@@ -67,6 +67,10 @@ function classifyTerminalSignalingError(
       return { reason: "room_closed", message: err.message };
     case "UNAUTHORIZED":
       return { reason: "unauthorized", message: err.message };
+    case "NETWORK_POLICY_CORRUPT":
+    case "NETWORK_POLICY_IO_ERROR":
+    case "POLICY_CHANGED":
+      return { reason: "policy_changed", message: err.message };
     default:
       return null;
   }
@@ -109,6 +113,12 @@ export class MeetClient {
   private iceServers: RTCIceServer[] = [];
   private iceTransportPolicy: IceTransportPolicyMode = "all";
   private networkPolicy: NetworkPolicyPublic | null = null;
+  private policyRevision = "";
+  private turnExpiresAtSec: number | null = null;
+  private serverClockOffsetMs = 0;
+  private turnRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private refreshIceInFlight: Promise<boolean> | null = null;
+  private pendingPeerCreations = new Set<string>();
   private pollIntervalMs = 400;
   private heartbeatIntervalMs = 5000;
   private locked = false;
@@ -150,6 +160,14 @@ export class MeetClient {
 
   public get currentNetworkPolicy(): NetworkPolicyPublic | null {
     return this.networkPolicy;
+  }
+
+  public get currentPolicyRevision(): string {
+    return this.policyRevision;
+  }
+
+  public get currentTurnExpiresAtSec(): number | null {
+    return this.turnExpiresAtSec;
   }
 
   public get role(): PeerRole {
@@ -214,6 +232,10 @@ export class MeetClient {
     this.token = joined.token;
     this.iceTransportPolicy = joined.ice_transport_policy === "relay" ? "relay" : "all";
     this.networkPolicy = joined.network_policy ?? null;
+    this.policyRevision = joined.policy_revision ?? joined.network_policy?.policy_revision ?? "";
+    this.turnExpiresAtSec = typeof joined.turn_expires_at === "number" ? joined.turn_expires_at : null;
+    this.serverClockOffsetMs =
+      typeof joined.server_time === "number" ? joined.server_time * 1000 - Date.now() : 0;
     this.iceServers = filterIceServersForPolicy(joined.ice_servers, this.iceTransportPolicy);
     if (this.iceTransportPolicy === "relay" && this.iceServers.length === 0) {
       throw new Error(
@@ -247,6 +269,7 @@ export class MeetClient {
     this.running = true;
 
     this.reconcileRoomPeers(joined.peers);
+    this.scheduleTurnRefresh();
     this.scheduleNextTick(0);
 
     return joined;
@@ -465,6 +488,12 @@ export class MeetClient {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
+    if (this.turnRefreshTimer) {
+      clearTimeout(this.turnRefreshTimer);
+      this.turnRefreshTimer = null;
+    }
+    this.refreshIceInFlight = null;
+    this.pendingPeerCreations.clear();
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
     this.sessionAbort?.abort();
@@ -575,6 +604,9 @@ export class MeetClient {
           this.terminateSession("kicked", "You were removed from the room.");
           return;
         }
+        if (!this.checkPolicyRevisionOrTerminate(res.policy_revision)) {
+          return;
+        }
 
         this.lastAckedId = Math.max(this.lastAckedId, ackToSend);
         this.afterId = Math.max(this.afterId, res.last_id);
@@ -611,6 +643,9 @@ export class MeetClient {
 
         if (!res.peers.some((p) => p.peer_id === this.localPeerId)) {
           this.terminateSession("kicked", "You were removed from the room.");
+          return;
+        }
+        if (!this.checkPolicyRevisionOrTerminate(res.policy_revision)) {
           return;
         }
 
@@ -657,18 +692,51 @@ export class MeetClient {
     }
 
     for (const addedId of diff.added_peer_ids) {
-      if (addedId === this.localPeerId || this.peerLinks.has(addedId)) continue;
-      const role = this.coreRuntime.negotiationRole(this.localPeerId, addedId);
-      const peerAbort = new AbortController();
-      this.peerAbortControllers.set(addedId, peerAbort);
+      if (
+        addedId === this.localPeerId ||
+        this.peerLinks.has(addedId) ||
+        this.pendingPeerCreations.has(addedId)
+      ) {
+        continue;
+      }
+      if (this.needsTurnRefresh()) {
+        this.pendingPeerCreations.add(addedId);
+        void this.refreshIceCredentials(true)
+          .then((ok) => {
+            this.pendingPeerCreations.delete(addedId);
+            if (!ok || !this.running || this.peerLinks.has(addedId)) return;
+            this.createAndRegisterPeerLink(addedId);
+          })
+          .catch(() => {
+            this.pendingPeerCreations.delete(addedId);
+          });
+        continue;
+      }
+      this.createAndRegisterPeerLink(addedId);
+    }
 
-      const link = new PeerLink({
-        remotePeerId: addedId,
-        role,
-        iceServers: this.iceServers,
-        iceTransportPolicy: this.iceTransportPolicy,
-        pcFactory: this.pcFactory,
-        callbacks: {
+    this.events.onPeersChanged?.(this.getPeersSnapshot());
+    return diff.added_peer_ids;
+  }
+
+  private createAndRegisterPeerLink(addedId: string): void {
+    if (!this.running || !this.coreRuntime || this.peerLinks.has(addedId)) return;
+    const role = this.coreRuntime.negotiationRole(this.localPeerId, addedId);
+    const peerAbort = new AbortController();
+    this.peerAbortControllers.set(addedId, peerAbort);
+
+    const link = new PeerLink({
+      remotePeerId: addedId,
+      role,
+      iceServers: this.iceServers,
+      iceTransportPolicy: this.iceTransportPolicy,
+      pcFactory: this.pcFactory,
+      callbacks: {
+        prepareIceForRecovery: () => {
+          if (!this.running) return false;
+          if (!this.needsTurnRefresh()) return true;
+          return this.refreshIceCredentials(true);
+        },
           sendSignal: async (toPeerId, type, payload) => {
             await this.sendSignalWithRetry(toPeerId, type, payload);
           },
@@ -710,11 +778,133 @@ export class MeetClient {
           getLocalStreams: () => this.localStreams,
         },
       });
-      this.peerLinks.set(addedId, link);
+    this.peerLinks.set(addedId, link);
+  }
+
+  private estimatedServerNowSec(): number {
+    return Math.floor((Date.now() + this.serverClockOffsetMs) / 1000);
+  }
+
+  private needsTurnRefresh(leadSec = 60): boolean {
+    if (this.turnExpiresAtSec === null) return false;
+    return this.estimatedServerNowSec() >= this.turnExpiresAtSec - leadSec;
+  }
+
+  private checkPolicyRevisionOrTerminate(remoteRevision?: string): boolean {
+    if (
+      remoteRevision &&
+      this.policyRevision &&
+      remoteRevision !== this.policyRevision
+    ) {
+      this.terminateSession(
+        "policy_changed",
+        "Server network routing policy changed. Please rejoin the meeting under the updated policy."
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private scheduleTurnRefresh(): void {
+    if (this.turnRefreshTimer) {
+      clearTimeout(this.turnRefreshTimer);
+      this.turnRefreshTimer = null;
+    }
+    if (!this.running || this.turnExpiresAtSec === null) {
+      return;
+    }
+    const remainingSec = Math.max(1, this.turnExpiresAtSec - this.estimatedServerNowSec());
+    const refreshAfterSec = Math.max(1, Math.min(remainingSec - 60, Math.floor(remainingSec * 0.75)));
+    const delayMs = Math.max(1000, refreshAfterSec * 1000);
+    this.turnRefreshTimer = setTimeout(() => {
+      this.turnRefreshTimer = null;
+      if (!this.running) return;
+      void this.refreshIceCredentials(true);
+    }, delayMs);
+  }
+
+  /**
+   * P2-04 (v0.4.3): Refreshes ephemeral TURN credentials for the active peer and pushes them
+   * into all PeerLinks. Never downgrades `relay` to `all` on failure.
+   */
+  public async refreshIceCredentials(force = false): Promise<boolean> {
+    if (!this.running || !this.roomId || !this.localPeerId || !this.token) {
+      return false;
+    }
+    if (!force && !this.needsTurnRefresh()) {
+      return true;
+    }
+    if (this.refreshIceInFlight) {
+      return this.refreshIceInFlight;
     }
 
-    this.events.onPeersChanged?.(this.getPeersSnapshot());
-    return diff.added_peer_ids;
+    const work = (async (): Promise<boolean> => {
+      try {
+        const res = await this.signaling.refreshIce({
+          roomId: this.roomId,
+          peerId: this.localPeerId,
+          token: this.token,
+          signal: this.sessionAbort?.signal,
+          timeoutMs: this.signalRequestTimeoutMs,
+        });
+        if (!this.running) return false;
+        if (!this.checkPolicyRevisionOrTerminate(res.policy_revision)) {
+          return false;
+        }
+        const nextPolicy: IceTransportPolicyMode =
+          res.ice_transport_policy === "relay" ? "relay" : "all";
+        if (this.iceTransportPolicy === "relay" && nextPolicy !== "relay") {
+          this.terminateSession(
+            "policy_changed",
+            "Server network routing policy changed. Please rejoin the meeting under the updated policy."
+          );
+          return false;
+        }
+        const filtered = filterIceServersForPolicy(res.ice_servers, nextPolicy);
+        if (nextPolicy === "relay" && filtered.length === 0) {
+          this.events.onError?.(
+            new Error(
+              "Closed Intranet TURN credential refresh returned no valid TURN servers; refusing direct fallback."
+            )
+          );
+          return false;
+        }
+
+        this.iceServers = filtered;
+        this.iceTransportPolicy = nextPolicy;
+        this.turnExpiresAtSec =
+          typeof res.turn_expires_at === "number" ? res.turn_expires_at : null;
+        if (typeof res.server_time === "number") {
+          this.serverClockOffsetMs = res.server_time * 1000 - Date.now();
+        }
+        if (res.network_policy) {
+          this.networkPolicy = res.network_policy;
+        }
+
+        for (const link of this.peerLinks.values()) {
+          link.updateIceConfig(this.iceServers, this.iceTransportPolicy);
+        }
+        this.scheduleTurnRefresh();
+        return true;
+      } catch (err) {
+        if (!this.running) return false;
+        const terminal = classifyTerminalSignalingError(err);
+        if (terminal) {
+          this.terminateSession(terminal.reason, terminal.message);
+          return false;
+        }
+        // Fail-closed in relay mode: NEVER downgrade iceTransportPolicy to "all"!
+        this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+        return false;
+      } finally {
+        if (this.refreshIceInFlight === work) {
+          this.refreshIceInFlight = null;
+        }
+      }
+    })();
+
+    this.refreshIceInFlight = work;
+    return work;
   }
 
   private syncLocalMetadataToPeer(peerId: string): void {

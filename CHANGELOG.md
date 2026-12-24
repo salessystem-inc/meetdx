@@ -4,6 +4,33 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.4.3 (2026-12-24)
+v0.4.2 徹底レビューで指摘された通信ポリシー管理の **P1 全 3 件・P2 全 4 件** をすべて根本修正し、さらに GitHub Actions CI 上へ実 `coturn` サーバーを構築して実ブラウザによる強制 TURN 中継 E2E 検証を追加したセキュリティ強化リリースです。
+
+### P1：重大な不具合の修正
+- **P1-01 管理者初期設定の認証強化 (`server-php/api/SignalingService.php`, `bootstrap.php`, `index.php`, `config.example.php`, `src/components/NetworkPolicyModal.tsx`, `src/rtc/signalingClient.ts`)**:
+  - 管理者未設定時に誰でも最初の保存で管理者権限を取得できるオープン登録を廃止。未設定時は安全な閲覧専用（`ui_editable: false`・403 `ADMIN_SETUP_DISABLED`）へ変更。
+  - `config.php` へ静的な `admin_secret` または **1 回限りの `admin_setup_token`（16 文字以上）** を設定した場合のみ初回管理者登録を許可し、使用後はトークンの SHA-256 ハッシュを `meta.consumed_setup_token_hash` へ記録して再利用を恒久遮断。セットアップトークンは `X-MeetDX-Setup-Token` ヘッダーのみで送信。
+- **P1-02 `config.php` による通信ポリシー固定の厳密化 (`server-php/api/SignalingService.php`)**:
+  - `allow_ui_network_config => false` の場合、SQLite `meta` に過去の DB 設定が残っていても一切参照せず、`config.php` の設定のみを `get_network_config`・`health`・`preflight`・`join_room`・`refresh_ice` すべてへ一貫適用。
+- **P1-03 通信ポリシー異常時の Fail-Closed 保護 (`server-php/api/SignalingService.php`, `index.php`, `preflight.php`, `src/rtc/networkPolicySync.ts`, `src/App.tsx`)**:
+  - SQLite 内の `network_routing_config` を `absent` / `valid` / `corrupt` / `io_error` の 4 状態へ厳密分類し、JSON 破損・未知の `mode`・不正 STUN/TURN URI・閉域モードへの STUN 混入等を検出した場合は Google STUN を含む標準モードへフォールバックせず HTTP 503（`NETWORK_POLICY_CORRUPT` / `NETWORK_POLICY_IO_ERROR`）で新規入室および接続再構築を安全に拒否。`preflight.php` も `ready: false`（503）を返却し、管理 UI から認証済み管理者が復旧・リセットできる導線を提供。
+
+### P2：重要な不具合の修正
+- **P2-01 参加中の通信ポリシー変更検知 (`server-php/api/SignalingService.php`, `src/rtc/meetClient.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - 通信ポリシーへ決定論的な `policy_revision` を導入し、`join_room`・`poll`・`heartbeat`・`refresh_ice` すべてへ付与。会議中に管理者がポリシーを変更した場合、参加中の `MeetClient` が即座に差分を検知して `policy_changed` で安全終了・再入室を案内し、旧ポリシーでの ICE 再接続や新規ピア接続を遮断。
+- **P2-02 完全閉域モードの仕様・運用要件の明確化 (`src/i18n/messages.ts`, `src/components/NetworkPolicyModal.tsx`, `README.md`, `README.en.md`, `docs/02_FUNCTIONAL_SPECIFICATION.md`, `docs/en/02_FUNCTIONAL_SPECIFICATION.md`)**:
+  - アプリケーション層の ICE / STUN / TURN 経路制御と、ネットワーク層の完全閉域化（社内 LAN・VPN・ファイアウォールアウトバウンド制限・社内 DNS・閉域網内 coturn 配置）の役割分担を UI および日英ドキュメントへ明記。
+- **P2-03 設定取得・保存・サーバー変更の競合防止 (`src/rtc/networkPolicySync.ts`, `src/App.tsx`)**:
+  - `NetworkPolicySyncController` を新設し、`refresh()`・`save()`・`setApiBaseUrl()` を単一の共有世代番号と `AbortController` で排他管理。保存開始時に古い取得を即時キャンセルし、保存後は対象サーバーの最新ポリシーを再取得して確定表示。
+- **P2-04 短命 TURN 認証情報の自動更新 (`server-php/api/SignalingService.php`, `index.php`, `src/rtc/signalingClient.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**:
+  - 認証済み参加者専用の `POST index.php?action=refresh_ice` API と `turn_expires_at` 返却を追加。`MeetClient` が TTL 期限接近時の予防的タイマー更新および ICE 再接続・遅着ピア生成前の事前更新を実施し、全 `PeerLink` へ新しい短命認証情報を反映（強制 TURN モードで更新失敗しても `all` へフォールバックせず Fail-Closed 維持）。
+
+### CI・回帰テスト＆実 `coturn` E2E 検証（代表 OS 計 201 件）
+- **PHP 8.2 / SQLite 結合テスト（43 件 / +4 件）**: 第三者による初回管理者乗っ取り拒否（403）、不正／使用済みセットアップトークン拒否（401/403）、`allow_ui_network_config=false` 時の旧 DB 無視、`corrupt` JSON／未知 `mode`／閉域 STUN 混入の 503 Fail-Closed＆管理者復旧、`policy_revision` 変更検知、`refresh_ice` 短命認証更新を検証。
+- **Vitest ユニットテスト（111 件 / +6 件）**: `src/rtc/networkPolicySync.test.ts`（3 件：保存後の遅延取得破棄・サーバー切替破棄・503 破損状態表示）と `src/rtc/iceConfig.test.ts`（+3 件：`X-MeetDX-Setup-Token` ヘッダー分離、通話中 `policy_revision` 変更検知、期限接近 TURN 更新＆失敗時 `relay` 非ダウングレード）を追加。
+- **Playwright WebRTC E2E（6 件 / +1 件、`.github/workflows/ci.yml` + `e2e/meeting.spec.ts`）**: CI の Ubuntu 環境へ実 `coturn`（`127.0.0.1:3478`）を構築し、1 回限りセットアップトークンで完全閉域＋強制 TURN 中継を設定後、2 台の実 Chromium ブラウザで `RTCPeerConnection` 設定（`iceTransportPolicy === "relay"`・Google STUN ゼロ）と実 `turn-relay` 経路でのチャット疎通を検証。
+
 ## v0.4.2 (2026-12-24)
 - **Vitest モック不足の修正 (`src/rtc/iceConfig.test.ts`)**: `defaults PeerLink iceTransportPolicy to 'all' when omitted for backward compatibility` テストの `pcFactory` モックに `createDataChannel` が不足していたため `TypeError: pc.createDataChannel is not a function` が発生していた問題を修正。
 

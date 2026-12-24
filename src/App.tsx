@@ -93,10 +93,13 @@ import {
 } from "./rtc/fileTransfer";
 import { loadCoreRuntime } from "./rtc/coreAdapter";
 import { MeetClient } from "./rtc/meetClient";
+import {
+  NetworkPolicySyncController,
+  type NetworkPolicySyncState,
+} from "./rtc/networkPolicySync";
 import { SignalingClient } from "./rtc/signalingClient";
 import type {
   DataChannelMessage,
-  NetworkPolicyPublic,
   NetworkRoutingMode,
   PeerState,
   PeerTelemetry,
@@ -298,11 +301,25 @@ export const App: React.FC = () => {
   const [screenSharePhase, setScreenSharePhase] = useState<ScreenSharePhase>("idle");
   const [sharePickerOpen, setSharePickerOpen] = useState(false);
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
-  const [networkPolicy, setNetworkPolicy] = useState<NetworkPolicyPublic | null>(null);
-  const [networkPolicyLoading, setNetworkPolicyLoading] = useState(false);
+  const [netSyncState, setNetSyncState] = useState<NetworkPolicySyncState>({
+    policy: null,
+    corruptInfo: null,
+    loading: false,
+    saving: false,
+    error: "",
+  });
   const [networkModalOpen, setNetworkModalOpen] = useState(false);
-  const [networkModalSaving, setNetworkModalSaving] = useState(false);
-  const [networkModalError, setNetworkModalError] = useState("");
+  const netSyncRef = useRef<NetworkPolicySyncController | null>(null);
+  if (!netSyncRef.current) {
+    netSyncRef.current = new NetworkPolicySyncController({
+      onStateChange: setNetSyncState,
+    });
+  }
+  const networkPolicy = netSyncState.policy;
+  const networkCorruptInfo = netSyncState.corruptInfo;
+  const networkPolicyLoading = netSyncState.loading;
+  const networkModalSaving = netSyncState.saving;
+  const networkModalError = netSyncState.error;
   const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
   const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
   const [recordingPhase, setRecordingPhase] = useState<RecordingPhase>("idle");
@@ -668,52 +685,28 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [sharePickerOpen, devicesModalOpen, networkModalOpen]);
 
-  const networkPolicyReqSeqRef = useRef(0);
-  const networkPolicyAbortRef = useRef<AbortController | null>(null);
-
   const refreshNetworkPolicy = useCallback(async (baseUrl: string) => {
-    const seq = ++networkPolicyReqSeqRef.current;
-    networkPolicyAbortRef.current?.abort();
-    const trimmed = baseUrl.trim();
-    if (!trimmed) {
-      networkPolicyAbortRef.current = null;
-      setNetworkPolicy(null);
-      setNetworkPolicyLoading(false);
-      return;
-    }
-    const abortCtrl = new AbortController();
-    networkPolicyAbortRef.current = abortCtrl;
-    setNetworkPolicyLoading(true);
-    try {
-      const api = new SignalingClient({ apiBaseUrl: trimmed });
-      const res = await api.getNetworkConfig({
-        signal: abortCtrl.signal,
-        timeoutMs: 6000,
-      });
-      if (networkPolicyReqSeqRef.current !== seq) return;
-      setNetworkPolicy(res);
-    } catch {
-      if (networkPolicyReqSeqRef.current !== seq) return;
-      setNetworkPolicy(null);
-    } finally {
-      if (networkPolicyReqSeqRef.current === seq) {
-        setNetworkPolicyLoading(false);
-      }
-    }
+    await netSyncRef.current?.refresh(baseUrl);
   }, []);
 
   useEffect(() => {
     if (inCall) return;
     const trimmed = apiBaseUrl.trim();
+    netSyncRef.current?.setApiBaseUrl(trimmed);
     if (!trimmed) {
-      setNetworkPolicy(null);
       return;
     }
     const timer = window.setTimeout(() => {
-      void refreshNetworkPolicy(trimmed);
+      void netSyncRef.current?.refresh(trimmed);
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [apiBaseUrl, inCall, refreshNetworkPolicy]);
+  }, [apiBaseUrl, inCall]);
+
+  useEffect(() => {
+    return () => {
+      netSyncRef.current?.dispose();
+    };
+  }, []);
 
   const networkModeLabel = useCallback(
     (mode: NetworkRoutingMode): string => {
@@ -725,7 +718,6 @@ export const App: React.FC = () => {
   );
 
   const handleOpenNetworkModal = () => {
-    setNetworkModalError("");
     setNetworkModalOpen(true);
     if (apiBaseUrl.trim()) {
       void refreshNetworkPolicy(apiBaseUrl);
@@ -733,26 +725,21 @@ export const App: React.FC = () => {
   };
 
   const handleSaveNetworkPolicy = async (payload: SaveNetworkConfigRequest) => {
-    if (!apiBaseUrl.trim()) {
-      setNetworkModalError(t("missingFieldsError"));
+    const sync = netSyncRef.current;
+    if (!sync || !apiBaseUrl.trim()) {
+      setError(t("missingFieldsError"));
       return;
     }
-    setNetworkModalError("");
-    setNetworkModalSaving(true);
     try {
-      const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
-      const updated = await api.saveNetworkConfig(payload);
-      setNetworkPolicy(updated);
+      const updated = await sync.save(apiBaseUrl, payload);
       setNetworkModalOpen(false);
       setNotice(
         payload.reset_to_config
           ? t("networkResetDoneNotice")
           : t("networkSavedNotice", { mode: networkModeLabel(updated.mode) })
       );
-    } catch (err) {
-      setNetworkModalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setNetworkModalSaving(false);
+    } catch {
+      // Error is already surfaced in netSyncState.error inside the modal
     }
   };
 
@@ -893,7 +880,7 @@ export const App: React.FC = () => {
       const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
       const res = await api.preflight();
       if (res.network_policy) {
-        setNetworkPolicy(res.network_policy);
+        netSyncRef.current?.applyServerPolicy(apiBaseUrl, res.network_policy);
       }
       if (res.ready) {
         setNotice(t("serverReady", { php: res.checks.php_version.value }));
@@ -969,14 +956,19 @@ export const App: React.FC = () => {
           ? "terminatedKicked"
           : reason === "room_closed"
             ? "terminatedRoomClosed"
-            : "terminatedUnauthorized";
+            : reason === "policy_changed"
+              ? "terminatedPolicyChanged"
+              : "terminatedUnauthorized";
       const displayMsg = `${t(msgKey)}${serverMsg ? ` (${serverMsg})` : ""}`;
       cleanupCallResources();
       setTerminationNotice(displayMsg);
       setError("");
       setNotice("");
+      if (reason === "policy_changed" && apiBaseUrl.trim()) {
+        void refreshNetworkPolicy(apiBaseUrl);
+      }
     },
-    [cleanupCallResources, t]
+    [apiBaseUrl, cleanupCallResources, refreshNetworkPolicy, t]
   );
 
   const handleJoin = async () => {
@@ -1105,7 +1097,7 @@ export const App: React.FC = () => {
       clientRef.current = client;
       setCoreIsWasm(client.isCoreWasm);
       if (joined.network_policy) {
-        setNetworkPolicy(joined.network_policy);
+        netSyncRef.current?.applyServerPolicy(apiBaseUrl, joined.network_policy);
       }
       setRoomLocked(joined.locked);
       setIsHost(joined.role === "host");
@@ -1664,6 +1656,11 @@ export const App: React.FC = () => {
                     </span>
                   </div>
                 </>
+              ) : networkCorruptInfo ? (
+                <div className="banner error" data-testid="network-corrupt-card-banner">
+                  <strong>{t("networkCorruptTitle")}</strong>
+                  <div>{t("networkCorruptHint")}</div>
+                </div>
               ) : (
                 <div className="net-status-empty">
                   {networkPolicyLoading
@@ -1737,6 +1734,7 @@ export const App: React.FC = () => {
         <NetworkPolicyModal
           open={networkModalOpen}
           policy={networkPolicy}
+          corruptInfo={networkCorruptInfo}
           saving={networkModalSaving}
           error={networkModalError}
           t={t}

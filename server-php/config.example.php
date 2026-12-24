@@ -47,16 +47,21 @@ return [
     'poll_interval_ms'      => 400,
     'heartbeat_interval_ms' => 5000,
 
-    // Admin password for editing network routing policy from the MeetDX UI.
-    // Leave empty to configure an initial admin password from the UI on first save.
-    // Set 'allow_ui_network_config' => false to lock network routing strictly to config.php.
+    // P1-01 (v0.4.3): Administrator authentication for UI-based network routing policy management.
+    // Open unauthenticated initial setup is DISABLED by default (read-only until configured).
+    // Configure EITHER:
+    //   - 'admin_secret'      : static administrator password verified on every UI save, OR
+    //   - 'admin_setup_token' : one-time setup token (16+ chars) used once to register a DB admin password.
+    // Set 'allow_ui_network_config' => false to lock network policy strictly to config.php (ignores DB).
     'allow_ui_network_config' => true,
     'admin_secret'            => '',
+    'admin_setup_token'       => '',
 
-    // Communication routing mode:
+    // Communication routing mode (application-layer ICE/STUN/TURN policy):
     //   'standard' : Uses Google STUN by default (+ optional TURN)
-    //   'private'  : No external/Google STUN; self-hosted STUN & TURN only
-    //   'closed'   : Closed intranet mode (no external STUN; optional forced self-hosted TURN relay)
+    //   'private'  : Blocks known public STUN; uses administrator-specified STUN & TURN only
+    //   'closed'   : Disables external STUN; LAN/VPN direct OR forced self-hosted TURN relay (iceTransportPolicy=relay).
+    //                Note: True network-layer isolation also requires VPN/firewall/DNS infrastructure controls.
     'network_mode'     => 'standard',
     'force_turn_relay' => false,
 

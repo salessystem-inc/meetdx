@@ -66,4 +66,10 @@
 | :--- | :--- | :--- |
 | **標準モード (`standard`)** | Google STUN 利用 | P2P 直接通信（＋任意で自社 TURN） |
 | **プライベートモード (`private`)** | 公開 STUN 拒否・自社 STUN のみ | P2P 直接通信＋自社 TURN（推奨） |
-| **完全閉域モード (`closed`)** | 外部 STUN 完全無効 | 社内 LAN/VPN 直接通信、または自社 TURN 強制中継（`iceTransportPolicy: "relay"`） |
+| **完全閉域モード (`closed`)** | 外部 STUN 無効 | 社内 LAN/VPN 向け直接通信、または自社 TURN 強制中継（`iceTransportPolicy: "relay"`） |
+
+> [!IMPORTANT]
+> **アプリ側ポリシーとネットワーク閉域化の区別（P2-02）**
+> - MeetDX の通信モードは **アプリケーション層の WebRTC ICE / STUN / TURN 経路ポリシー** を制御する機能です。STUN 無効化のみで端末の外部ネットワーク到達自体を遮断するものではありません。
+> - 外部ネットワークへの接続を厳密に禁止する完全閉域運用を行う場合は、社内 LAN / VPN、ファイアウォールのアウトバウンド制限、社内 DNS、および閉域網内への MeetDX PHP サーバー・coturn 配置を併用してください。
+> - 管理 UI による設定変更を行うには `server-php/config.php` に `admin_secret` または 1 回限りの `admin_setup_token`（16 文字以上）の設定が必須です（未設定時は閲覧専用）。`allow_ui_network_config => false` 設定時は DB 設定を無視して `config.php` のみを強制適用し、DB ポリシー破損時は標準モードへフォールバックせず 503 Fail-Closed で新規参加を停止します。

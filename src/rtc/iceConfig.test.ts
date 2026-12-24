@@ -265,4 +265,229 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
       client.join({ roomId: "abc-1234-xyz", displayName: "Alice" })
     ).rejects.toThrow("forced TURN relay");
   });
+  it("P1-01 (v0.4.3): SignalingClient.saveNetworkConfig sends setup_token ONLY via X-MeetDX-Setup-Token header", async () => {
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody = "";
+    const fakeFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      capturedBody = String(init?.body ?? "");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          mode: "private",
+          policy_revision: "db-v1-abc",
+          ice_transport_policy: "all",
+          force_turn_relay: false,
+          external_stun_used: false,
+          external_stun_urls: [],
+          stun_urls: ["stun:turn.corp.local:3478"],
+          turn_enabled: false,
+          turn_urls: [],
+          turn_ttl_sec: 600,
+          turn_secret_configured: false,
+          source: "database",
+          ui_editable: true,
+          admin_configured: true,
+          admin_managed_by_config: false,
+          admin_setup_available: false,
+          summary: { signaling: "self_hosted", stun: "self_hosted", media: "p2p_direct" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    const api = new SignalingClient({ apiBaseUrl: "https://meet.corp.local/api", fetchImpl: fakeFetch });
+    await api.saveNetworkConfig({
+      mode: "private",
+      stun_urls: ["stun:turn.corp.local:3478"],
+      turn_enabled: false,
+      turn_urls: [],
+      turn_ttl_sec: 600,
+      force_turn_relay: false,
+      setup_token: "OneTimeSetupToken_HeaderOnly_2026!",
+      new_admin_secret: "InitialAdminPass123!",
+    });
+
+    expect(capturedHeaders["X-MeetDX-Setup-Token"]).toBe("OneTimeSetupToken_HeaderOnly_2026!");
+    const parsedBody = JSON.parse(capturedBody) as Record<string, unknown>;
+    expect(parsedBody.setup_token).toBeUndefined();
+  });
+
+  it("P2-01 (v0.4.3): MeetClient detects mid-call policy_revision change on poll/heartbeat and terminates with 'policy_changed'", async () => {
+    const terminated: Array<{ reason: string; message: string }> = [];
+    let pollCount = 0;
+
+    const fakeSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true as const,
+        room_id: "abc-1234-xyz",
+        title: "Policy Room",
+        peer_id: "peer-1",
+        token: "tok-1",
+        role: "host" as const,
+        mode: "p2p" as const,
+        locked: false,
+        peers: [{ peer_id: "peer-1", display_name: "Alice", role: "host" as const }],
+        ice_servers: [],
+        ice_transport_policy: "all" as const,
+        policy_revision: "db-v1-old",
+        turn_expires_at: null,
+        sfu: { enabled: false },
+        poll_interval_ms: 200,
+        heartbeat_interval_ms: 2000,
+        server_time: Math.floor(Date.now() / 1000),
+      })),
+      pollSignals: vi.fn(async () => {
+        pollCount += 1;
+        return {
+          ok: true as const,
+          signals: [],
+          last_id: 0,
+          peers: [{ peer_id: "peer-1", display_name: "Alice", role: "host" as const }],
+          locked: false,
+          policy_revision: pollCount >= 1 ? "db-v2-new-closed" : "db-v1-old",
+          server_time: Math.floor(Date.now() / 1000),
+        };
+      }),
+      heartbeat: vi.fn(async () => ({
+        ok: true as const,
+        peers: [{ peer_id: "peer-1", display_name: "Alice", role: "host" as const }],
+        locked: false,
+        policy_revision: "db-v2-new-closed",
+        server_time: Math.floor(Date.now() / 1000),
+      })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "http://localhost/api",
+      signalingClient: fakeSignaling,
+      events: {
+        onSessionTerminated: (reason, message) => terminated.push({ reason, message }),
+      },
+    });
+
+    await client.join({ roomId: "abc-1234-xyz", displayName: "Alice" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(terminated.length).toBe(1);
+    expect(terminated[0].reason).toBe("policy_changed");
+  });
+
+  it("P2-04 (v0.4.3): MeetClient refreshes expiring ephemeral TURN credentials before recovery and NEVER falls back from relay to direct on refresh failure", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const capturedConfigs: RTCConfiguration[] = [];
+
+    const fakePcFactory = vi.fn((cfg: RTCConfiguration) => {
+      capturedConfigs.push(cfg);
+      return {
+        signalingState: "stable",
+        connectionState: "new",
+        iceConnectionState: "new",
+        remoteDescription: null,
+        createDataChannel: vi.fn(() => ({
+          readyState: "connecting",
+          bufferedAmount: 0,
+          close: vi.fn(),
+          send: vi.fn(),
+        })),
+        close: vi.fn(),
+        getStats: vi.fn(async () => new Map()),
+      } as unknown as RTCPeerConnection;
+    });
+
+    let refreshCall = 0;
+    const fakeSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true as const,
+        room_id: "abc-1234-xyz",
+        title: "Relay Room",
+        peer_id: "peer-1",
+        token: "tok-1",
+        role: "host" as const,
+        mode: "p2p" as const,
+        locked: false,
+        peers: [
+          { peer_id: "peer-1", display_name: "Alice", role: "host" as const },
+          { peer_id: "peer-2", display_name: "Bob", role: "participant" as const },
+        ],
+        ice_servers: [
+          {
+            urls: ["turn:turn.corp.local:3478?transport=udp"],
+            username: `${nowSec + 10}:peer-1`,
+            credential: "old-hmac",
+          },
+        ],
+        ice_transport_policy: "relay" as const,
+        policy_revision: "db-v1-relay",
+        turn_expires_at: nowSec + 10, // Near expiry!
+        sfu: { enabled: false },
+        poll_interval_ms: 5000,
+        heartbeat_interval_ms: 5000,
+        server_time: nowSec,
+      })),
+      pollSignals: vi.fn(async () => ({
+        ok: true as const,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer-1", display_name: "Alice", role: "host" as const },
+          { peer_id: "peer-2", display_name: "Bob", role: "participant" as const },
+        ],
+        locked: false,
+        policy_revision: "db-v1-relay",
+        server_time: nowSec,
+      })),
+      refreshIce: vi.fn(async () => {
+        refreshCall += 1;
+        if (refreshCall === 1) {
+          return {
+            ok: true as const,
+            ice_servers: [
+              {
+                urls: ["turn:turn.corp.local:3478?transport=udp"],
+                username: `${nowSec + 600}:peer-1`,
+                credential: "fresh-hmac-token",
+              },
+            ],
+            ice_transport_policy: "relay" as const,
+            policy_revision: "db-v1-relay",
+            turn_expires_at: nowSec + 600,
+            server_time: nowSec,
+          };
+        }
+        // Second refresh fails -> MUST keep relay policy & NEVER fall back to "all"
+        throw new Error("Transient TURN refresh outage");
+      }),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const errors: string[] = [];
+    const client = new MeetClient({
+      apiBaseUrl: "http://localhost/api",
+      signalingClient: fakeSignaling,
+      pcFactory: fakePcFactory,
+      events: {
+        onError: (e) => errors.push(e.message),
+      },
+    });
+
+    await client.join({ roomId: "abc-1234-xyz", displayName: "Alice" });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Late/near-expiry peer creation refreshed credentials BEFORE constructing RTCPeerConnection!
+    expect(refreshCall).toBe(1);
+    expect(capturedConfigs.length).toBe(1);
+    expect(capturedConfigs[0].iceTransportPolicy).toBe("relay");
+    expect(capturedConfigs[0].iceServers?.[0].credential).toBe("fresh-hmac-token");
+    expect(client.currentTurnExpiresAtSec).toBe(nowSec + 600);
+
+    // Second forced refresh fails -> client stays strictly in "relay" policy (never downgrades to "all")!
+    const ok2 = await client.refreshIceCredentials(true);
+    expect(ok2).toBe(false);
+    expect(client.currentIceTransportPolicy).toBe("relay");
+    expect(errors.some((e) => e.includes("Transient TURN refresh outage"))).toBe(true);
+
+    await client.leave();
+  });
 });

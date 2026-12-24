@@ -4,6 +4,33 @@
 
 # Changelog
 
+## v0.4.3 (2026-12-24)
+Security hardening release resolving all **3 P1 and 4 P2 issues** from the v0.4.2 review, plus a real local `coturn` Playwright WebRTC E2E test in GitHub Actions CI verifying forced TURN relay traffic end-to-end.
+
+### Security & Critical Fixes (P1)
+- **P1-01 Authenticated Initial Admin Setup (`server-php/api/SignalingService.php`, `bootstrap.php`, `index.php`, `config.example.php`, `src/components/NetworkPolicyModal.tsx`, `src/rtc/signalingClient.ts`)**:
+  - Abolished open unauthenticated first-save admin registration; unconfigured servers now default to read-only (`ui_editable: false`, HTTP 403 `ADMIN_SETUP_DISABLED`).
+  - Requires either `admin_secret` or a **one-time `admin_setup_token` (16+ chars)** in `config.php` transmitted strictly via `X-MeetDX-Setup-Token`. Consumed tokens are permanently recorded via SHA-256 hash (`meta.consumed_setup_token_hash`) and cannot be replayed.
+- **P1-02 Strict `config.php` Policy Lock (`server-php/api/SignalingService.php`)**:
+  - When `allow_ui_network_config => false`, SQLite `meta.network_routing_config` is completely ignored so `config.php` takes unconditional precedence across `get_network_config`, `health`, `preflight`, `join_room`, and `refresh_ice`.
+- **P1-03 Fail-Closed Protection on Policy Corruption (`server-php/api/SignalingService.php`, `index.php`, `preflight.php`, `src/rtc/networkPolicySync.ts`, `src/App.tsx`)**:
+  - Classifies DB policy state strictly into `absent | valid | corrupt | io_error`. Corrupt JSON, unknown modes, invalid ICE URIs, or closed-mode STUN entries fail closed with HTTP 503 (`NETWORK_POLICY_CORRUPT` / `NETWORK_POLICY_IO_ERROR`) and NEVER fall back to Google STUN. `preflight.php` reports `ready: false` (503) while authenticated admins can still recover via UI save or `reset_to_config`.
+
+### Quality & Reliability Fixes (P2)
+- **P2-01 Active-Call Policy Change Detection (`server-php/api/SignalingService.php`, `src/rtc/meetClient.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - Added deterministic `policy_revision` to `join_room`, `poll`, `heartbeat`, and `refresh_ice`. When an admin updates server routing policy mid-call, active clients detect the revision mismatch and terminate cleanly with `policy_changed`, preventing stale ICE rebuilds or new peers under old policies.
+- **P2-02 Clear Separation of App Routing Policy vs. Network Isolation (`src/i18n/messages.ts`, `src/components/NetworkPolicyModal.tsx`, `README.md`, `README.en.md`, `docs/02_FUNCTIONAL_SPECIFICATION.md`, `docs/en/02_FUNCTIONAL_SPECIFICATION.md`)**:
+  - Documented across UI and bilingual specs that Closed Intranet mode enforces application-layer STUN disable / forced TURN relay, while full network-layer isolation requires LAN/VPN, outbound firewall rules, internal DNS, and internal coturn hosting.
+- **P2-03 Unified Generation Guard for Policy Get/Save/Server Switch (`src/rtc/networkPolicySync.ts`, `src/App.tsx`)**:
+  - Extracted `NetworkPolicySyncController` sharing a single epoch and `AbortController` across `refresh()`, `save()`, and `setApiBaseUrl()`, aborting stale gets on save and discarding responses from previous API URLs.
+- **P2-04 Ephemeral TURN Credential Refresh (`server-php/api/SignalingService.php`, `index.php`, `src/rtc/signalingClient.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**:
+  - Added authenticated `POST index.php?action=refresh_ice` and `turn_expires_at` tracking. `MeetClient` refreshes TURN credentials proactively before expiry and prior to ICE recovery or late-peer connections, updating all `PeerLink` instances without ever downgrading `relay` to `all` on failure.
+
+### CI, Regression Tests & Real Local `coturn` E2E (201 Representative-OS Tests)
+- **PHP 8.2 / SQLite integration tests (43 / +4)**: Added tests for unauthenticated admin claim rejection (403), invalid/replayed setup token rejection (401/403), `allow_ui_network_config=false` ignoring prior DB state, corrupt/unknown-mode fail-closed (503) + admin recovery, `policy_revision` propagation, and `refresh_ice`.
+- **Vitest unit tests (111 / +6)**: Added `src/rtc/networkPolicySync.test.ts` (3 tests) and expanded `src/rtc/iceConfig.test.ts` (+3 tests covering `X-MeetDX-Setup-Token`, mid-call `policy_changed`, and TURN expiry refresh + relay fail-closed).
+- **Playwright WebRTC E2E (6 / +1, `.github/workflows/ci.yml`, `e2e/meeting.spec.ts`)**: Launches a real local `coturn` server on `127.0.0.1:3478` in CI, configures Closed Intranet + Forced TURN Relay via one-time setup token, and verifies across 2 real Chromium browsers that `RTCPeerConnection` enforces `iceTransportPolicy === "relay"`, uses zero external STUN, exchanges chat, and selects `turn-relay`.
+
 ## v0.4.2 (2026-12-24)
 - **Fix Vitest mock in `src/rtc/iceConfig.test.ts`**: Added missing `createDataChannel` mock to the `pcFactory` stub in `defaults PeerLink iceTransportPolicy to 'all' when omitted for backward compatibility` to resolve `TypeError: pc.createDataChannel is not a function`.
 

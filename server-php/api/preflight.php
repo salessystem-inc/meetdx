@@ -19,10 +19,11 @@ try {
 
     $dbPath     = (string) $config['db_path'];
     $dataDir    = dirname($dbPath);
-    $dbWritable    = false;
-    $walMode       = '';
-    $dbError       = '';
-    $networkPolicy = null;
+    $dbWritable          = false;
+    $walMode             = '';
+    $dbError             = '';
+    $networkPolicy       = null;
+    $networkPolicyHealth = ['ok' => true, 'state' => 'valid', 'error' => ''];
 
     // Only create/open SQLite DB when storage location is verified safe (fail closed)
     if ($pdoSqlite && $storageSafe) {
@@ -32,6 +33,9 @@ try {
             $health = $service->health();
             $walMode = (string) ($health['journal_mode'] ?? '');
             $networkPolicy = $health['network_policy'] ?? null;
+            if (isset($health['network_policy_health']) && is_array($health['network_policy_health'])) {
+                $networkPolicyHealth = $health['network_policy_health'];
+            }
             $dbWritable = is_writable($dataDir) && is_file($dbPath);
         } catch (Throwable $e) {
             $dbError = $e->getMessage();
@@ -41,7 +45,8 @@ try {
     }
 
     $walOk = $dbWritable && $walMode === 'wal';
-    $ready = $phpOk && $pdoSqlite && $walOk && $https && $storageSafe;
+    $policyOk = (bool) ($networkPolicyHealth['ok'] ?? false);
+    $ready = $phpOk && $pdoSqlite && $walOk && $https && $storageSafe && $policyOk;
 
     meetdx_json_response([
         'ok'     => $ready,
@@ -54,6 +59,7 @@ try {
             'sqlite_wal'         => ['ok' => $walOk, 'mode' => $walMode, 'error' => $dbError],
             'storage_protection' => $storageProtection,
             'db_migration'       => $config['_db_migration'] ?? ['migrated' => false, 'from' => null, 'error' => null],
+            'network_policy'     => $networkPolicyHealth,
         ],
         'network_policy' => $networkPolicy,
         'server_time'    => time(),

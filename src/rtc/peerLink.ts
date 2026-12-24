@@ -36,6 +36,7 @@ export interface PeerLinkCallbacks {
   onTransferChannelState?: (peerId: string, open: boolean) => void;
   onTransferMessage?: (peerId: string, data: string | ArrayBuffer) => void;
   onRecoveryStarted: (peerId: string, newGeneration: number, reason: string) => void;
+  prepareIceForRecovery?: (peerId: string, reason: string) => boolean | Promise<boolean>;
   onTelemetryChange: (telemetry: PeerTelemetry) => void;
   getLocalStreams: () => Map<string, MediaStream>;
 }
@@ -44,8 +45,8 @@ export class PeerLink {
   public readonly remotePeerId: string;
   public readonly role: NegotiationRole;
 
-  private readonly iceServers: RTCIceServer[];
-  private readonly iceTransportPolicy: RTCIceTransportPolicy;
+  private iceServers: RTCIceServer[];
+  private iceTransportPolicy: RTCIceTransportPolicy;
   private readonly callbacks: PeerLinkCallbacks;
   private readonly pcFactory: (config: RTCConfiguration) => RTCPeerConnection;
 
@@ -280,6 +281,18 @@ export class PeerLink {
     }
   }
 
+  /**
+   * P2-04 (v0.4.3): Updates ICE servers & transport policy in-place so the next ICE rebuild
+   * uses freshly minted ephemeral TURN credentials.
+   */
+  public updateIceConfig(
+    iceServers: RTCIceServer[],
+    iceTransportPolicy: RTCIceTransportPolicy
+  ): void {
+    this.iceServers = iceServers;
+    this.iceTransportPolicy = iceTransportPolicy;
+  }
+
   public triggerRecovery(reason: string): void {
     if (this.disposed) return;
     if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
@@ -288,8 +301,31 @@ export class PeerLink {
     this.clearTimers();
     this.recoveryAttempts += 1;
     const nextGen = this.generation + 1;
-    this.callbacks.onRecoveryStarted(this.remotePeerId, nextGen, reason);
-    this.buildPeerConnection(nextGen, true);
+
+    const finalizeRecovery = () => {
+      if (this.disposed) return;
+      this.callbacks.onRecoveryStarted(this.remotePeerId, nextGen, reason);
+      this.buildPeerConnection(nextGen, true);
+    };
+
+    if (this.callbacks.prepareIceForRecovery) {
+      const prep = this.callbacks.prepareIceForRecovery(this.remotePeerId, reason);
+      if (prep === false) {
+        return;
+      }
+      if (prep !== true) {
+        void prep
+          .then((ok) => {
+            if (ok) finalizeRecovery();
+          })
+          .catch(() => {
+            // Do not rebuild with stale credentials if refresh aborted/failed closed
+          });
+        return;
+      }
+    }
+
+    finalizeRecovery();
   }
 
   public dispose(): void {

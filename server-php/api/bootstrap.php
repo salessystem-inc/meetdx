@@ -2422,7 +2422,7 @@ function meetdx_apply_http_headers(array $config): void
     header('X-Content-Type-Options: nosniff');
     header('Access-Control-Allow-Origin: ' . $origin);
     header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
-    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-MeetDX-Token, X-MeetDX-Admin-Secret');
+    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-MeetDX-Token, X-MeetDX-Admin-Secret, X-MeetDX-Setup-Token');
 
     if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
         http_response_code(204);
@@ -2459,6 +2459,15 @@ function meetdx_read_json_body(int $maxBytes = 131072): array
 function meetdx_extract_admin_secret(): string
 {
     $hdr = $_SERVER['HTTP_X_MEETDX_ADMIN_SECRET'] ?? '';
+    if (is_string($hdr) && trim($hdr) !== '') {
+        return trim($hdr);
+    }
+    return '';
+}
+
+function meetdx_extract_setup_token(): string
+{
+    $hdr = $_SERVER['HTTP_X_MEETDX_SETUP_TOKEN'] ?? '';
     if (is_string($hdr) && trim($hdr) !== '') {
         return trim($hdr);
     }

@@ -7,9 +7,16 @@ export interface NetworkPolicySummary {
   media: "p2p_direct" | "p2p_with_turn" | "turn_relay_forced";
 }
 
+export type NetworkUiDisabledReason =
+  | "config_locked"
+  | "admin_unconfigured"
+  | "setup_token_consumed"
+  | null;
+
 export interface NetworkPolicyPublic {
   ok?: boolean;
   mode: NetworkRoutingMode;
+  policy_revision?: string;
   ice_transport_policy: IceTransportPolicyMode;
   force_turn_relay: boolean;
   external_stun_used: boolean;
@@ -21,10 +28,23 @@ export interface NetworkPolicyPublic {
   turn_secret_configured: boolean;
   source: "database" | "config";
   ui_editable?: boolean;
+  ui_disabled_reason?: NetworkUiDisabledReason;
   admin_configured: boolean;
   admin_managed_by_config: boolean;
+  admin_setup_available?: boolean;
   summary: NetworkPolicySummary;
   server_time?: number;
+}
+
+export interface NetworkPolicyCorruptInfo {
+  error: string;
+  message: string;
+  policy_state: "corrupt" | "io_error";
+  ui_editable: boolean;
+  ui_disabled_reason?: NetworkUiDisabledReason;
+  admin_configured: boolean;
+  admin_managed_by_config: boolean;
+  admin_setup_available: boolean;
 }
 
 export interface SaveNetworkConfigRequest {
@@ -39,13 +59,24 @@ export interface SaveNetworkConfigRequest {
   reset_to_config?: boolean;
   admin_secret?: string;
   new_admin_secret?: string;
+  setup_token?: string;
+}
+
+export interface RefreshIceResponse {
+  ok: true;
+  ice_servers: RTCIceServer[];
+  ice_transport_policy: IceTransportPolicyMode;
+  policy_revision: string;
+  turn_expires_at: number | null;
+  network_policy?: NetworkPolicyPublic;
+  server_time: number;
 }
 
 export type PeerRole = "host" | "participant";
 export type NegotiationRole = "polite" | "impolite";
 export type PollCadence = "fast_signaling" | "idle_heartbeat";
 export type StreamKind = "camera" | "screen";
-export type SessionTerminationReason = "kicked" | "room_closed" | "unauthorized";
+export type SessionTerminationReason = "kicked" | "room_closed" | "unauthorized" | "policy_changed";
 
 export interface PeerSnapshot {
   peer_id: string;
@@ -191,6 +222,8 @@ export interface JoinRoomResponse {
   peers: PeerSnapshot[];
   ice_servers: RTCIceServer[];
   ice_transport_policy?: IceTransportPolicyMode;
+  policy_revision?: string;
+  turn_expires_at?: number | null;
   network_policy?: NetworkPolicyPublic;
   sfu: { enabled: boolean; endpoint?: string };
   poll_interval_ms: number;
@@ -204,6 +237,7 @@ export interface PollSignalsResponse {
   last_id: number;
   peers: PeerSnapshot[];
   locked: boolean;
+  policy_revision?: string;
   server_time: number;
 }
 
@@ -212,6 +246,7 @@ export interface HeartbeatResponse {
   peers: PeerSnapshot[];
   locked: boolean;
   pending_signals?: number;
+  policy_revision?: string;
   server_time: number;
 }
 

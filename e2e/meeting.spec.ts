@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.2)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.3)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -136,7 +136,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.2)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.4.2 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.4.3 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -264,7 +264,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.2)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.4.2): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.4.3): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -408,7 +408,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.2)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.4.2): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.4.3): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -547,7 +547,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.2)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.4.2): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.4.3): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -729,6 +729,154 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.4.2)", () => {
       );
     } finally {
       await tauriCtx.close();
+    }
+  });
+  test("v0.4.3 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+    browser,
+    request,
+  }) => {
+    const coturnEnabled = process.env.MEETDX_E2E_COTURN_ENABLED === "1";
+    const coturnSecret =
+      process.env.MEETDX_E2E_COTURN_SECRET ?? "meetdx-ci-coturn-secret-key-2026-test";
+    const setupToken =
+      process.env.MEETDX_E2E_SETUP_TOKEN ?? "meetdx-ci-e2e-setup-token-2026";
+    const adminPass = "E2eCoturnAdmin2026!";
+
+    test.skip(!coturnEnabled, "Local coturn not enabled in this environment");
+
+    const unauthRes = await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+      data: {
+        mode: "closed",
+        force_turn_relay: false,
+        turn_enabled: false,
+        new_admin_secret: "Attacker123!",
+      },
+    });
+    expect([401, 403]).toContain(unauthRes.status());
+
+    const saveRes = await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+      headers: { "X-MeetDX-Setup-Token": setupToken },
+      data: {
+        mode: "closed",
+        stun_urls: [],
+        turn_enabled: true,
+        turn_urls: [
+          "turn:127.0.0.1:3478?transport=udp",
+          "turn:127.0.0.1:3478?transport=tcp",
+        ],
+        turn_shared_secret: coturnSecret,
+        turn_ttl_sec: 600,
+        force_turn_relay: true,
+        new_admin_secret: adminPass,
+      },
+    });
+    expect(saveRes.ok()).toBe(true);
+    const savedPolicy = (await saveRes.json()) as {
+      mode: string;
+      ice_transport_policy: string;
+      external_stun_used: boolean;
+    };
+    expect(savedPolicy.mode).toBe("closed");
+    expect(savedPolicy.ice_transport_policy).toBe("relay");
+    expect(savedPolicy.external_stun_used).toBe(false);
+
+    const ctx1 = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctx2 = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctx1.newPage();
+    const guestPage = await ctx2.newPage();
+
+    const spyScript = () => {
+      const OrigPc = window.RTCPeerConnection;
+      const recorded: Array<{ iceTransportPolicy?: string; iceServers?: RTCIceServer[] }> = [];
+      (window as unknown as { __meetdxPcConfigs: typeof recorded }).__meetdxPcConfigs = recorded;
+      const WrappedPc = function (this: RTCPeerConnection, cfg?: RTCConfiguration) {
+        recorded.push({
+          iceTransportPolicy: cfg?.iceTransportPolicy,
+          iceServers: cfg?.iceServers ? JSON.parse(JSON.stringify(cfg.iceServers)) : [],
+        });
+        return new OrigPc(cfg);
+      } as unknown as typeof RTCPeerConnection;
+      WrappedPc.prototype = OrigPc.prototype;
+      window.RTCPeerConnection = WrappedPc;
+    };
+    await hostPage.addInitScript(spyScript);
+    await guestPage.addInitScript(spyScript);
+
+    try {
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("network-route-card")).toHaveAttribute(
+        "data-network-mode",
+        "closed",
+        { timeout: 10_000 }
+      );
+
+      await hostPage.getByTestId("display-name-input").fill("ClosedHost");
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("network-mode-chip")).toHaveAttribute("data-network-mode", "closed");
+      await expect(hostPage.getByTestId("network-mode-chip")).toHaveAttribute("data-ice-policy", "relay");
+
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await guestPage.getByTestId("display-name-input").fill("ClosedGuest");
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 25_000 });
+      await expect(hostPage.getByTestId("cadence-chip")).toHaveAttribute(
+        "data-cadence",
+        "idle_heartbeat",
+        { timeout: 25_000 }
+      );
+
+      await hostPage.getByTestId("chat-input").fill("Hello via forced local coturn relay!");
+      await hostPage.getByTestId("chat-send-btn").click();
+      await expect(guestPage.getByTestId("chat-messages")).toContainText(
+        "Hello via forced local coturn relay!",
+        { timeout: 15_000 }
+      );
+
+      for (const page of [hostPage, guestPage]) {
+        const cfgs = await page.evaluate(
+          () =>
+            (
+              window as unknown as {
+                __meetdxPcConfigs?: Array<{
+                  iceTransportPolicy?: string;
+                  iceServers?: RTCIceServer[];
+                }>;
+              }
+            ).__meetdxPcConfigs ?? []
+        );
+        expect(cfgs.length).toBeGreaterThan(0);
+        for (const c of cfgs) {
+          expect(c.iceTransportPolicy).toBe("relay");
+          const urls = (c.iceServers ?? []).flatMap((s) =>
+            Array.isArray(s.urls) ? s.urls : [s.urls]
+          );
+          expect(urls.length).toBeGreaterThan(0);
+          for (const u of urls) {
+            expect(u.startsWith("turn:127.0.0.1:3478")).toBe(true);
+            expect(u.includes("google.com")).toBe(false);
+          }
+        }
+      }
+
+      await expect(hostPage.locator('[data-testid="remote-video-tile"]')).toContainText(
+        "turn-relay",
+        { timeout: 15_000 }
+      );
+    } finally {
+      await ctx1.close();
+      await ctx2.close();
+      await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+        headers: { "X-MeetDX-Admin-Secret": adminPass },
+        data: { reset_to_config: true },
+      });
     }
   });
 });
