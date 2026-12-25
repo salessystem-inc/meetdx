@@ -142,6 +142,21 @@ export class VideoEffectsEngine {
     if (this.disposed) return null;
     if (customBackgrounds) this.customBackgrounds = customBackgrounds;
 
+    // Idempotent fast-path: if already actively rendering the exact same stream & settings,
+    // keep the running frame loop intact instead of restarting/cancelling it.
+    if (
+      this.phase === "active" &&
+      rawStream !== null &&
+      this.rawStream === rawStream &&
+      this.outputStream !== null &&
+      this.outputVideoTrack !== null &&
+      this.outputVideoTrack.readyState === "live" &&
+      this.isSameSettings(this.settings, nextSettings)
+    ) {
+      this.syncAudioTracksFrom(rawStream);
+      return this.outputStream;
+    }
+
     const myEpoch = ++this.runEpoch;
     this.settings = { ...nextSettings, chromaKey: { ...nextSettings.chromaKey } };
     this.perf.setQualityMode(this.settings.quality);
@@ -408,7 +423,15 @@ export class VideoEffectsEngine {
       v.muted = true;
       v.playsInline = true;
       v.autoplay = true;
+      v.setAttribute("aria-hidden", "true");
+      v.style.cssText =
+        "position:fixed;width:2px;height:2px;opacity:0.001;pointer-events:none;left:-9999px;top:-9999px;";
+      if (document.body) {
+        document.body.appendChild(v);
+      }
       this.sourceVideoEl = v;
+    } else if (!this.sourceVideoEl.isConnected && document.body) {
+      document.body.appendChild(this.sourceVideoEl);
     }
     if (this.sourceVideoEl.srcObject !== rawStream) {
       this.sourceVideoEl.srcObject = rawStream;
@@ -460,6 +483,8 @@ export class VideoEffectsEngine {
     }
 
     if (videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+      renderPrivacySafeCanvasFrame(outCtx, outCanvas.width, outCanvas.height, this.privacyPausedLabel);
+      this.requestCapturedFrame();
       this.scheduleNextFrame(epoch, 50);
       return;
     }
@@ -473,6 +498,7 @@ export class VideoEffectsEngine {
       const composited = await this.processSingleRgbaFrame(frame.data, w, h);
       if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
       outCtx.putImageData(new ImageData(new Uint8ClampedArray(composited), w, h), 0, 0);
+      this.requestCapturedFrame();
 
       if (this.frameCounter % 15 === 0) {
         const m = this.perf.getMetrics();
@@ -552,6 +578,7 @@ export class VideoEffectsEngine {
       try {
         this.sourceVideoEl.pause();
         this.sourceVideoEl.srcObject = null;
+        this.sourceVideoEl.remove();
       } catch {
         // ignore
       }
@@ -571,6 +598,33 @@ export class VideoEffectsEngine {
     this.outCtx = null;
     this.outCanvas = null;
     this.perf.reset();
+  }
+
+  private isSameSettings(a: VideoEffectsSettings, b: VideoEffectsSettings): boolean {
+    return (
+      a.effect === b.effect &&
+      a.blurPreset === b.blurPreset &&
+      a.blurIntensity === b.blurIntensity &&
+      a.backgroundId === b.backgroundId &&
+      a.detectionMode === b.detectionMode &&
+      a.quality === b.quality &&
+      a.chromaKey.colorPreset === b.chromaKey.colorPreset &&
+      a.chromaKey.customColor === b.chromaKey.customColor &&
+      a.chromaKey.tolerance === b.chromaKey.tolerance &&
+      a.chromaKey.edgeSoftness === b.chromaKey.edgeSoftness &&
+      a.chromaKey.spillRemoval === b.chromaKey.spillRemoval
+    );
+  }
+
+  private requestCapturedFrame(): void {
+    const tr = this.outputVideoTrack as (MediaStreamTrack & { requestFrame?: () => void }) | null;
+    if (tr && typeof tr.requestFrame === "function") {
+      try {
+        tr.requestFrame();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private setPhase(next: VideoEffectsEnginePhase): void {

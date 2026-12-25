@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.5.2 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.5.3 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.5.2): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.5.3): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.5.2): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.5.3): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.5.2): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.5.3): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.5.2 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.5.3 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       });
     }
   });
-  test("v0.5.2 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.5.3 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       });
     }
   });
-  test("v0.5.2 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.5.3 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,7 +1202,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
       });
     }
   });
-  test("v0.5.2 Video Effects E2E: configures blur/virtual-bg/chroma-key locally with ZERO external CDN requests, applies mid-call without disconnecting, and delivers video to remote peer", async ({
+  test("v0.5.3 Video Effects E2E: configures blur/virtual-bg/chroma-key locally with ZERO external CDN requests, applies mid-call without disconnecting, and delivers video to remote peer", async ({
     browser,
   }) => {
     test.setTimeout(90_000);
@@ -1300,13 +1300,21 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.2)", () => {
         { timeout: 15_000 }
       );
 
-      // 5. Verify remote video element on Guest is actually rendering live frames
-      const remoteVideoSize = await guestPage.evaluate(() => {
-        const vid = document.querySelector('[data-testid="remote-video-tile"] video') as HTMLVideoElement | null;
-        return vid ? { w: vid.videoWidth, h: vid.videoHeight } : { w: 0, h: 0 };
-      });
-      expect(remoteVideoSize.w).toBeGreaterThan(0);
-      expect(remoteVideoSize.h).toBeGreaterThan(0);
+      // 5. Verify no fail-closed errors and remote video element on Guest renders live frames
+      await expect(hostPage.getByTestId("effects-fail-closed-banner")).toHaveCount(0);
+      await expect(async () => {
+        const remoteVideoSize = await guestPage
+          .locator('[data-testid="remote-video-tile"] video')
+          .first()
+          .evaluate((vid: HTMLVideoElement) => ({
+            readyState: vid.readyState,
+            w: vid.videoWidth,
+            h: vid.videoHeight,
+          }));
+        expect(remoteVideoSize.readyState).toBeGreaterThanOrEqual(2);
+        expect(remoteVideoSize.w).toBeGreaterThan(0);
+        expect(remoteVideoSize.h).toBeGreaterThan(0);
+      }).toPass({ timeout: 20_000 });
 
       // 6. Strict zero-CDN / zero-external-API verification!
       expect(externalRequests).toEqual([]);

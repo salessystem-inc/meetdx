@@ -4,6 +4,11 @@
 
 # Changelog
 
+## v0.5.3 (2026-12-25)
+- **Stabilize Video Effects frame delivery & prevent redundant re-configuration (`src/media/videoEffects/VideoEffectsEngine.ts`, `e2e/meeting.spec.ts`)**:
+  - Attached the internal offscreen `<video>` element cleanly off-viewport (`2x2px`, `aria-hidden="true"`) while active and removed it on `stop()`/`dispose()`, ensuring Chromium always decodes live camera frames into `outCanvas` and delivers non-zero video frames to remote WebRTC peers.
+  - Added an idempotent fast-path in `VideoEffectsEngine.configure()` so concurrent `handleJoin()`/`handleApplyVideoEffects()` and React `useEffect` calls do not cancel an active render loop, invoked `requestFrame()` after canvas draws, and upgraded the Video Effects E2E remote video check to `toPass` with a zero fail-closed assertion.
+
 ## v0.5.2 (2026-12-25)
 - **Fix Perfect Negotiation role in P2-03 Vitest test (`src/rtc/iceConfig.test.ts`)**: Switched the `P2-03 (v0.4.12->v0.5.0)` test peer from `"impolite"` (which ignores colliding remote offers during initial `makingOffer`) to `"polite"` with a 2,200ms timer advance (1,500ms base + 600ms polite jitter).
 

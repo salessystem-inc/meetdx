@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.3 (2026-12-25)
+- **Video Effects のフレーム送出安定化と重複再初期化防止 (`src/media/videoEffects/VideoEffectsEngine.ts`, `e2e/meeting.spec.ts`)**:
+  - `VideoEffectsEngine` の内部 `<video>` 要素を非表示（`2x2px`・画面外配置）で DOM へマウントし停止時に確実に `remove()` するよう改善。ヘッドレス Chromium 等で DOM 未接続 `<video>` のデコードが遅延し、相手側 `videoWidth` が `0` のままになる問題を解消。
+  - 同一のカメラストリームと設定で既に `active` な場合の `configure()` を冪等化し、`handleJoin()` / `handleApplyVideoEffects()` と React `useEffect` の二重呼び出しによる描画ループ中断を防止。描画ごとの `requestFrame()` 呼び出しと、Video Effects E2E のリモート映像デコード待機（`toPass`＋Fail-Closed 非発生確認）も追加。
+
 ## v0.5.2 (2026-12-25)
 - **P2-03 Vitest テストの Perfect Negotiation ロール整合修正 (`src/rtc/iceConfig.test.ts`)**: `P2-03 (v0.4.12->v0.5.0)` テストで `role: "impolite"` が初期化直後の `makingOffer === true` 状態によりリモート `offer` を衝突無視（`"obsolete"`）していたため、`role: "polite"`（およびジッター込み `2,200ms` 待機）へ修正。
 
