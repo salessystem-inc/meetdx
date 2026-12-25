@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.12 (2026-12-25)
+- **Fix TS2564 uninitialized timeout fields in `MeetClient` constructor (`src/rtc/meetClient.ts`)**: Assigned `this.trackReplaceTimeoutMs` (default `4_000`) and `this.privacyHaltTimeoutMs` (default `1_500`) inside `constructor(options)`.
+
 ## v0.5.11 (2026-12-25)
 Final v0.5 Video Effects hardening release resolving all **1 P1 privacy issue** and **3 P2 concurrency/recording/supply-chain issues** from the v0.5.10 review.
 

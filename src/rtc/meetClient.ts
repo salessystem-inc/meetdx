@@ -201,6 +201,8 @@ export class MeetClient {
     this.pcFactory = options.pcFactory;
     this.signalRetryBaseMs = Math.max(5, options.signalRetryBaseMs ?? 300);
     this.signalRequestTimeoutMs = Math.max(250, options.signalRequestTimeoutMs ?? 8000);
+    this.trackReplaceTimeoutMs = Math.max(10, options.trackReplaceTimeoutMs ?? 4_000);
+    this.privacyHaltTimeoutMs = Math.max(10, options.privacyHaltTimeoutMs ?? 1_500);
     this.turnRetryRandom = options.turnRetryRandom ?? Math.random;
   }
 

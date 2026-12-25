@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.12 (2026-12-25)
+- **`MeetClient` コンストラクタの初期化漏れ（TS2564）を修正 (`src/rtc/meetClient.ts`)**: `trackReplaceTimeoutMs`（既定 `4,000ms`）および `privacyHaltTimeoutMs`（既定 `1,500ms`）を `constructor(options)` 内で確実に初期化するよう修正。
+
 ## v0.5.11 (2026-12-25)
 v0.5.10 徹底レビューで指摘された **P1 全 1 件（保留中の元映像切替に対する許可リスト＆強制遮断）** および **P2 全 3 件（参加者単位のトラック切替キュー＆タイムアウト・録画中のカメラ ON/OFF＆自動復旧保護・依存関係ロックファイル＆正式 Apache-2.0 全文検証）** を根本修正した v0.5 系完成版リリースです。
 
