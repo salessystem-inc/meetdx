@@ -3,6 +3,7 @@ import logoDarkUrl from "./assets/logo_darkmode.png";
 import logoLightUrl from "./assets/logo_lightmode.png";
 import {
   CheckIcon,
+  ChevronUpIcon,
   ClockIcon,
   CopyIcon,
   DownloadIcon,
@@ -21,6 +22,7 @@ import {
   SendIcon,
   ShieldCheckIcon,
   SlidersIcon,
+  SparklesIcon,
   UnlockIcon,
   UsersIcon,
   VideoIcon,
@@ -30,6 +32,7 @@ import {
 } from "./components/Icons";
 import { LanguageThemeBar } from "./components/LanguageThemeBar";
 import { NetworkPolicyModal } from "./components/NetworkPolicyModal";
+import { VideoEffectsModal } from "./components/VideoEffectsModal";
 import {
   exportLanguageTemplate,
   importLanguagePackJson,
@@ -307,6 +310,19 @@ export const App: React.FC = () => {
   const [screenSharePhase, setScreenSharePhase] = useState<ScreenSharePhase>("idle");
   const [sharePickerOpen, setSharePickerOpen] = useState(false);
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
+  const [effectsModalOpen, setEffectsModalOpen] = useState(false);
+  const [cameraMenuOpen, setCameraMenuOpen] = useState(false);
+  const [videoEffectsSettings, setVideoEffectsSettings] = useState<VideoEffectsSettings>(() =>
+    createDefaultVideoEffectsSettings()
+  );
+  const [customBackgrounds, setCustomBackgrounds] = useState<CustomBackgroundItem[]>([]);
+  const [processedCameraStream, setProcessedCameraStream] = useState<MediaStream | null>(null);
+  const [effectsFailure, setEffectsFailure] = useState<VideoEffectsFailureInfo | null>(null);
+  const effectsEngineRef = useRef<VideoEffectsEngine | null>(null);
+  const videoEffectsSettingsRef = useRef<VideoEffectsSettings>(videoEffectsSettings);
+  const customBackgroundsRef = useRef<CustomBackgroundItem[]>(customBackgrounds);
+  videoEffectsSettingsRef.current = videoEffectsSettings;
+  customBackgroundsRef.current = customBackgrounds;
   const [netSyncState, setNetSyncState] = useState<NetworkPolicySyncState>({
     policy: null,
     corruptInfo: null,
@@ -452,6 +468,17 @@ export const App: React.FC = () => {
         setSelectedCameraId(prevCam);
         setSelectedMicId(prevMic);
       },
+      transformOutboundStream: async (rawStream) => {
+        const curSettings = videoEffectsSettingsRef.current;
+        if (!isEffectActive(curSettings)) {
+          return rawStream;
+        }
+        const eng = effectsEngineRef.current;
+        if (!eng) return rawStream;
+        const processed = await eng.configure(rawStream, curSettings, customBackgroundsRef.current);
+        setProcessedCameraStream(processed);
+        return processed ?? rawStream;
+      },
       onError: (err) => setError(err.message),
     });
   }
@@ -566,6 +593,9 @@ export const App: React.FC = () => {
         preferred_audio_device_id: selectedMicId || null,
         preferred_video_device_id: selectedCameraId || null,
         preferred_speaker_device_id: selectedSpeakerId || null,
+        video_effects: videoEffectsSettingsRef.current.rememberSettings
+          ? videoEffectsSettingsRef.current
+          : { ...createDefaultVideoEffectsSettings(), rememberSettings: false },
       });
     },
     [
@@ -681,17 +711,19 @@ export const App: React.FC = () => {
   }, [inCall]);
 
   useEffect(() => {
-    if (!sharePickerOpen && !devicesModalOpen && !networkModalOpen) return;
+    if (!sharePickerOpen && !devicesModalOpen && !networkModalOpen && !effectsModalOpen && !cameraMenuOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setSharePickerOpen(false);
         setDevicesModalOpen(false);
         setNetworkModalOpen(false);
+        setEffectsModalOpen(false);
+        setCameraMenuOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [sharePickerOpen, devicesModalOpen, networkModalOpen]);
+  }, [sharePickerOpen, devicesModalOpen, networkModalOpen, effectsModalOpen, cameraMenuOpen]);
 
   const refreshNetworkPolicy = useCallback(async (baseUrl: string) => {
     await netSyncRef.current?.refresh(baseUrl);
@@ -781,7 +813,21 @@ export const App: React.FC = () => {
       if (saved.preferred_video_device_id) setSelectedCameraId(saved.preferred_video_device_id);
       if (saved.preferred_audio_device_id) setSelectedMicId(saved.preferred_audio_device_id);
       if (saved.preferred_speaker_device_id) setSelectedSpeakerId(saved.preferred_speaker_device_id);
+
+      const loadedEffects = loadVideoEffectsSettings(saved.video_effects);
+      if (loadedEffects.corrupted) {
+        setJoinMutedVideo(true);
+        setVideoMuted(true);
+        setEffectsFailure({
+          code: "SETTINGS_CORRUPTED",
+          message: loadedEffects.error ?? "Background effect settings were corrupted.",
+          occurredAtMs: Date.now(),
+        });
+      } else {
+        setVideoEffectsSettings(loadedEffects.settings);
+      }
     });
+    void listCustomBackgrounds().then(setCustomBackgrounds).catch(() => {});
 
     void recoverIncompleteRecordings().then((list) => {
       if (list.length > 0) {
@@ -834,6 +880,8 @@ export const App: React.FC = () => {
       window.removeEventListener("pageshow", pageLeaveHandlers.onPageShow);
       navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
       fileTransferRef.current?.dispose();
+      effectsEngineRef.current?.dispose();
+      effectsEngineRef.current = null;
       recCtrlRef.current?.dispose();
       mediaCtrlRef.current?.dispose();
     };
@@ -981,6 +1029,198 @@ export const App: React.FC = () => {
     [apiBaseUrl, cleanupCallResources, refreshNetworkPolicy, t]
   );
 
+  const ensureProductionEffectsEngine = useCallback((): VideoEffectsEngine => {
+    if (!effectsEngineRef.current) {
+      effectsEngineRef.current = new VideoEffectsEngine({
+        isPreview: false,
+        privacyPausedLabel: t("effectsFailClosedTitle"),
+        callbacks: {
+          onFailure: (info) => {
+            setEffectsFailure(info);
+          },
+        },
+      });
+    }
+    effectsEngineRef.current.setPrivacyPausedLabel(t("effectsFailClosedTitle"));
+    effectsEngineRef.current.setCustomBackgrounds(customBackgroundsRef.current);
+    return effectsEngineRef.current;
+  }, [t]);
+
+  useEffect(() => {
+    const camOff = inCall ? videoMuted : joinMutedVideo;
+    if (!isEffectActive(videoEffectsSettings) || camOff || !localCameraStream) {
+      effectsEngineRef.current?.stop();
+      setProcessedCameraStream(null);
+      if (!isEffectActive(videoEffectsSettings) && effectsFailure?.code !== "SETTINGS_CORRUPTED") {
+        setEffectsFailure(null);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const engine = ensureProductionEffectsEngine();
+    void engine
+      .configure(localCameraStream, videoEffectsSettings, customBackgrounds)
+      .then(async (processed) => {
+        if (cancelled) return;
+        setProcessedCameraStream(processed);
+        if (engine.currentPhase === "active") {
+          setEffectsFailure(null);
+        }
+        if (inCall && clientRef.current && processed) {
+          await clientRef.current.replaceLocalStreamTracks("camera", processed);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    inCall,
+    videoMuted,
+    joinMutedVideo,
+    localCameraStream,
+    videoEffectsSettings,
+    customBackgrounds,
+    ensureProductionEffectsEngine,
+    effectsFailure?.code,
+  ]);
+
+  const effectiveLocalCameraStream =
+    isEffectActive(videoEffectsSettings) && processedCameraStream
+      ? processedCameraStream
+      : localCameraStream;
+
+  const activeEffectTooltip = useMemo(() => {
+    if (!isEffectActive(videoEffectsSettings)) return t("effectsTitle");
+    if (videoEffectsSettings.detectionMode === "chroma_key") {
+      const ck = videoEffectsSettings.chromaKey;
+      const colorName =
+        ck.colorPreset === "green"
+          ? t("effectsChromaGreen")
+          : ck.colorPreset === "blue"
+            ? t("effectsChromaBlue")
+            : getActiveChromaHex(ck);
+      return t("effectsTooltipChroma", { color: colorName });
+    }
+    if (videoEffectsSettings.effect === "blur") {
+      const presetLabel =
+        videoEffectsSettings.blurPreset === "light"
+          ? t("effectsBlurLight")
+          : videoEffectsSettings.blurPreset === "standard"
+            ? t("effectsBlurStandard")
+            : t("effectsBlurStrong");
+      return t("effectsTooltipBlur", { preset: presetLabel });
+    }
+    const builtin = findBuiltinBackground(videoEffectsSettings.backgroundId);
+    const custom = customBackgrounds.find((b) => b.id === videoEffectsSettings.backgroundId);
+    const bgName = builtin ? t(builtin.labelKey as MessageKey) : custom?.name ?? t("effectsVirtualBg");
+    return t("effectsTooltipVirtualBg", { name: bgName });
+  }, [videoEffectsSettings, customBackgrounds, t]);
+
+  const handleApplyVideoEffects = async (next: VideoEffectsSettings) => {
+    const normalized: VideoEffectsSettings = {
+      ...next,
+      chromaKey: { ...next.chromaKey },
+    };
+    videoEffectsSettingsRef.current = normalized;
+    setVideoEffectsSettings(normalized);
+    setEffectsFailure(null);
+    saveVideoEffectsSettingsLocal(normalized);
+    persistCurrentSettings();
+
+    const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
+    const camOff = inCall ? videoMuted : joinMutedVideo;
+
+    if (!isEffectActive(normalized) || camOff || !raw) {
+      effectsEngineRef.current?.stop();
+      setProcessedCameraStream(null);
+      if (inCall && clientRef.current && raw) {
+        await clientRef.current.replaceLocalStreamTracks("camera", raw);
+      }
+      return;
+    }
+
+    const engine = ensureProductionEffectsEngine();
+    const processed = await engine.configure(raw, normalized, customBackgroundsRef.current);
+    setProcessedCameraStream(processed);
+    if (inCall && clientRef.current && processed) {
+      await clientRef.current.replaceLocalStreamTracks("camera", processed);
+    }
+  };
+
+  const handleRetryVideoEffect = async () => {
+    setEffectsFailure(null);
+    await handleApplyVideoEffects(videoEffectsSettingsRef.current);
+  };
+
+  const handleFallbackToRawVideo = async () => {
+    if (!window.confirm(t("effectsFailClosedRawConfirm"))) return;
+    await handleApplyVideoEffects({ ...videoEffectsSettingsRef.current, effect: "none" });
+  };
+
+  const handleAddBackgroundFiles = async (files: File[]) => {
+    const res = await addCustomBackgroundFiles(files);
+    if (res.added.length > 0) {
+      setCustomBackgrounds(await listCustomBackgrounds());
+    }
+    return res;
+  };
+
+  const handleRenameBackground = async (id: string, newName: string) => {
+    await renameCustomBackground(id, newName);
+    setCustomBackgrounds(await listCustomBackgrounds());
+  };
+
+  const handleDeleteBackgrounds = async (ids: string[]) => {
+    await deleteCustomBackgrounds(ids);
+    setCustomBackgrounds(await listCustomBackgrounds());
+    if (videoEffectsSettingsRef.current.backgroundId && ids.includes(videoEffectsSettingsRef.current.backgroundId)) {
+      await handleApplyVideoEffects({ ...videoEffectsSettingsRef.current, effect: "none", backgroundId: null });
+    }
+  };
+
+  const renderEffectsFailClosedBanner = () => {
+    if (!effectsFailure) return null;
+    return (
+      <div className="banner error effects-fail-banner" data-testid="effects-fail-closed-banner">
+        <div className="effects-fail-text">
+          <strong>
+            {effectsFailure.code === "SETTINGS_CORRUPTED"
+              ? t("effectsSettingsCorruptedNotice")
+              : t("effectsFailClosedTitle")}
+          </strong>
+          <span className="effects-fail-detail">{effectsFailure.message}</span>
+        </div>
+        <div className="effects-fail-actions">
+          {effectsFailure.code !== "SETTINGS_CORRUPTED" && (
+            <button type="button" className="small-btn" data-testid="effects-fail-retry-btn" onClick={() => void handleRetryVideoEffect()}>
+              {t("effectsFailClosedRetry")}
+            </button>
+          )}
+          <button type="button" className="small-btn" data-testid="effects-fail-change-btn" onClick={() => setEffectsModalOpen(true)}>
+            {t("effectsFailClosedChange")}
+          </button>
+          <button
+            type="button"
+            className="small-btn"
+            data-testid="effects-fail-camoff-btn"
+            onClick={() => {
+              if (inCall) mediaCtrlRef.current?.setVideoMuted(true);
+              else setJoinMutedVideo(true);
+              setEffectsFailure(null);
+            }}
+          >
+            {t("effectsFailClosedCamOff")}
+          </button>
+          <button type="button" className="small-btn danger-outline" data-testid="effects-fail-raw-btn" onClick={() => void handleFallbackToRawVideo()}>
+            {t("effectsFailClosedFallbackRaw")}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const handleJoin = async () => {
     if (!apiBaseUrl.trim() || !roomId.trim() || !displayName.trim()) {
       setError(t("missingFieldsError"));
@@ -1013,6 +1253,18 @@ export const App: React.FC = () => {
 
       if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
         return;
+      }
+
+      let outboundJoinStream: MediaStream | null = camStream;
+      if (camStream && !joinMutedVideo && isEffectActive(videoEffectsSettingsRef.current)) {
+        const eng = ensureProductionEffectsEngine();
+        const processed = await eng.configure(
+          camStream,
+          videoEffectsSettingsRef.current,
+          customBackgroundsRef.current
+        );
+        setProcessedCameraStream(processed);
+        outboundJoinStream = processed ?? camStream;
       }
 
       createFileTransferController(joinEpoch);
@@ -1107,7 +1359,7 @@ export const App: React.FC = () => {
         displayName: displayName.trim(),
         passcode: passcode.trim() || undefined,
         hostSecret: hostSecret.trim() || undefined,
-        initialStreams: camStream ? { camera: camStream } : undefined,
+        initialStreams: outboundJoinStream ? { camera: outboundJoinStream } : undefined,
         initialMediaFlags: {
           audioMuted: joinMutedAudio,
           videoMuted: joinMutedVideo,
@@ -1271,7 +1523,7 @@ export const App: React.FC = () => {
     const recCtrl = recCtrlRef.current;
     if (!recCtrl) return;
     const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
-    const targetStream = screenShareCtrlRef.current?.currentShare?.stream ?? (mediaCtrlRef.current?.stream ?? null);
+    const targetStream = screenShareCtrlRef.current?.currentShare?.stream ?? effectiveLocalCameraStream;
     try {
       const res = await recCtrl.toggle({
         roomId: roomId || "room",
@@ -1461,9 +1713,19 @@ export const App: React.FC = () => {
                 >
                   {joinMutedVideo ? <VideoOffIcon size={15} /> : <VideoIcon size={15} />}
                 </button>
+                <button
+                  type="button"
+                  className={`preview-quick-btn preview-quick-btn--effects${isEffectActive(videoEffectsSettings) ? " is-effect-on" : ""}`}
+                  data-testid="lobby-effects-btn"
+                  title={activeEffectTooltip}
+                  onClick={() => setEffectsModalOpen(true)}
+                >
+                  <SparklesIcon size={15} />
+                  <span>{t("effectsTitle")}</span>
+                </button>
               </div>
               <VideoTile
-                stream={localCameraStream}
+                stream={effectiveLocalCameraStream}
                 label={`${displayName || "Guest"} ${t("youSuffix")}`}
                 placeholderText={t("videoOff")}
                 tileTestId="lobby-preview-tile"
@@ -1581,6 +1843,7 @@ export const App: React.FC = () => {
             )}
             {notice && <div className="banner info" data-testid="notice-banner">{notice}</div>}
             {error && <div className="banner error" data-testid="error-banner">{error}</div>}
+            {renderEffectsFailClosedBanner()}
             {renderRecordingActionBanners()}
 
             <label className="field">
@@ -1775,6 +2038,20 @@ export const App: React.FC = () => {
           onClose={() => setNetworkModalOpen(false)}
           onSave={handleSaveNetworkPolicy}
         />
+        <VideoEffectsModal
+          open={effectsModalOpen}
+          inCall={false}
+          rawCameraStream={localCameraStream}
+          cameraOff={joinMutedVideo}
+          appliedSettings={videoEffectsSettings}
+          customBackgrounds={customBackgrounds}
+          t={t}
+          onClose={() => setEffectsModalOpen(false)}
+          onApply={handleApplyVideoEffects}
+          onAddBackgroundFiles={handleAddBackgroundFiles}
+          onRenameBackground={handleRenameBackground}
+          onDeleteBackgrounds={handleDeleteBackgrounds}
+        />
       </div>
     );
   }
@@ -1911,6 +2188,7 @@ export const App: React.FC = () => {
       <div className="banner-stack">
         {notice && <div className="banner info" data-testid="notice-banner">{notice}</div>}
         {error && <div className="banner error" data-testid="error-banner">{error}</div>}
+        {renderEffectsFailClosedBanner()}
         {renderRecordingActionBanners()}
       </div>
 
@@ -1933,7 +2211,7 @@ export const App: React.FC = () => {
             />
           )}
           <VideoTile
-            stream={localCameraStream}
+            stream={effectiveLocalCameraStream}
             label={`${displayName} ${t("youSuffix")}`}
             placeholderText={t("videoOff")}
             tileTestId="local-video-tile"
@@ -2170,14 +2448,80 @@ export const App: React.FC = () => {
             {audioMuted ? <MicOffIcon size={17} /> : <MicIcon size={17} />}
             {audioMuted ? t("micOn") : t("micOff")}
           </button>
-          <button
-            type="button"
-            className={`ctrl-btn${videoMuted ? " is-muted" : ""}`}
-            onClick={toggleVideo}
-          >
-            {videoMuted ? <VideoOffIcon size={17} /> : <VideoIcon size={17} />}
-            {videoMuted ? t("camOn") : t("camOff")}
-          </button>
+          <div className="ctrl-split-wrap">
+            <button
+              type="button"
+              className={`ctrl-btn ctrl-btn--split-main${videoMuted ? " is-muted" : ""}`}
+              data-testid="call-video-toggle-btn"
+              onClick={toggleVideo}
+            >
+              {videoMuted ? <VideoOffIcon size={17} /> : <VideoIcon size={17} />}
+              {videoMuted ? t("camOn") : t("camOff")}
+              {isEffectActive(videoEffectsSettings) && !videoMuted && (
+                <span
+                  className="ctrl-effect-dot"
+                  data-testid="call-effect-indicator"
+                  title={activeEffectTooltip}
+                >
+                  <SparklesIcon size={12} />
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`ctrl-btn ctrl-btn--split-caret${cameraMenuOpen ? " is-active" : ""}`}
+              data-testid="call-camera-menu-btn"
+              aria-label={t("effectsCameraMenuLabel")}
+              aria-expanded={cameraMenuOpen}
+              title={activeEffectTooltip}
+              onClick={() => setCameraMenuOpen((v) => !v)}
+            >
+              <ChevronUpIcon size={14} />
+            </button>
+            {cameraMenuOpen && (
+              <div className="camera-popover-menu" data-testid="call-camera-menu">
+                <div className="camera-popover-section">{t("cameraLabel")}</div>
+                <button
+                  type="button"
+                  className={`camera-popover-item${selectedCameraId === "" ? " is-selected" : ""}`}
+                  onClick={() => {
+                    handleSwitchInCallDevices("", selectedMicId);
+                    setCameraMenuOpen(false);
+                  }}
+                >
+                  <span>{t("defaultDevice")}</span>
+                  {selectedCameraId === "" && <CheckIcon size={13} />}
+                </button>
+                {devices.cameras.map((d, i) => (
+                  <button
+                    key={d.deviceId}
+                    type="button"
+                    className={`camera-popover-item${selectedCameraId === d.deviceId ? " is-selected" : ""}`}
+                    onClick={() => {
+                      handleSwitchInCallDevices(d.deviceId, selectedMicId);
+                      setCameraMenuOpen(false);
+                    }}
+                  >
+                    <span>{d.label || `Camera ${i + 1}`}</span>
+                    {selectedCameraId === d.deviceId && <CheckIcon size={13} />}
+                  </button>
+                ))}
+                <div className="camera-popover-divider" />
+                <button
+                  type="button"
+                  className="camera-popover-item is-accent"
+                  data-testid="call-menu-effects-btn"
+                  onClick={() => {
+                    setCameraMenuOpen(false);
+                    setEffectsModalOpen(true);
+                  }}
+                >
+                  <SparklesIcon size={14} />
+                  <span>{t("effectsTitle")}</span>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="ctrl-btn"
@@ -2378,7 +2722,19 @@ export const App: React.FC = () => {
                 ))}
               </select>
             </label>
-            <div className="modal-footer">
+            <div className="modal-footer modal-footer--split">
+              <button
+                type="button"
+                className="small-btn"
+                data-testid="devices-modal-effects-btn"
+                onClick={() => {
+                  setDevicesModalOpen(false);
+                  setEffectsModalOpen(true);
+                }}
+              >
+                <SparklesIcon size={14} />
+                {t("effectsTitle")}
+              </button>
               <button type="button" className="primary" onClick={() => setDevicesModalOpen(false)}>
                 {t("close")}
               </button>
@@ -2386,6 +2742,21 @@ export const App: React.FC = () => {
           </div>
         </div>
       )}
+
+      <VideoEffectsModal
+        open={effectsModalOpen}
+        inCall={true}
+        rawCameraStream={localCameraStream}
+        cameraOff={videoMuted}
+        appliedSettings={videoEffectsSettings}
+        customBackgrounds={customBackgrounds}
+        t={t}
+        onClose={() => setEffectsModalOpen(false)}
+        onApply={handleApplyVideoEffects}
+        onAddBackgroundFiles={handleAddBackgroundFiles}
+        onRenameBackground={handleRenameBackground}
+        onDeleteBackgrounds={handleDeleteBackgrounds}
+      />
     </div>
   );
 };

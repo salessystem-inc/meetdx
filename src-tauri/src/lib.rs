@@ -1,3 +1,4 @@
+mod backgrounds;
 mod i18n;
 mod media;
 mod portable;
@@ -136,6 +137,10 @@ pub fn run() {
             i18n::i18n_save_language_pack,
             i18n::i18n_export_language_template,
             i18n::i18n_open_languages_folder,
+            backgrounds::bg_list_custom_backgrounds,
+            backgrounds::bg_add_custom_background,
+            backgrounds::bg_rename_custom_background,
+            backgrounds::bg_delete_custom_backgrounds,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MeetDX desktop application");

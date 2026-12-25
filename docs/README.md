@@ -4,7 +4,7 @@
 
 # MeetDX ドキュメント目次
 
-MeetDX `v0.4.12` の仕様・内部設計・ビルドおよび運用に関する公式ドキュメント一覧です。
+MeetDX `v0.5.0` の仕様・内部設計・ビルドおよび運用に関する公式ドキュメント一覧です。
 
 | ドキュメント | 内容 | 英語版 |
 | :--- | :--- | :--- |
@@ -21,3 +21,5 @@ MeetDX `v0.4.12` の仕様・内部設計・ビルドおよび運用に関する
 - [コントリビューションガイド](../CONTRIBUTING.md) / [English](../CONTRIBUTING.en.md)
 - [変更履歴 CHANGELOG](../CHANGELOG.md) / [English](../CHANGELOG.en.md)
 - [ライセンス (MIT)](../LICENSE)
+
+- **[05_VIDEO_EFFECTS_SPECIFICATION.md](./05_VIDEO_EFFECTS_SPECIFICATION.md)** — 背景ぼかし・バーチャル背景・クロマキー実装仕様書（v0.5.0・ライセンス＆検証状況一覧）

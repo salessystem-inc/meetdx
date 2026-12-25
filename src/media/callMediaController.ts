@@ -31,6 +31,7 @@ export interface CallMediaControllerCallbacks {
   onPhaseChange?: (phase: MediaLifecyclePhase) => void;
   onDeviceResolved?: (info: ResolvedDeviceInfo) => void;
   onDeviceRollback?: (prevCameraId: string, prevMicId: string) => void;
+  transformOutboundStream?: (rawStream: MediaStream) => Promise<MediaStream>;
   onError?: (err: Error) => void;
 }
 
@@ -670,7 +671,10 @@ export class CallMediaController {
         this.pendingStreams.add(newStream);
 
         try {
-          await myClient.replaceLocalStreamTracks("camera", newStream);
+          const outboundStream = this.callbacks.transformOutboundStream
+            ? await this.callbacks.transformOutboundStream(newStream)
+            : newStream;
+          await myClient.replaceLocalStreamTracks("camera", outboundStream);
 
           if (
             this.getEpoch() !== myEpoch ||

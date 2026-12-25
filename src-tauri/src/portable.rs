@@ -25,6 +25,7 @@ pub struct AppSettings {
     pub preferred_audio_device_id: Option<String>,
     pub preferred_video_device_id: Option<String>,
     pub preferred_speaker_device_id: Option<String>,
+    pub video_effects: Option<serde_json::Value>,
 }
 
 impl Default for AppSettings {
@@ -39,6 +40,7 @@ impl Default for AppSettings {
             preferred_audio_device_id: None,
             preferred_video_device_id: None,
             preferred_speaker_device_id: None,
+            video_effects: None,
         }
     }
 }

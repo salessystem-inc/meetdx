@@ -283,10 +283,15 @@ export class PeerLink {
       if (signal.type === "ice") {
         const ice = (payload as unknown as IceSignalPayload).candidate;
         if (ice) {
-          if (sigGen > this.generation) {
-            this.storeFutureIce(sigGen, ice);
-          } else {
-            this.storePendingIce(ice);
+          const evicted =
+            sigGen > this.generation
+              ? this.storeFutureIce(sigGen, ice)
+              : this.storePendingIce(ice);
+          if (evicted) {
+            const scheduled = this.scheduleRecovery(
+              sigGen > this.generation ? "future-ice-overflow" : "pending-ice-overflow"
+            );
+            return scheduled ? "deferred" : "unrecoverable";
           }
         }
         return "handled";
@@ -423,7 +428,11 @@ export class PeerLink {
               return "obsolete";
             }
           } else {
-            this.storePendingIce(icePayload.candidate);
+            const evicted = this.storePendingIce(icePayload.candidate);
+            if (evicted && !this.isDataChannelOpen) {
+              const scheduled = this.scheduleRecovery("pending-ice-overflow");
+              return scheduled ? "deferred" : "unrecoverable";
+            }
           }
         } catch {
           // ignore transient candidate timing errors
@@ -505,7 +514,14 @@ export class PeerLink {
     ) {
       return "obsolete";
     }
-    this.clearTimers();
+    if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+      this.markRecoveryExhausted(reason);
+      return "unrecoverable";
+    }
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
     this.targetGeneration = targetGen;
     const mySeq = ++this.rebuildSeq;
 
@@ -539,6 +555,7 @@ export class PeerLink {
 
       // P2-03 (v0.4.12): Attempt transactional staging BEFORE mutating generation or tearing down old PC!
       const built = this.buildPeerConnection(targetGen, initiateOffer, () => {
+        this.clearTimers();
         if (initiateOffer) {
           this.recoveryAttempts += 1;
         }
@@ -549,8 +566,11 @@ export class PeerLink {
         if (this.rebuildSeq === mySeq && this.targetGeneration === targetGen) {
           this.targetGeneration = this.generation;
         }
-        if (initiateOffer) {
-          this.recoveryAttempts += 1;
+        this.recoveryAttempts += 1;
+        if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+          this.clearTimers();
+          this.markRecoveryExhausted(`pc-build-failed:${reason}`);
+          return "unrecoverable";
         }
         const retryScheduled = this.scheduleRecovery(`pc-build-failed:${reason}`);
         return retryScheduled ? "retry_required" : "unrecoverable";
@@ -782,9 +802,14 @@ export class PeerLink {
       void this.emitTelemetry(pc, gen);
 
       if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
-        this.recoveryAttempts = 0;
-        this.unrecoverable = false;
-        this.clearTimers();
+        if (this.disconnectTimer) {
+          clearTimeout(this.disconnectTimer);
+          this.disconnectTimer = null;
+        }
+        if (this.isDataChannelOpen && this.recoveryTimer === null) {
+          this.recoveryAttempts = 0;
+          this.unrecoverable = false;
+        }
       } else if (pc.iceConnectionState === "disconnected") {
         if (!this.disconnectTimer) {
           this.disconnectTimer = setTimeout(() => {
@@ -807,9 +832,14 @@ export class PeerLink {
       if (!this.isCurrentOwner(pc, gen)) return;
       void this.emitTelemetry(pc, gen);
       if (pc.connectionState === "connected") {
-        this.recoveryAttempts = 0;
-        this.unrecoverable = false;
-        this.clearTimers();
+        if (this.disconnectTimer) {
+          clearTimeout(this.disconnectTimer);
+          this.disconnectTimer = null;
+        }
+        if (this.isDataChannelOpen && this.recoveryTimer === null) {
+          this.recoveryAttempts = 0;
+          this.unrecoverable = false;
+        }
       } else if (pc.connectionState === "disconnected") {
         if (!this.disconnectTimer) {
           this.disconnectTimer = setTimeout(() => {
@@ -935,82 +965,90 @@ export class PeerLink {
     return false;
   }
 
-  private enforceTotalIceBudget(incomingBytes: number, protectGen?: number): void {
+  private enforceTotalIceBudget(incomingBytes: number, protectGen?: number): boolean {
+    let evicted = false;
     let totals = this.totalIceCounts();
     while (
       totals.count >= MAX_TOTAL_ICE_CANDIDATES ||
       totals.bytes + incomingBytes > MAX_TOTAL_ICE_BYTES
     ) {
       if (this.evictOneFutureIce(protectGen)) {
+        evicted = true;
         totals = this.totalIceCounts();
         continue;
       }
       if (this.pendingIce.length > 0) {
         this.pendingIce.shift();
+        evicted = true;
         totals = this.totalIceCounts();
         continue;
       }
       break;
     }
+    return evicted;
   }
 
-  private storePendingIce(candidate: RTCIceCandidateInit): void {
+  private storePendingIce(candidate: RTCIceCandidateInit): boolean {
     const nowMs = Date.now();
     this.pruneIceBuffers(nowMs);
     const bytes = estimateIceBytes(candidate);
     if (bytes > MAX_SINGLE_ICE_BYTES) {
-      return;
+      return false;
     }
     const key = makeIceKey(candidate);
     if (this.pendingIce.some((e) => e.key === key)) {
-      return;
+      return false;
     }
-    let droppedCurrent = false;
+    let evicted = false;
     if (this.pendingIce.length >= MAX_PENDING_ICE_CURRENT_GEN) {
       this.pendingIce.shift();
-      droppedCurrent = true;
+      evicted = true;
     }
-    this.enforceTotalIceBudget(bytes);
+    if (this.enforceTotalIceBudget(bytes)) {
+      evicted = true;
+    }
     this.pendingIce.push({ candidate, bytes, addedAtMs: nowMs, key });
-    if (droppedCurrent && !this.isDataChannelOpen) {
-      this.scheduleRecovery("pending-ice-overflow");
-    }
+    return evicted;
   }
 
-  private storeFutureIce(sigGen: number, candidate: RTCIceCandidateInit): void {
-    if (sigGen <= this.generation) return;
+  private storeFutureIce(sigGen: number, candidate: RTCIceCandidateInit): boolean {
+    if (sigGen <= this.generation) return false;
     const nowMs = Date.now();
     this.pruneIceBuffers(nowMs);
     const bytes = estimateIceBytes(candidate);
     if (bytes > MAX_SINGLE_ICE_BYTES) {
-      return;
+      return false;
     }
     const key = makeIceKey(candidate);
 
+    let evicted = false;
     let list = this.futureIceByGen.get(sigGen);
     if (!list) {
-      // Bound distinct future generations by evicting lowest generation buckets first
       while (this.futureIceByGen.size >= MAX_FUTURE_ICE_GENERATIONS) {
         const sortedGens = Array.from(this.futureIceByGen.keys()).sort((a, b) => a - b);
         const lowestGen = sortedGens[0];
         if (lowestGen === undefined) break;
         this.futureIceByGen.delete(lowestGen);
+        evicted = true;
       }
       list = [];
       this.futureIceByGen.set(sigGen, list);
     }
 
     if (list.some((e) => e.key === key)) {
-      return;
+      return false;
     }
     if (list.length >= MAX_FUTURE_ICE_PER_GEN) {
       list.shift();
+      evicted = true;
     }
-    this.enforceTotalIceBudget(bytes, sigGen);
-    // Re-fetch list in case enforceTotalIceBudget pruned it
+    if (this.enforceTotalIceBudget(bytes, sigGen)) {
+      evicted = true;
+    }
     list = this.futureIceByGen.get(sigGen) ?? [];
     list.push({ candidate, bytes, addedAtMs: nowMs, key });
     this.futureIceByGen.set(sigGen, list);
+    return evicted;
   }
 
   private async flushPendingIce(pc: RTCPeerConnection, gen: number): Promise<void> {

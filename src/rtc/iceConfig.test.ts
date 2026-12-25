@@ -2416,4 +2416,220 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
       vi.useRealTimers();
     }
   });
+  it("P2-01 (v0.4.12->v0.5.0): future-generation ICE overflow returns 'deferred' and arms recovery timer instead of silently ACKing dropped candidates", async () => {
+    vi.useFakeTimers();
+    try {
+      const fakePcFactory = vi.fn(() => ({
+        signalingState: "stable",
+        connectionState: "new",
+        iceConnectionState: "new",
+        remoteDescription: null,
+        localDescription: null,
+        createDataChannel: vi.fn(() => ({
+          readyState: "connecting",
+          bufferedAmount: 0,
+          close: vi.fn(),
+          send: vi.fn(),
+        })),
+        close: vi.fn(),
+        getStats: vi.fn(async () => new Map()),
+      }) as unknown as RTCPeerConnection);
+
+      const link = new PeerLink({
+        remotePeerId: "peer-ice-cap",
+        role: "polite",
+        iceServers: [],
+        pcFactory: fakePcFactory,
+        callbacks: {
+          sendSignal: vi.fn(async () => {}),
+          onRemoteStream: vi.fn(),
+          onRemoteTrackEnded: vi.fn(),
+          onDataChannelState: vi.fn(),
+          onDataChannelMessage: vi.fn(),
+          onRecoveryStarted: vi.fn(),
+          onTelemetryChange: vi.fn(),
+          getLocalStreams: () => new Map(),
+        },
+      });
+
+      let lastResult = "handled";
+      for (let i = 1; i <= 33; i += 1) {
+        lastResult = await link.handleSignal({
+          id: i,
+          from_peer_id: "peer-ice-cap",
+          type: "ice",
+          payload: {
+            candidate: { candidate: `candidate:${i} 1 udp 1 192.0.2.1 ${40000 + i} typ host`, sdpMid: "0", sdpMLineIndex: 0 },
+            generation: 2,
+          },
+          created_at: 1000,
+        });
+      }
+
+      expect(lastResult).toBe("deferred");
+      expect(link.getIceBufferStats().totalCandidateCount).toBe(32);
+      expect(link.isRecovering).toBe(true);
+      link.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("P2-02 (v0.4.12->v0.5.0): repeated remote-initiated pcFactory failures count toward MAX_RECOVERY_ATTEMPTS (5) and transition to unrecoverable without resetting backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      let failFactory = false;
+      let exhaustedCount = 0;
+      const fakePcFactory = vi.fn(() => {
+        if (failFactory) {
+          throw new Error("Persistent remote pcFactory failure");
+        }
+        return {
+          signalingState: "stable",
+          connectionState: "connected",
+          iceConnectionState: "connected",
+          remoteDescription: null,
+          localDescription: null,
+          createDataChannel: vi.fn(() => ({
+            readyState: "open",
+            bufferedAmount: 0,
+            close: vi.fn(),
+            send: vi.fn(),
+          })),
+          close: vi.fn(),
+          getStats: vi.fn(async () => new Map()),
+        } as unknown as RTCPeerConnection;
+      });
+
+      const link = new PeerLink({
+        remotePeerId: "peer-remote-fail",
+        role: "polite",
+        iceServers: [],
+        pcFactory: fakePcFactory,
+        callbacks: {
+          sendSignal: vi.fn(async () => {}),
+          onRemoteStream: vi.fn(),
+          onRemoteTrackEnded: vi.fn(),
+          onDataChannelState: vi.fn(),
+          onDataChannelMessage: vi.fn(),
+          onRecoveryStarted: vi.fn(),
+          onRecoveryExhausted: () => {
+            exhaustedCount += 1;
+          },
+          onTelemetryChange: vi.fn(),
+          getLocalStreams: () => new Map(),
+        },
+      });
+
+      failFactory = true;
+      const outcomes: string[] = [];
+      for (let i = 1; i <= 7; i += 1) {
+        outcomes.push(
+          await link.handleSignal({
+            id: i,
+            from_peer_id: "peer-remote-fail",
+            type: "offer",
+            payload: { sdp: `v=0-fail-${i}`, type: "offer", generation: i, protocol_version: 2 },
+            created_at: 1000 + i,
+          })
+        );
+      }
+
+      expect(outcomes.slice(0, 4)).toEqual(["retry_required", "retry_required", "retry_required", "retry_required"]);
+      expect(outcomes[4]).toBe("unrecoverable");
+      expect(outcomes[5]).toBe("unrecoverable");
+      expect(outcomes[6]).toBe("unrecoverable");
+      expect(link.isUnrecoverable).toBe(true);
+      expect(exhaustedCount).toBe(1);
+      expect(fakePcFactory).toHaveBeenCalledTimes(6);
+      link.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("P2-03 (v0.4.12->v0.5.0): ICE/PC connected events do NOT cancel pending SDP recoveryTimer while DataChannel is not open", async () => {
+    vi.useFakeTimers();
+    try {
+      const recoveryStartedGens: number[] = [];
+      const createdPcs: Array<{
+        iceConnectionState: string;
+        connectionState: string;
+        oniceconnectionstatechange?: () => void;
+        onconnectionstatechange?: () => void;
+      }> = [];
+      let failSdpOnce = true;
+
+      const fakePcFactory = vi.fn(() => {
+        const pc = {
+          signalingState: "stable",
+          connectionState: "connecting",
+          iceConnectionState: "checking",
+          remoteDescription: null as RTCSessionDescriptionInit | null,
+          localDescription: null as RTCSessionDescriptionInit | null,
+          oniceconnectionstatechange: undefined as (() => void) | undefined,
+          onconnectionstatechange: undefined as (() => void) | undefined,
+          createDataChannel: vi.fn(() => ({
+            readyState: "connecting",
+            bufferedAmount: 0,
+            close: vi.fn(),
+            send: vi.fn(),
+          })),
+          createOffer: vi.fn(async () => ({ type: "offer" as const, sdp: "v=0-rec" })),
+          setLocalDescription: vi.fn(async (d: RTCSessionDescriptionInit) => {
+            pc.localDescription = d;
+          }),
+          setRemoteDescription: vi.fn(async (d: RTCSessionDescriptionInit) => {
+            if (failSdpOnce) {
+              failSdpOnce = false;
+              throw new Error("SDP error before DC open");
+            }
+            pc.remoteDescription = d;
+          }),
+          close: vi.fn(),
+          getStats: vi.fn(async () => new Map()),
+        };
+        createdPcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      });
+
+      const link = new PeerLink({
+        remotePeerId: "peer-dc-guard",
+        role: "impolite",
+        iceServers: [],
+        pcFactory: fakePcFactory,
+        callbacks: {
+          sendSignal: vi.fn(async () => {}),
+          onRemoteStream: vi.fn(),
+          onRemoteTrackEnded: vi.fn(),
+          onDataChannelState: vi.fn(),
+          onDataChannelMessage: vi.fn(),
+          onRecoveryStarted: (_peerId, gen) => recoveryStartedGens.push(gen),
+          onTelemetryChange: vi.fn(),
+          getLocalStreams: () => new Map(),
+        },
+      });
+
+      const res = await link.handleSignal({
+        id: 1,
+        from_peer_id: "peer-dc-guard",
+        type: "offer",
+        payload: { sdp: "v=0-bad", type: "offer", generation: 0, protocol_version: 2 },
+        created_at: 1000,
+      });
+      expect(res).toBe("deferred");
+
+      createdPcs[0].iceConnectionState = "connected";
+      createdPcs[0].oniceconnectionstatechange?.();
+      createdPcs[0].connectionState = "connected";
+      createdPcs[0].onconnectionstatechange?.();
+
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(recoveryStartedGens).toEqual([1]);
+      expect(link.currentGeneration).toBe(1);
+      link.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

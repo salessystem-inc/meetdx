@@ -4,6 +4,30 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.0 (2026-12-25)
+MeetDX v0.5.0 **Video Effects** メジャー機能リリースです。**背景ぼかし・バーチャル背景・クロマキー**の 3 種類の完全ローカル映像加工機能を無料・外部通信ゼロ・Fail-Closed プライバシー保護付きで標準搭載し、あわせて v0.4.12 レビュー指摘の残存 **P2 全 3 件** を根本修正しました。
+
+### v0.4.12 レビュー指摘 P2 全 3 件の根本修正
+- **P2-01 ICE 候補破棄時の復旧保証 (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**: `storePendingIce()` / `storeFutureIce()` が上限超過で有効な ICE 候補を破棄した場合に `"deferred"` / `"unrecoverable"` を返して復旧を予約し、`MeetClient` 側でも重要 SDP 64 件満杯時の ICE 破棄で ACK バリアを張るよう修正。
+- **P2-02 リモート起因 `PeerConnection` 生成失敗の試行回数一元化 (`src/rtc/peerLink.ts`)**: ローカル起因・リモート起因の双方で生成失敗を共通の `recoveryAttempts` 上限（5 回）へ計上し、再構築開始時に既存の復旧バックオフタイマーを無条件リセットしないよう修正。
+- **P2-03 `DataChannel` 開通前の復旧タイマー保護 (`src/rtc/peerLink.ts`)**: `iceConnectionState` / `connectionState` の `connected` では `disconnectTimer` のみ解除し、`recoveryTimer` と `recoveryAttempts` は DataChannel が実際に開通するまで維持。
+
+### 新機能：背景とエフェクト（Video Effects・完全端末内ローカル処理）
+- **共通映像加工エンジン (`src/media/videoEffects/`)**:
+  - `VideoEffectsEngine.ts` / `VideoCompositor.ts` / `BackgroundSegmenter.ts` / `BackgroundBlur.ts` / `VirtualBackground.ts` / `ChromaKey.ts` / `EffectsPerformanceManager.ts` / `EffectsSettingsStore.ts` / `BackgroundImageStore.ts` を新設。
+  - **背景ぼかし:** 3 プリセット（弱い／標準［推奨］／強い）＋詳細スライダー（0〜100）、2 パス分離ボックスぼかし、時間方向平滑化付きローカル人物セグメンテーション。
+  - **バーチャル背景:** アスペクト比維持 `cover` 合成。オリジナル MIT ライセンス標準背景 12 種類（`public/backgrounds/*.webp`・計 52.3 KiB）同梱に加え、JPEG/PNG/WebP 独自背景（最大 20 MiB・50 件、ドラッグ＆ドロップ・一括登録・名前変更・個別／複数削除、デスクトップ `<data_dir>/backgrounds/` ＆ Web IndexedDB ローカル保存）に対応。
+  - **クロマキー:** AI 推論を一切起動しない軽量 BT.601 YCbCr キーイング（グリーン／ブルー／カスタム色、反転補正付きスポイト、許容範囲・輪郭の滑らかさ・色かぶり除去）。背景ぼかし・バーチャル背景・独自画像と自在に組み合わせ可能。
+  - **自動負荷調整＆未使用時ゼロ負荷:** 自動／軽量／高品質の 3 段階品質設定。「なし」時はセグメンター・キャンバス・タイマーを一切保持せず解放。
+  - **プライバシー保護（Fail-Closed）＆既存機能統合:** モデル・マスク・画像・Canvas 障害や設定破損時はプライバシー保護フレームでカメラ映像を安全停止し、4 種の復旧アクション（再試行／変更／カメラ OFF／明示確認付き通常復帰）を提供。ロビー・通話中カメラ横矢印メニュー・デバイス設定の 3 導線、通話無切断切替（`replaceTrack`）、カメラ切替／ON・OFF 維持、録画への加工済み映像反映に対応。
+- **デスクトップ版ローカル背景管理 (`src-tauri/src/backgrounds.rs`, `lib.rs`, `portable.rs`)**: マジックバイト検証・パストラバーサル防止・20 MiB/50 件上限付き Tauri コマンド 4 本と `.gitignore` / リリース安全性チェックを追加。
+- **仕様書・ドキュメント更新:** 日英 `docs/05_VIDEO_EFFECTS_SPECIFICATION.md`（ライセンス一覧・検証マトリクス含む）を新設し、全仕様書・README・CHANGELOG を v0.5.0 へ同期。
+
+### CI・回帰テスト拡充（代表 OS 計 249 件 / +20 件）
+- **Vitest ユニットテスト（145 件 / +15 件）:** v0.4.12 P2 修正 3 件（`iceConfig.test.ts`）＋ Video Effects 12 件（`src/media/videoEffects/videoEffects.test.ts`）。
+- **Tauri Rust 単体テスト（40 件 / +4 件）:** `src-tauri/src/backgrounds.rs` にマジックバイト＆パストラバーサル検証・CRUD・不正ファイル拒否・50 件上限テストを追加。
+- **Playwright WebRTC E2E（9 件 / +1 件）:** ロビー＆通話中カメラメニューからの背景設定、クロマキー専用 UI 表示切替、無切断での会議中エフェクト変更、リモート映像受信、および外部 CDN / 外部 API リクエスト 0 件を検証する E2E を追加。
+
 ## v0.4.12 (2026-12-25)
 v0.4.11 徹底レビュー（P0: 0 件・P1: 0 件・実 `coturn` 停止＆再起動自動復旧 E2E 合格）で指摘された通信復旧エンジンの複合異常系・リソース上限管理・静的 TURN 認証検証の **P2 全 5 件** を根本修正したリリースです。
 

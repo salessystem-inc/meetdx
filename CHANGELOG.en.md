@@ -4,6 +4,28 @@
 
 # Changelog
 
+## v0.5.0 (2026-12-25)
+MeetDX v0.5.0 **Video Effects** milestone release—introducing 100% on-device **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** with zero external AI/CDN traffic and fail-closed privacy protection, alongside fixes for all **3 remaining P2 issues** from the v0.4.12 review.
+
+### v0.4.12 Review P2 Fixes (3/3)
+- **P2-01 Recovery guarantee on ICE candidate eviction (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**: `storePendingIce()` / `storeFutureIce()` now return `"deferred"` / `"unrecoverable"` and schedule recovery whenever capacity drops a valid candidate; `MeetClient` also arms a recovery ACK barrier when 64 critical SDPs force dropping an incoming ICE candidate.
+- **P2-02 Unified retry limit for remote-initiated `PeerConnection` failures (`src/rtc/peerLink.ts`)**: Counted both local and remote build failures toward `MAX_RECOVERY_ATTEMPTS` (5) and stopped clearing existing recovery backoff timers until a new PC is committed.
+- **P2-03 Protect recovery timers until `DataChannel` opens (`src/rtc/peerLink.ts`)**: `iceConnectionState` / `connectionState` `"connected"` events now clear only `disconnectTimer`, keeping `recoveryTimer` and `recoveryAttempts` active until the control DataChannel opens.
+
+### New Feature: Video Effects (100% On-Device Local Processing)
+- **Unified Video Effects Engine (`src/media/videoEffects/`)**:
+  - **Background Blur:** 3 one-click presets (Light / Standard [Recommended] / Strong) + 0–100 slider, portable 2-pass separable box blur, and temporal-smoothed local person segmentation.
+  - **Virtual Backgrounds:** Aspect-ratio-preserving `cover` compositing with 12 original MIT-licensed built-in WebP backgrounds (`public/backgrounds/*.webp`, 52.3 KiB total) plus custom JPEG/PNG/WebP uploads (up to 20 MiB, max 50 images, drag-and-drop, batch add, rename, single/batch delete) persisted locally in `<data_dir>/backgrounds/` (Desktop/Portable) or IndexedDB (Web).
+  - **Chroma Key:** Lightweight BT.601 YCbCr keying that never initializes AI segmentation, with Green/Blue/Custom presets, mirror-compensated preview eyedropper, tolerance/softness/spill controls, and full combinability with blur & virtual backgrounds.
+  - **Performance & Privacy Fail-Closed:** Auto / Performance / High Quality load profiles, zero resource retention when disabled, fail-closed privacy frame + 4 recovery actions on errors or corrupted settings, 3 UI entry points (Lobby, In-Call split camera menu, Devices modal), seamless mid-call `replaceTrack()`, camera-switch preservation, and processed-stream recording.
+- **Desktop Custom Background Storage (`src-tauri/src/backgrounds.rs`, `lib.rs`, `portable.rs`)**: Added 4 Tauri commands with magic-byte verification, traversal protection, and 20 MiB/50-item caps plus `.gitignore` / release safety rules.
+- **Bilingual Documentation:** Added `docs/05_VIDEO_EFFECTS_SPECIFICATION.md` & `docs/en/05_VIDEO_EFFECTS_SPECIFICATION.md` (with license inventory & honest platform verification matrix) and synced all docs to v0.5.0.
+
+### CI & Regression Tests (249 Representative-OS Tests / +20)
+- **Vitest unit tests (145 / +15)**: Added 3 v0.4.12 P2 regression tests (`iceConfig.test.ts`) + 12 Video Effects tests (`src/media/videoEffects/videoEffects.test.ts`).
+- **Tauri Rust unit tests (40 / +4)**: Added 4 storage/validation/cap tests in `src-tauri/src/backgrounds.rs`.
+- **Playwright WebRTC E2E (9 / +1)**: Added a 2-browser Video Effects E2E verifying Lobby & mid-call switching without disconnect, Chroma Key UI gating, remote video playback, and zero external CDN/API requests.
+
 ## v0.4.12 (2026-12-25)
 Resolved all **5 P2 issues** from the v0.4.11 review (0 P0 / 0 P1, real `coturn` stop/restart recovery E2E passed), hardening SDP failure handling, overflow ACK barriers, transactional `RTCPeerConnection` construction, bounded ICE candidate memory, and strict static TURN credential validation.
 

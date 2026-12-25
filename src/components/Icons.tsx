@@ -226,3 +226,48 @@ export const NetworkIcon: React.FC<IconProps> = (p) => (
     <path d="M12 7.5v4.5M5.5 16.5v-2.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v2.5" />
   </BaseSvg>
 );
+
+export const SparklesIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z" />
+  </BaseSvg>
+);
+
+export const ImagePlusIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <circle cx="8.5" cy="9.5" r="1.5" />
+    <path d="m21 15-4.5-4.5L7 20" />
+    <path d="M16 4v5M13.5 6.5h5" />
+  </BaseSvg>
+);
+
+export const PipetteIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <path d="m2 22 1-1h3l9-9" />
+    <path d="M3 21v-3l9-9" />
+    <path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3L15 6Z" />
+  </BaseSvg>
+);
+
+export const TrashIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <path d="M3 6h18" />
+    <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+    <path d="M10 11v6M14 11v6" />
+  </BaseSvg>
+);
+
+export const EditIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <path d="M12 20h9" />
+    <path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z" />
+  </BaseSvg>
+);
+
+export const ChevronUpIcon: React.FC<IconProps> = (p) => (
+  <BaseSvg {...p}>
+    <path d="m18 15-6-6-6 6" />
+  </BaseSvg>
+);

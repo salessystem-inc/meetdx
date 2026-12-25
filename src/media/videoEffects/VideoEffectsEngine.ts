@@ -1,0 +1,594 @@
+import { BackgroundSegmenter, type SegmentationBackend } from "./BackgroundSegmenter";
+import { findBuiltinBackground } from "./builtinBackgrounds";
+import { sampleChromaColorFromRgba } from "./ChromaKey";
+import { EffectsPerformanceManager } from "./EffectsPerformanceManager";
+import {
+  createDefaultVideoEffectsSettings,
+  isEffectActive,
+  type CustomBackgroundItem,
+  type VideoEffectPostProcessor,
+  type VideoEffectsEnginePhase,
+  type VideoEffectsErrorCode,
+  type VideoEffectsFailureInfo,
+  type VideoEffectsSettings,
+  type VideoEffectsTelemetry,
+} from "./types";
+import {
+  compositeVideoFrameRgba,
+  downsampleRgba,
+  renderPrivacySafeCanvasFrame,
+} from "./VideoCompositor";
+import { VirtualBackgroundCache, type DecodedBackgroundRgba } from "./VirtualBackground";
+
+const DEFAULT_OUTPUT_WIDTH = 640;
+const DEFAULT_OUTPUT_HEIGHT = 360;
+const FRAME_TIMEOUT_MS = 4000;
+
+export interface VideoEffectsEngineCallbacks {
+  onPhaseChange?: (phase: VideoEffectsEnginePhase) => void;
+  onFailure?: (failure: VideoEffectsFailureInfo) => void;
+  onTelemetry?: (telemetry: VideoEffectsTelemetry) => void;
+}
+
+export interface VideoEffectsEngineOptions {
+  isPreview?: boolean;
+  callbacks?: VideoEffectsEngineCallbacks;
+  segmenterBackend?: SegmentationBackend;
+  localModelUrl?: string;
+  postProcessors?: VideoEffectPostProcessor[];
+  privacyPausedLabel?: string;
+}
+
+export class VideoEffectsEngine {
+  private readonly isPreview: boolean;
+  private readonly callbacks: VideoEffectsEngineCallbacks;
+  private readonly segmenterBackend?: SegmentationBackend;
+  private readonly localModelUrl?: string;
+  private readonly postProcessors: VideoEffectPostProcessor[];
+  private readonly perf: EffectsPerformanceManager;
+  private readonly bgCache = new VirtualBackgroundCache();
+
+  private privacyPausedLabel: string;
+  private settings: VideoEffectsSettings = createDefaultVideoEffectsSettings();
+  private customBackgrounds: ReadonlyArray<CustomBackgroundItem> = [];
+  private phase: VideoEffectsEnginePhase = "idle";
+  private lastFailure: VideoEffectsFailureInfo | null = null;
+
+  private rawStream: MediaStream | null = null;
+  private outputStream: MediaStream | null = null;
+  private outputVideoTrack: MediaStreamTrack | null = null;
+  private sourceVideoEl: HTMLVideoElement | null = null;
+  private readCanvas: HTMLCanvasElement | null = null;
+  private readCtx: CanvasRenderingContext2D | null = null;
+  private outCanvas: HTMLCanvasElement | null = null;
+  private outCtx: CanvasRenderingContext2D | null = null;
+
+  private segmenter: BackgroundSegmenter | null = null;
+  private activeBgRgba: DecodedBackgroundRgba | null = null;
+  private cachedAiMask: Uint8ClampedArray | null = null;
+  private cachedAiMaskW = 0;
+  private cachedAiMaskH = 0;
+  private lastRawRgba: Uint8ClampedArray | null = null;
+  private lastRawW = 0;
+  private lastRawH = 0;
+
+  private frameCounter = 0;
+  private processingInFlight = false;
+  private loopTimer: ReturnType<typeof setTimeout> | null = null;
+  private runEpoch = 0;
+  private disposed = false;
+
+  constructor(options: VideoEffectsEngineOptions = {}) {
+    this.isPreview = Boolean(options.isPreview);
+    this.callbacks = options.callbacks ?? {};
+    this.segmenterBackend = options.segmenterBackend;
+    this.localModelUrl = options.localModelUrl;
+    this.postProcessors = [...(options.postProcessors ?? [])];
+    this.perf = new EffectsPerformanceManager("auto");
+    this.privacyPausedLabel = options.privacyPausedLabel ?? "Camera paused for privacy";
+  }
+
+  public get currentPhase(): VideoEffectsEnginePhase {
+    return this.phase;
+  }
+
+  public get currentFailure(): VideoEffectsFailureInfo | null {
+    return this.lastFailure;
+  }
+
+  public get currentSettings(): VideoEffectsSettings {
+    return this.settings;
+  }
+
+  public get processedStream(): MediaStream | null {
+    return this.outputStream;
+  }
+
+  public get isPreviewEngine(): boolean {
+    return this.isPreview;
+  }
+
+  public get hasActiveSegmenter(): boolean {
+    return this.segmenter !== null && this.segmenter.isInitialized;
+  }
+
+  public setPrivacyPausedLabel(label: string): void {
+    this.privacyPausedLabel = label;
+  }
+
+  public setCustomBackgrounds(items: ReadonlyArray<CustomBackgroundItem>): void {
+    this.customBackgrounds = items;
+  }
+
+  public sampleColorAt(normX: number, normY: number, mirrored = true): string | null {
+    if (!this.lastRawRgba || this.lastRawW <= 0 || this.lastRawH <= 0) {
+      return null;
+    }
+    return sampleChromaColorFromRgba(
+      this.lastRawRgba,
+      this.lastRawW,
+      this.lastRawH,
+      normX,
+      normY,
+      mirrored
+    );
+  }
+
+  public async configure(
+    rawStream: MediaStream | null,
+    nextSettings: VideoEffectsSettings,
+    customBackgrounds?: ReadonlyArray<CustomBackgroundItem>
+  ): Promise<MediaStream | null> {
+    if (this.disposed) return null;
+    if (customBackgrounds) this.customBackgrounds = customBackgrounds;
+
+    const myEpoch = ++this.runEpoch;
+    this.settings = { ...nextSettings, chromaKey: { ...nextSettings.chromaKey } };
+    this.perf.setQualityMode(this.settings.quality);
+
+    const liveVideoTrack = rawStream
+      ?.getVideoTracks()
+      .find((t) => t.readyState === "live" && t.enabled);
+
+    if (!isEffectActive(this.settings) || !rawStream || !liveVideoTrack) {
+      this.stopProcessingResources();
+      this.rawStream = rawStream;
+      this.lastFailure = null;
+      this.setPhase("idle");
+      return null;
+    }
+
+    this.lastFailure = null;
+    this.setPhase("initializing");
+
+    if (this.settings.detectionMode === "chroma_key" && this.segmenter) {
+      this.segmenter.dispose();
+      this.segmenter = null;
+      this.cachedAiMask = null;
+    }
+
+    const trackSettings =
+      typeof liveVideoTrack.getSettings === "function" ? liveVideoTrack.getSettings() : {};
+    const outW =
+      typeof trackSettings.width === "number" && trackSettings.width >= 160
+        ? Math.min(1280, trackSettings.width)
+        : DEFAULT_OUTPUT_WIDTH;
+    const outH =
+      typeof trackSettings.height === "number" && trackSettings.height >= 90
+        ? Math.min(720, trackSettings.height)
+        : DEFAULT_OUTPUT_HEIGHT;
+
+    if (!this.ensureCanvasesAndOutputStream(outW, outH, rawStream)) {
+      this.enterFailedClosed(
+        "CANVAS_UNSUPPORTED",
+        "Canvas 2D or captureStream() is not supported in this environment."
+      );
+      return this.outputStream;
+    }
+
+    if (this.outCtx && this.outCanvas) {
+      renderPrivacySafeCanvasFrame(
+        this.outCtx,
+        this.outCanvas.width,
+        this.outCanvas.height,
+        this.privacyPausedLabel
+      );
+    }
+
+    try {
+      await this.attachSourceVideo(rawStream);
+    } catch (err) {
+      if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+      this.enterFailedClosed(
+        "ENGINE_ERROR",
+        `Failed to read camera video stream: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return this.outputStream;
+    }
+    if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+
+    if (this.settings.detectionMode === "ai") {
+      try {
+        if (!this.segmenter) {
+          this.segmenter = new BackgroundSegmenter({
+            backend: this.segmenterBackend,
+            localModelUrl: this.localModelUrl,
+          });
+        }
+        await this.segmenter.ensureInitialized();
+      } catch (err) {
+        if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+        this.enterFailedClosed(
+          "MODEL_LOAD_FAILED",
+          `AI person segmentation initialization failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return this.outputStream;
+      }
+    }
+    if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+
+    if (this.settings.effect === "virtual_background") {
+      const bgUrl = this.resolveBackgroundUrl(this.settings.backgroundId);
+      if (!bgUrl) {
+        this.enterFailedClosed("BACKGROUND_IMAGE_FAILED", "No valid local background image is selected.");
+        return this.outputStream;
+      }
+      try {
+        this.activeBgRgba = await this.bgCache.loadRgba(bgUrl, outW, outH);
+      } catch (err) {
+        if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+        this.enterFailedClosed(
+          "BACKGROUND_IMAGE_FAILED",
+          `Failed to load background image: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return this.outputStream;
+      }
+    } else {
+      this.activeBgRgba = null;
+    }
+    if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+
+    this.rawStream = rawStream;
+    this.frameCounter = 0;
+    this.setPhase("active");
+    this.scheduleNextFrame(myEpoch, 0);
+    return this.outputStream;
+  }
+
+  public syncAudioTracksFrom(rawStream: MediaStream | null): void {
+    if (!this.outputStream) return;
+    for (const oldAudio of this.outputStream.getAudioTracks()) {
+      this.outputStream.removeTrack(oldAudio);
+    }
+    if (rawStream) {
+      for (const audioTr of rawStream.getAudioTracks()) {
+        this.outputStream.addTrack(audioTr);
+      }
+    }
+  }
+
+  public triggerFailClosed(code: VideoEffectsErrorCode, message: string): void {
+    this.runEpoch += 1;
+    this.enterFailedClosed(code, message);
+  }
+
+  public async processSingleRgbaFrame(
+    rgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    overrideBackgroundRgba?: Uint8ClampedArray | null
+  ): Promise<Uint8ClampedArray> {
+    if (this.disposed) throw new Error("VideoEffectsEngine is disposed.");
+    if (!isEffectActive(this.settings)) return rgba;
+
+    const t0 = performance.now();
+    this.lastRawRgba = rgba;
+    this.lastRawW = width;
+    this.lastRawH = height;
+
+    let aiMask: Uint8ClampedArray | null = null;
+    let aiMaskW = 0;
+    let aiMaskH = 0;
+    let inferMs = 0;
+
+    if (this.settings.detectionMode === "ai") {
+      if (!this.segmenter) {
+        this.segmenter = new BackgroundSegmenter({
+          backend: this.segmenterBackend,
+          localModelUrl: this.localModelUrl,
+        });
+      }
+      const profile = this.perf.profile;
+      const shouldRunInference =
+        !this.cachedAiMask ||
+        this.cachedAiMaskW !== profile.maskWidth ||
+        this.cachedAiMaskH !== profile.maskHeight ||
+        this.frameCounter % profile.frameSkip === 0;
+
+      if (shouldRunInference) {
+        const small = downsampleRgba(rgba, width, height, profile.maskWidth, profile.maskHeight);
+        const mask = await this.withTimeout(
+          this.segmenter.segmentFrame(small, profile.maskWidth, profile.maskHeight),
+          FRAME_TIMEOUT_MS
+        );
+        this.cachedAiMask = mask;
+        this.cachedAiMaskW = profile.maskWidth;
+        this.cachedAiMaskH = profile.maskHeight;
+      }
+      aiMask = this.cachedAiMask;
+      aiMaskW = this.cachedAiMaskW;
+      aiMaskH = this.cachedAiMaskH;
+      inferMs = performance.now() - t0;
+    }
+
+    const tc0 = performance.now();
+    const out = compositeVideoFrameRgba({
+      foregroundRgba: rgba,
+      width,
+      height,
+      settings: this.settings,
+      aiMask,
+      aiMaskWidth: aiMaskW,
+      aiMaskHeight: aiMaskH,
+      backgroundRgba: overrideBackgroundRgba ?? this.activeBgRgba?.rgba ?? null,
+      postProcessors: this.postProcessors,
+    });
+    const compMs = performance.now() - tc0;
+    this.frameCounter += 1;
+    this.perf.recordFrameTiming(inferMs, compMs);
+    return out;
+  }
+
+  public stop(): void {
+    this.runEpoch += 1;
+    this.stopProcessingResources();
+    this.lastFailure = null;
+    this.setPhase("idle");
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.runEpoch += 1;
+    this.stopProcessingResources();
+    this.bgCache.clear();
+    for (const proc of this.postProcessors) proc.dispose?.();
+    this.postProcessors.length = 0;
+  }
+
+  private resolveBackgroundUrl(backgroundId: string | null): string | null {
+    if (!backgroundId) return null;
+    const builtin = findBuiltinBackground(backgroundId);
+    if (builtin) return builtin.url;
+    const custom = this.customBackgrounds.find((b) => b.id === backgroundId);
+    return custom ? custom.dataUrl : null;
+  }
+
+  private ensureCanvasesAndOutputStream(
+    width: number,
+    height: number,
+    rawStream: MediaStream
+  ): boolean {
+    if (typeof document === "undefined") return false;
+    if (!this.readCanvas) this.readCanvas = document.createElement("canvas");
+    if (this.readCanvas.width !== width || this.readCanvas.height !== height) {
+      this.readCanvas.width = width;
+      this.readCanvas.height = height;
+    }
+    if (!this.readCtx) this.readCtx = this.readCanvas.getContext("2d", { willReadFrequently: true });
+
+    if (!this.outCanvas) this.outCanvas = document.createElement("canvas");
+    if (this.outCanvas.width !== width || this.outCanvas.height !== height) {
+      this.outCanvas.width = width;
+      this.outCanvas.height = height;
+    }
+    if (!this.outCtx) this.outCtx = this.outCanvas.getContext("2d");
+    if (!this.readCtx || !this.outCtx) return false;
+
+    if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
+      const captureFn = (
+        this.outCanvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
+      ).captureStream;
+      if (typeof captureFn !== "function") return false;
+      const captured = captureFn.call(this.outCanvas, this.perf.profile.targetFps);
+      const vTrack = captured.getVideoTracks()[0];
+      if (!vTrack) return false;
+      this.outputVideoTrack = vTrack;
+      this.outputStream = new MediaStream([vTrack, ...rawStream.getAudioTracks()]);
+    } else {
+      this.syncAudioTracksFrom(rawStream);
+    }
+    return true;
+  }
+
+  private async attachSourceVideo(rawStream: MediaStream): Promise<void> {
+    if (typeof document === "undefined") return;
+    if (!this.sourceVideoEl) {
+      const v = document.createElement("video");
+      v.muted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      this.sourceVideoEl = v;
+    }
+    if (this.sourceVideoEl.srcObject !== rawStream) {
+      this.sourceVideoEl.srcObject = rawStream;
+    }
+    try {
+      await this.sourceVideoEl.play();
+    } catch {
+      // ignore autoplay restriction on muted offscreen video
+    }
+  }
+
+  private scheduleNextFrame(epoch: number, delayMs?: number): void {
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
+    }
+    if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
+    const wait = delayMs ?? Math.max(16, Math.round(1000 / this.perf.profile.targetFps));
+    this.loopTimer = setTimeout(() => {
+      this.loopTimer = null;
+      void this.tickFrame(epoch);
+    }, wait);
+  }
+
+  private async tickFrame(epoch: number): Promise<void> {
+    if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
+    if (this.processingInFlight) {
+      this.perf.recordDroppedFrame();
+      this.scheduleNextFrame(epoch);
+      return;
+    }
+
+    const videoEl = this.sourceVideoEl;
+    const readCtx = this.readCtx;
+    const outCtx = this.outCtx;
+    const outCanvas = this.outCanvas;
+    if (!videoEl || !readCtx || !outCtx || !outCanvas) {
+      this.enterFailedClosed("GPU_CONTEXT_LOST", "Canvas 2D rendering context was lost.");
+      return;
+    }
+
+    const liveTrack = this.rawStream
+      ?.getVideoTracks()
+      .find((t) => t.readyState === "live" && t.enabled);
+    if (!liveTrack) {
+      renderPrivacySafeCanvasFrame(outCtx, outCanvas.width, outCanvas.height, this.privacyPausedLabel);
+      this.scheduleNextFrame(epoch, 120);
+      return;
+    }
+
+    if (videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+      this.scheduleNextFrame(epoch, 50);
+      return;
+    }
+
+    this.processingInFlight = true;
+    try {
+      const w = outCanvas.width;
+      const h = outCanvas.height;
+      readCtx.drawImage(videoEl, 0, 0, w, h);
+      const frame = readCtx.getImageData(0, 0, w, h);
+      const composited = await this.processSingleRgbaFrame(frame.data, w, h);
+      if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
+      outCtx.putImageData(new ImageData(new Uint8ClampedArray(composited), w, h), 0, 0);
+
+      if (this.frameCounter % 15 === 0) {
+        const m = this.perf.getMetrics();
+        const p = this.perf.profile;
+        this.callbacks.onTelemetry?.({
+          phase: this.phase,
+          detectionMode: this.settings.detectionMode,
+          effect: this.settings.effect,
+          effectiveFps: m.effectiveFps,
+          avgInferenceMs: m.avgInferenceMs,
+          avgCompositeMs: m.avgCompositeMs,
+          maskWidth: p.maskWidth,
+          maskHeight: p.maskHeight,
+          frameSkip: p.frameSkip,
+          droppedFrames: m.droppedFrames,
+          backend: "canvas2d",
+        });
+      }
+    } catch (err) {
+      if (this.disposed || this.runEpoch !== epoch) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const code: VideoEffectsErrorCode = msg.includes("timed out")
+        ? "PROCESSING_TIMEOUT"
+        : msg.includes("mask")
+          ? "MASK_UNAVAILABLE"
+          : "SEGMENTATION_FAILED";
+      this.enterFailedClosed(code, msg);
+      return;
+    } finally {
+      this.processingInFlight = false;
+    }
+
+    this.scheduleNextFrame(epoch);
+  }
+
+  private enterFailedClosed(code: VideoEffectsErrorCode, message: string): void {
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
+    }
+    this.processingInFlight = false;
+    this.cachedAiMask = null;
+    if (this.outCtx && this.outCanvas) {
+      try {
+        renderPrivacySafeCanvasFrame(
+          this.outCtx,
+          this.outCanvas.width,
+          this.outCanvas.height,
+          this.privacyPausedLabel
+        );
+      } catch {
+        // ignore
+      }
+    }
+    const info: VideoEffectsFailureInfo = { code, message, occurredAtMs: Date.now() };
+    this.lastFailure = info;
+    this.setPhase("failed_closed");
+    this.callbacks.onFailure?.(info);
+  }
+
+  private stopProcessingResources(): void {
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
+    }
+    this.processingInFlight = false;
+    this.cachedAiMask = null;
+    this.activeBgRgba = null;
+    this.lastRawRgba = null;
+    this.lastRawW = 0;
+    this.lastRawH = 0;
+    if (this.segmenter) {
+      this.segmenter.dispose();
+      this.segmenter = null;
+    }
+    if (this.sourceVideoEl) {
+      try {
+        this.sourceVideoEl.pause();
+        this.sourceVideoEl.srcObject = null;
+      } catch {
+        // ignore
+      }
+      this.sourceVideoEl = null;
+    }
+    if (this.outputVideoTrack) {
+      try {
+        this.outputVideoTrack.stop();
+      } catch {
+        // ignore
+      }
+      this.outputVideoTrack = null;
+    }
+    this.outputStream = null;
+    this.readCtx = null;
+    this.readCanvas = null;
+    this.outCtx = null;
+    this.outCanvas = null;
+    this.perf.reset();
+  }
+
+  private setPhase(next: VideoEffectsEnginePhase): void {
+    if (this.phase !== next) {
+      this.phase = next;
+      this.callbacks.onPhaseChange?.(next);
+    }
+  }
+
+  private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Video effects processing timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+}

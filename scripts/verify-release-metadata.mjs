@@ -187,6 +187,7 @@ const FORBIDDEN_PATH_PATTERNS = [
   { re: /^data(\/|$)/i, label: "portable/local data/ directory" },
   { re: /(^|\/)downloads(\/|$)/i, label: "downloaded/received user files directory" },
   { re: /(^|\/)recordings(\/|$)/i, label: "local recordings directory" },
+  { re: /^backgrounds(\/|$)/i, label: "local user backgrounds directory" },
   { re: /(^|\/)settings\.json$/i, label: "local runtime settings.json" },
   { re: /(^|\/)portable\.flag$/i, label: "portable runtime flag" },
   { re: /\.sqlite(?:-wal|-shm)?$/i, label: "SQLite database file" },

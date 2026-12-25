@@ -15,6 +15,7 @@ src-tauri/gen/
 /downloads/
 /recordings/
 /languages/
+/backgrounds/
 settings.json
 portable.flag
 meetdx.exe

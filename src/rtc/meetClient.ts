@@ -417,8 +417,17 @@ export class MeetClient {
       }
 
       if (needsReattach) {
-        this.wakeFastSignaling();
-        link.attachStream(tag, newStream);
+        try {
+          this.wakeFastSignaling();
+          link.attachStream(tag, newStream);
+        } catch {
+          try {
+            await link.replaceTrackForTag(tag, "video", null);
+          } catch {
+            // ignore
+          }
+          link.triggerRecovery("track-replace-failed");
+        }
       }
     }
   }
@@ -923,6 +932,9 @@ export class MeetClient {
           this.recordRecoveryAckBarrier(peerId, dropped.id, requiredGen, false);
         }
       } else {
+        const currentGen = this.peerLinks.get(peerId)?.currentGeneration ?? 0;
+        const requiredGen = Math.max(1, currentGen + 1, extractSignalGeneration(sig) + 1);
+        this.recordRecoveryAckBarrier(peerId, sig.id, requiredGen, false);
         return;
       }
     }
