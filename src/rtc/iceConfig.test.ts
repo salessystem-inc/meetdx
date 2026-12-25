@@ -2595,7 +2595,7 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
 
       const link = new PeerLink({
         remotePeerId: "peer-dc-guard",
-        role: "impolite",
+        role: "polite",
         iceServers: [],
         pcFactory: fakePcFactory,
         callbacks: {
@@ -2624,7 +2624,8 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
       createdPcs[0].connectionState = "connected";
       createdPcs[0].onconnectionstatechange?.();
 
-      await vi.advanceTimersByTimeAsync(1_600);
+      // Polite recovery timer is 1500ms + 600ms jitter = 2100ms
+      await vi.advanceTimersByTimeAsync(2_200);
       expect(recoveryStartedGens).toEqual([1]);
       expect(link.currentGeneration).toBe(1);
       link.dispose();

@@ -1,8 +1,8 @@
-# MeetDX Backgrounds & Effects (Video Effects) Specification (v0.5.1)
+# MeetDX Backgrounds & Effects (Video Effects) Specification (v0.5.2)
 
 ## 1. Overview & Design Principles
 
-MeetDX v0.5.1 introduces **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** as free, MIT-licensed open-source features with zero usage caps.
+MeetDX v0.5.2 introduces **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** as free, MIT-licensed open-source features with zero usage caps.
 
 * **100% On-Device Local Processing (Zero External Traffic):** Person segmentation, blur, background compositing, and chroma keying run strictly inside the user's device. Camera frames and custom background images are never sent to external AI APIs or CDNs.
 * **Closed-Network Ready:** All 12 built-in WebP backgrounds are bundled locally (`public/backgrounds/*.webp`), enabling offline and closed-intranet operation.
@@ -67,7 +67,7 @@ Preview rendering runs in an isolated `VideoEffectsEngine` instance so live tran
 
 ## 5. Platform Verification Matrix
 
-| Platform | Implementation | Verification Status in v0.5.1 |
+| Platform | Implementation | Verification Status in v0.5.2 |
 | :--- | :--- | :--- |
 | **Ubuntu Linux + Chromium (Playwright)** | Canvas 2D + `captureStream()` + WebRTC `replaceTrack()` | Automated CI E2E (including zero-external-request check) |
 | **Windows / macOS / Linux Desktop (Tauri)** | WebView + Rust local `backgrounds.rs` | Rust unit tests run on 3-OS CI; physical camera FPS/CPU benchmarks not yet measured |

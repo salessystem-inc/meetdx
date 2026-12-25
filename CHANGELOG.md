@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.2 (2026-12-25)
+- **P2-03 Vitest テストの Perfect Negotiation ロール整合修正 (`src/rtc/iceConfig.test.ts`)**: `P2-03 (v0.4.12->v0.5.0)` テストで `role: "impolite"` が初期化直後の `makingOffer === true` 状態によりリモート `offer` を衝突無視（`"obsolete"`）していたため、`role: "polite"`（およびジッター込み `2,200ms` 待機）へ修正。
+
 ## v0.5.1 (2026-12-25)
 - **TypeScript 型チェックエラー（TS2304 / TS2322）修正 (`src/App.tsx`, `src/media/videoEffects/BackgroundImageStore.ts`)**: `src/App.tsx` に漏れていた Video Effects 関連インポート（`VideoEffectsEngine`・`loadVideoEffectsSettings`・`BackgroundImageStore`・`findBuiltinBackground`・`types`）を追加し、`BackgroundImageStore.ts` で TypeScript 5.7 の `BlobPart` 厳格型に適合するよう明示的な `ArrayBuffer` へ変換して `new Blob([arrayBuf], ...)` を生成するよう修正。
 

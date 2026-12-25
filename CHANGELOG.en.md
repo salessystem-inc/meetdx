@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.2 (2026-12-25)
+- **Fix Perfect Negotiation role in P2-03 Vitest test (`src/rtc/iceConfig.test.ts`)**: Switched the `P2-03 (v0.4.12->v0.5.0)` test peer from `"impolite"` (which ignores colliding remote offers during initial `makingOffer`) to `"polite"` with a 2,200ms timer advance (1,500ms base + 600ms polite jitter).
+
 ## v0.5.1 (2026-12-25)
 - **Fix TypeScript typecheck errors (`src/App.tsx`, `src/media/videoEffects/BackgroundImageStore.ts`)**: Restored missing Video Effects imports in `src/App.tsx` and passed an explicit `ArrayBuffer` slice to `new Blob(...)` in `BackgroundImageStore.ts` to satisfy TypeScript 5.7's strict `BlobPart` typing.
 
