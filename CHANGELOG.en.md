@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.9 (2026-12-25)
+- **Make 3 async Vitest tests deterministic (`src/rtc/meetClient.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: Replaced fixed `await Promise.resolve()` tick counts with explicit readiness promises (`slowReplaceEntered`, `audioStallEntered`, and `oldCreateStarted`) to match the video-first `replaceLocalStreamTracks()` ordering and `runWithTimeoutAndAbort` microtask chain introduced in v0.5.8.
+
 ## v0.5.8 (2026-12-25)
 Resolved all **1 P1 privacy issue** and **3 P2 integrity/concurrency/recording issues** from the v0.5.7 review—enforcing out-of-band immediate raw video halting across all peers, mandatory SHA-256 verification on the pinned MediaPipe model, waiter-isolated generation-managed AI initialization, and mutation-free recording streams.
 

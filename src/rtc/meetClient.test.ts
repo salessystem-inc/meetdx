@@ -770,6 +770,10 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
   it("P1-02 (v0.5.5): delayed stale raw-camera replaceLocalStreamTracks NEVER overwrites newer processed-video replacement and cameraEffectsRequired blocks raw tracks", async () => {
     const pcs: FakePeerConnection[] = [];
     let releaseSlowRawReplace!: () => void;
+    let markSlowReplaceEntered!: () => void;
+    const slowReplaceEntered = new Promise<void>((resolve) => {
+      markSlowReplaceEntered = resolve;
+    });
     let firstReplacePaused = false;
     const mockSignaling = {
       joinRoom: vi.fn(async () => ({
@@ -810,7 +814,10 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
           sender.replaceTrack = vi.fn(async (next: MediaStreamTrack | null) => {
             if (!firstReplacePaused && track.kind === "audio") {
               firstReplacePaused = true;
-              await new Promise<void>((resolve) => { releaseSlowRawReplace = resolve; });
+              await new Promise<void>((resolve) => {
+                releaseSlowRawReplace = resolve;
+                markSlowReplaceEntered();
+              });
             }
             sender.track = next;
           });
@@ -823,8 +830,7 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
 
     await client.join({ roomId: "room-race", displayName: "A", initialStreams: { camera: rawStream }, rawCameraStream: rawStream });
     const staleRawPromise = client.replaceLocalStreamTracks("camera", rawStream);
-    await Promise.resolve();
-    await Promise.resolve();
+    await slowReplaceEntered;
     client.setCameraEffectsRequired(true);
     const newerProcessedPromise = client.replaceLocalStreamTracks("camera", processedStream);
     releaseSlowRawReplace();
@@ -910,6 +916,10 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
   it("P1-01 (v0.5.8): setCameraEffectsRequired(true) IMMEDIATELY halts raw video sender even while an audio replaceTrack is stalled", async () => {
     const pcs: FakePeerConnection[] = [];
     let releaseStalledAudio!: () => void;
+    let markAudioStallEntered!: () => void;
+    const audioStallEntered = new Promise<void>((resolve) => {
+      markAudioStallEntered = resolve;
+    });
     let audioStalled = false;
 
     const mockSignaling = {
@@ -990,6 +1000,7 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
               audioStalled = true;
               await new Promise<void>((resolve) => {
                 releaseStalledAudio = resolve;
+                markAudioStallEntered();
               });
             }
             sender.track = next;
@@ -1010,8 +1021,7 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
 
     // 1. Start a mic switch that stalls inside audio sender.replaceTrack()
     const stalledSwitch = client.replaceLocalStreamTracks("camera", rawStream2);
-    await Promise.resolve();
-    await Promise.resolve();
+    await audioStallEntered;
     expect(audioStalled).toBe(true);
     expect(pcs[0].senders[1].track).toBe(rawCamTrack);
 

@@ -865,6 +865,10 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       close: () => void;
     };
     let resolveOldCreate!: (inst: FakeMpSeg) => void;
+    let markOldCreateStarted!: () => void;
+    const oldCreateStarted = new Promise<void>((resolve) => {
+      markOldCreateStarted = resolve;
+    });
     const oldCloseSpy = vi.fn();
     const newCloseSpy = vi.fn();
     const newSegmentSpy = vi.fn(() => ({
@@ -877,6 +881,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       if (callCount === 1) {
         return new Promise<FakeMpSeg>((resolve) => {
           resolveOldCreate = resolve;
+          markOldCreateStarted();
         });
       }
       return Promise.resolve<FakeMpSeg>({
@@ -897,9 +902,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
 
     const abort1 = new AbortController();
     const p1 = backend.init(abort1.signal);
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await oldCreateStarted;
     abort1.abort();
     await expect(p1).rejects.toThrow(/aborted/i);
 

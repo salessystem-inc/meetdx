@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.9 (2026-12-25)
+- **非同期 Vitest テスト 3 件のマイクロタスク同期を決定論化 (`src/rtc/meetClient.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: v0.5.8 の映像優先 `replaceLocalStreamTracks()`（video → audio 順）および `runWithTimeoutAndAbort` ラッパー導入に伴い、固定回数の `await Promise.resolve()` 待機では音声 `replaceTrack` 停滞や `createFromOptions` 到達前に次ステップへ進んでいた 3 テストを、それぞれ明示的な待機 Promise（`slowReplaceEntered`・`audioStallEntered`・`oldCreateStarted`）へ置き換えて解消。
+
 ## v0.5.8 (2026-12-25)
 v0.5.7 徹底レビューで指摘された **P1 全 1 件（元映像の即時送信停止）** および **P2 全 3 件（AI モデル SHA-256 必須照合・AI 初期化の世代管理・録画中トラック変更防止）** を根本修正したリリースです。
 
