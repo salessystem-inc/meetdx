@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.5.18 (2026-12-26)
+- **Fix suppressed late `onSalvageResolved` notification after device-switch recording stop timeout (`src/media/recordingController.ts`)**: Added `detachedStopEpoch` tracking so `toggle()` does not prematurely call `markTerminalNotified()` when a stop was already detached by `abortOrStopForDeviceSwitch()` timeout, guaranteeing exactly-once late salvage delivery.
+- **Align mock frame/background dimensions (`160x90`) in P2-03 Vitest test (`src/media/videoEffects/videoEffects.test.ts`)**: Matched `VideoEffectsEngine`'s minimum valid output dimensions (`160x90`) so `compositeVideoFrameRgba` receives exact-size virtual background buffers.
+
 ## v0.5.17 (2026-12-26)
 - **Fix TypeScript control-flow narrowing error (TS2339) in `RecordingController.abortOrStopForDeviceSwitch()` (`src/media/recordingController.ts`)**: Added `getLastCancelledStartOutput(): RecordingStopOutput | null` so reading `lastCancelledStartOutput` after `await` is not narrowed to `null` / `never` by `tsc --noEmit`.
 

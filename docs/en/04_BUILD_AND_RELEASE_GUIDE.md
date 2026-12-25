@@ -8,7 +8,7 @@
 
 GitHub Actions (`.github/workflows/ci.yml`) runs 10 jobs on every commit:
 
-| Test Suite | Command | Count (v0.5.17) |
+| Test Suite | Command | Count (v0.5.18) |
 | :--- | :--- | :--- |
 | **Rust Core (`meetdx-core`)** | `cargo test -p meetdx-core --all-features` | 5 (3 OSes) |
 | **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 36 (3 OSes) |
@@ -42,12 +42,12 @@ push_to_github.bat --release --no-pause      & rem Unattended run without pause
 
 Automated execution sequence:
 
-1. Reads the version automatically from `package.json` (e.g. `0.5.17`) and verifies alignment across all 4 manifests (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `crates/meetdx-core/Cargo.toml`), bilingual `README`, bilingual `CHANGELOG`, and expected artifact names.
+1. Reads the version automatically from `package.json` (e.g. `0.5.18`) and verifies alignment across all 4 manifests (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `crates/meetdx-core/Cargo.toml`), bilingual `README`, bilingual `CHANGELOG`, and expected artifact names.
 2. Safely attaches fresh extracted ZIP directories to `origin/main` history without `--force` and without losing commit history.
 3. Scans working tree and staged files to block secrets, `server-php/config.php`, SQLite DBs, recordings, certificates, or tokens from being committed.
 4. Displays a pre-execution summary and aborts if a published (non-draft) GitHub Release already exists for the target tag.
-5. Commits (`Release MeetDX v0.5.17`), pushes to `main`, and waits for all 10 jobs of `ci.yml` on the exact pushed commit SHA to succeed.
-6. In mode `[1]`, creates and pushes annotated tag `v0.5.17` (never deleting or moving an existing tag) and monitors `release.yml` through publication (closing the terminal does not interrupt GitHub Actions).
+5. Commits (`Release MeetDX v0.5.18`), pushes to `main`, and waits for all 10 jobs of `ci.yml` on the exact pushed commit SHA to succeed.
+6. In mode `[1]`, creates and pushes annotated tag `v0.5.18` (never deleting or moving an existing tag) and monitors `release.yml` through publication (closing the terminal does not interrupt GitHub Actions).
 
 ### `release.yml` Safety Guarantees & Artifacts
 
@@ -79,7 +79,7 @@ Automated execution sequence:
 
 ## 4. Web Server Deployment (Plesk / Apache / Nginx)
 
-1. Download `MeetDX-Web-FTP-v0.5.17.zip` from [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases), extract it, and upload all contents of `meetdx-web/` to your HTTPS document root.
+1. Download `MeetDX-Web-FTP-v0.5.18.zip` from [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases), extract it, and upload all contents of `meetdx-web/` to your HTTPS document root.
 2. By default, SQLite is created outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`.
 3. Only if your host forbids writing outside `DOCUMENT_ROOT`, explicitly opt in via `config.php` (public fallback is fail-closed by default):
    ```php

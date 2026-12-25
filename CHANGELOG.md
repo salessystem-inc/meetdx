@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.18 (2026-12-26)
+- **録画停止タイムアウト後の遅延回収通知漏れを修正 (`src/media/recordingController.ts`)**: `abortOrStopForDeviceSwitch()` がタイムアウトして `detached_pending` へ移行した後に元の `rec.stop()` が遅延完了した際、`toggle()` が `markTerminalNotified()` を先に記録して `onSalvageResolved` 通知を抑制していた不具合を `detachedStopEpoch` 追跡により解消。
+- **P2-03 録画中カメラ OFF→背景変更→ON テストのモック解像度整合 (`src/media/videoEffects/videoEffects.test.ts`)**: `VideoEffectsEngine` の最小出力解像度（`160x90`）と一致する `160x90` の背景・フレームモックへ修正し、バーチャル背景バッファサイズ検証を通過するよう調整。
+
 ## v0.5.17 (2026-12-26)
 - **`RecordingController.abortOrStopForDeviceSwitch()` の TypeScript 制御フロー絞り込みエラー（TS2339）修正 (`src/media/recordingController.ts`)**: `this.lastCancelledStartOutput = null` 代入後の非同期 `await` を跨いだ参照が TypeScript に `null` / `never` と誤絞り込みされていたため、既存の `getPhase()` 等と揃えて `getLastCancelledStartOutput(): RecordingStopOutput | null` 経由で読み取るよう修正。
 

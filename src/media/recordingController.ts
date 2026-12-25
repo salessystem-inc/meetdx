@@ -200,6 +200,7 @@ export class RecordingController {
   private activeStartPromise: Promise<void> | null = null;
   private activeStopPromise: Promise<RecordingStopOutput | null> | null = null;
   private cancelledStartEpoch: number | null = null;
+  private detachedStopEpoch: number | null = null;
   private lastCancelledStartOutput: RecordingStopOutput | null = null;
   private activeRec: ActiveLocalRecording | null = null;
   private activeReservationKey: string | null = null;
@@ -351,14 +352,16 @@ export class RecordingController {
           this.trackPendingSalvage(res.recordingId, res.error);
         }
 
-        const leftDuringStop =
+        const detachedDuringStop =
           params.getCallEpoch() !== myCallEpoch ||
-          this.getRecordingEpoch() !== myRecEpoch;
-        if (leftDuringStop && !this.disposed) {
+          this.getRecordingEpoch() !== myRecEpoch ||
+          this.detachedStopEpoch === myRecEpoch;
+        if (detachedDuringStop && !this.disposed) {
           this.emitSalvageResolvedOnce(res);
         } else if (isTerminalOutcome(res.outcome) && res.recordingId) {
           this.markTerminalNotified(res.recordingId);
         }
+        const leftDuringStop = detachedDuringStop;
 
         resolveStopWaiter(res);
         return {
@@ -388,7 +391,8 @@ export class RecordingController {
         resolveStopWaiter(failOut);
         const leftDuringStop =
           params.getCallEpoch() !== myCallEpoch ||
-          this.getRecordingEpoch() !== myRecEpoch;
+          this.getRecordingEpoch() !== myRecEpoch ||
+          this.detachedStopEpoch === myRecEpoch;
         if (leftDuringStop && !this.disposed) {
           this.emitSalvageResolvedOnce(failOut);
           return {
@@ -448,6 +452,7 @@ export class RecordingController {
     const myCallEpoch = params.getCallEpoch();
     const myRecEpoch = ++this.recordingEpoch;
     this.cancelledStartEpoch = null;
+    this.detachedStopEpoch = null;
     this.lastCancelledStartOutput = null;
     this.setSourceKind(params.sourceKind ?? "camera");
     this.setPhase("starting");
@@ -949,6 +954,7 @@ export class RecordingController {
         timedOutSentinel
       );
       if (result === timedOutSentinel) {
+        this.detachedStopEpoch = this.recordingEpoch;
         const msg = `Recording finalization timed out after ${waitLimitMs}ms during device recovery (${params.reason}); keeping recording tracks until detached save completes.`;
         this.callbacks.onError?.(new Error(msg));
         return {
@@ -1005,6 +1011,7 @@ export class RecordingController {
     >(stopAttemptPromise, timedOutSentinel);
 
     if (raced === timedOutSentinel) {
+      this.detachedStopEpoch = this.recordingEpoch;
       const msg = `Recording stop timed out after ${waitLimitMs}ms during device recovery (${params.reason}); deferring old track disposal until detached save finishes.`;
       this.callbacks.onError?.(new Error(msg));
       // When stopAttemptPromise eventually settles in background, emit outcome via onSalvageResolved

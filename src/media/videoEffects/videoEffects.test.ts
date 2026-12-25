@@ -1168,6 +1168,8 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     const OrigDoc = globalThis.document;
     const OrigMediaStream = globalThis.MediaStream;
     const OrigImageData = globalThis.ImageData;
+    const W = 160;
+    const H = 90;
 
     const trackStopSpy = vi.fn();
     const canvasVideoTrack = {
@@ -1177,14 +1179,14 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       enabled: true,
       stop: trackStopSpy,
       requestFrame: vi.fn(),
-      getSettings: () => ({ width: 16, height: 16 }),
+      getSettings: () => ({ width: W, height: H }),
     } as unknown as MediaStreamTrack;
     const rawVideoTrack = {
       kind: "video",
       id: "raw-cam-compound",
       readyState: "live",
       enabled: true,
-      getSettings: () => ({ width: 16, height: 16 }),
+      getSettings: () => ({ width: W, height: H }),
     } as unknown as MediaStreamTrack;
     const micTrack = { kind: "audio", id: "mic-c", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
 
@@ -1203,24 +1205,24 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     const fakeCtx = {
       save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
       fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
-      getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 0, 180, 60) })),
+      getImageData: vi.fn(() => ({ data: makeSolidRgba(W, H, 0, 180, 60) })),
     };
     const fakeDoc = {
       body: { appendChild: vi.fn() },
       createElement: vi.fn((tag: string) => {
         if (tag === "canvas") {
-          return { width: 16, height: 16, getContext: () => fakeCtx, captureStream: () => new SimpleMS([canvasVideoTrack]) };
+          return { width: W, height: H, getContext: () => fakeCtx, captureStream: () => new SimpleMS([canvasVideoTrack]) };
         }
         return {
           muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
-          isConnected: true, readyState: 4, videoWidth: 16, videoHeight: 16,
+          isConnected: true, readyState: 4, videoWidth: W, videoHeight: H,
           setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
         };
       }),
     };
 
-    const redBg: DecodedBackgroundRgba = { rgba: makeSolidRgba(16, 16, 230, 20, 30), width: 16, height: 16 };
-    const blueBg: DecodedBackgroundRgba = { rgba: makeSolidRgba(16, 16, 20, 40, 240), width: 16, height: 16 };
+    const redBg: DecodedBackgroundRgba = { rgba: makeSolidRgba(W, H, 230, 20, 30), width: W, height: H };
+    const blueBg: DecodedBackgroundRgba = { rgba: makeSolidRgba(W, H, 20, 40, 240), width: W, height: H };
     const fakeBgCache = {
       loadRgba: vi.fn(async (url: string) => (url.includes("grad_blue") ? blueBg : redBg)),
       clear: vi.fn(),
