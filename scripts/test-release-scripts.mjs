@@ -152,7 +152,65 @@ try {
     "Non-TFLite payload MUST abort build"
   );
 
-  console.log("[PASS] All P1-01 release safety & P2-01 mandatory model SHA-256 integrity regression checks passed!");
+  // 5. P2-03 (v0.5.11): Verify full official Apache-2.0 license text & strict lockfile checks!
+  const { verifyFullApache2LicenseFile } = await import("./prepare-mediapipe-assets.mjs");
+  const apacheLen = verifyFullApache2LicenseFile(
+    path.resolve(process.cwd(), "scripts/licenses/APACHE-2.0.txt")
+  );
+  assert.ok(apacheLen >= 10_000, `Expected full Apache-2.0 license (>= 10,000 chars), got ${apacheLen}`);
+
+  const realPkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8"));
+  fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify(realPkg, null, 2));
+
+  const failMissingLock = runVerifier(["--check-lockfile"]);
+  assert.equal(failMissingLock.ok, false, "Missing package-lock.json MUST fail --check-lockfile");
+  assert.match(failMissingLock.output, /package-lock\.json is missing/);
+
+  fs.writeFileSync(
+    path.join(tmpDir, "package-lock.json"),
+    JSON.stringify({
+      name: realPkg.name,
+      version: "0.0.1-stale",
+      lockfileVersion: 3,
+      packages: {
+        "": {
+          name: realPkg.name,
+          version: "0.0.1-stale",
+          dependencies: { ...realPkg.dependencies, "@mediapipe/tasks-vision": "0.10.0" },
+          devDependencies: realPkg.devDependencies,
+        },
+        "node_modules/@mediapipe/tasks-vision": { version: "0.10.0" },
+      },
+    })
+  );
+  const failMismatchLock = runVerifier(["--check-lockfile"]);
+  assert.equal(failMismatchLock.ok, false, "Mismatched package-lock.json MUST fail --check-lockfile");
+  assert.match(failMismatchLock.output, /Version mismatch/);
+  assert.match(failMismatchLock.output, /@mediapipe\/tasks-vision/);
+
+  fs.writeFileSync(
+    path.join(tmpDir, "package-lock.json"),
+    JSON.stringify({
+      name: realPkg.name,
+      version: realPkg.version,
+      lockfileVersion: 3,
+      packages: {
+        "": {
+          name: realPkg.name,
+          version: realPkg.version,
+          dependencies: realPkg.dependencies,
+          devDependencies: realPkg.devDependencies,
+        },
+        "node_modules/@mediapipe/tasks-vision": {
+          version: realPkg.dependencies["@mediapipe/tasks-vision"],
+        },
+      },
+    })
+  );
+  const passLock = runVerifier(["--check-lockfile"]);
+  assert.equal(passLock.ok, true, `Expected valid package-lock.json to pass: ${passLock.output}`);
+
+  console.log("[PASS] All P1-01 safety, P2-01 model SHA-256 & P2-03 lockfile/Apache-2.0 regression checks passed!");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

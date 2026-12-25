@@ -138,6 +138,7 @@ export class VideoEffectsEngine {
   private frameCounter = 0;
   private processingInFlight = false;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
+  private pauseKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private initAbortController: AbortController | null = null;
   private runEpoch = 0;
   private disposed = false;
@@ -250,6 +251,7 @@ export class VideoEffectsEngine {
     const myInitAbort = new AbortController();
     this.initAbortController = myInitAbort;
 
+    this.clearPauseKeepalive();
     const myEpoch = ++this.runEpoch;
     this.settings = normalizedNext;
     this.perf.setQualityMode(normalizedNext.quality);
@@ -524,6 +526,55 @@ export class VideoEffectsEngine {
     return out;
   }
 
+  /**
+   * P2-02 (v0.5.11): Pauses camera reading & AI inference during a camera-OFF toggle while
+   * keeping `outCanvas` and `outputVideoTrack` ALIVE (painting a safe dark "Camera Off" frame)
+   * so an active MediaRecorder continues smoothly and resumes processed video on the EXACT SAME
+   * track when the camera is turned back ON!
+   */
+  public pauseForCameraOff(label?: string): MediaStream | null {
+    if (this.disposed) return null;
+    this.runEpoch += 1;
+    this.initAbortController?.abort();
+    this.initAbortController = null;
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = null;
+    }
+    this.processingInFlight = false;
+    this.clearPauseKeepalive();
+
+    if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
+      return null;
+    }
+
+    const displayLabel = label ?? this.privacyPausedLabel;
+    const paintSafe = () => {
+      if (this.disposed || !this.outCtx || !this.outCanvas) return;
+      try {
+        renderPrivacySafeCanvasFrame(
+          this.outCtx,
+          this.outCanvas.width,
+          this.outCanvas.height,
+          displayLabel
+        );
+        this.requestCapturedFrame();
+      } catch {
+        // ignore
+      }
+    };
+    paintSafe();
+    this.pauseKeepaliveTimer = setInterval(paintSafe, 1_000);
+    return this.outputStream;
+  }
+
+  private clearPauseKeepalive(): void {
+    if (this.pauseKeepaliveTimer) {
+      clearInterval(this.pauseKeepaliveTimer);
+      this.pauseKeepaliveTimer = null;
+    }
+  }
+
   public stop(): void {
     this.runEpoch += 1;
     this.stopProcessingResources();
@@ -745,6 +796,7 @@ export class VideoEffectsEngine {
   }
 
   private stopProcessingResources(): void {
+    this.clearPauseKeepalive();
     this.initAbortController?.abort();
     this.initAbortController = null;
     if (this.loopTimer) {

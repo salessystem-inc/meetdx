@@ -484,4 +484,88 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
 
     ctrl.dispose();
   });
+  it("P2-02 (v0.5.11): USB mic unplug auto-recovery invokes onBeforeDeviceSwitch('auto_track_ended') BEFORE acquiring replacement stream so active recording stops safely", async () => {
+    const events: string[] = [];
+    let micEndedHandler: (() => void) | null = null;
+
+    const micTrack1 = {
+      kind: "audio",
+      id: "mic-usb-1",
+      readyState: "live",
+      enabled: true,
+      stop: vi.fn(),
+      getSettings: () => ({ deviceId: "mic1" }),
+      addEventListener: vi.fn((ev: string, fn: () => void) => {
+        if (ev === "ended") micEndedHandler = fn;
+      }),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaStreamTrack;
+    const micTrack2 = {
+      kind: "audio",
+      id: "mic-usb-2",
+      readyState: "live",
+      enabled: true,
+      stop: vi.fn(),
+      getSettings: () => ({ deviceId: "mic1" }),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaStreamTrack;
+
+    const stream1 = {
+      id: "st-1",
+      getTracks: () => [micTrack1],
+      getAudioTracks: () => [micTrack1],
+      getVideoTracks: () => [],
+    } as unknown as MediaStream;
+    const stream2 = {
+      id: "st-2",
+      getTracks: () => [micTrack2],
+      getAudioTracks: () => [micTrack2],
+      getVideoTracks: () => [],
+    } as unknown as MediaStream;
+
+    let openCount = 0;
+    const openStream = vi.fn(async () => {
+      openCount += 1;
+      events.push(`openStream:${openCount}`);
+      return openCount === 1 ? stream1 : stream2;
+    });
+
+    const clientAdapter = {
+      replaceLocalStreamTracks: vi.fn(async () => { events.push("replaceTracks"); }),
+      updateLocalMediaState: vi.fn(),
+    };
+
+    const ctrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async (reason) => {
+          events.push(`beforeSwitch:${reason}`);
+        },
+      },
+      { openStream }
+    );
+
+    const joinRes = await ctrl.beginJoin({
+      cameraId: "",
+      microphoneId: "mic1",
+      audioMuted: false,
+      videoMuted: true,
+    });
+    ctrl.completeJoin(joinRes.epoch, clientAdapter);
+    expect(micEndedHandler).not.toBeNull();
+
+    // Simulate USB microphone unplug (`ended` event)
+    (micTrack1 as unknown as { readyState: string }).readyState = "ended";
+    micEndedHandler!();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // onBeforeDeviceSwitch("auto_track_ended") MUST run BEFORE openStream:2!
+    const beforeIdx = events.indexOf("beforeSwitch:auto_track_ended");
+    const open2Idx = events.indexOf("openStream:2");
+    expect(beforeIdx).toBeGreaterThan(-1);
+    expect(open2Idx).toBeGreaterThan(beforeIdx);
+    expect(events).toContain("replaceTracks");
+
+    ctrl.dispose();
+  });
 });

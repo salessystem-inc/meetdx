@@ -78,6 +78,8 @@ export interface MeetClientOptions {
   pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   signalRetryBaseMs?: number;
   signalRequestTimeoutMs?: number;
+  trackReplaceTimeoutMs?: number;
+  privacyHaltTimeoutMs?: number;
   turnRetryRandom?: () => number;
 }
 
@@ -128,6 +130,8 @@ export class MeetClient {
   private readonly pcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   private readonly signalRetryBaseMs: number;
   private readonly signalRequestTimeoutMs: number;
+  private readonly trackReplaceTimeoutMs: number;
+  private readonly privacyHaltTimeoutMs: number;
   private readonly turnRetryRandom: () => number;
 
   private coreRuntime: CoreRuntime | null;
@@ -136,9 +140,10 @@ export class MeetClient {
   private peerAbortControllers = new Map<string, AbortController>();
   private localStreams = new Map<string, MediaStream>();
   private trackReplaceGenByTag = new Map<string, number>();
-  private trackReplaceChainByTag = new Map<string, Promise<void>>();
+  private peerTrackReplaceChain = new Map<string, Promise<void>>();
   private cameraEffectsRequired = false;
   private rawCameraVideoTrackIds = new Set<string>();
+  private allowedProcessedVideoTrackIds = new Set<string>();
   private sdpSendSeqByKey = new Map<string, number>();
   private outboundSignalSeq = 0;
 
@@ -326,11 +331,19 @@ export class MeetClient {
 
     this.localStreams.clear();
     this.trackReplaceGenByTag.clear();
-    this.trackReplaceChainByTag.clear();
+    this.peerTrackReplaceChain.clear();
     this.rawCameraVideoTrackIds.clear();
+    this.allowedProcessedVideoTrackIds.clear();
     this.cameraEffectsRequired = Boolean(params.cameraEffectsRequired);
     if (params.rawCameraStream) {
       this.registerRawCameraStream(params.rawCameraStream);
+    }
+    if (
+      this.cameraEffectsRequired &&
+      params.initialStreams?.camera &&
+      params.initialStreams.camera !== params.rawCameraStream
+    ) {
+      this.registerProcessedCameraStream(params.initialStreams.camera);
     }
     if (params.initialStreams) {
       for (const [tag, stream] of Object.entries(params.initialStreams)) {
@@ -357,15 +370,25 @@ export class MeetClient {
   public registerRawCameraStream(stream: MediaStream | null): void {
     if (!stream) return;
     for (const tr of stream.getVideoTracks()) {
-      if (tr.id) this.rawCameraVideoTrackIds.add(tr.id);
+      if (tr.id) {
+        this.rawCameraVideoTrackIds.add(tr.id);
+        this.allowedProcessedVideoTrackIds.delete(tr.id);
+      }
+    }
+  }
+
+  public registerProcessedCameraStream(stream: MediaStream | null): void {
+    if (!stream) return;
+    for (const tr of stream.getVideoTracks()) {
+      if (tr.id && !this.rawCameraVideoTrackIds.has(tr.id)) {
+        this.allowedProcessedVideoTrackIds.add(tr.id);
+      }
     }
   }
 
   public setCameraEffectsRequired(required: boolean): void {
     this.cameraEffectsRequired = required;
     if (required) {
-      // P1-01 (v0.5.8): Immediately invalidate any in-flight camera replaceLocalStreamTracks
-      // and halt raw video on ALL peer RTCRtpSenders out-of-band without waiting for audio or queues!
       this.trackReplaceGenByTag.set("camera", (this.trackReplaceGenByTag.get("camera") ?? 0) + 1);
       const existingCam = this.localStreams.get("camera");
       if (existingCam) {
@@ -377,10 +400,6 @@ export class MeetClient {
     }
   }
 
-  /**
-   * P1-01 (v0.5.8): Priority out-of-band raw camera video stop across ALL connected peers.
-   * Bypasses `trackReplaceChainByTag` and never waits for audio `replaceTrack` or a stalled peer.
-   */
   public haltRawCameraVideoImmediately(): Promise<void> {
     this.trackReplaceGenByTag.set("camera", (this.trackReplaceGenByTag.get("camera") ?? 0) + 1);
     const existingCam = this.localStreams.get("camera");
@@ -390,14 +409,15 @@ export class MeetClient {
       else this.localStreams.delete("camera");
     }
 
-    const blockedIds =
-      this.rawCameraVideoTrackIds.size > 0 ? this.rawCameraVideoTrackIds : undefined;
     const links = Array.from(this.peerLinks.values());
     if (links.length === 0) {
       return Promise.resolve();
     }
+    const allowCheck = (tr: MediaStreamTrack | null) => this.isCameraVideoTrackAllowed(tr);
     return Promise.allSettled(
-      links.map((link) => link.haltVideoSendersForTag("camera", blockedIds))
+      links.map((link) =>
+        link.haltVideoSendersForTag("camera", allowCheck, this.privacyHaltTimeoutMs)
+      )
     ).then(() => undefined);
   }
 
@@ -409,10 +429,18 @@ export class MeetClient {
     return Boolean(track && track.id && this.rawCameraVideoTrackIds.has(track.id));
   }
 
+  private isCameraVideoTrackAllowed(track: MediaStreamTrack | null): boolean {
+    if (!this.cameraEffectsRequired) return true;
+    if (!track) return true;
+    if (this.isRawCameraVideoTrack(track)) return false;
+    return Boolean(track.id && this.allowedProcessedVideoTrackIds.has(track.id));
+  }
+
   private sanitizeOutboundStreamForTag(tag: StreamKind | string, stream: MediaStream): MediaStream | null {
     if (tag !== "camera" || !this.cameraEffectsRequired) return stream;
-    const hasBlockedRawVideo = stream.getVideoTracks().some((tr) => this.isRawCameraVideoTrack(tr));
-    if (!hasBlockedRawVideo) return stream;
+    const videoTracks = stream.getVideoTracks();
+    const hasUnauthorizedVideo = videoTracks.some((tr) => !this.isCameraVideoTrackAllowed(tr));
+    if (!hasUnauthorizedVideo) return stream;
     const safeAudio = stream.getAudioTracks();
     if (typeof MediaStream !== "undefined") return new MediaStream(safeAudio);
     return {
@@ -496,87 +524,110 @@ export class MeetClient {
     const initialSafe = this.sanitizeOutboundStreamForTag(tag, newStream);
     if (initialSafe) this.localStreams.set(tag, initialSafe);
 
-    const prevChain = this.trackReplaceChainByTag.get(tag) ?? Promise.resolve();
     const isStillLatest = (): boolean =>
       this.running &&
       this.sessionEpoch === myEpoch &&
       this.trackReplaceGenByTag.get(tag) === myGen;
 
-    const task = prevChain
-      .catch(() => {})
-      .then(async () => {
-        if (!isStillLatest()) return;
+    const allowVideoCheck =
+      tag === "camera"
+        ? (tr: MediaStreamTrack | null) => this.isCameraVideoTrackAllowed(tr)
+        : undefined;
 
-        const safeStream = this.sanitizeOutboundStreamForTag(tag, newStream);
-        if (!safeStream) return;
-        this.localStreams.set(tag, safeStream);
+    const peerTasks: Array<Promise<void>> = [];
 
-        const audioTrack = safeStream.getAudioTracks()[0] ?? null;
-        const candidateVideoTrack = safeStream.getVideoTracks()[0] ?? null;
-        const videoTrack =
-          tag === "camera" &&
-          this.cameraEffectsRequired &&
-          this.isRawCameraVideoTrack(candidateVideoTrack)
-            ? null
-            : candidateVideoTrack;
+    for (const [peerId, link] of Array.from(this.peerLinks.entries())) {
+      const queueKey = `${peerId}:${tag}`;
+      const prevPeerChain = this.peerTrackReplaceChain.get(queueKey) ?? Promise.resolve();
 
-        // P1-01 (v0.5.8): Run across all peers concurrently (one stalled peer never blocks others)
-        // AND process video BEFORE audio so slow audio replaceTrack never delays video privacy!
-        await Promise.allSettled(
-          Array.from(this.peerLinks.values()).map(async (link) => {
-            if (!isStillLatest()) return;
-            let needsReattach = false;
-            try {
-              const finalVideoTrack =
-                tag === "camera" &&
-                this.cameraEffectsRequired &&
-                this.isRawCameraVideoTrack(videoTrack)
-                  ? null
-                  : videoTrack;
+      const peerTask = prevPeerChain
+        .catch(() => {})
+        .then(async () => {
+          if (!isStillLatest()) return;
+          if (this.peerLinks.get(peerId) !== link) return;
 
-              if (finalVideoTrack) {
-                const ok = await link.replaceTrackForTag(tag, "video", finalVideoTrack);
-                if (!isStillLatest()) return;
-                if (!ok) needsReattach = true;
-              } else if (link.hasSenderForTag(tag, "video")) {
-                await link.replaceTrackForTag(tag, "video", null);
-                if (!isStillLatest()) return;
-              }
+          const safeStream = this.sanitizeOutboundStreamForTag(tag, newStream);
+          if (!safeStream) return;
+          this.localStreams.set(tag, safeStream);
 
-              if (audioTrack) {
-                const ok = await link.replaceTrackForTag(tag, "audio", audioTrack);
-                if (!isStillLatest()) return;
-                if (!ok) needsReattach = true;
-              } else if (link.hasSenderForTag(tag, "audio")) {
-                await link.replaceTrackForTag(tag, "audio", null);
-                if (!isStillLatest()) return;
-              }
-            } catch {
-              needsReattach = true;
+          const audioTrack = safeStream.getAudioTracks()[0] ?? null;
+          const candidateVideoTrack = safeStream.getVideoTracks()[0] ?? null;
+          const finalVideoTrack =
+            tag === "camera" && !this.isCameraVideoTrackAllowed(candidateVideoTrack)
+              ? null
+              : candidateVideoTrack;
+
+          let needsReattach = false;
+          try {
+            if (finalVideoTrack) {
+              const ok = await link.replaceTrackForTag(tag, "video", finalVideoTrack, {
+                timeoutMs: this.trackReplaceTimeoutMs,
+                isAllowedVideoTrack: allowVideoCheck,
+              });
+              if (!isStillLatest()) return;
+              if (!ok) needsReattach = true;
+            } else if (link.hasSenderForTag(tag, "video")) {
+              await link.replaceTrackForTag(tag, "video", null, {
+                timeoutMs: this.trackReplaceTimeoutMs,
+                isAllowedVideoTrack: allowVideoCheck,
+              });
+              if (!isStillLatest()) return;
             }
 
-            if (!isStillLatest()) return;
+            if (audioTrack) {
+              const ok = await link.replaceTrackForTag(tag, "audio", audioTrack, {
+                timeoutMs: this.trackReplaceTimeoutMs,
+              });
+              if (!isStillLatest()) return;
+              if (!ok) needsReattach = true;
+            } else if (link.hasSenderForTag(tag, "audio")) {
+              await link.replaceTrackForTag(tag, "audio", null, {
+                timeoutMs: this.trackReplaceTimeoutMs,
+              });
+              if (!isStillLatest()) return;
+            }
+          } catch (err) {
+            if (err instanceof Error && err.name === "TimeoutError") {
+              if (tag === "camera" && this.cameraEffectsRequired) {
+                link.forceCloseForPrivacy("track-replace-timeout");
+              } else {
+                link.triggerRecovery("track-replace-timeout");
+              }
+              return;
+            }
+            needsReattach = true;
+          }
 
-            if (needsReattach) {
-              const reattachStream = this.sanitizeOutboundStreamForTag(tag, safeStream);
-              try {
-                this.wakeFastSignaling();
-                if (reattachStream) link.attachStream(tag, reattachStream);
-              } catch {
+          if (!isStillLatest()) return;
+
+          if (needsReattach) {
+            const reattachStream = this.sanitizeOutboundStreamForTag(tag, safeStream);
+            try {
+              this.wakeFastSignaling();
+              if (reattachStream) link.attachStream(tag, reattachStream);
+            } catch {
+              if (tag === "camera" && this.cameraEffectsRequired) {
+                link.forceCloseForPrivacy("track-reattach-failed");
+              } else {
                 try {
-                  await link.replaceTrackForTag(tag, "video", null);
+                  await link.replaceTrackForTag(tag, "video", null, {
+                    timeoutMs: this.privacyHaltTimeoutMs,
+                  });
                 } catch {
                   // ignore
                 }
                 link.triggerRecovery("track-replace-failed");
               }
             }
-          })
-        );
-      });
+          }
+        });
 
-    this.trackReplaceChainByTag.set(tag, task.then(() => undefined, () => undefined));
-    return task;
+      const settledChain = peerTask.then(() => undefined, () => undefined);
+      this.peerTrackReplaceChain.set(queueKey, settledChain);
+      peerTasks.push(settledChain);
+    }
+
+    return Promise.all(peerTasks).then(() => undefined);
   }
 
   public async setRoomLocked(locked: boolean): Promise<void> {
@@ -688,6 +739,9 @@ export class MeetClient {
    * Disposes ONLY one remote peer's connection & in-flight signaling (used on peer leave or TARGET_NOT_FOUND).
    */
   private dropPeerConnection(peerId: string, reason: string): void {
+    for (const key of Array.from(this.peerTrackReplaceChain.keys())) {
+      if (key.startsWith(`${peerId}:`)) this.peerTrackReplaceChain.delete(key);
+    }
     const peerAbort = this.peerAbortControllers.get(peerId);
     if (peerAbort) {
       peerAbort.abort();
@@ -741,9 +795,10 @@ export class MeetClient {
     this.peerLinks.clear();
     this.localStreams.clear();
     this.trackReplaceGenByTag.clear();
-    this.trackReplaceChainByTag.clear();
+    this.peerTrackReplaceChain.clear();
     this.cameraEffectsRequired = false;
     this.rawCameraVideoTrackIds.clear();
+    this.allowedProcessedVideoTrackIds.clear();
     this.sdpSendSeqByKey.clear();
     this.sessionCore?.dispose();
     this.sessionCore = null;

@@ -1048,4 +1048,98 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
     }
   });
+  it("P2-02 (v0.5.11): pauseForCameraOff keeps the exact same outputVideoTrack alive so MediaRecorder survives camera OFF -> ON seamlessly", async () => {
+    const OrigDoc = globalThis.document;
+    const OrigMediaStream = globalThis.MediaStream;
+
+    const trackStopSpy = vi.fn();
+    const requestFrameSpy = vi.fn();
+    const canvasVideoTrack = {
+      kind: "video",
+      id: "persistent-rec-v",
+      readyState: "live",
+      enabled: true,
+      stop: trackStopSpy,
+      requestFrame: requestFrameSpy,
+      getSettings: () => ({ width: 16, height: 16 }),
+    } as unknown as MediaStreamTrack;
+    const rawVideoTrack = {
+      kind: "video",
+      id: "raw-cam",
+      readyState: "live",
+      enabled: true,
+      getSettings: () => ({ width: 16, height: 16 }),
+    } as unknown as MediaStreamTrack;
+    const micTrack = { kind: "audio", id: "mic-1", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+
+    const fillTextSpy = vi.fn();
+    const fakeCtx = {
+      save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+      fill: vi.fn(), fillText: fillTextSpy, drawImage: vi.fn(), putImageData: vi.fn(),
+      getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 0, 180, 60) })),
+    };
+    const fakeDoc = {
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn((tag: string) => {
+        if (tag === "canvas") {
+          return { width: 16, height: 16, getContext: () => fakeCtx, captureStream: () => new SimpleMS([canvasVideoTrack]) };
+        }
+        return {
+          muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+          isConnected: true, readyState: 0, videoWidth: 0, videoHeight: 0,
+          setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
+        };
+      }),
+    };
+
+    (globalThis as unknown as { document: unknown }).document = fakeDoc;
+    (globalThis as unknown as { MediaStream: unknown }).MediaStream = SimpleMS;
+
+    try {
+      const engine = new VideoEffectsEngine();
+      const rawStream = new SimpleMS([rawVideoTrack, micTrack]) as unknown as MediaStream;
+      const settings: VideoEffectsSettings = {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "blur",
+        blurPreset: "standard",
+        detectionMode: "chroma_key",
+      };
+
+      // 1. Start effects & take recording stream snapshot
+      const outBefore = await engine.configure(rawStream, settings);
+      const recSnapshot = engine.createRecordingStreamSnapshot(rawStream);
+      expect(outBefore).not.toBeNull();
+      expect(recSnapshot!.getVideoTracks()[0]).toBe(canvasVideoTrack);
+
+      // 2. Camera OFF while recording -> pauseForCameraOff() paints safe frame & NEVER stops canvasVideoTrack!
+      const pausedStream = engine.pauseForCameraOff("Camera Off");
+      expect(pausedStream).toBe(outBefore);
+      expect(trackStopSpy).not.toHaveBeenCalled();
+      expect(canvasVideoTrack.readyState).toBe("live");
+      expect(fillTextSpy).toHaveBeenCalledWith("Camera Off", expect.any(Number), expect.any(Number));
+      expect(requestFrameSpy).toHaveBeenCalled();
+
+      // 3. Camera ON again -> configure() resumes on the EXACT SAME canvasVideoTrack!
+      const outAfter = await engine.configure(rawStream, settings);
+      expect(outAfter).toBe(outBefore);
+      expect(outAfter!.getVideoTracks()[0]).toBe(canvasVideoTrack);
+      expect(recSnapshot!.getVideoTracks()[0]).toBe(canvasVideoTrack);
+      expect(trackStopSpy).not.toHaveBeenCalled();
+
+      engine.dispose();
+      expect(trackStopSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = OrigDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+    }
+  });
 });

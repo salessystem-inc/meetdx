@@ -86,6 +86,8 @@ export class PeerLink {
   private controlChannel: RTCDataChannel | null = null;
   private transferChannel: RTCDataChannel | null = null;
   private sendersByTag = new Map<string, Array<{ kind: "audio" | "video"; sender: RTCRtpSender }>>();
+  private pendingVideoTrackByTag = new Map<string, MediaStreamTrack | null>();
+  private videoReplaceSeqByTag = new Map<string, number>();
 
   private generation = 0;
   private targetGeneration = 0;
@@ -249,6 +251,8 @@ export class PeerLink {
       }
     }
     this.sendersByTag.delete(tag);
+    this.pendingVideoTrackByTag.delete(tag);
+    this.videoReplaceSeqByTag.set(tag, (this.videoReplaceSeqByTag.get(tag) ?? 0) + 1);
   }
 
   public hasSenderForTag(tag: string, kind: "audio" | "video"): boolean {
@@ -257,72 +261,197 @@ export class PeerLink {
     return entries.some((e) => e.kind === kind);
   }
 
+  private raceWithTimeout<T>(promise: Promise<T>, timeoutMs?: number, label = "replaceTrack"): Promise<T> {
+    if (!timeoutMs || timeoutMs <= 0) return promise;
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+        err.name = "TimeoutError";
+        reject(err);
+      }, timeoutMs);
+      promise.then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  /**
+   * P1-01 (v0.5.11): Hard fail-closed privacy shutdown for this PeerLink.
+   * Immediately silences all senders AND closes `this.pc` so raw video physically stops
+   * EVEN IF `recoveryAttempts >= MAX_RECOVERY_ATTEMPTS` (unrecoverable state)!
+   */
+  public forceCloseForPrivacy(reason: string): void {
+    if (this.disposed) return;
+    for (const tag of Array.from(this.sendersByTag.keys())) {
+      this.detachStream(tag);
+    }
+    this.pendingVideoTrackByTag.clear();
+    this.teardownCurrentPc();
+    if (this.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+      this.markRecoveryExhausted(reason);
+      return;
+    }
+    this.scheduleRecovery(reason);
+  }
+
   public async replaceTrackForTag(
     tag: string,
     kind: "audio" | "video",
-    newTrack: MediaStreamTrack | null
+    newTrack: MediaStreamTrack | null,
+    options?: {
+      timeoutMs?: number;
+      isAllowedVideoTrack?: (track: MediaStreamTrack | null) => boolean;
+    }
   ): Promise<boolean> {
     const entries = this.sendersByTag.get(tag);
     if (!entries) return false;
     const target = entries.find((e) => e.kind === kind);
     if (!target) return false;
-    await target.sender.replaceTrack(newTrack);
+
+    if (kind !== "video") {
+      await this.raceWithTimeout(
+        Promise.resolve(target.sender.replaceTrack(newTrack)),
+        options?.timeoutMs,
+        `replaceTrack(${tag}:audio)`
+      );
+      return true;
+    }
+
+    const isAllowed = options?.isAllowedVideoTrack;
+    if (newTrack !== null && isAllowed && !isAllowed(newTrack)) {
+      await this.raceWithTimeout(
+        Promise.resolve(target.sender.replaceTrack(null)),
+        options?.timeoutMs,
+        `replaceTrack(${tag}:video-blocked)`
+      );
+      return true;
+    }
+
+    const mySeq = (this.videoReplaceSeqByTag.get(tag) ?? 0) + 1;
+    this.videoReplaceSeqByTag.set(tag, mySeq);
+    this.pendingVideoTrackByTag.set(tag, newTrack);
+
+    const rawPromise = Promise.resolve(target.sender.replaceTrack(newTrack));
+
+    const enforcePostResolveSafety = () => {
+      if (this.videoReplaceSeqByTag.get(tag) === mySeq) {
+        this.pendingVideoTrackByTag.delete(tag);
+      }
+      if (this.disposed) return;
+      const superseded = this.videoReplaceSeqByTag.get(tag) !== mySeq;
+      const nowForbidden = newTrack !== null && Boolean(isAllowed && !isAllowed(newTrack));
+      if (!superseded && !nowForbidden) return;
+
+      const attachedTrack = target.sender.track;
+      const mustRevert =
+        (newTrack !== null && attachedTrack === newTrack) ||
+        (attachedTrack !== null && Boolean(isAllowed && !isAllowed(attachedTrack)));
+      if (!mustRevert) return;
+
+      try {
+        void Promise.resolve(target.sender.replaceTrack(null)).catch(() => {
+          this.forceCloseForPrivacy("stale-video-revert-failed");
+        });
+      } catch {
+        this.forceCloseForPrivacy("stale-video-revert-failed");
+      }
+    };
+
+    rawPromise.then(
+      () => enforcePostResolveSafety(),
+      () => {
+        if (this.videoReplaceSeqByTag.get(tag) === mySeq) {
+          this.pendingVideoTrackByTag.delete(tag);
+        }
+      }
+    );
+
+    await this.raceWithTimeout(rawPromise, options?.timeoutMs, `replaceTrack(${tag}:video)`);
     return true;
   }
 
   /**
-   * P1-01 (v0.5.8): High-priority out-of-band privacy halt for video senders.
-   * Immediately invokes `sender.replaceTrack(null)` WITHOUT waiting for audio track
-   * switches or queued stream replacements. If halting fails on this peer, detaches
-   * the stream and triggers fail-closed PeerConnection recovery.
+   * P1-01 (v0.5.11): Out-of-band priority privacy halt for video senders.
+   * Checks BOTH active `entry.sender.track` AND in-flight `pendingVideoTrackByTag.get(tag)`.
+   * Escalates to `forceCloseForPrivacy()` on unsupported/rejected/timed-out halt!
    */
   public haltVideoSendersForTag(
     tag: string,
-    blockedTrackIds?: ReadonlySet<string>
+    isAllowedTrack?: (track: MediaStreamTrack | null) => boolean,
+    timeoutMs = 1500
   ): Promise<boolean> {
     if (this.disposed) return Promise.resolve(true);
+
+    this.videoReplaceSeqByTag.set(tag, (this.videoReplaceSeqByTag.get(tag) ?? 0) + 1);
+    const pendingTrack = this.pendingVideoTrackByTag.get(tag) ?? null;
+
     const entries = this.sendersByTag.get(tag);
     if (!entries || entries.length === 0) {
+      this.pendingVideoTrackByTag.delete(tag);
       return Promise.resolve(true);
     }
 
+    const isTrackSafe = (tr: MediaStreamTrack | null): boolean => {
+      if (!tr) return true;
+      return isAllowedTrack ? isAllowedTrack(tr) : false;
+    };
+
+    const pendingUnsafe = pendingTrack !== null && !isTrackSafe(pendingTrack);
     const tasks: Array<Promise<boolean>> = [];
+
     for (const entry of entries) {
       if (entry.kind !== "video") continue;
       const currentTrack = entry.sender.track;
-      if (!currentTrack) continue;
-      if (
-        blockedTrackIds &&
-        blockedTrackIds.size > 0 &&
-        currentTrack.id &&
-        !blockedTrackIds.has(currentTrack.id)
-      ) {
+      const currentUnsafe = currentTrack !== null && !isTrackSafe(currentTrack);
+      if (!currentUnsafe && !pendingUnsafe) {
         continue;
       }
+
       if (typeof entry.sender.replaceTrack !== "function") {
-        this.detachStream(tag);
-        this.triggerRecovery("privacy-video-halt-unsupported");
+        this.forceCloseForPrivacy("privacy-video-halt-unsupported");
         return Promise.resolve(false);
       }
       try {
-        // Trigger replaceTrack(null) SYNCHRONOUSLY on this tick before returning!
-        const p = Promise.resolve(entry.sender.replaceTrack(null))
-          .then(() => true)
+        const haltPromise = this.raceWithTimeout(
+          Promise.resolve(entry.sender.replaceTrack(null)),
+          timeoutMs,
+          `privacyHalt(${tag})`
+        )
+          .then(() => {
+            if (entry.sender.track !== null && !isTrackSafe(entry.sender.track)) {
+              this.forceCloseForPrivacy("privacy-video-halt-still-attached");
+              return false;
+            }
+            return true;
+          })
           .catch(() => {
             if (!this.disposed) {
-              this.detachStream(tag);
-              this.triggerRecovery("privacy-video-halt-failed");
+              this.forceCloseForPrivacy("privacy-video-halt-failed");
             }
             return false;
           });
-        tasks.push(p);
+        tasks.push(haltPromise);
       } catch {
-        this.detachStream(tag);
-        this.triggerRecovery("privacy-video-halt-failed");
+        this.forceCloseForPrivacy("privacy-video-halt-failed");
         return Promise.resolve(false);
       }
     }
 
+    this.pendingVideoTrackByTag.delete(tag);
     if (tasks.length === 0) {
       return Promise.resolve(true);
     }
@@ -701,6 +830,8 @@ export class PeerLink {
     this.awaitingIceRefreshRecovery = null;
     this.clearTimers();
     this.teardownCurrentPc();
+    this.pendingVideoTrackByTag.clear();
+    this.videoReplaceSeqByTag.clear();
     this.pendingIce = [];
     this.futureIceByGen.clear();
   }

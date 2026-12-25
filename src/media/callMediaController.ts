@@ -6,6 +6,7 @@ import {
 } from "./deviceManager";
 
 export type MediaLifecyclePhase = "lobby" | "joining" | "in_call" | "leaving";
+export type DeviceSwitchReason = "manual" | "auto_track_ended" | "auto_device_change" | "auto_unmute_reacquire";
 
 export interface ResolvedDeviceInfo {
   cameraId: string;
@@ -31,6 +32,7 @@ export interface CallMediaControllerCallbacks {
   onPhaseChange?: (phase: MediaLifecyclePhase) => void;
   onDeviceResolved?: (info: ResolvedDeviceInfo) => void;
   onDeviceRollback?: (prevCameraId: string, prevMicId: string) => void;
+  onBeforeDeviceSwitch?: (reason: DeviceSwitchReason) => Promise<void> | void;
   transformOutboundStream?: (rawStream: MediaStream) => Promise<MediaStream>;
   onError?: (err: Error) => void;
 }
@@ -214,7 +216,7 @@ export class CallMediaController {
         const needAudio = tr.kind === "audio" && !this.audioMuted;
         const needVideo = tr.kind === "video" && !this.videoMuted;
         if (needAudio || needVideo) {
-          void this.switchDevices(this.selectedCameraId, this.selectedMicId);
+          void this.switchDevices(this.selectedCameraId, this.selectedMicId, "auto_track_ended");
         }
       };
       tr.addEventListener("ended", onEnded, { once: true });
@@ -559,7 +561,7 @@ export class CallMediaController {
       !this.hasLiveTrackOfKind(this.activeStream, "audio") &&
       this.pendingStreams.size === 0
     ) {
-      void this.switchDevices(this.selectedCameraId, this.selectedMicId);
+      void this.switchDevices(this.selectedCameraId, this.selectedMicId, "auto_unmute_reacquire");
     }
   }
 
@@ -583,7 +585,7 @@ export class CallMediaController {
       !this.hasLiveTrackOfKind(this.activeStream, "video") &&
       this.pendingStreams.size === 0
     ) {
-      void this.switchDevices(this.selectedCameraId, this.selectedMicId);
+      void this.switchDevices(this.selectedCameraId, this.selectedMicId, "auto_unmute_reacquire");
     }
   }
 
@@ -596,11 +598,15 @@ export class CallMediaController {
     const missingVideo =
       !this.videoMuted && !this.hasLiveTrackOfKind(this.activeStream, "video");
     if ((missingAudio || missingVideo) && this.pendingStreams.size === 0) {
-      void this.switchDevices(this.selectedCameraId, this.selectedMicId);
+      void this.switchDevices(this.selectedCameraId, this.selectedMicId, "auto_device_change");
     }
   }
 
-  public switchDevices(nextCameraId: string, nextMicId: string): Promise<void> {
+  public switchDevices(
+    nextCameraId: string,
+    nextMicId: string,
+    reason: DeviceSwitchReason = "manual"
+  ): Promise<void> {
     const prevCamId = this.selectedCameraId;
     const prevMicId = this.selectedMicId;
     this.selectedCameraId = nextCameraId;
@@ -617,6 +623,20 @@ export class CallMediaController {
     const nextTask = this.epochSwitchChain
       .catch(() => {})
       .then(async () => {
+        if (
+          this.getEpoch() !== myEpoch ||
+          this.getPhase() !== "in_call" ||
+          this.getClient() !== myClient ||
+          this.getSwitchSeq() !== mySeq
+        ) {
+          return;
+        }
+
+        try {
+          await this.callbacks.onBeforeDeviceSwitch?.(reason);
+        } catch {
+          // ignore callback errors so device recovery still completes
+        }
         if (
           this.getEpoch() !== myEpoch ||
           this.getPhase() !== "in_call" ||

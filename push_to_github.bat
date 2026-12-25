@@ -73,6 +73,10 @@ goto :fail
 echo [ERROR] node not found. Install: winget install OpenJS.NodeJS.LTS
 goto :fail
 
+:err_no_npm
+echo [ERROR] npm not found. Install Node.js LTS [includes npm].
+goto :fail
+
 :check_pkg
 rem 3. Auto-detect version from package.json
 if not exist "package.json" goto :err_no_pkg
@@ -106,10 +110,19 @@ echo [ERROR] Failed to read version from package.json.
 goto :fail
 
 :step_verify_meta
-rem 4. Verify 4 manifests, README, CHANGELOG and artifact filenames
+rem 4. P2-03: Ensure package-lock.json exists and matches package.json, then verify metadata
 echo.
-echo [STEP 1/5] Verifying 4 manifests, README, CHANGELOG and artifact names...
-node scripts\verify-release-metadata.mjs --tag "%TAG%"
+echo [STEP 1/5] Verifying 4 manifests, lockfile, README, CHANGELOG and artifact names...
+node scripts\verify-release-metadata.mjs --safety-only --check-lockfile >nul 2>&1
+if not errorlevel 1 goto :lockfile_ready
+where npm >nul 2>&1
+if errorlevel 1 goto :err_no_npm
+echo [INFO] Synchronizing package-lock.json with package.json [npm install --package-lock-only]...
+call npm install --package-lock-only --ignore-scripts
+if errorlevel 1 goto :fail
+
+:lockfile_ready
+node scripts\verify-release-metadata.mjs --tag "%TAG%" --check-lockfile
 if errorlevel 1 goto :fail
 
 rem 5. Verify Git repository and sync cleanly with origin/main [supports fresh ZIP folder]
@@ -233,7 +246,7 @@ if exist "src" git add -- src || goto :fail
 if exist "src-tauri" git add -- src-tauri || goto :fail
 if exist "dist\.gitkeep" git add -f -- dist/.gitkeep || goto :fail
 
-for %%f in (.gitignore BUILD_MEETDX_RELEASE.bat CHANGELOG.en.md CHANGELOG.md CONTRIBUTING.en.md CONTRIBUTING.md Cargo.toml LICENSE README.en.md README.en.txt README.md README.txt build_local.bat index.html package.json playwright.config.ts pull_from_github.bat push_to_github.bat test_all.bat tsconfig.json vite.config.ts vitest.config.ts) do (
+for %%f in (.gitignore BUILD_MEETDX_RELEASE.bat CHANGELOG.en.md CHANGELOG.md CONTRIBUTING.en.md CONTRIBUTING.md Cargo.toml LICENSE README.en.md README.en.txt README.md README.txt build_local.bat index.html package-lock.json package.json playwright.config.ts pull_from_github.bat push_to_github.bat test_all.bat tsconfig.json vite.config.ts vitest.config.ts) do (
     if exist "%%f" git add -- "%%f" || goto :fail
 )
 

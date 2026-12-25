@@ -496,6 +496,32 @@ export const App: React.FC = () => {
         setSelectedCameraId(prevCam);
         setSelectedMicId(prevMic);
       },
+      onBeforeDeviceSwitch: async (reason) => {
+        // P2-02 (v0.5.11): If USB mic/camera unplug triggers automatic recovery during an active
+        // camera recording, cleanly stop & save the recording BEFORE replacing tracks so audio
+        // is never silently lost!
+        const recCtrl = recCtrlRef.current;
+        if (
+          reason !== "manual" &&
+          recCtrl &&
+          recCtrl.isCameraRecordingLocked &&
+          recCtrl.currentPhase === "recording"
+        ) {
+          try {
+            const stopped = await recCtrl.toggle({
+              roomId: roomId || "room",
+              targetStream: null,
+              getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+            });
+            if (stopped.kind === "stopped" && !stopped.detachedNotified) {
+              presentRecordingOutcome(stopped, translate(detectInitialLocale(), "recordingAutoStoppedDeviceRecovery"));
+            }
+            setNotice(translate(detectInitialLocale(), "recordingAutoStoppedDeviceRecovery"));
+          } catch {
+            // ignore stop errors so device recovery proceeds
+          }
+        }
+      },
       transformOutboundStream: async (rawStream) => {
         clientRef.current?.registerRawCameraStream(rawStream);
         const curSettings = videoEffectsSettingsRef.current;
@@ -509,6 +535,9 @@ export const App: React.FC = () => {
         const processed = eng
           ? await eng.configure(rawStream, curSettings, customBackgroundsRef.current)
           : null;
+        if (processed) {
+          clientRef.current?.registerProcessedCameraStream(processed);
+        }
         if (effectsApplySeqRef.current === mySeq) {
           setProcessedCameraStream(processed);
         }
@@ -1110,6 +1139,17 @@ export const App: React.FC = () => {
     clientRef.current?.setCameraEffectsRequired(effectEnabled);
 
     const camOff = inCall ? videoMuted : joinMutedVideo;
+    if (effectEnabled && camOff && recCtrlRef.current?.isCameraRecordingLocked && effectsEngineRef.current?.processedStream) {
+      // P2-02 (v0.5.11): Camera OFF while actively recording camera with effects enabled ->
+      // pause camera reading & paint safe "Camera Off" frame on the SAME outputVideoTrack
+      // so MediaRecorder keeps recording seamlessly and resumes processed video on camera ON!
+      effectsApplySeqRef.current += 1;
+      const keptStream = effectsEngineRef.current.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
+      if (keptStream) {
+        setProcessedCameraStream(keptStream);
+        return;
+      }
+    }
     if (!effectEnabled || camOff || !localCameraStream) {
       effectsApplySeqRef.current += 1;
       effectsEngineRef.current?.stop();
@@ -1131,6 +1171,9 @@ export const App: React.FC = () => {
       .configure(localCameraStream, videoEffectsSettings, customBackgrounds)
       .then(async (processed) => {
         if (effectsApplySeqRef.current !== mySeq) return;
+        if (processed) {
+          clientRef.current?.registerProcessedCameraStream(processed);
+        }
         setProcessedCameraStream(processed);
         if (engine.currentPhase === "active") {
           setEffectsFailure(null);
@@ -1252,6 +1295,9 @@ export const App: React.FC = () => {
     const engine = ensureProductionEffectsEngine();
     const processed = await engine.configure(raw, normalized, customBackgroundsRef.current);
     if (effectsApplySeqRef.current !== mySeq) return;
+    if (processed) {
+      clientRef.current?.registerProcessedCameraStream(processed);
+    }
     setProcessedCameraStream(processed);
 
     if (inCall && clientRef.current) {

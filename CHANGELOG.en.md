@@ -4,6 +4,22 @@
 
 # Changelog
 
+## v0.5.11 (2026-12-25)
+Final v0.5 Video Effects hardening release resolving all **1 P1 privacy issue** and **3 P2 concurrency/recording/supply-chain issues** from the v0.5.10 review.
+
+### P1 Critical Privacy Fix
+- **P1-01 Processed-track allowlist + in-flight `replaceTrack` tracking + hard `forceCloseForPrivacy()` (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**: Added an explicit processed-video allowlist (`allowedProcessedVideoTrackIds` / `registerProcessedCameraStream()`), tracked both active `sender.track` and in-flight `pendingVideoTrackByTag` + `videoReplaceSeqByTag` in `PeerLink` (automatically reverting any late-resolving superseded raw `replaceTrack`), and added `forceCloseForPrivacy()` to physically close `PeerConnection` on halt error/timeout even when `MAX_RECOVERY_ATTEMPTS` is exhausted.
+
+### P2 Per-Peer Queues, Recording Resilience & Strict Lockfile/License Enforcement
+- **P2-01 Per-peer track replacement queues & timeouts (`src/rtc/meetClient.ts`, `src/rtc/peerLink.ts`)**: Replaced the single global tag queue with independent per-peer `peerTrackReplaceChain` queues and bounded `trackReplaceTimeoutMs` / `privacyHaltTimeoutMs`, preventing one stalled peer from blocking background switches to healthy peers.
+- **P2-02 Camera OFF/ON preservation & USB auto-recovery protection during recording (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/callMediaController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**: Added `VideoEffectsEngine.pauseForCameraOff()` to keep the active recording `outputVideoTrack` alive with a safe "Camera Off" frame across OFF -> ON toggles, and added `CallMediaController.onBeforeDeviceSwitch()` to safely stop, save, and notify on active camera recordings before automatic USB device recovery swaps tracks.
+- **P2-03 Strict `npm ci`, `--check-lockfile` & verbatim Apache-2.0 license verification (`scripts/licenses/APACHE-2.0.txt`, `scripts/prepare-mediapipe-assets.mjs`, `scripts/verify-release-metadata.mjs`, `scripts/test-release-scripts.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `push_to_github.bat`)**: Bundled the full Apache-2.0 license text (`verifyFullApache2LicenseFile()`), switched CI & Release strictly to `npm ci` + `--check-lockfile` (removing `npm install` fallback), and updated `push_to_github.bat` to auto-sync and stage `package-lock.json`.
+
+### CI & Regression Tests (274 Representative-OS Tests / +6)
+- **Vitest unit tests (168 / +6)**: Added 4 tests in `meetClient.test.ts` (pending `processed -> raw` late-resolve revert & uncertified track block, privacy halt timeout force-closing PC, `forceCloseForPrivacy` at exhausted retries, per-peer queue isolation when Peer #1 hangs), 1 test in `videoEffects.test.ts` (`pauseForCameraOff` preserving identical `outputVideoTrack` across camera OFF -> ON), and 1 test in `callMediaController.test.ts` (`onBeforeDeviceSwitch("auto_track_ended")` firing before USB mic recovery).
+- **Release & lockfile script tests (`scripts/test-release-scripts.mjs`)**: Added missing/mismatched/valid `package-lock.json` checks and full Apache-2.0 license text validation.
+- **Playwright WebRTC E2E (11, `e2e/meeting.spec.ts`)**: Extended E2E #11 with a mid-recording camera OFF -> ON toggle verifying uninterrupted WebM recording and valid decoding.
+
 ## v0.5.10 (2026-12-25)
 - **Fix PowerShell syntax error in Windows Release job (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**: Replaced the stray bash `if [ -f package-lock.json ]` statement inside the Windows `shell: pwsh` step with valid PowerShell (`if (Test-Path package-lock.json) { npm ci } else { npm install }`) and explicit `$LASTEXITCODE` checks.
 

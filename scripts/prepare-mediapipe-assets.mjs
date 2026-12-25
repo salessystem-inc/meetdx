@@ -219,35 +219,42 @@ async function ensureVerifiedLocalModel(manifest) {
   );
 }
 
-function writeLicenseAndIntegrityFiles(manifest, installedVersion, modelInfo, wasmFiles) {
-  const pkgLicensePath = path.join(pkgDir, "LICENSE");
-  if (fs.existsSync(pkgLicensePath)) {
-    fs.copyFileSync(pkgLicensePath, licenseDest);
-  } else {
-    fs.writeFileSync(
-      licenseDest,
-      [
-        "Apache License, Version 2.0 (January 2004)",
-        "http://www.apache.org/licenses/LICENSE-2.0",
-        "",
-        "Copyright 2023 The MediaPipe Authors.",
-        "",
-        "Licensed under the Apache License, Version 2.0 (the 'License');",
-        "you may not use this file except in compliance with the License.",
-        "You may obtain a copy of the License at",
-        "",
-        "    http://www.apache.org/licenses/LICENSE-2.0",
-        "",
-        "Unless required by applicable law or agreed to in writing, software",
-        "distributed under the License is distributed on an 'AS IS' BASIS,",
-        "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.",
-        "See the License for the specific language governing permissions and",
-        "limitations under the License.",
-        "",
-      ].join("\n"),
-      "utf8"
+export function verifyFullApache2LicenseFile(filePath) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing Apache-2.0 full license file: ${filePath}`);
+  }
+  const text = fs.readFileSync(filePath, "utf8");
+  if (
+    text.length < 10_000 ||
+    !text.includes("Version 2.0, January 2004") ||
+    !text.includes("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION") ||
+    !text.includes("END OF TERMS AND CONDITIONS")
+  ) {
+    throw new Error(
+      `License file ${filePath} is truncated or not the complete Apache-2.0 full text (${text.length} chars).`
     );
   }
+  return text.length;
+}
+
+function writeLicenseAndIntegrityFiles(manifest, installedVersion, modelInfo, wasmFiles) {
+  const bundledFullApachePath = path.join(__dirname, "licenses", "APACHE-2.0.txt");
+  const pkgLicensePath = path.join(pkgDir, "LICENSE");
+  let copiedFull = false;
+  if (fs.existsSync(pkgLicensePath)) {
+    try {
+      verifyFullApache2LicenseFile(pkgLicensePath);
+      fs.copyFileSync(pkgLicensePath, licenseDest);
+      copiedFull = true;
+    } catch {
+      copiedFull = false;
+    }
+  }
+  if (!copiedFull) {
+    verifyFullApache2LicenseFile(bundledFullApachePath);
+    fs.copyFileSync(bundledFullApachePath, licenseDest);
+  }
+  verifyFullApache2LicenseFile(licenseDest);
 
   fs.writeFileSync(
     noticeDest,

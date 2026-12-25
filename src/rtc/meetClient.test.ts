@@ -831,6 +831,7 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     await client.join({ roomId: "room-race", displayName: "A", initialStreams: { camera: rawStream }, rawCameraStream: rawStream });
     const staleRawPromise = client.replaceLocalStreamTracks("camera", rawStream);
     await slowReplaceEntered;
+    client.registerProcessedCameraStream(processedStream);
     client.setCameraEffectsRequired(true);
     const newerProcessedPromise = client.replaceLocalStreamTracks("camera", processedStream);
     releaseSlowRawReplace();
@@ -907,6 +908,7 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     await client.join({ roomId: "room-multi", displayName: "A", initialStreams: { camera: rawStream }, rawCameraStream: rawStream });
     expect(pcs.length).toBe(2);
     failSecondPeerReplace = true;
+    client.registerProcessedCameraStream(procStream);
     client.setCameraEffectsRequired(true);
     await client.replaceLocalStreamTracks("camera", procStream);
     expect(pcs[0].senders[0].track).toBe(procTrack);
@@ -1142,6 +1144,315 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     releasePeer1Halt();
     await haltPromise;
     expect(pcs[0].senders[0].track).toBeNull();
+
+    await client.leave();
+  });
+  it("P1-01 (v0.5.11): pending processed->raw video replaceTrack that resolves AFTER setCameraEffectsRequired(true) is immediately reverted to null (raw NEVER sticks)", async () => {
+    const pcs: FakePeerConnection[] = [];
+    let releasePendingRaw!: () => void;
+    let markPendingRawStarted!: () => void;
+    const pendingRawStarted = new Promise<void>((resolve) => {
+      markPendingRawStarted = resolve;
+    });
+
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-pending-raw", title: "Pending Raw Room", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({
+        ok: true, signals: [], last_id: 0,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        locked: false, server_time: 1001,
+      })),
+      heartbeat: vi.fn(async () => ({
+        ok: true,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        locked: false, pending_signals: 0, server_time: 1002,
+      })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const procTrack = { kind: "video", id: "proc-v-1", enabled: true } as unknown as MediaStreamTrack;
+    const rawTrack = { kind: "video", id: "raw-v-leak", enabled: true } as unknown as MediaStreamTrack;
+    const uncertifiedTrack = { kind: "video", id: "uncert-v", enabled: true } as unknown as MediaStreamTrack;
+
+    const procStream = { id: "s-proc", getTracks: () => [procTrack], getAudioTracks: () => [], getVideoTracks: () => [procTrack] } as unknown as MediaStream;
+    const rawStream = { id: "s-raw", getTracks: () => [rawTrack], getAudioTracks: () => [], getVideoTracks: () => [rawTrack] } as unknown as MediaStream;
+    const uncertStream = { id: "s-uncert", getTracks: () => [uncertifiedTrack], getAudioTracks: () => [], getVideoTracks: () => [uncertifiedTrack] } as unknown as MediaStream;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        const origAddTrack = pc.addTrack.bind(pc);
+        pc.addTrack = (track: MediaStreamTrack) => {
+          const sender = origAddTrack(track) as unknown as { track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> };
+          sender.replaceTrack = vi.fn(async (next: MediaStreamTrack | null) => {
+            if (next === rawTrack) {
+              await new Promise<void>((resolve) => {
+                releasePendingRaw = resolve;
+                markPendingRawStarted();
+              });
+              // Simulate the old replaceTrack finishing late and attaching rawTrack!
+              sender.track = next;
+              return;
+            }
+            sender.track = next;
+          });
+          return sender as unknown as RTCRtpSender;
+        };
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({
+      roomId: "room-pending-raw",
+      displayName: "A",
+      initialStreams: { camera: procStream },
+      rawCameraStream: rawStream,
+    });
+    client.registerProcessedCameraStream(procStream);
+
+    // 1. User briefly disables effects -> starts slow replaceTrack(proc -> raw), currently sender.track is STILL procTrack!
+    const slowToRaw = client.replaceLocalStreamTracks("camera", rawStream);
+    await pendingRawStarted;
+    expect(pcs[0].senders[0].track).toBe(procTrack);
+
+    // 2. While replaceTrack(raw) is in flight, user re-enables effects!
+    //    Even though sender.track is currently procTrack, halt detects pending rawTrack and advances seq!
+    client.setCameraEffectsRequired(true);
+    await Promise.resolve();
+
+    // 3. Stale replaceTrack(raw) now resolves late -> post-resolve safety guard MUST immediately revert sender.track to null!
+    releasePendingRaw();
+    await slowToRaw;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pcs[0].senders[0].track).toBeNull();
+
+    // 4. Strict allowlist check: an uncertified video track (even if NOT in rawCameraVideoTrackIds) is ALSO blocked!
+    await client.replaceLocalStreamTracks("camera", uncertStream);
+    expect(pcs[0].senders[0].track).toBeNull();
+
+    await client.leave();
+  });
+
+  it("P1-01 (v0.5.11): when privacy video halt throws or times out, PeerConnection is force-closed immediately", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-halt-fail", title: "Halt Fail", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({
+        ok: true, signals: [], last_id: 0,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        locked: false, server_time: 1001,
+      })),
+      heartbeat: vi.fn(async () => ({
+        ok: true,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        locked: false, pending_signals: 0, server_time: 1002,
+      })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const rawTrack = { kind: "video", id: "raw-stuck", enabled: true } as unknown as MediaStreamTrack;
+    const rawStream = { id: "s-stuck", getTracks: () => [rawTrack], getAudioTracks: () => [], getVideoTracks: () => [rawTrack] } as unknown as MediaStream;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      privacyHaltTimeoutMs: 25,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        const origAddTrack = pc.addTrack.bind(pc);
+        pc.addTrack = (track: MediaStreamTrack) => {
+          const sender = origAddTrack(track) as unknown as { track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> };
+          // Simulate a permanently hanging replaceTrack(null)!
+          sender.replaceTrack = vi.fn(() => new Promise<void>(() => {}));
+          return sender as unknown as RTCRtpSender;
+        };
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({
+      roomId: "room-halt-fail",
+      displayName: "A",
+      initialStreams: { camera: rawStream },
+      rawCameraStream: rawStream,
+    });
+    expect(pcs[0].close).not.toHaveBeenCalled();
+
+    // Halt times out after 25ms -> PeerConnection MUST be force-closed immediately!
+    await client.haltRawCameraVideoImmediately();
+    expect(pcs[0].close).toHaveBeenCalledTimes(1);
+
+    await client.leave();
+  });
+
+  it("P1-01 (v0.5.11): forceCloseForPrivacy closes PeerConnection and stops raw video EVEN when MAX_RECOVERY_ATTEMPTS is exhausted", () => {
+    let exhaustedReason = "";
+    const closeSpy = vi.fn();
+    const removeTrackSpy = vi.fn();
+    const replaceTrackSpy = vi.fn(async () => {});
+    const rawTrack = { kind: "video", id: "raw-exhaust", enabled: true } as unknown as MediaStreamTrack;
+    const rawStream = { id: "s-ex", getTracks: () => [rawTrack], getAudioTracks: () => [], getVideoTracks: () => [rawTrack] } as unknown as MediaStream;
+
+    const fakePcFactory = vi.fn(() => ({
+      signalingState: "stable",
+      connectionState: "connected",
+      iceConnectionState: "connected",
+      remoteDescription: null,
+      localDescription: null,
+      createDataChannel: vi.fn(() => ({ readyState: "open", bufferedAmount: 0, close: vi.fn(), send: vi.fn() })),
+      addTrack: vi.fn(() => ({ track: rawTrack, replaceTrack: replaceTrackSpy })),
+      removeTrack: removeTrackSpy,
+      close: closeSpy,
+      getStats: vi.fn(async () => new Map()),
+    }) as unknown as RTCPeerConnection);
+
+    const link = new PeerLink({
+      remotePeerId: "peer-exhaust",
+      role: "polite",
+      iceServers: [],
+      pcFactory: fakePcFactory,
+      callbacks: {
+        sendSignal: vi.fn(async () => {}),
+        onRemoteStream: vi.fn(),
+        onRemoteTrackEnded: vi.fn(),
+        onDataChannelState: vi.fn(),
+        onDataChannelMessage: vi.fn(),
+        onRecoveryStarted: vi.fn(),
+        onRecoveryExhausted: (_peerId, reason) => { exhaustedReason = reason; },
+        onTelemetryChange: vi.fn(),
+        getLocalStreams: () => new Map([["camera", rawStream]]),
+      },
+    });
+
+    // Exhaust recovery attempts first
+    (link as unknown as { recoveryAttempts: number }).recoveryAttempts = 5;
+    link.forceCloseForPrivacy("privacy-halt-exhausted");
+
+    expect(replaceTrackSpy).toHaveBeenCalledWith(null);
+    expect(removeTrackSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(link.isUnrecoverable).toBe(true);
+    expect(exhaustedReason).toBe("privacy-halt-exhausted");
+    link.dispose();
+  });
+
+  it("P2-01 (v0.5.11): per-peer track queues & timeouts let Peer #2 receive subsequent background switches even while Peer #1 hangs permanently", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-per-peer", title: "Per-Peer Queue", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          { peer_id: "peer-c", display_name: "C", role: "participant" as const },
+        ],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({
+        ok: true, signals: [], last_id: 0,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          { peer_id: "peer-c", display_name: "C", role: "participant" as const },
+        ],
+        locked: false, server_time: 1001,
+      })),
+      heartbeat: vi.fn(async () => ({
+        ok: true,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          { peer_id: "peer-c", display_name: "C", role: "participant" as const },
+        ],
+        locked: false, pending_signals: 0, server_time: 1002,
+      })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const v1 = { kind: "video", id: "bg-v1", enabled: true } as unknown as MediaStreamTrack;
+    const v2 = { kind: "video", id: "bg-v2", enabled: true } as unknown as MediaStreamTrack;
+    const v3 = { kind: "video", id: "bg-v3", enabled: true } as unknown as MediaStreamTrack;
+    const s1 = { id: "s1", getTracks: () => [v1], getAudioTracks: () => [], getVideoTracks: () => [v1] } as unknown as MediaStream;
+    const s2 = { id: "s2", getTracks: () => [v2], getAudioTracks: () => [], getVideoTracks: () => [v2] } as unknown as MediaStream;
+    const s3 = { id: "s3", getTracks: () => [v3], getAudioTracks: () => [], getVideoTracks: () => [v3] } as unknown as MediaStream;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      trackReplaceTimeoutMs: 30,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        const myIdx = pcs.length;
+        const origAddTrack = pc.addTrack.bind(pc);
+        pc.addTrack = (track: MediaStreamTrack) => {
+          const sender = origAddTrack(track) as unknown as { track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> };
+          sender.replaceTrack = vi.fn(async (next: MediaStreamTrack | null) => {
+            if (myIdx === 0 && next === v2) {
+              // Peer #1 hangs forever on v2!
+              await new Promise<void>(() => {});
+            }
+            sender.track = next;
+          });
+          return sender as unknown as RTCRtpSender;
+        };
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-per-peer", displayName: "A", initialStreams: { camera: s1 } });
+    expect(pcs.length).toBe(2);
+
+    // Switch #1 (v2): Peer #1 hangs, Peer #2 updates immediately!
+    const pSwitch2 = client.replaceLocalStreamTracks("camera", s2);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pcs[1].senders[0].track).toBe(v2);
+
+    // Switch #2 (v3) started IMMEDIATELY while Peer #1 is STILL hung -> Peer #2 receives v3 cleanly!
+    const pSwitch3 = client.replaceLocalStreamTracks("camera", s3);
+    await Promise.all([pSwitch2, pSwitch3]);
+    expect(pcs[1].senders[0].track).toBe(v3);
 
     await client.leave();
   });

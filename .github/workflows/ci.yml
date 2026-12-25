@@ -47,13 +47,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install Node dependencies
-        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Verify package-lock.json & install Node dependencies (strict npm ci)
+        run: |
+          node scripts/verify-release-metadata.mjs --safety-only --check-lockfile
+          npm ci
       - name: Build WASM core (release)
         run: npm run build:wasm:release
       - name: Verify 4-manifest, docs consistency & repository safety policy (P1-01)
         run: |
-          node scripts/verify-release-metadata.mjs --check-tree
+          node scripts/verify-release-metadata.mjs --check-tree --check-lockfile
           node scripts/test-release-scripts.mjs
       - name: TypeScript typecheck
         run: npm run typecheck
@@ -83,6 +85,7 @@ jobs:
             echo "::error::Missing bundled local MediaPipe WASM in dist/models/mediapipe/wasm/"
             exit 1
           }
+          node -e 'import("./scripts/prepare-mediapipe-assets.mjs").then((m) => m.verifyFullApache2LicenseFile("dist/models/mediapipe/LICENSE.txt"))'
       - name: Assemble & verify Web FTP ZIP contents (P1-02 / CI-01)
         run: |
           STAGE="web_verify/meetdx-web"
@@ -231,7 +234,7 @@ jobs:
           node-version: 22
       - name: Install Node dependencies & Playwright Chromium
         run: |
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm ci
           npx playwright install --with-deps chromium
       - name: Install local coturn for real Forced-TURN WebRTC E2E verification
         run: |
@@ -306,7 +309,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (Test-Path package-lock.json) { npm ci } else { npm install }
+          node scripts/verify-release-metadata.mjs --safety-only --check-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run prepare:models
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

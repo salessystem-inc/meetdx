@@ -4,6 +4,30 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.11 (2026-12-25)
+v0.5.10 徹底レビューで指摘された **P1 全 1 件（保留中の元映像切替に対する許可リスト＆強制遮断）** および **P2 全 3 件（参加者単位のトラック切替キュー＆タイムアウト・録画中のカメラ ON/OFF＆自動復旧保護・依存関係ロックファイル＆正式 Apache-2.0 全文検証）** を根本修正した v0.5 系完成版リリースです。
+
+### P1：重大なプライバシー保護不具合の修正
+- **P1-01 許可リスト方式＋保留中 `replaceTrack` 追跡＋ハード遮断 `forceCloseForPrivacy()` (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**:
+  - `MeetClient` に明示的な加工済み映像トラック許可リスト（`allowedProcessedVideoTrackIds` / `registerProcessedCameraStream()`）を導入し、`cameraEffectsRequired === true` の間は未認証トラック・生カメラトラックの双方を拒否。
+  - `PeerLink` で現在の `sender.track` だけでなく実行中の `pendingVideoTrackByTag`・`videoReplaceSeqByTag` を追跡。加工済み映像または `null` から元映像への `replaceTrack` が保留中に背景保護が有効化された場合でも、`haltVideoSendersForTag()` が保留中トラックを検知して即座に停止し、さらに旧 `replaceTrack` が後から完了しても解決後ガードが即座に `replaceTrack(null)` へ巻き戻す二重防御を実装。
+  - 映像停止が例外・タイムアウト・非対応で保証できない場合は `forceCloseForPrivacy()` により `recoveryAttempts >= MAX_RECOVERY_ATTEMPTS` の状態でも即座に `PeerConnection` を物理クローズして元映像の送出を遮断。
+
+### P2：参加者単位キュー・録画中複合操作保護・依存関係＆ライセンス完全管理
+- **P2-01 参加者単位のトラック切替キュー＆タイムアウト管理 (`src/rtc/meetClient.ts`, `src/rtc/peerLink.ts`)**:
+  - 全体の単一キューを廃止し、参加者×タグ別の独立キュー（`peerTrackReplaceChain`）と `trackReplaceTimeoutMs`（既定 4 秒）／`privacyHaltTimeoutMs`（既定 1.5 秒）を導入。1 人の参加者で切替が永久停滞しても他の正常な参加者への背景変更を阻害せず、停滞した参加者のみタイムアウトで安全復旧。
+- **P2-02 録画中のカメラ ON/OFF 維持＆デバイス自動復旧時の録画保護 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/callMediaController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - `VideoEffectsEngine.pauseForCameraOff()` を新設。カメラ録画中にカメラを OFF にしても `outputVideoTrack` を停止せず安全な「カメラ一時停止中」フレームを描画し続け、カメラ ON 時に同一トラックで加工映像を再開（`MediaRecorder` のトラック喪失を解消）。
+  - `CallMediaController` に `onBeforeDeviceSwitch(reason)` を追加し、USB マイク／カメラ切断による自動復旧時はトラック差し替え前に進行中のカメラ録画を安全に停止・保存して利用者へ通知。
+- **P2-03 厳格 `npm ci`・ロックファイル検証・正式 Apache-2.0 全文同梱 (`scripts/licenses/APACHE-2.0.txt`, `scripts/prepare-mediapipe-assets.mjs`, `scripts/verify-release-metadata.mjs`, `scripts/test-release-scripts.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `push_to_github.bat`)**:
+  - 公式 Apache License Version 2.0 全文（`scripts/licenses/APACHE-2.0.txt`）を同梱し、`verifyFullApache2LicenseFile()` で配布物 `dist/models/mediapipe/LICENSE.txt` が短縮版でない完全全文（10,000 文字以上）であることをビルド・CI 双方で検証。
+  - `verify-release-metadata.mjs --check-lockfile`（欠落・バージョン不整合・依存不整合・`@mediapipe/tasks-vision` 固定バージョン照合）を新設し、CI・Release をフォールバックなしの厳格 `npm ci` 専用へ統一。`push_to_github.bat` は `package-lock.json` 未同期時に自動生成・検証して GitHub へコミット。
+
+### CI・回帰テスト拡充（代表 OS 計 274 件 / +6 件）
+- **Vitest ユニットテスト（168 件 / +6 件）:** 保留中 `processed -> raw` の遅延解決自動巻き戻し＆未認証トラック拒否、映像停止タイムアウト時の `pc.close()` 強制遮断、再接続上限到達時の `forceCloseForPrivacy()`、参加者 #1 停滞中の参加者 #2 背景変更継続（`meetClient.test.ts` +4）、録画中カメラ OFF→ON での同一 `outputVideoTrack` 維持（`videoEffects.test.ts` +1）、USB マイク切断自動復旧時の `onBeforeDeviceSwitch('auto_track_ended')` 先行発火（`callMediaController.test.ts` +1）を追加。
+- **リリース／ロックファイル検証スクリプト (`scripts/test-release-scripts.mjs`):** `package-lock.json` 欠落拒否・不整合拒否・正常通過および Apache-2.0 全文検査を追加。
+- **Playwright WebRTC E2E（11 件、`e2e/meeting.spec.ts`）:** E2E #11 に録画中のカメラ OFF → ON サイクルを追加し、背景変更・ぼかし変更・カメラ OFF/ON を跨いで録画が中断せず有効な WebM としてデコードできることを検証。
+
 ## v0.5.10 (2026-12-25)
 - **Windows Release ジョブの PowerShell 構文エラー修正 (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**: `release.yml` の Windows ビルド工程（`shell: pwsh`）内に残っていた bash 構文（`if [ -f package-lock.json ]; then ... fi`）を PowerShell 構文（`if (Test-Path package-lock.json) { npm ci } else { npm install }`）および `$LASTEXITCODE` チェックへ修正。
 

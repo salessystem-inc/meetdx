@@ -27,6 +27,7 @@ let checkSecrets = false;
 let checkStaged = false;
 let checkTree = false;
 let checkHistory = false;
+let checkLockfile = false;
 let printVersionOnly = false;
 let skipDocChecks = false;
 let rootDir = process.cwd();
@@ -38,6 +39,7 @@ for (let i = 0; i < args.length; i += 1) {
   else if (a === "--check-staged") checkStaged = true;
   else if (a === "--check-tree") checkTree = true;
   else if (a === "--check-history") checkHistory = true;
+  else if (a === "--check-lockfile") checkLockfile = true;
   else if (a === "--print-version") printVersionOnly = true;
   else if (a === "--safety-only") skipDocChecks = true;
   else if (a === "--root" && i + 1 < args.length) rootDir = path.resolve(args[++i].trim());
@@ -373,6 +375,63 @@ if (checkHistory) {
   } catch (err) {
     errors.push(
       `[git-history] History safety scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+if (checkLockfile) {
+  try {
+    const pkgFullPath = path.join(rootDir, "package.json");
+    const lockFullPath = path.join(rootDir, "package-lock.json");
+    if (!fs.existsSync(pkgFullPath)) {
+      errors.push("[lockfile] package.json not found.");
+    } else if (!fs.existsSync(lockFullPath)) {
+      errors.push(
+        "[lockfile] Required package-lock.json is missing! Run \"npm install --package-lock-only --ignore-scripts\" and commit package-lock.json."
+      );
+    } else {
+      const pkgObj = JSON.parse(fs.readFileSync(pkgFullPath, "utf8"));
+      const lockObj = JSON.parse(fs.readFileSync(lockFullPath, "utf8"));
+      if (typeof lockObj.lockfileVersion !== "number" || lockObj.lockfileVersion < 2) {
+        errors.push(`[lockfile] package-lock.json must use lockfileVersion >= 2 (got ${lockObj.lockfileVersion}).`);
+      }
+      const rootPkgEntry = lockObj.packages && lockObj.packages[""];
+      if (!rootPkgEntry || typeof rootPkgEntry !== "object") {
+        errors.push("[lockfile] package-lock.json is missing root packages[\"\"] entry.");
+      } else {
+        if (lockObj.version !== pkgObj.version || rootPkgEntry.version !== pkgObj.version) {
+          errors.push(
+            `[lockfile] Version mismatch between package.json (${pkgObj.version}) and package-lock.json (${lockObj.version} / ${rootPkgEntry.version}).`
+          );
+        }
+        for (const section of ["dependencies", "devDependencies"]) {
+          const expectedDeps = pkgObj[section] || {};
+          const lockedDeps = rootPkgEntry[section] || {};
+          for (const [depName, depRange] of Object.entries(expectedDeps)) {
+            if (lockedDeps[depName] !== depRange) {
+              errors.push(
+                `[lockfile] ${section}.${depName} mismatch: package.json="${depRange}" vs package-lock.json="${lockedDeps[depName] ?? "<missing>"}".`
+              );
+            }
+          }
+          for (const depName of Object.keys(lockedDeps)) {
+            if (!(depName in expectedDeps)) {
+              errors.push(`[lockfile] Extra ${section}.${depName} in package-lock.json not present in package.json.`);
+            }
+          }
+        }
+        const mpEntry = lockObj.packages["node_modules/@mediapipe/tasks-vision"];
+        const pinnedMp = pkgObj.dependencies?.["@mediapipe/tasks-vision"];
+        if (pinnedMp && (!mpEntry || mpEntry.version !== pinnedMp)) {
+          errors.push(
+            `[lockfile] Locked @mediapipe/tasks-vision version (${mpEntry?.version ?? "<missing>"}) does not match pinned package.json version (${pinnedMp}).`
+          );
+        }
+      }
+    }
+  } catch (err) {
+    errors.push(
+      `[lockfile] Failed to parse or validate package-lock.json: ${err instanceof Error ? err.message : String(err)}`
     );
   }
 }
