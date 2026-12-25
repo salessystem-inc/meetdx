@@ -4,6 +4,22 @@
 
 # Changelog
 
+## v0.5.14 (2026-12-26)
+Resolved all **1 P1 privacy issue** and **4 P2 recording/ownership/packaging issues** from the v0.5.13 review.
+
+### P1 Critical Privacy Fix
+- **P1-01 Separate raw capture vs. transmit tracks & synchronous suppression independent of async `replaceTrack(null)` (`src/rtc/meetClient.ts`, `src/rtc/peerLink.ts`, `src/App.tsx`)**: Added `prepareOutboundStreamForTag()` / `killAllRawTransmitClonesSynchronously()` in `MeetClient` using `MediaStreamTrack.clone()` so enabling privacy protection immediately disables (`enabled = false`) and stops (`stop()`) all raw transmit clones while keeping the capture track live for `VideoEffectsEngine`. Also synchronously disables unauthorized active/pending tracks inside `PeerLink.haltVideoSendersForTag()` and `enforcePostResolveSafety()` before async `replaceTrack(null)`, with bounded revert timeouts.
+
+### P2 Recording Resume, PC Ownership, All-Phase Device Recovery & Lockfile Checks
+- **P2-01 Resume Video Effects render loop after camera OFF -> ON during recording (`src/media/videoEffects/types.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: Added explicit `"paused"` phase and `pausedForCameraOff` guard so `configure()` never early-returns while paused, clears `pauseKeepaliveTimer`, and resumes processed frame rendering on the exact same `outputVideoTrack`.
+- **P2-02 Prevent stale halt failures from closing a newly recovered `PeerConnection` (`src/rtc/peerLink.ts`)**: Captured `(ownerPc, ownerGen)` on every `replaceTrackForTag()` and `haltVideoSendersForTag()` call and checked `isCurrentOwner()` inside `forceCloseForPrivacy()`, quietly closing only the stale PC when superseded.
+- **P2-03 Protect `starting`, `recording`, and `stopping` camera recordings during automatic USB device recovery (`src/media/recordingController.ts`, `src/App.tsx`)**: Added `RecordingController.abortOrStopForDeviceSwitch()` covering all non-idle phases (cancelling pending starts and stopping/saving late recorders, awaiting in-flight stops before swapping hardware tracks, and surfacing errors clearly).
+- **P2-04 Unify local BATs to `npm ci` & add pure-Node `--check-zip` lockfile verification (`build_local.bat`, `BUILD_MEETDX_RELEASE.bat`, `test_all.bat`, `scripts/verify-release-metadata.mjs`, `scripts/test-release-scripts.mjs`)**: Switched local BAT scripts from `npm install` to `--check-lockfile` + `npm ci`, and added pure-Node ZIP lockfile verification with missing/mismatched/valid archive regression tests.
+
+### CI & Regression Tests (280 Representative-OS Tests / +6)
+- **Vitest unit tests (174 / +6)**: Added 4 tests in `meetClient.test.ts` (synchronous disable during hanging `replaceTrack(null)`, capture/transmit clone separation, hanging stale revert timeout close, stale halt failure leaving new PC intact), upgraded P2-01 resume test in `videoEffects.test.ts` (verifying phase, timer cleanup, active loop, and fresh `putImageData`), and added 2 tests in `recordingController.test.ts` (`starting` cancel-and-save + `stopping` finalization wait).
+- **Playwright WebRTC E2E (11, `e2e/meeting.spec.ts`)**: Upgraded E2E #11 to verify actual Guest pixel transitions (vivid magenta -> dark Camera-Off frame -> vivid magenta resumed) across mid-recording camera OFF -> ON plus valid WebM playback.
+
 ## v0.5.13 (2026-12-25)
 - **Unconditionally enforce strict processed-track allowlist in `MeetClient.haltRawCameraVideoImmediately()` (`src/rtc/meetClient.ts`, `src/rtc/meetClient.test.ts`)**: Evaluated `isStrictlyCertifiedProcessedVideoTrack()` unconditionally when `haltRawCameraVideoImmediately()` is called directly (even prior to `setCameraEffectsRequired(true)`), and spied on `FakePeerConnection.close` via `vi.spyOn(pcs[0], "close")` in the halt-timeout test.
 

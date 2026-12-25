@@ -27,8 +27,9 @@ if errorlevel 1 (
 
 :check_npm
 if exist "node_modules" goto :read_ver
-echo [INFO] Running npm install...
-call npm install
+echo [INFO] Verifying package-lock.json and running npm ci...
+node scripts\verify-release-metadata.mjs --safety-only --check-lockfile || exit /b 1
+call npm ci
 if errorlevel 1 goto :fail
 
 :read_ver

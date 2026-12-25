@@ -4,6 +4,29 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.14 (2026-12-26)
+v0.5.13 徹底レビューで指摘された **P1 全 1 件（映像停止遅延時の同期遮断＆取得/送信トラック分離）** および **P2 全 4 件（録画中カメラ OFF→ON 後の加工再開・旧停止失敗による新 PC 切断防止・録画 `starting`/`stopping` 中の自動復旧保護・ローカル BAT の `npm ci` 統一＆ZIP ロックファイル検証）** を根本修正したリリースです。
+
+### P1：重大なプライバシー保護不具合の修正
+- **P1-01 取得用／送信用トラックの分離＆非同期 `replaceTrack(null)` を待たない即時同期遮断 (`src/rtc/meetClient.ts`, `src/rtc/peerLink.ts`, `src/App.tsx`)**:
+  - `MeetClient` で生カメラ映像を WebRTC へ送出する際、`MediaStreamTrack.clone()` による送信専用クローン（`prepareOutboundStreamForTag()`）を分離管理。`setCameraEffectsRequired(true)` または `haltRawCameraVideoImmediately()` の呼び出し時点で全送信専用クローンを同期的に `enabled = false` ＋ `stop()`（`killAllRawTransmitClonesSynchronously()`）するため、`VideoEffectsEngine` のカメラ取得トラックを維持したまま、`replaceTrack(null)` の完了を待たず元映像の新たな送出を物理的に遮断。
+  - `PeerLink.haltVideoSendersForTag()` および遅延完了ガード `enforcePostResolveSafety()` でも未認証・生映像トラックを即座に同期 `enabled = false` 化し、巻き戻し `replaceTrack(null)` 自体にもタイムアウトと所有権付き `forceCloseForPrivacy()` を適用。
+
+### P2：録画中カメラ再開・接続所有権保護・全録画フェーズ保護・依存関係検証
+- **P2-01 録画中のカメラ OFF→ON 後に背景加工ループが再開されない不具合を修正 (`src/media/videoEffects/types.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**:
+  - エンジン状態に `"paused"` フェーズおよび `pausedForCameraOff` フラグを追加し、`pauseForCameraOff()` で世代付き `"paused"` 状態へ移行。カメラ再 ON 時の `configure()` が早期 return せず `pauseKeepaliveTimer` を解除し、同一の `outputVideoTrack` を維持したまま加工ループとフレーム描画を確実に再開するよう修正。
+- **P2-02 古い映像停止処理の失敗による新しい `PeerConnection` の誤切断を防止 (`src/rtc/peerLink.ts`)**:
+  - `replaceTrackForTag()` および `haltVideoSendersForTag()` の開始時点で `(ownerPc, ownerGen)` を固定し、`forceCloseForPrivacy(reason, expectedOwner)` で `isCurrentOwner()` を再検証。旧接続の処理が失敗・タイムアウトした場合は古い `ownerPc` のみを静かに閉じ（`closeSpecificPcQuietly()`）、新しく復旧した `this.pc` は一切切断しないよう修正。
+- **P2-03 録画 `starting` / `recording` / `stopping` 全フェーズのデバイス自動復旧保護 (`src/media/recordingController.ts`, `src/App.tsx`)**:
+  - `RecordingController.abortOrStopForDeviceSwitch()` を新設。`starting` 中の切断では開始要求をキャンセルし遅延解決した録画インスタンスも確実に `stop()`・部分保存、`stopping` 中の切断では進行中の停止処理完了を待機（タイムアウト付き）してからハードウェアトラックを差し替え、エラーも握り潰さず利用者へ通知。
+- **P2-04 ローカル BAT の厳格 `npm ci` 統一＆純 Node ZIP ロックファイル検証 (`build_local.bat`, `BUILD_MEETDX_RELEASE.bat`, `test_all.bat`, `scripts/verify-release-metadata.mjs`, `scripts/test-release-scripts.mjs`)**:
+  - `build_local.bat`・`BUILD_MEETDX_RELEASE.bat`・`test_all.bat` の依存インストールを `--check-lockfile`＋`npm ci` へ統一。
+  - `verify-release-metadata.mjs --check-zip <zip>`（外部依存なしの純 Node ZIP パーサ）を新設し、ソース ZIP 内の `package-lock.json` 欠落・不整合を検出・拒否する回帰テストを `test-release-scripts.mjs` へ追加。
+
+### CI・回帰テスト拡充（代表 OS 計 280 件 / +6 件）
+- **Vitest ユニットテスト（174 件 / +6 件）:** `replaceTrack(null)` 保留中の即時同期 `enabled=false`、取得トラックと送信専用クローンの分離遮断、遅延巻き戻し停滞時の同期無効化＋タイムアウト切断、旧停止処理失敗時の新 PC 非切断（`meetClient.test.ts` +4）、カメラ OFF→ON 後の `phase="active"`・タイマー解除・加工フレーム再描画検証（`videoEffects.test.ts` 強化）、録画 `starting` 中・`stopping` 中のデバイス自動復旧保護（`recordingController.test.ts` +2）を追加。
+- **Playwright WebRTC E2E（11 件、`e2e/meeting.spec.ts`）:** E2E #11 を強化し、録画開始時のマゼンタ加工映像 → カメラ OFF 時の暗い停止画面（`avgLuma < 75`） → カメラ ON 復帰時のマゼンタ加工映像再開を相手側 Guest `<video>` の実画素検査で連続検証したうえで WebM デコードまで確認。
+
 ## v0.5.13 (2026-12-25)
 - **`MeetClient.haltRawCameraVideoImmediately()` の無条件厳格許可リスト適用 (`src/rtc/meetClient.ts`, `src/rtc/meetClient.test.ts`)**: `setCameraEffectsRequired(true)` よりも先に `haltRawCameraVideoImmediately()` が単独呼び出しされた場合でも、`isStrictlyCertifiedProcessedVideoTrack()` により未認証・生カメラ映像トラックを無条件に停止・サニタイズするよう修正。あわせて `meetClient.test.ts` の `FakePeerConnection.close` スパイ検証を `vi.spyOn(pcs[0], "close")`＋`pcs[0].closed` 確認へ修正。
 

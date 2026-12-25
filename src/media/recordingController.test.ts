@@ -864,4 +864,130 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.isCameraRecordingLocked).toBe(false);
     ctrl.dispose();
   });
+  it("P2-03 (v0.5.14): abortOrStopForDeviceSwitch during 'starting' phase cancels pending start, stops late-resolving recorder, and saves partial data", async () => {
+    let resolveStart!: () => void;
+    const stopSpy = vi.fn(async () => ({
+      outcome: "saved" as const,
+      recordingId: "rec-start-cancel",
+      location: "/tmp/rec-start-cancel.webm",
+      totalBytes: 4096,
+      partial: true,
+    }));
+
+    const ctrl = new RecordingController(
+      {},
+      {
+        isNativeRuntime: () => true,
+        startRecording: () =>
+          new Promise((resolve) => {
+            resolveStart = () =>
+              resolve({
+                id: "rec-start-cancel",
+                mode: "native_streaming",
+                stop: stopSpy,
+              });
+          }),
+      }
+    );
+
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    const startTogglePromise = ctrl.toggle({
+      roomId: "r-start-cancel",
+      targetStream: dummyStream,
+      sourceKind: "camera",
+      getCallEpoch: () => 1,
+    });
+    expect(ctrl.currentPhase).toBe("starting");
+    expect(ctrl.isCameraRecordingLocked).toBe(true);
+
+    // USB device unplug triggers abortOrStopForDeviceSwitch WHILE still in "starting"!
+    const deviceSwitchGuardPromise = ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-start-cancel",
+      reason: "auto_track_ended",
+      getCallEpoch: () => 1,
+    });
+
+    // Late startRecording resolves -> MUST immediately call rec.stop(), save partial output, and return to "idle"!
+    resolveStart();
+    const [toggleRes, guardRes] = await Promise.all([startTogglePromise, deviceSwitchGuardPromise]);
+
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.isCameraRecordingLocked).toBe(false);
+    expect(guardRes?.outcome).toBe("saved");
+    expect(guardRes?.totalBytes).toBe(4096);
+    expect(toggleRes.kind).toBe("stopped");
+    ctrl.dispose();
+  });
+
+  it("P2-03 (v0.5.14): abortOrStopForDeviceSwitch during 'stopping' phase awaits in-flight stop completion before hardware tracks are replaced", async () => {
+    let resolveStop!: () => void;
+    let stopFinished = false;
+    const ctrl = new RecordingController(
+      {},
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-stopping-guard",
+          mode: "native_streaming",
+          stop: () =>
+            new Promise((resolve) => {
+              resolveStop = () => {
+                stopFinished = true;
+                resolve({
+                  outcome: "saved",
+                  recordingId: "rec-stopping-guard",
+                  location: "/tmp/rec-stopping-guard.webm",
+                  totalBytes: 8192,
+                });
+              };
+            }),
+        }),
+      }
+    );
+
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    await ctrl.toggle({
+      roomId: "r-stopping",
+      targetStream: dummyStream,
+      sourceKind: "camera",
+      getCallEpoch: () => 1,
+    });
+
+    // User clicks Stop -> enters "stopping" phase
+    const userStopPromise = ctrl.toggle({
+      roomId: "r-stopping",
+      targetStream: dummyStream,
+      getCallEpoch: () => 1,
+    });
+    expect(ctrl.currentPhase).toBe("stopping");
+    expect(ctrl.isCameraRecordingLocked).toBe(true);
+
+    // Device recovery runs WHILE in "stopping" -> MUST wait for userStopPromise to finish!
+    let guardReturned = false;
+    const guardPromise = ctrl
+      .abortOrStopForDeviceSwitch({
+        roomId: "r-stopping",
+        reason: "auto_device_change",
+        getCallEpoch: () => 1,
+      })
+      .then((res) => {
+        guardReturned = true;
+        return res;
+      });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(guardReturned).toBe(false);
+    expect(stopFinished).toBe(false);
+
+    resolveStop();
+    const [, guardOut] = await Promise.all([userStopPromise, guardPromise]);
+    expect(guardReturned).toBe(true);
+    expect(stopFinished).toBe(true);
+    expect(guardOut?.outcome).toBe("saved");
+    expect(guardOut?.totalBytes).toBe(8192);
+    expect(ctrl.currentPhase).toBe("idle");
+    ctrl.dispose();
+  });
 });

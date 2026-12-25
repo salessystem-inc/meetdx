@@ -139,6 +139,7 @@ export class VideoEffectsEngine {
   private processingInFlight = false;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private pauseKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private pausedForCameraOff = false;
   private initAbortController: AbortController | null = null;
   private runEpoch = 0;
   private disposed = false;
@@ -178,6 +179,18 @@ export class VideoEffectsEngine {
 
   public get hasActiveSegmenter(): boolean {
     return this.segmenter !== null && this.segmenter.isInitialized;
+  }
+
+  public get isPausedForCameraOff(): boolean {
+    return this.pausedForCameraOff;
+  }
+
+  public get hasActiveKeepaliveTimer(): boolean {
+    return this.pauseKeepaliveTimer !== null;
+  }
+
+  public get hasActiveRenderLoop(): boolean {
+    return this.loopTimer !== null || this.processingInFlight;
   }
 
   public get activeBackgroundDebugInfo(): { width: number; height: number; firstPixel: number[] } | null {
@@ -234,8 +247,11 @@ export class VideoEffectsEngine {
       chromaKey: { ...nextSettings.chromaKey },
     };
 
+    // P2-01 (v0.5.14): NEVER early-return while paused for camera OFF or when render loop is stopped!
     if (
+      !this.pausedForCameraOff &&
       this.phase === "active" &&
+      (this.loopTimer !== null || this.processingInFlight) &&
       rawStream !== null &&
       this.rawStream === rawStream &&
       this.outputStream !== null &&
@@ -251,6 +267,7 @@ export class VideoEffectsEngine {
     const myInitAbort = new AbortController();
     this.initAbortController = myInitAbort;
 
+    this.pausedForCameraOff = false;
     this.clearPauseKeepalive();
     const myEpoch = ++this.runEpoch;
     this.settings = normalizedNext;
@@ -534,7 +551,7 @@ export class VideoEffectsEngine {
    */
   public pauseForCameraOff(label?: string): MediaStream | null {
     if (this.disposed) return null;
-    this.runEpoch += 1;
+    const myPauseEpoch = ++this.runEpoch;
     this.initAbortController?.abort();
     this.initAbortController = null;
     if (this.loopTimer) {
@@ -545,12 +562,27 @@ export class VideoEffectsEngine {
     this.clearPauseKeepalive();
 
     if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
+      this.pausedForCameraOff = false;
+      this.setPhase("idle");
       return null;
     }
 
+    // P2-01 (v0.5.14): Explicitly transition to "paused" so configure() NEVER skips resuming!
+    this.pausedForCameraOff = true;
+    this.setPhase("paused");
+
     const displayLabel = label ?? this.privacyPausedLabel;
     const paintSafe = () => {
-      if (this.disposed || !this.outCtx || !this.outCanvas) return;
+      if (
+        this.disposed ||
+        this.runEpoch !== myPauseEpoch ||
+        !this.pausedForCameraOff ||
+        this.phase !== "paused" ||
+        !this.outCtx ||
+        !this.outCanvas
+      ) {
+        return;
+      }
       try {
         renderPrivacySafeCanvasFrame(
           this.outCtx,
@@ -796,6 +828,7 @@ export class VideoEffectsEngine {
   }
 
   private stopProcessingResources(): void {
+    this.pausedForCameraOff = false;
     this.clearPauseKeepalive();
     this.initAbortController?.abort();
     this.initAbortController = null;

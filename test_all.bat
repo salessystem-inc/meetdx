@@ -30,8 +30,9 @@ echo [SKIP] wasm-pack not installed; skipping local WASM build (Vitest uses fall
 echo.
 echo [3/4] TypeScript Typecheck and Vitest...
 if exist "node_modules" goto :run_ts_checks
-echo [INFO] node_modules not found. Running npm install...
-call npm install
+echo [INFO] node_modules not found. Verifying lockfile and running npm ci...
+node scripts\verify-release-metadata.mjs --safety-only --check-lockfile || exit /b 1
+call npm ci
 if errorlevel 1 goto :fail
 
 :run_ts_checks

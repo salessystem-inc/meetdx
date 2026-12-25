@@ -20,6 +20,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 
 const args = process.argv.slice(2);
 let expectedTag = "";
@@ -28,6 +29,7 @@ let checkStaged = false;
 let checkTree = false;
 let checkHistory = false;
 let checkLockfile = false;
+let checkZipPath = "";
 let printVersionOnly = false;
 let skipDocChecks = false;
 let rootDir = process.cwd();
@@ -40,6 +42,7 @@ for (let i = 0; i < args.length; i += 1) {
   else if (a === "--check-tree") checkTree = true;
   else if (a === "--check-history") checkHistory = true;
   else if (a === "--check-lockfile") checkLockfile = true;
+  else if (a === "--check-zip" && i + 1 < args.length) checkZipPath = path.resolve(args[++i].trim());
   else if (a === "--print-version") printVersionOnly = true;
   else if (a === "--safety-only") skipDocChecks = true;
   else if (a === "--root" && i + 1 < args.length) rootDir = path.resolve(args[++i].trim());
@@ -375,6 +378,121 @@ if (checkHistory) {
   } catch (err) {
     errors.push(
       `[git-history] History safety scan failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+function validatePackageLockPair(pkgObj, lockObj, label) {
+  if (typeof lockObj.lockfileVersion !== "number" || lockObj.lockfileVersion < 2) {
+    errors.push(`[${label}] package-lock.json must use lockfileVersion >= 2 (got ${lockObj.lockfileVersion}).`);
+    return;
+  }
+  const rootPkgEntry = lockObj.packages && lockObj.packages[""];
+  if (!rootPkgEntry || typeof rootPkgEntry !== "object") {
+    errors.push(`[${label}] package-lock.json is missing root packages[""] entry.`);
+    return;
+  }
+  if (lockObj.version !== pkgObj.version || rootPkgEntry.version !== pkgObj.version) {
+    errors.push(
+      `[${label}] Version mismatch between package.json (${pkgObj.version}) and package-lock.json (${lockObj.version} / ${rootPkgEntry.version}).`
+    );
+  }
+  for (const section of ["dependencies", "devDependencies"]) {
+    const expectedDeps = pkgObj[section] || {};
+    const lockedDeps = rootPkgEntry[section] || {};
+    for (const [depName, depRange] of Object.entries(expectedDeps)) {
+      if (lockedDeps[depName] !== depRange) {
+        errors.push(
+          `[${label}] ${section}.${depName} mismatch: package.json="${depRange}" vs package-lock.json="${lockedDeps[depName] ?? "<missing>"}".`
+        );
+      }
+    }
+    for (const depName of Object.keys(lockedDeps)) {
+      if (!(depName in expectedDeps)) {
+        errors.push(`[${label}] Extra ${section}.${depName} in package-lock.json not present in package.json.`);
+      }
+    }
+  }
+  const mpEntry = lockObj.packages["node_modules/@mediapipe/tasks-vision"];
+  const pinnedMp = pkgObj.dependencies?.["@mediapipe/tasks-vision"];
+  if (pinnedMp && (!mpEntry || mpEntry.version !== pinnedMp)) {
+    errors.push(
+      `[${label}] Locked @mediapipe/tasks-vision version (${mpEntry?.version ?? "<missing>"}) does not match pinned package.json version (${pinnedMp}).`
+    );
+  }
+}
+
+function readZipEntriesPureNode(zipBuf) {
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, zipBuf.length - 65557);
+  for (let i = zipBuf.length - 22; i >= minOffset; i -= 1) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("Invalid ZIP archive: EOCD header not found.");
+  }
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  let cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  const entries = new Map();
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (zipBuf.readUInt32LE(cdOffset) !== 0x02014b50) {
+      throw new Error("Invalid ZIP central directory signature.");
+    }
+    const compressionMethod = zipBuf.readUInt16LE(cdOffset + 10);
+    const compressedSize = zipBuf.readUInt32LE(cdOffset + 20);
+    const nameLen = zipBuf.readUInt16LE(cdOffset + 28);
+    const extraLen = zipBuf.readUInt16LE(cdOffset + 30);
+    const commentLen = zipBuf.readUInt16LE(cdOffset + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(cdOffset + 42);
+    const name = zipBuf.subarray(cdOffset + 46, cdOffset + 46 + nameLen).toString("utf8");
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+    entries.set(name, { compressionMethod, compressedSize, localHeaderOffset });
+  }
+  const extractText = (entryName) => {
+    const meta = entries.get(entryName);
+    if (!meta) return null;
+    const lh = meta.localHeaderOffset;
+    if (zipBuf.readUInt32LE(lh) !== 0x04034b50) {
+      throw new Error(`Invalid ZIP local file header for ${entryName}.`);
+    }
+    const lhNameLen = zipBuf.readUInt16LE(lh + 26);
+    const lhExtraLen = zipBuf.readUInt16LE(lh + 28);
+    const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+    const raw = zipBuf.subarray(dataStart, dataStart + meta.compressedSize);
+    if (meta.compressionMethod === 0) return raw.toString("utf8");
+    if (meta.compressionMethod === 8) return zlib.inflateRawSync(raw).toString("utf8");
+    throw new Error(`Unsupported ZIP compression method ${meta.compressionMethod} for ${entryName}.`);
+  };
+  return { entries, extractText };
+}
+
+if (checkZipPath) {
+  try {
+    if (!fs.existsSync(checkZipPath)) {
+      errors.push(`[source-zip] Archive not found: ${checkZipPath}`);
+    } else {
+      const { entries, extractText } = readZipEntriesPureNode(fs.readFileSync(checkZipPath));
+      const names = Array.from(entries.keys());
+      const pkgEntry = names.find((n) => /(^|\/)package\.json$/.test(n) && n.split("/").length <= 2);
+      const lockEntry = names.find((n) => /(^|\/)package-lock\.json$/.test(n) && n.split("/").length <= 2);
+      if (!pkgEntry) {
+        errors.push("[source-zip] Required package.json is missing inside source ZIP!");
+      }
+      if (!lockEntry) {
+        errors.push("[source-zip] Required package-lock.json is missing inside source ZIP!");
+      }
+      if (pkgEntry && lockEntry) {
+        const pkgObj = JSON.parse(extractText(pkgEntry));
+        const lockObj = JSON.parse(extractText(lockEntry));
+        validatePackageLockPair(pkgObj, lockObj, "source-zip");
+      }
+    }
+  } catch (err) {
+    errors.push(
+      `[source-zip] Failed to validate source ZIP: ${err instanceof Error ? err.message : String(err)}`
     );
   }
 }

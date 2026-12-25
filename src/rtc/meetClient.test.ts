@@ -1459,4 +1459,330 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
 
     await client.leave();
   });
+  it("P1-01 (v0.5.14): even when replaceTrack(null) hangs, haltVideoSendersForTag synchronously disables rawTrack (enabled=false) on the same tick", async () => {
+    const rawTrack = { kind: "video", id: "raw-hang-halt", enabled: true } as unknown as MediaStreamTrack;
+    const rawStream = { id: "s-hang", getTracks: () => [rawTrack], getAudioTracks: () => [], getVideoTracks: () => [rawTrack] } as unknown as MediaStream;
+    const closeSpy = vi.fn();
+    let releaseHalt!: () => void;
+
+    const fakePcFactory = vi.fn(() => ({
+      signalingState: "stable",
+      connectionState: "connected",
+      iceConnectionState: "connected",
+      remoteDescription: null,
+      localDescription: null,
+      createDataChannel: vi.fn(() => ({ readyState: "open", bufferedAmount: 0, close: vi.fn(), send: vi.fn() })),
+      addTrack: vi.fn((track: MediaStreamTrack) => {
+        const sender = {
+          track: track as MediaStreamTrack | null,
+          replaceTrack: vi.fn(async (next: MediaStreamTrack | null) => {
+            if (next === null) {
+              await new Promise<void>((resolve) => { releaseHalt = resolve; });
+            }
+            sender.track = next;
+          }),
+        };
+        return sender;
+      }),
+      removeTrack: vi.fn(),
+      close: closeSpy,
+      getStats: vi.fn(async () => new Map()),
+    }) as unknown as RTCPeerConnection);
+
+    const link = new PeerLink({
+      remotePeerId: "peer-sync-disable",
+      role: "polite",
+      iceServers: [],
+      pcFactory: fakePcFactory,
+      callbacks: {
+        sendSignal: vi.fn(async () => {}),
+        onRemoteStream: vi.fn(),
+        onRemoteTrackEnded: vi.fn(),
+        onDataChannelState: vi.fn(),
+        onDataChannelMessage: vi.fn(),
+        onRecoveryStarted: vi.fn(),
+        onTelemetryChange: vi.fn(),
+        getLocalStreams: () => new Map([["camera", rawStream]]),
+      },
+    });
+
+    // Trigger halt while replaceTrack(null) is STILL pending -> rawTrack.enabled MUST be false IMMEDIATELY!
+    const haltPromise = link.haltVideoSendersForTag("camera", () => false, 5_000);
+    expect(rawTrack.enabled).toBe(false);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    releaseHalt();
+    await haltPromise;
+    link.dispose();
+  });
+
+  it("P1-01 (v0.5.14): MeetClient separates raw capture track from transmit clone so setCameraEffectsRequired(true) kills transmit clone immediately without harming capture track", async () => {
+    const OrigMediaStream = globalThis.MediaStream;
+    class CloneAwareMS {
+      public id = "clone-ms";
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+    }
+    (globalThis as unknown as { MediaStream: unknown }).MediaStream = CloneAwareMS;
+
+    try {
+      const pcs: FakePeerConnection[] = [];
+      const mockSignaling = {
+        joinRoom: vi.fn(async () => ({
+          ok: true, room_id: "room-clone", title: "Clone Room", peer_id: "peer-a", token: "tok-a",
+          role: "host" as const, mode: "p2p" as const, locked: false,
+          peers: [
+            { peer_id: "peer-a", display_name: "A", role: "host" as const },
+            { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          ],
+          ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+        })),
+        pollSignals: vi.fn(async () => ({
+          ok: true, signals: [], last_id: 0,
+          peers: [
+            { peer_id: "peer-a", display_name: "A", role: "host" as const },
+            { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          ],
+          locked: false, server_time: 1001,
+        })),
+        heartbeat: vi.fn(async () => ({
+          ok: true,
+          peers: [
+            { peer_id: "peer-a", display_name: "A", role: "host" as const },
+            { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          ],
+          locked: false, pending_signals: 0, server_time: 1002,
+        })),
+        sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+        leaveRoom: vi.fn(async () => {}),
+      } as unknown as SignalingClient;
+
+      let createdClone: { id: string; kind: string; enabled: boolean; readyState: string; stop: ReturnType<typeof vi.fn> } | null = null;
+      const captureStopSpy = vi.fn();
+      const rawCaptureTrack = {
+        kind: "video",
+        id: "capture-raw-1",
+        enabled: true,
+        readyState: "live",
+        stop: captureStopSpy,
+        clone: () => {
+          const cl = {
+            kind: "video",
+            id: "transmit-clone-1",
+            enabled: true,
+            readyState: "live",
+            stop: vi.fn(() => { cl.readyState = "ended"; }),
+          };
+          createdClone = cl;
+          return cl as unknown as MediaStreamTrack;
+        },
+      } as unknown as MediaStreamTrack;
+
+      const rawCaptureStream = new CloneAwareMS([rawCaptureTrack]) as unknown as MediaStream;
+
+      const client = new MeetClient({
+        apiBaseUrl: "/api",
+        coreRuntime: createFallbackCoreRuntime(),
+        signalingClient: mockSignaling,
+        pcFactory: () => {
+          const pc = new FakePeerConnection();
+          const origAddTrack = pc.addTrack.bind(pc);
+          pc.addTrack = (track: MediaStreamTrack) => {
+            const sender = origAddTrack(track) as unknown as { track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> };
+            // Permanently stall replaceTrack(null) to prove synchronous clone kill works independently!
+            sender.replaceTrack = vi.fn(() => new Promise<void>(() => {}));
+            return sender as unknown as RTCRtpSender;
+          };
+          pcs.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+      });
+
+      await client.join({
+        roomId: "room-clone",
+        displayName: "A",
+        initialStreams: { camera: rawCaptureStream },
+        rawCameraStream: rawCaptureStream,
+      });
+
+      // Sender received the dedicated transmit clone, NOT the raw capture track!
+      expect(createdClone).not.toBeNull();
+      expect(pcs[0].senders[0].track).toBe(createdClone);
+
+      // Enable effects -> transmit clone is SYNCHRONOUSLY disabled & stopped even though replaceTrack(null) hangs,
+      // while rawCaptureTrack stays enabled=true and live for VideoEffectsEngine!
+      client.setCameraEffectsRequired(true);
+      expect(createdClone!.enabled).toBe(false);
+      expect(createdClone!.readyState).toBe("ended");
+      expect(createdClone!.stop).toHaveBeenCalledTimes(1);
+      expect(rawCaptureTrack.enabled).toBe(true);
+      expect(rawCaptureTrack.readyState).toBe("live");
+      expect(captureStopSpy).not.toHaveBeenCalled();
+
+      await client.leave();
+    } finally {
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+    }
+  });
+
+  it("P1-01 (v0.5.14): when stale processed->raw replaceTrack resolves late AND its revert replaceTrack(null) hangs, rawTrack is synchronously disabled AND PC is force-closed on timeout", async () => {
+    const procTrack = { kind: "video", id: "proc-v", enabled: true } as unknown as MediaStreamTrack;
+    const rawTrack = { kind: "video", id: "raw-late", enabled: true } as unknown as MediaStreamTrack;
+    const procStream = { id: "s-p", getTracks: () => [procTrack], getAudioTracks: () => [], getVideoTracks: () => [procTrack] } as unknown as MediaStream;
+    const closeSpy = vi.fn();
+    let releaseStaleRaw!: () => void;
+    let markStaleStarted!: () => void;
+    const staleStarted = new Promise<void>((resolve) => { markStaleStarted = resolve; });
+    let allowRaw = true;
+
+    const fakePcFactory = vi.fn(() => ({
+      signalingState: "stable",
+      connectionState: "connected",
+      iceConnectionState: "connected",
+      remoteDescription: null,
+      localDescription: null,
+      createDataChannel: vi.fn(() => ({ readyState: "open", bufferedAmount: 0, close: vi.fn(), send: vi.fn() })),
+      addTrack: vi.fn((track: MediaStreamTrack) => {
+        const sender = {
+          track: track as MediaStreamTrack | null,
+          replaceTrack: vi.fn((next: MediaStreamTrack | null) => {
+            if (next === rawTrack) {
+              return new Promise<void>((resolve) => {
+                releaseStaleRaw = () => {
+                  sender.track = rawTrack;
+                  resolve();
+                };
+                markStaleStarted();
+              });
+            }
+            if (next === null && sender.track === rawTrack) {
+              // Revert replaceTrack(null) hangs permanently!
+              return new Promise<void>(() => {});
+            }
+            sender.track = next;
+            return Promise.resolve();
+          }),
+        };
+        return sender;
+      }),
+      removeTrack: vi.fn(),
+      close: closeSpy,
+      getStats: vi.fn(async () => new Map()),
+    }) as unknown as RTCPeerConnection);
+
+    const link = new PeerLink({
+      remotePeerId: "peer-revert-hang",
+      role: "polite",
+      iceServers: [],
+      pcFactory: fakePcFactory,
+      callbacks: {
+        sendSignal: vi.fn(async () => {}),
+        onRemoteStream: vi.fn(),
+        onRemoteTrackEnded: vi.fn(),
+        onDataChannelState: vi.fn(),
+        onDataChannelMessage: vi.fn(),
+        onRecoveryStarted: vi.fn(),
+        onTelemetryChange: vi.fn(),
+        getLocalStreams: () => new Map([["camera", procStream]]),
+      },
+    });
+
+    const staleOp = link.replaceTrackForTag("camera", "video", rawTrack, {
+      timeoutMs: 5_000,
+      revertTimeoutMs: 25,
+      isAllowedVideoTrack: (tr) => (allowRaw ? true : tr === procTrack),
+    });
+    await staleStarted;
+
+    // Re-enable privacy protection while rawTrack replaceTrack is pending
+    allowRaw = false;
+    await link.haltVideoSendersForTag("camera", (tr) => tr === procTrack, 500);
+    expect(rawTrack.enabled).toBe(false);
+
+    // Late stale raw replaceTrack resolves -> rawTrack stays disabled synchronously AND hanging revert closes PC!
+    releaseStaleRaw();
+    await staleOp;
+    expect(rawTrack.enabled).toBe(false);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    link.dispose();
+  });
+
+  it("P2-02 (v0.5.14): failed/rejected old privacy halt on superseded PC closes ONLY the old PC and NEVER closes the newly recovered PeerConnection", async () => {
+    const rawTrack = { kind: "video", id: "raw-old-gen", enabled: true } as unknown as MediaStreamTrack;
+    const procTrack = { kind: "video", id: "proc-new-gen", enabled: true } as unknown as MediaStreamTrack;
+    const rawStream = { id: "s-old", getTracks: () => [rawTrack], getAudioTracks: () => [], getVideoTracks: () => [rawTrack] } as unknown as MediaStream;
+    const procStream = { id: "s-new", getTracks: () => [procTrack], getAudioTracks: () => [], getVideoTracks: () => [procTrack] } as unknown as MediaStream;
+    let currentStream: MediaStream = rawStream;
+
+    let rejectOldHalt!: (err: Error) => void;
+    const oldPcClose = vi.fn();
+    const newPcClose = vi.fn();
+    let pcCount = 0;
+
+    const fakePcFactory = vi.fn(() => {
+      pcCount += 1;
+      const isFirst = pcCount === 1;
+      return {
+        signalingState: "stable",
+        connectionState: "connected",
+        iceConnectionState: "connected",
+        remoteDescription: null,
+        localDescription: null,
+        createDataChannel: vi.fn(() => ({ readyState: "open", bufferedAmount: 0, close: vi.fn(), send: vi.fn() })),
+        addTrack: vi.fn((track: MediaStreamTrack) => ({
+          track,
+          replaceTrack: vi.fn(() => {
+            if (isFirst) {
+              return new Promise<void>((_resolve, reject) => {
+                rejectOldHalt = reject;
+              });
+            }
+            return Promise.resolve();
+          }),
+        })),
+        removeTrack: vi.fn(),
+        close: isFirst ? oldPcClose : newPcClose,
+        getStats: vi.fn(async () => new Map()),
+      } as unknown as RTCPeerConnection;
+    });
+
+    const link = new PeerLink({
+      remotePeerId: "peer-gen-isolation",
+      role: "polite",
+      iceServers: [],
+      pcFactory: fakePcFactory,
+      callbacks: {
+        sendSignal: vi.fn(async () => {}),
+        onRemoteStream: vi.fn(),
+        onRemoteTrackEnded: vi.fn(),
+        onDataChannelState: vi.fn(),
+        onDataChannelMessage: vi.fn(),
+        onRecoveryStarted: vi.fn(),
+        onTelemetryChange: vi.fn(),
+        getLocalStreams: () => new Map([["camera", currentStream]]),
+      },
+    });
+
+    // 1. Start privacy halt on PC #1 (gen=0) which stays pending
+    const oldHaltPromise = link.haltVideoSendersForTag("camera", () => false, 5_000);
+
+    // 2. PeerLink recovers cleanly to PC #2 (gen=1) with processed stream
+    currentStream = procStream;
+    link.triggerRecovery("ice-restart");
+    expect(link.currentGeneration).toBe(1);
+    expect(pcCount).toBe(2);
+    expect(newPcClose).not.toHaveBeenCalled();
+
+    // 3. Old halt on PC #1 rejects AFTER PC #2 is active -> MUST NEVER close PC #2!
+    rejectOldHalt(new Error("old sender failed"));
+    await oldHaltPromise;
+    expect(newPcClose).not.toHaveBeenCalled();
+    expect(link.currentGeneration).toBe(1);
+    expect(link.isUnrecoverable).toBe(false);
+
+    link.dispose();
+  });
 });

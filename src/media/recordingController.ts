@@ -182,6 +182,10 @@ export class RecordingController {
 
   private phase: RecordingPhase = "idle";
   private activeSourceKind: RecordingSourceKind | null = null;
+  private activeStartPromise: Promise<void> | null = null;
+  private activeStopPromise: Promise<RecordingStopOutput | null> | null = null;
+  private cancelledStartEpoch: number | null = null;
+  private lastCancelledStartOutput: RecordingStopOutput | null = null;
   private activeRec: ActiveLocalRecording | null = null;
   private activeReservationKey: string | null = null;
   private recordingEpoch = 0;
@@ -315,10 +319,15 @@ export class RecordingController {
       }
       const myCallEpoch = params.getCallEpoch();
       const myRecEpoch = this.recordingEpoch;
+      let resolveStopWaiter!: (val: RecordingStopOutput | null) => void;
+      const trackedStopPromise = new Promise<RecordingStopOutput | null>((resolve) => {
+        resolveStopWaiter = resolve;
+      });
+      this.activeStopPromise = trackedStopPromise;
+
       try {
         const rawRes = await rec.stop();
         const res = normalizeOutput(rawRes, rec.id);
-        // Move bytes atomically from reservation -> retained BEFORE releasing reservationKey!
         this.retainWebDownloadIfPresent(res);
         if (reservationKey) {
           this.reservedWebBudgets.delete(reservationKey);
@@ -336,6 +345,7 @@ export class RecordingController {
           this.markTerminalNotified(res.recordingId);
         }
 
+        resolveStopWaiter(res);
         return {
           kind: "stopped",
           outcome: res.outcome,
@@ -351,19 +361,20 @@ export class RecordingController {
         if (reservationKey) {
           this.reservedWebBudgets.delete(reservationKey);
         }
+        const errMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+        const failOut: RecordingStopOutput = {
+          outcome: "failed",
+          recordingId: rec.id,
+          location: "",
+          totalBytes: 0,
+          partial: true,
+          error: errMsg,
+        };
+        resolveStopWaiter(failOut);
         const leftDuringStop =
           params.getCallEpoch() !== myCallEpoch ||
           this.getRecordingEpoch() !== myRecEpoch;
         if (leftDuringStop && !this.disposed) {
-          const errMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
-          const failOut: RecordingStopOutput = {
-            outcome: "failed",
-            recordingId: rec.id,
-            location: "",
-            totalBytes: 0,
-            partial: true,
-            error: errMsg,
-          };
           this.emitSalvageResolvedOnce(failOut);
           return {
             kind: "stopped",
@@ -378,6 +389,9 @@ export class RecordingController {
         }
         throw stopErr;
       } finally {
+        if (this.activeStopPromise === trackedStopPromise) {
+          this.activeStopPromise = null;
+        }
         if (this.getRecordingEpoch() === myRecEpoch) {
           this.setPhase("idle");
         }
@@ -418,8 +432,16 @@ export class RecordingController {
 
     const myCallEpoch = params.getCallEpoch();
     const myRecEpoch = ++this.recordingEpoch;
+    this.cancelledStartEpoch = null;
+    this.lastCancelledStartOutput = null;
     this.setSourceKind(params.sourceKind ?? "camera");
     this.setPhase("starting");
+
+    let resolveStartDone!: () => void;
+    const trackedStartPromise = new Promise<void>((resolve) => {
+      resolveStartDone = resolve;
+    });
+    this.activeStartPromise = trackedStartPromise;
 
     try {
       const rec = await this.startFn(params.roomId || "room", params.targetStream, {
@@ -459,18 +481,23 @@ export class RecordingController {
         },
       });
 
+      const cancelledByDeviceSwitch = this.cancelledStartEpoch === myRecEpoch;
       if (
+        cancelledByDeviceSwitch ||
         params.getCallEpoch() !== myCallEpoch ||
         this.getRecordingEpoch() !== myRecEpoch ||
         this.getPhase() !== "starting"
       ) {
         const lateKey = reservationKey;
-        void rec
-          .stop()
-          .then((rawRes) => {
+        if (cancelledByDeviceSwitch && this.getRecordingEpoch() === myRecEpoch) {
+          this.setPhase("stopping");
+        }
+        const finalizeCancelledStart = async (): Promise<RecordingStopOutput | null> => {
+          try {
+            const rawRes = await rec.stop();
             if (this.disposed) {
               if (lateKey) this.reservedWebBudgets.delete(lateKey);
-              return;
+              return null;
             }
             const res = normalizeOutput(rawRes, rec.id);
             this.retainWebDownloadIfPresent(res);
@@ -478,20 +505,49 @@ export class RecordingController {
             if (res.outcome === "pending_salvage" && res.recordingId) {
               this.trackPendingSalvage(res.recordingId, res.error);
             }
+            this.lastCancelledStartOutput = res;
             this.emitSalvageResolvedOnce(res);
-          })
-          .catch((stopErr) => {
+            return res;
+          } catch (stopErr) {
             if (lateKey) this.reservedWebBudgets.delete(lateKey);
-            if (this.disposed) return;
-            this.emitSalvageResolvedOnce({
+            if (this.disposed) return null;
+            const failOut: RecordingStopOutput = {
               outcome: "failed",
               recordingId: rec.id,
               location: "",
               totalBytes: 0,
               partial: true,
               error: stopErr instanceof Error ? stopErr.message : String(stopErr),
-            });
-          });
+            };
+            this.lastCancelledStartOutput = failOut;
+            this.emitSalvageResolvedOnce(failOut);
+            return failOut;
+          } finally {
+            if (cancelledByDeviceSwitch && this.getRecordingEpoch() === myRecEpoch) {
+              this.setPhase("idle");
+            }
+          }
+        };
+
+        if (cancelledByDeviceSwitch) {
+          const stopOut = await finalizeCancelledStart();
+          if (stopOut) {
+            return {
+              kind: "stopped",
+              outcome: stopOut.outcome,
+              ...(stopOut.recordingId ? { recordingId: stopOut.recordingId } : {}),
+              location: stopOut.location,
+              totalBytes: stopOut.totalBytes,
+              ...(stopOut.downloadUrl ? { downloadUrl: stopOut.downloadUrl } : {}),
+              ...(stopOut.partial ? { partial: true } : {}),
+              ...(stopOut.error ? { error: stopOut.error } : {}),
+              detachedNotified: true,
+            };
+          }
+          return { kind: "ignored" };
+        }
+
+        void finalizeCancelledStart();
         return { kind: "ignored" };
       }
 
@@ -503,23 +559,34 @@ export class RecordingController {
       if (reservationKey) {
         this.reservedWebBudgets.delete(reservationKey);
       }
+      const cancelledByDeviceSwitch = this.cancelledStartEpoch === myRecEpoch;
       const leftDuringStart =
+        cancelledByDeviceSwitch ||
         params.getCallEpoch() !== myCallEpoch ||
         this.getRecordingEpoch() !== myRecEpoch;
       if (this.getRecordingEpoch() === myRecEpoch) {
         this.setPhase("idle");
       }
       if (leftDuringStart && !this.disposed) {
-        this.callbacks.onSalvageResolved?.({
+        const failOut: RecordingStopOutput = {
           outcome: "failed",
           location: "",
           totalBytes: 0,
           partial: true,
           error: err instanceof Error ? err.message : String(err),
-        });
+        };
+        if (cancelledByDeviceSwitch) {
+          this.lastCancelledStartOutput = failOut;
+        }
+        this.callbacks.onSalvageResolved?.(failOut);
         return { kind: "ignored" };
       }
       throw err;
+    } finally {
+      if (this.activeStartPromise === trackedStartPromise) {
+        this.activeStartPromise = null;
+      }
+      resolveStartDone();
     }
   }
 
@@ -762,6 +829,126 @@ export class RecordingController {
    * its `reservationKey` in `reservedWebBudgets` until `rec.stop()` finishes so a new meeting
    * cannot over-allocate Web memory while the previous recording is still finalizing!
    */
+  /**
+   * P2-03 (v0.5.14): Unified recording safeguard for automatic USB camera/mic recovery.
+   * Covers ALL non-idle phases ("starting", "recording", "stopping") without swallowing errors.
+   */
+  public async abortOrStopForDeviceSwitch(params: {
+    roomId: string;
+    reason: string;
+    getCallEpoch: () => number;
+    timeoutMs?: number;
+  }): Promise<RecordingStopOutput | null> {
+    const phaseNow = this.getPhase();
+    if (phaseNow === "idle") {
+      return null;
+    }
+    const waitLimitMs = Math.max(50, params.timeoutMs ?? 6_000);
+
+    const raceBounded = <T>(p: Promise<T>, fallbackVal: T): Promise<T> =>
+      new Promise<T>((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          resolve(fallbackVal);
+        }, waitLimitMs);
+        p.then(
+          (val) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(val);
+          },
+          () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(fallbackVal);
+          }
+        );
+      });
+
+    if (phaseNow === "starting") {
+      const targetEpoch = this.recordingEpoch;
+      this.cancelledStartEpoch = targetEpoch;
+      this.lastCancelledStartOutput = null;
+      const pendingStart = this.activeStartPromise;
+      if (pendingStart) {
+        const finished = await raceBounded(
+          pendingStart.then(() => true),
+          false
+        );
+        if (!finished) {
+          const timeoutErr = new Error(
+            `Recording start did not finish within ${waitLimitMs}ms during device recovery (${params.reason}).`
+          );
+          this.callbacks.onError?.(timeoutErr);
+          return {
+            outcome: "failed",
+            location: "",
+            totalBytes: 0,
+            partial: true,
+            error: timeoutErr.message,
+          };
+        }
+      }
+      if (this.getPhase() === "recording") {
+        return await this.abortOrStopForDeviceSwitch(params);
+      }
+      return this.lastCancelledStartOutput;
+    }
+
+    if (phaseNow === "stopping") {
+      const pendingStop = this.activeStopPromise;
+      if (!pendingStop) {
+        return null;
+      }
+      const timedOutSentinel: RecordingStopOutput = {
+        outcome: "failed",
+        location: "",
+        totalBytes: 0,
+        partial: true,
+        error: `Recording finalization timed out after ${waitLimitMs}ms during device recovery (${params.reason}).`,
+      };
+      const result = await raceBounded(pendingStop, timedOutSentinel);
+      if (result === timedOutSentinel) {
+        this.callbacks.onError?.(new Error(timedOutSentinel.error));
+      }
+      return result;
+    }
+
+    try {
+      const stopped = await this.toggle({
+        roomId: params.roomId,
+        targetStream: null,
+        getCallEpoch: params.getCallEpoch,
+      });
+      if (stopped.kind === "stopped") {
+        return {
+          outcome: stopped.outcome,
+          ...(stopped.recordingId ? { recordingId: stopped.recordingId } : {}),
+          location: stopped.location,
+          totalBytes: stopped.totalBytes,
+          ...(stopped.downloadUrl ? { downloadUrl: stopped.downloadUrl } : {}),
+          ...(stopped.partial ? { partial: true } : {}),
+          ...(stopped.error ? { error: stopped.error } : {}),
+        };
+      }
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.callbacks.onError?.(err instanceof Error ? err : new Error(msg));
+      return {
+        outcome: "failed",
+        location: "",
+        totalBytes: 0,
+        partial: true,
+        error: msg,
+      };
+    }
+  }
+
   public forceStopDetached(timeoutMs = 10_000): void {
     this.recordingEpoch += 1;
     const rec = this.activeRec;

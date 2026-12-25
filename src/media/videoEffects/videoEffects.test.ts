@@ -1048,9 +1048,10 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
     }
   });
-  it("P2-02 (v0.5.11): pauseForCameraOff keeps the exact same outputVideoTrack alive so MediaRecorder survives camera OFF -> ON seamlessly", async () => {
+  it("P2-01 (v0.5.14): pauseForCameraOff transitions to paused, then configure() clears keepalive timer, resumes render loop & draws new processed frames on the exact same outputVideoTrack", async () => {
     const OrigDoc = globalThis.document;
     const OrigMediaStream = globalThis.MediaStream;
+    const OrigImageData = globalThis.ImageData;
 
     const trackStopSpy = vi.fn();
     const requestFrameSpy = vi.fn();
@@ -1080,11 +1081,15 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
       addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
     }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
 
     const fillTextSpy = vi.fn();
+    const putImageDataSpy = vi.fn();
     const fakeCtx = {
       save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
-      fill: vi.fn(), fillText: fillTextSpy, drawImage: vi.fn(), putImageData: vi.fn(),
+      fill: vi.fn(), fillText: fillTextSpy, drawImage: vi.fn(), putImageData: putImageDataSpy,
       getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 0, 180, 60) })),
     };
     const fakeDoc = {
@@ -1095,7 +1100,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         }
         return {
           muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
-          isConnected: true, readyState: 0, videoWidth: 0, videoHeight: 0,
+          isConnected: true, readyState: 4, videoWidth: 16, videoHeight: 16,
           setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
         };
       }),
@@ -1103,6 +1108,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
 
     (globalThis as unknown as { document: unknown }).document = fakeDoc;
     (globalThis as unknown as { MediaStream: unknown }).MediaStream = SimpleMS;
+    (globalThis as unknown as { ImageData: unknown }).ImageData = SimpleImageData;
 
     try {
       const engine = new VideoEffectsEngine();
@@ -1118,21 +1124,36 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       const outBefore = await engine.configure(rawStream, settings);
       const recSnapshot = engine.createRecordingStreamSnapshot(rawStream);
       expect(outBefore).not.toBeNull();
+      expect(engine.currentPhase).toBe("active");
+      expect(engine.hasActiveRenderLoop).toBe(true);
+      expect(engine.hasActiveKeepaliveTimer).toBe(false);
+      expect(putImageDataSpy).toHaveBeenCalledTimes(1);
       expect(recSnapshot!.getVideoTracks()[0]).toBe(canvasVideoTrack);
 
-      // 2. Camera OFF while recording -> pauseForCameraOff() paints safe frame & NEVER stops canvasVideoTrack!
+      // 2. Camera OFF while recording -> transitions to "paused", stops render loop, starts keepalive, NEVER stops track!
       const pausedStream = engine.pauseForCameraOff("Camera Off");
       expect(pausedStream).toBe(outBefore);
+      expect(engine.currentPhase).toBe("paused");
+      expect(engine.isPausedForCameraOff).toBe(true);
+      expect(engine.hasActiveRenderLoop).toBe(false);
+      expect(engine.hasActiveKeepaliveTimer).toBe(true);
       expect(trackStopSpy).not.toHaveBeenCalled();
       expect(canvasVideoTrack.readyState).toBe("live");
       expect(fillTextSpy).toHaveBeenCalledWith("Camera Off", expect.any(Number), expect.any(Number));
       expect(requestFrameSpy).toHaveBeenCalled();
 
-      // 3. Camera ON again -> configure() resumes on the EXACT SAME canvasVideoTrack!
+      // 3. Camera ON again with IDENTICAL rawStream & settings -> MUST NOT early-return!
+      //    Clears keepalive timer, resumes render loop, AND draws fresh processed frames on the EXACT SAME track!
+      putImageDataSpy.mockClear();
       const outAfter = await engine.configure(rawStream, settings);
       expect(outAfter).toBe(outBefore);
       expect(outAfter!.getVideoTracks()[0]).toBe(canvasVideoTrack);
       expect(recSnapshot!.getVideoTracks()[0]).toBe(canvasVideoTrack);
+      expect(engine.currentPhase).toBe("active");
+      expect(engine.isPausedForCameraOff).toBe(false);
+      expect(engine.hasActiveKeepaliveTimer).toBe(false);
+      expect(engine.hasActiveRenderLoop).toBe(true);
+      expect(putImageDataSpy).toHaveBeenCalledTimes(1);
       expect(trackStopSpy).not.toHaveBeenCalled();
 
       engine.dispose();
@@ -1140,6 +1161,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     } finally {
       (globalThis as unknown as { document: unknown }).document = OrigDoc;
       (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
     }
   });
 });

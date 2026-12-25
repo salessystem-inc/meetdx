@@ -210,7 +210,89 @@ try {
   const passLock = runVerifier(["--check-lockfile"]);
   assert.equal(passLock.ok, true, `Expected valid package-lock.json to pass: ${passLock.output}`);
 
-  console.log("[PASS] All P1-01 safety, P2-01 model SHA-256 & P2-03 lockfile/Apache-2.0 regression checks passed!");
+  // 6. P2-04 (v0.5.14): Verify --check-zip rejects missing or mismatched package-lock.json inside a source ZIP!
+  const buildStoredZip = (fileMap) => {
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+    for (const [name, contentStr] of Object.entries(fileMap)) {
+      const nameBuf = Buffer.from(name, "utf8");
+      const dataBuf = Buffer.from(contentStr, "utf8");
+      const lh = Buffer.alloc(30);
+      lh.writeUInt32LE(0x04034b50, 0);
+      lh.writeUInt16LE(20, 4);
+      lh.writeUInt16LE(0, 8);
+      lh.writeUInt32LE(dataBuf.length, 18);
+      lh.writeUInt32LE(dataBuf.length, 22);
+      lh.writeUInt16LE(nameBuf.length, 26);
+      localParts.push(lh, nameBuf, dataBuf);
+
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(0, 10);
+      cd.writeUInt32LE(dataBuf.length, 20);
+      cd.writeUInt32LE(dataBuf.length, 24);
+      cd.writeUInt16LE(nameBuf.length, 28);
+      cd.writeUInt32LE(offset, 42);
+      centralParts.push(cd, nameBuf);
+      offset += lh.length + nameBuf.length + dataBuf.length;
+    }
+    const cdBuf = Buffer.concat(centralParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    const cnt = Object.keys(fileMap).length;
+    eocd.writeUInt16LE(cnt, 8);
+    eocd.writeUInt16LE(cnt, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...localParts, cdBuf, eocd]);
+  };
+
+  const zipMissingLock = path.join(tmpDir, "missing-lock.zip");
+  fs.writeFileSync(zipMissingLock, buildStoredZip({ "MeetDX/package.json": JSON.stringify(realPkg) }));
+  const resZipMissing = runVerifier(["--check-zip", zipMissingLock]);
+  assert.equal(resZipMissing.ok, false, "Source ZIP missing package-lock.json MUST fail --check-zip");
+  assert.match(resZipMissing.output, /package-lock\.json is missing inside source ZIP/);
+
+  const zipMismatchLock = path.join(tmpDir, "mismatch-lock.zip");
+  fs.writeFileSync(
+    zipMismatchLock,
+    buildStoredZip({
+      "MeetDX/package.json": JSON.stringify(realPkg),
+      "MeetDX/package-lock.json": JSON.stringify({
+        name: realPkg.name,
+        version: "0.0.1-wrong",
+        lockfileVersion: 3,
+        packages: { "": { name: realPkg.name, version: "0.0.1-wrong", dependencies: realPkg.dependencies, devDependencies: realPkg.devDependencies } },
+      }),
+    })
+  );
+  const resZipMismatch = runVerifier(["--check-zip", zipMismatchLock]);
+  assert.equal(resZipMismatch.ok, false, "Source ZIP with mismatched package-lock.json MUST fail --check-zip");
+  assert.match(resZipMismatch.output, /Version mismatch/);
+
+  const zipValidLock = path.join(tmpDir, "valid-lock.zip");
+  fs.writeFileSync(
+    zipValidLock,
+    buildStoredZip({
+      "MeetDX/package.json": JSON.stringify(realPkg),
+      "MeetDX/package-lock.json": JSON.stringify({
+        name: realPkg.name,
+        version: realPkg.version,
+        lockfileVersion: 3,
+        packages: {
+          "": { name: realPkg.name, version: realPkg.version, dependencies: realPkg.dependencies, devDependencies: realPkg.devDependencies },
+          "node_modules/@mediapipe/tasks-vision": { version: realPkg.dependencies["@mediapipe/tasks-vision"] },
+        },
+      }),
+    })
+  );
+  const resZipValid = runVerifier(["--check-zip", zipValidLock]);
+  assert.equal(resZipValid.ok, true, `Expected valid source ZIP with lockfile to pass: ${resZipValid.output}`);
+
+  console.log("[PASS] All P1-01 safety, P2-01 model SHA-256, P2-03 lockfile/Apache-2.0 & P2-04 ZIP lockfile checks passed!");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

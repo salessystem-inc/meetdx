@@ -52,6 +52,7 @@ export type VideoEffectsEnginePhase =
   | "idle"
   | "initializing"
   | "active"
+  | "paused"
   | "failed_closed";
 
 export type VideoEffectsErrorCode =

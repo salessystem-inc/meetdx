@@ -479,6 +479,7 @@ export const App: React.FC = () => {
       onMuteChange: ({ audioMuted: a, videoMuted: v }) => {
         setAudioMuted(a);
         setVideoMuted(v);
+        clientRef.current?.syncRawCameraTransmitMute(v);
       },
       onPhaseChange: setMediaPhase,
       onDeviceResolved: (info) => {
@@ -497,29 +498,24 @@ export const App: React.FC = () => {
         setSelectedMicId(prevMic);
       },
       onBeforeDeviceSwitch: async (reason) => {
-        // P2-02 (v0.5.11): If USB mic/camera unplug triggers automatic recovery during an active
-        // camera recording, cleanly stop & save the recording BEFORE replacing tracks so audio
-        // is never silently lost!
+        // P2-03 (v0.5.14): Protect ALL non-idle camera recording phases ("starting", "recording", "stopping")
+        // during automatic USB device recovery, and surface any stop/save failure clearly to the user!
         const recCtrl = recCtrlRef.current;
-        if (
-          reason !== "manual" &&
-          recCtrl &&
-          recCtrl.isCameraRecordingLocked &&
-          recCtrl.currentPhase === "recording"
-        ) {
-          try {
-            const stopped = await recCtrl.toggle({
-              roomId: roomId || "room",
-              targetStream: null,
-              getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
-            });
-            if (stopped.kind === "stopped" && !stopped.detachedNotified) {
-              presentRecordingOutcome(stopped, translate(detectInitialLocale(), "recordingAutoStoppedDeviceRecovery"));
+        if (reason !== "manual" && recCtrl && recCtrl.isCameraRecordingLocked) {
+          const stoppedOut = await recCtrl.abortOrStopForDeviceSwitch({
+            roomId: roomId || "room",
+            reason,
+            getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+          });
+          const recoveryLabel = translate(detectInitialLocale(), "recordingAutoStoppedDeviceRecovery");
+          if (stoppedOut) {
+            if (stoppedOut.outcome === "failed") {
+              setError(stoppedOut.error ?? recoveryLabel);
+            } else {
+              presentRecordingOutcome(stoppedOut, recoveryLabel);
             }
-            setNotice(translate(detectInitialLocale(), "recordingAutoStoppedDeviceRecovery"));
-          } catch {
-            // ignore stop errors so device recovery proceeds
           }
+          setNotice(recoveryLabel);
         }
       },
       transformOutboundStream: async (rawStream) => {

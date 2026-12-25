@@ -289,13 +289,47 @@ export class PeerLink {
     });
   }
 
+  private disableTrackSynchronously(track: MediaStreamTrack | null): void {
+    if (!track) return;
+    try {
+      if ("enabled" in track) {
+        track.enabled = false;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private closeSpecificPcQuietly(pc: RTCPeerConnection | null): void {
+    if (!pc) return;
+    try {
+      pc.onicecandidate = null;
+      pc.ontrack = null;
+      pc.onnegotiationneeded = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.close();
+    } catch {
+      // ignore
+    }
+  }
+
   /**
-   * P1-01 (v0.5.11): Hard fail-closed privacy shutdown for this PeerLink.
-   * Immediately silences all senders AND closes `this.pc` so raw video physically stops
-   * EVEN IF `recoveryAttempts >= MAX_RECOVERY_ATTEMPTS` (unrecoverable state)!
+   * P1-01 & P2-02 (v0.5.14): Ownership-guarded fail-closed privacy shutdown.
+   * - If `expectedOwner` is provided and no longer matches `(this.pc, this.generation)`,
+   *   closes ONLY the stale `expectedOwner.pc` quietly and NEVER touches the newer active PC!
+   * - If still the current owner, immediately silences all senders AND closes `this.pc`
+   *   EVEN IF `recoveryAttempts >= MAX_RECOVERY_ATTEMPTS`.
    */
-  public forceCloseForPrivacy(reason: string): void {
+  public forceCloseForPrivacy(
+    reason: string,
+    expectedOwner?: { pc: RTCPeerConnection | null; generation: number }
+  ): void {
     if (this.disposed) return;
+    if (expectedOwner && !this.isCurrentOwner(expectedOwner.pc, expectedOwner.generation)) {
+      this.closeSpecificPcQuietly(expectedOwner.pc);
+      return;
+    }
     for (const tag of Array.from(this.sendersByTag.keys())) {
       this.detachStream(tag);
     }
@@ -314,9 +348,14 @@ export class PeerLink {
     newTrack: MediaStreamTrack | null,
     options?: {
       timeoutMs?: number;
+      revertTimeoutMs?: number;
       isAllowedVideoTrack?: (track: MediaStreamTrack | null) => boolean;
     }
   ): Promise<boolean> {
+    const ownerPc = this.pc;
+    const ownerGen = this.generation;
+    if (!ownerPc) return false;
+
     const entries = this.sendersByTag.get(tag);
     if (!entries) return false;
     const target = entries.find((e) => e.kind === kind);
@@ -333,6 +372,8 @@ export class PeerLink {
 
     const isAllowed = options?.isAllowedVideoTrack;
     if (newTrack !== null && isAllowed && !isAllowed(newTrack)) {
+      this.disableTrackSynchronously(newTrack);
+      this.disableTrackSynchronously(target.sender.track);
       await this.raceWithTimeout(
         Promise.resolve(target.sender.replaceTrack(null)),
         options?.timeoutMs,
@@ -346,13 +387,16 @@ export class PeerLink {
     this.pendingVideoTrackByTag.set(tag, newTrack);
 
     const rawPromise = Promise.resolve(target.sender.replaceTrack(newTrack));
+    const revertTimeoutMs = options?.revertTimeoutMs ?? options?.timeoutMs ?? 1500;
 
     const enforcePostResolveSafety = () => {
-      if (this.videoReplaceSeqByTag.get(tag) === mySeq) {
+      const stillOwner = this.isCurrentOwner(ownerPc, ownerGen);
+      if (stillOwner && this.videoReplaceSeqByTag.get(tag) === mySeq) {
         this.pendingVideoTrackByTag.delete(tag);
       }
       if (this.disposed) return;
-      const superseded = this.videoReplaceSeqByTag.get(tag) !== mySeq;
+
+      const superseded = !stillOwner || this.videoReplaceSeqByTag.get(tag) !== mySeq;
       const nowForbidden = newTrack !== null && Boolean(isAllowed && !isAllowed(newTrack));
       if (!superseded && !nowForbidden) return;
 
@@ -362,19 +406,40 @@ export class PeerLink {
         (attachedTrack !== null && Boolean(isAllowed && !isAllowed(attachedTrack)));
       if (!mustRevert) return;
 
+      // P1-01 (v0.5.14): SYNCHRONOUSLY disable the unauthorized track BEFORE async revert
+      // so zero new raw frames can be emitted even if revert replaceTrack(null) is delayed!
+      this.disableTrackSynchronously(newTrack);
+      this.disableTrackSynchronously(attachedTrack);
+
+      if (!stillOwner) {
+        // P2-02 (v0.5.14): Stale PeerConnection -> close ONLY the stale PC, NEVER touch current PC!
+        this.closeSpecificPcQuietly(ownerPc);
+        return;
+      }
+
       try {
-        void Promise.resolve(target.sender.replaceTrack(null)).catch(() => {
-          this.forceCloseForPrivacy("stale-video-revert-failed");
+        void this.raceWithTimeout(
+          Promise.resolve(target.sender.replaceTrack(null)),
+          revertTimeoutMs,
+          `staleRevert(${tag})`
+        ).catch(() => {
+          this.forceCloseForPrivacy("stale-video-revert-failed", {
+            pc: ownerPc,
+            generation: ownerGen,
+          });
         });
       } catch {
-        this.forceCloseForPrivacy("stale-video-revert-failed");
+        this.forceCloseForPrivacy("stale-video-revert-failed", {
+          pc: ownerPc,
+          generation: ownerGen,
+        });
       }
     };
 
     rawPromise.then(
       () => enforcePostResolveSafety(),
       () => {
-        if (this.videoReplaceSeqByTag.get(tag) === mySeq) {
+        if (this.isCurrentOwner(ownerPc, ownerGen) && this.videoReplaceSeqByTag.get(tag) === mySeq) {
           this.pendingVideoTrackByTag.delete(tag);
         }
       }
@@ -385,9 +450,11 @@ export class PeerLink {
   }
 
   /**
-   * P1-01 (v0.5.11): Out-of-band priority privacy halt for video senders.
-   * Checks BOTH active `entry.sender.track` AND in-flight `pendingVideoTrackByTag.get(tag)`.
-   * Escalates to `forceCloseForPrivacy()` on unsupported/rejected/timed-out halt!
+   * P1-01 & P2-02 (v0.5.14): Out-of-band priority privacy halt for video senders.
+   * - Captures `(ownerPc, ownerGen)` so a late failure/timeout NEVER closes a newer recovered PC.
+   * - SYNCHRONOUSLY disables (`track.enabled = false`) BOTH active `sender.track` AND in-flight
+   *   `pendingVideoTrackByTag` BEFORE issuing async `replaceTrack(null)`.
+   * - Escalates to ownership-guarded `forceCloseForPrivacy()` on unsupported/rejected/timed-out halt.
    */
   public haltVideoSendersForTag(
     tag: string,
@@ -396,14 +463,12 @@ export class PeerLink {
   ): Promise<boolean> {
     if (this.disposed) return Promise.resolve(true);
 
+    const ownerPc = this.pc;
+    const ownerGen = this.generation;
+    const owner = { pc: ownerPc, generation: ownerGen };
+
     this.videoReplaceSeqByTag.set(tag, (this.videoReplaceSeqByTag.get(tag) ?? 0) + 1);
     const pendingTrack = this.pendingVideoTrackByTag.get(tag) ?? null;
-
-    const entries = this.sendersByTag.get(tag);
-    if (!entries || entries.length === 0) {
-      this.pendingVideoTrackByTag.delete(tag);
-      return Promise.resolve(true);
-    }
 
     const isTrackSafe = (tr: MediaStreamTrack | null): boolean => {
       if (!tr) return true;
@@ -411,6 +476,16 @@ export class PeerLink {
     };
 
     const pendingUnsafe = pendingTrack !== null && !isTrackSafe(pendingTrack);
+    if (pendingUnsafe) {
+      this.disableTrackSynchronously(pendingTrack);
+    }
+
+    const entries = this.sendersByTag.get(tag);
+    if (!entries || entries.length === 0) {
+      this.pendingVideoTrackByTag.delete(tag);
+      return Promise.resolve(true);
+    }
+
     const tasks: Array<Promise<boolean>> = [];
 
     for (const entry of entries) {
@@ -421,8 +496,13 @@ export class PeerLink {
         continue;
       }
 
+      // P1-01 (v0.5.14): Immediately disable unauthorized outbound track synchronously!
+      if (currentUnsafe) {
+        this.disableTrackSynchronously(currentTrack);
+      }
+
       if (typeof entry.sender.replaceTrack !== "function") {
-        this.forceCloseForPrivacy("privacy-video-halt-unsupported");
+        this.forceCloseForPrivacy("privacy-video-halt-unsupported", owner);
         return Promise.resolve(false);
       }
       try {
@@ -432,21 +512,25 @@ export class PeerLink {
           `privacyHalt(${tag})`
         )
           .then(() => {
+            if (!this.isCurrentOwner(ownerPc, ownerGen)) {
+              return true;
+            }
             if (entry.sender.track !== null && !isTrackSafe(entry.sender.track)) {
-              this.forceCloseForPrivacy("privacy-video-halt-still-attached");
+              this.disableTrackSynchronously(entry.sender.track);
+              this.forceCloseForPrivacy("privacy-video-halt-still-attached", owner);
               return false;
             }
             return true;
           })
           .catch(() => {
             if (!this.disposed) {
-              this.forceCloseForPrivacy("privacy-video-halt-failed");
+              this.forceCloseForPrivacy("privacy-video-halt-failed", owner);
             }
             return false;
           });
         tasks.push(haltPromise);
       } catch {
-        this.forceCloseForPrivacy("privacy-video-halt-failed");
+        this.forceCloseForPrivacy("privacy-video-halt-failed", owner);
         return Promise.resolve(false);
       }
     }

@@ -144,6 +144,8 @@ export class MeetClient {
   private cameraEffectsRequired = false;
   private rawCameraVideoTrackIds = new Set<string>();
   private allowedProcessedVideoTrackIds = new Set<string>();
+  private rawTransmitClonesByCaptureId = new Map<string, MediaStreamTrack>();
+  private activeRawTransmitClones = new Set<MediaStreamTrack>();
   private sdpSendSeqByKey = new Map<string, number>();
   private outboundSignalSeq = 0;
 
@@ -350,7 +352,7 @@ export class MeetClient {
     if (params.initialStreams) {
       for (const [tag, stream] of Object.entries(params.initialStreams)) {
         if (stream) {
-          const safe = this.sanitizeOutboundStreamForTag(tag, stream);
+          const safe = this.prepareOutboundStreamForTag(tag, stream);
           if (safe) {
             this.localStreams.set(tag, safe);
           }
@@ -388,9 +390,111 @@ export class MeetClient {
     }
   }
 
+  /**
+   * P1-01 (v0.5.14): Synchronously kills all dedicated raw camera transmit clones
+   * (`enabled = false` + `stop()`) while leaving the original hardware capture track
+   * untouched for VideoEffectsEngine. Even if `replaceTrack(null)` hangs or a stale
+   * `replaceTrack(rawClone)` finishes late, zero new raw frames can ever be encoded!
+   */
+  private killAllRawTransmitClonesSynchronously(): void {
+    for (const clone of this.activeRawTransmitClones) {
+      try {
+        clone.enabled = false;
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof clone.stop === "function") {
+          clone.stop();
+        }
+      } catch {
+        // ignore
+      }
+    }
+    this.activeRawTransmitClones.clear();
+    this.rawTransmitClonesByCaptureId.clear();
+  }
+
+  /**
+   * P1-01 (v0.5.14): Keeps active raw transmit clones synced with explicit user camera mute
+   * when effects are OFF, while NEVER enabling them while `cameraEffectsRequired === true`.
+   */
+  public syncRawCameraTransmitMute(muted: boolean): void {
+    if (this.cameraEffectsRequired) {
+      this.killAllRawTransmitClonesSynchronously();
+      return;
+    }
+    for (const clone of this.activeRawTransmitClones) {
+      if (clone.readyState === "live") {
+        try {
+          clone.enabled = !muted;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /**
+   * P1-01 (v0.5.14): Wraps raw camera streams with a dedicated transmit-only clone track
+   * (when `MediaStreamTrack.clone()` is available) so WebRTC senders never share the same
+   * track instance as VideoEffectsEngine capture.
+   */
+  private prepareOutboundStreamForTag(
+    tag: StreamKind | string,
+    stream: MediaStream
+  ): MediaStream | null {
+    const sanitized = this.sanitizeOutboundStreamForTag(tag, stream);
+    if (!sanitized) return null;
+    if (tag !== "camera" || this.cameraEffectsRequired) {
+      return sanitized;
+    }
+
+    const videoTracks = sanitized.getVideoTracks();
+    if (videoTracks.length === 0 || typeof MediaStream === "undefined") {
+      return sanitized;
+    }
+
+    let clonedAny = false;
+    const outVideoTracks: MediaStreamTrack[] = [];
+    for (const tr of videoTracks) {
+      if (
+        !this.isStrictlyCertifiedProcessedVideoTrack(tr) &&
+        typeof tr.clone === "function" &&
+        !this.activeRawTransmitClones.has(tr)
+      ) {
+        let clone = tr.id ? this.rawTransmitClonesByCaptureId.get(tr.id) : undefined;
+        if (!clone || clone.readyState !== "live") {
+          clone = tr.clone();
+          clone.enabled = tr.enabled && !this.localMediaFlags.videoMuted;
+          if (tr.id) {
+            this.rawTransmitClonesByCaptureId.set(tr.id, clone);
+          }
+          if (clone.id) {
+            this.rawCameraVideoTrackIds.add(clone.id);
+            this.allowedProcessedVideoTrackIds.delete(clone.id);
+          }
+          this.activeRawTransmitClones.add(clone);
+        } else {
+          clone.enabled = tr.enabled && !this.localMediaFlags.videoMuted;
+        }
+        outVideoTracks.push(clone);
+        clonedAny = true;
+      } else {
+        outVideoTracks.push(tr);
+      }
+    }
+
+    if (!clonedAny) {
+      return sanitized;
+    }
+    return new MediaStream([...sanitized.getAudioTracks(), ...outVideoTracks]);
+  }
+
   public setCameraEffectsRequired(required: boolean): void {
     this.cameraEffectsRequired = required;
     if (required) {
+      this.killAllRawTransmitClonesSynchronously();
       this.trackReplaceGenByTag.set("camera", (this.trackReplaceGenByTag.get("camera") ?? 0) + 1);
       const existingCam = this.localStreams.get("camera");
       if (existingCam) {
@@ -403,6 +507,7 @@ export class MeetClient {
   }
 
   public haltRawCameraVideoImmediately(): Promise<void> {
+    this.killAllRawTransmitClonesSynchronously();
     this.trackReplaceGenByTag.set("camera", (this.trackReplaceGenByTag.get("camera") ?? 0) + 1);
     const existingCam = this.localStreams.get("camera");
     if (existingCam) {
@@ -415,7 +520,6 @@ export class MeetClient {
     if (links.length === 0) {
       return Promise.resolve();
     }
-    // Always evaluate strict processed-video allowlist unconditionally on explicit privacy halt!
     const allowCheck = (tr: MediaStreamTrack | null) =>
       this.isStrictlyCertifiedProcessedVideoTrack(tr);
     return Promise.allSettled(
@@ -477,7 +581,7 @@ export class MeetClient {
   }
 
   public attachLocalStream(tag: StreamKind | string, stream: MediaStream): void {
-    const safe = this.sanitizeOutboundStreamForTag(tag, stream);
+    const safe = this.prepareOutboundStreamForTag(tag, stream);
     if (!safe) return;
     this.localStreams.set(tag, safe);
     this.wakeFastSignaling();
@@ -536,7 +640,7 @@ export class MeetClient {
     const myGen = (this.trackReplaceGenByTag.get(tag) ?? 0) + 1;
     this.trackReplaceGenByTag.set(tag, myGen);
 
-    const initialSafe = this.sanitizeOutboundStreamForTag(tag, newStream);
+    const initialSafe = this.prepareOutboundStreamForTag(tag, newStream);
     if (initialSafe) this.localStreams.set(tag, initialSafe);
 
     const isStillLatest = (): boolean =>
@@ -561,7 +665,7 @@ export class MeetClient {
           if (!isStillLatest()) return;
           if (this.peerLinks.get(peerId) !== link) return;
 
-          const safeStream = this.sanitizeOutboundStreamForTag(tag, newStream);
+          const safeStream = this.prepareOutboundStreamForTag(tag, newStream);
           if (!safeStream) return;
           this.localStreams.set(tag, safeStream);
 
@@ -577,6 +681,7 @@ export class MeetClient {
             if (finalVideoTrack) {
               const ok = await link.replaceTrackForTag(tag, "video", finalVideoTrack, {
                 timeoutMs: this.trackReplaceTimeoutMs,
+                revertTimeoutMs: this.privacyHaltTimeoutMs,
                 isAllowedVideoTrack: allowVideoCheck,
               });
               if (!isStillLatest()) return;
@@ -584,6 +689,7 @@ export class MeetClient {
             } else if (link.hasSenderForTag(tag, "video")) {
               await link.replaceTrackForTag(tag, "video", null, {
                 timeoutMs: this.trackReplaceTimeoutMs,
+                revertTimeoutMs: this.privacyHaltTimeoutMs,
                 isAllowedVideoTrack: allowVideoCheck,
               });
               if (!isStillLatest()) return;
@@ -808,6 +914,7 @@ export class MeetClient {
       link.dispose();
     }
     this.peerLinks.clear();
+    this.killAllRawTransmitClonesSynchronously();
     this.localStreams.clear();
     this.trackReplaceGenByTag.clear();
     this.peerTrackReplaceChain.clear();

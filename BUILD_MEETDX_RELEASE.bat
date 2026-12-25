@@ -24,8 +24,9 @@ cargo install wasm-pack --locked || goto :fail
 
 :check_npm
 if exist "node_modules" goto :check_versions
-echo [INFO] Running npm install...
-call npm install || goto :fail
+echo [INFO] Verifying package-lock.json and running npm ci...
+node scripts\verify-release-metadata.mjs --safety-only --check-lockfile || goto :fail
+call npm ci || goto :fail
 
 :check_versions
 set "VER="
