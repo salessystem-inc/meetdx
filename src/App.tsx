@@ -107,7 +107,11 @@ import {
   type VideoEffectsFailureInfo,
   type VideoEffectsSettings,
 } from "./media/videoEffects/types";
-import { VideoEffectsEngine } from "./media/videoEffects/VideoEffectsEngine";
+import {
+  isCameraRecordingEffectToggleBlocked,
+  resolveSafeOutboundCameraStream,
+  VideoEffectsEngine,
+} from "./media/videoEffects/VideoEffectsEngine";
 import type { CaptureSourceInfo } from "./media/tauriNativeShare";
 import {
   DEFAULT_MAX_HISTORY_ITEMS,
@@ -339,6 +343,7 @@ export const App: React.FC = () => {
   const [processedCameraStream, setProcessedCameraStream] = useState<MediaStream | null>(null);
   const [effectsFailure, setEffectsFailure] = useState<VideoEffectsFailureInfo | null>(null);
   const effectsEngineRef = useRef<VideoEffectsEngine | null>(null);
+  const effectsApplySeqRef = useRef(0);
   const videoEffectsSettingsRef = useRef<VideoEffectsSettings>(videoEffectsSettings);
   const customBackgroundsRef = useRef<CustomBackgroundItem[]>(customBackgrounds);
   videoEffectsSettingsRef.current = videoEffectsSettings;
@@ -493,11 +498,21 @@ export const App: React.FC = () => {
         if (!isEffectActive(curSettings)) {
           return rawStream;
         }
+        const mySeq = ++effectsApplySeqRef.current;
         const eng = effectsEngineRef.current;
-        if (!eng) return rawStream;
-        const processed = await eng.configure(rawStream, curSettings, customBackgroundsRef.current);
-        setProcessedCameraStream(processed);
-        return processed ?? rawStream;
+        const processed = eng
+          ? await eng.configure(rawStream, curSettings, customBackgroundsRef.current)
+          : null;
+        if (effectsApplySeqRef.current === mySeq) {
+          setProcessedCameraStream(processed);
+        }
+        // P1-01 (v0.5.4): NEVER fall back to rawStream when effects are active!
+        const safe = resolveSafeOutboundCameraStream({
+          rawStream,
+          processedStream: processed,
+          effectsActive: true,
+        });
+        return safe ?? new MediaStream(rawStream.getAudioTracks());
       },
       onError: (err) => setError(err.message),
     });
@@ -569,6 +584,9 @@ export const App: React.FC = () => {
    */
   const cleanupCallResources = useCallback(() => {
     // 1. Invalidate call epoch, detach old device-switch queue, and synchronously stop camera/mic tracks
+    effectsApplySeqRef.current += 1;
+    effectsEngineRef.current?.stop();
+    setProcessedCameraStream(null);
     mediaCtrlRef.current?.leaveCall();
 
     // 2. Detach & finalize recording asynchronously (also cancels any in-flight 'starting' recording)
@@ -1057,6 +1075,19 @@ export const App: React.FC = () => {
         callbacks: {
           onFailure: (info) => {
             setEffectsFailure(info);
+            // P1-01 (v0.5.4): If processed stream is unavailable on failure while in call,
+            // immediately push an audio-only safe stream so raw camera pixels NEVER leak!
+            const eng = effectsEngineRef.current;
+            const raw = mediaCtrlRef.current?.stream ?? null;
+            const safeStream = resolveSafeOutboundCameraStream({
+              rawStream: raw,
+              processedStream: eng?.processedStream ?? null,
+              effectsActive: isEffectActive(videoEffectsSettingsRef.current),
+            });
+            setProcessedCameraStream(eng?.processedStream ?? null);
+            if (clientRef.current && safeStream) {
+              void clientRef.current.replaceLocalStreamTracks("camera", safeStream);
+            }
           },
         },
       });
@@ -1069,6 +1100,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const camOff = inCall ? videoMuted : joinMutedVideo;
     if (!isEffectActive(videoEffectsSettings) || camOff || !localCameraStream) {
+      effectsApplySeqRef.current += 1;
       effectsEngineRef.current?.stop();
       setProcessedCameraStream(null);
       if (!isEffectActive(videoEffectsSettings) && effectsFailure?.code !== "SETTINGS_CORRUPTED") {
@@ -1077,23 +1109,31 @@ export const App: React.FC = () => {
       return;
     }
 
-    let cancelled = false;
+    const mySeq = ++effectsApplySeqRef.current;
     const engine = ensureProductionEffectsEngine();
     void engine
       .configure(localCameraStream, videoEffectsSettings, customBackgrounds)
       .then(async (processed) => {
-        if (cancelled) return;
+        if (effectsApplySeqRef.current !== mySeq) return;
         setProcessedCameraStream(processed);
         if (engine.currentPhase === "active") {
           setEffectsFailure(null);
         }
-        if (inCall && clientRef.current && processed) {
-          await clientRef.current.replaceLocalStreamTracks("camera", processed);
+        if (inCall && clientRef.current) {
+          // P1-01 (v0.5.4): ALWAYS resolve via fail-closed privacy guard (audio-only if processed is null!)
+          const safeOutbound = resolveSafeOutboundCameraStream({
+            rawStream: localCameraStream,
+            processedStream: processed,
+            effectsActive: true,
+          });
+          if (safeOutbound) {
+            await clientRef.current.replaceLocalStreamTracks("camera", safeOutbound);
+          }
         }
       });
 
     return () => {
-      cancelled = true;
+      effectsApplySeqRef.current += 1;
     };
   }, [
     inCall,
@@ -1106,10 +1146,18 @@ export const App: React.FC = () => {
     effectsFailure?.code,
   ]);
 
-  const effectiveLocalCameraStream =
-    isEffectActive(videoEffectsSettings) && processedCameraStream
-      ? processedCameraStream
-      : localCameraStream;
+  // P1-01 (v0.5.4): When effects are active, NEVER fall back to raw localCameraStream!
+  const effectiveLocalCameraStream = isEffectActive(videoEffectsSettings)
+    ? processedCameraStream
+    : localCameraStream;
+
+  const isRecordingCamera =
+    (recordingPhase === "recording" || recordingPhase === "starting") && !activeShare;
+
+  const activeAppliedBackgroundId =
+    isEffectActive(videoEffectsSettings) && videoEffectsSettings.effect === "virtual_background"
+      ? videoEffectsSettings.backgroundId
+      : null;
 
   const activeEffectTooltip = useMemo(() => {
     if (!isEffectActive(videoEffectsSettings)) return t("effectsTitle");
@@ -1143,6 +1191,19 @@ export const App: React.FC = () => {
       ...next,
       chromaKey: { ...next.chromaKey },
     };
+
+    // P2-02 (v0.5.4): Prevent toggling none <-> active while recording camera stream
+    if (
+      isCameraRecordingEffectToggleBlocked({
+        isRecordingCamera,
+        currentSettings: videoEffectsSettingsRef.current,
+        nextSettings: normalized,
+      })
+    ) {
+      throw new Error(t("effectsRecordingToggleLocked"));
+    }
+
+    const mySeq = ++effectsApplySeqRef.current;
     videoEffectsSettingsRef.current = normalized;
     setVideoEffectsSettings(normalized);
     setEffectsFailure(null);
@@ -1155,7 +1216,7 @@ export const App: React.FC = () => {
     if (!isEffectActive(normalized) || camOff || !raw) {
       effectsEngineRef.current?.stop();
       setProcessedCameraStream(null);
-      if (inCall && clientRef.current && raw) {
+      if (inCall && clientRef.current && raw && !isEffectActive(normalized)) {
         await clientRef.current.replaceLocalStreamTracks("camera", raw);
       }
       return;
@@ -1163,9 +1224,18 @@ export const App: React.FC = () => {
 
     const engine = ensureProductionEffectsEngine();
     const processed = await engine.configure(raw, normalized, customBackgroundsRef.current);
+    if (effectsApplySeqRef.current !== mySeq) return;
     setProcessedCameraStream(processed);
-    if (inCall && clientRef.current && processed) {
-      await clientRef.current.replaceLocalStreamTracks("camera", processed);
+    if (inCall && clientRef.current) {
+      // P1-01 (v0.5.4): Fail closed to audio-only stream if processed is null (NEVER send raw!)
+      const safeOutbound = resolveSafeOutboundCameraStream({
+        rawStream: raw,
+        processedStream: processed,
+        effectsActive: true,
+      });
+      if (safeOutbound) {
+        await clientRef.current.replaceLocalStreamTracks("camera", safeOutbound);
+      }
     }
   };
 
@@ -1192,11 +1262,19 @@ export const App: React.FC = () => {
     setCustomBackgrounds(await listCustomBackgrounds());
   };
 
+  // P1-02 (v0.5.4): Strictly refuse deleting an in-use background image and NEVER reset effects to "none"!
   const handleDeleteBackgrounds = async (ids: string[]) => {
-    await deleteCustomBackgrounds(ids);
+    const cur = videoEffectsSettingsRef.current;
+    const inUseId =
+      isEffectActive(cur) && cur.effect === "virtual_background" ? cur.backgroundId : null;
+    const deletable = ids.filter((id) => id !== inUseId);
+    if (deletable.length === 0) {
+      throw new Error(t("effectsDeleteBlockedInUse"));
+    }
+    await deleteCustomBackgrounds(deletable);
     setCustomBackgrounds(await listCustomBackgrounds());
-    if (videoEffectsSettingsRef.current.backgroundId && ids.includes(videoEffectsSettingsRef.current.backgroundId)) {
-      await handleApplyVideoEffects({ ...videoEffectsSettingsRef.current, effect: "none", backgroundId: null });
+    if (deletable.length < ids.length) {
+      throw new Error(t("effectsDeleteBlockedInUse"));
     }
   };
 
@@ -1277,14 +1355,22 @@ export const App: React.FC = () => {
 
       let outboundJoinStream: MediaStream | null = camStream;
       if (camStream && !joinMutedVideo && isEffectActive(videoEffectsSettingsRef.current)) {
+        const myJoinEffectsSeq = ++effectsApplySeqRef.current;
         const eng = ensureProductionEffectsEngine();
         const processed = await eng.configure(
           camStream,
           videoEffectsSettingsRef.current,
           customBackgroundsRef.current
         );
-        setProcessedCameraStream(processed);
-        outboundJoinStream = processed ?? camStream;
+        if (effectsApplySeqRef.current === myJoinEffectsSeq) {
+          setProcessedCameraStream(processed);
+        }
+        // P1-01 (v0.5.4): NEVER fall back to raw camStream when effects are enabled!
+        outboundJoinStream = resolveSafeOutboundCameraStream({
+          rawStream: camStream,
+          processedStream: processed,
+          effectsActive: true,
+        });
       }
 
       createFileTransferController(joinEpoch);
@@ -2064,6 +2150,8 @@ export const App: React.FC = () => {
           rawCameraStream={localCameraStream}
           cameraOff={joinMutedVideo}
           appliedSettings={videoEffectsSettings}
+          activeBackgroundId={activeAppliedBackgroundId}
+          isRecordingCamera={false}
           customBackgrounds={customBackgrounds}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -2769,6 +2857,8 @@ export const App: React.FC = () => {
         rawCameraStream={localCameraStream}
         cameraOff={videoMuted}
         appliedSettings={videoEffectsSettings}
+        activeBackgroundId={activeAppliedBackgroundId}
+        isRecordingCamera={isRecordingCamera}
         customBackgrounds={customBackgrounds}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

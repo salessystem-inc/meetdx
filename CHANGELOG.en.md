@@ -4,6 +4,22 @@
 
 # Changelog
 
+## v0.5.4 (2026-12-25)
+Resolved all **2 P1 privacy issues** and **3 P2 quality/architecture issues** from the v0.5.3 review—replacing heuristic person estimation with a real bundled MediaPipe AI segmentation model, enforcing strict audio-only fail-closed video protection, locking deletion of in-use custom backgrounds, harmonizing recording with effect changes, and hardening async generation guards.
+
+### P1 Security & Privacy Fixes
+- **P1-01 Prevent raw camera leakage on processing failure (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`)**: Added `resolveSafeOutboundCameraStream()` and removed all `processed ?? camStream` / `processed ?? rawStream` fallbacks across join, camera switch, mid-call apply, engine sync, failure callbacks, and local preview. Whenever an effect is enabled and no live processed video track exists, MeetDX transmits an audio-only `MediaStream` (0 video tracks) so audio/chat continue without exposing raw camera frames.
+- **P1-02 Protect in-use custom backgrounds from deletion (`src/components/VideoEffectsModal.tsx`, `src/App.tsx`, `src/i18n/messages.ts`, `src/styles.css`)**: Added an **In Use** badge on the active custom background, disabled its individual delete button and batch-select checkbox, and rejected deleting the active background in `handleDeleteBackgrounds()` so deleting images never silently resets effects to `None`.
+
+### P2 Trained AI Model, Recording & Async Generation Fixes
+- **P2-01 Real trained MediaPipe AI person segmentation (`src/media/videoEffects/BackgroundSegmenter.ts`, `scripts/prepare-mediapipe-assets.mjs`, `package.json`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `src-tauri/tauri.conf.json`)**: Replaced the color/ellipse heuristic with `@mediapipe/tasks-vision` (Apache-2.0) + locally bundled `selfie_segmenter.tflite` (Apache-2.0) staged at build time via `npm run prepare:models` (zero runtime CDN calls, GPU->CPU fallback, explicit `result.close()` / `mask.close()`, fail-closed on load error, and zero AI loading in Chroma Key mode).
+- **P2-02 Recording & background effect consistency (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/components/VideoEffectsModal.tsx`, `src/App.tsx`)**: Enabled seamless switching among active effects during camera recording while explicitly locking `None <-> Active` toggles via `isCameraRecordingEffectToggleBlocked()` until recording stops.
+- **P2-03 Strict async generation guards (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/components/VideoEffectsModal.tsx`, `src/App.tsx`)**: Verified `runEpoch` before committing decoded background images or AI masks to shared state, and added monotonic `effectsApplySeqRef` / `previewSeqRef` guards across apply, switch, preview, and call leave.
+
+### CI & Regression Tests (253 Representative-OS Tests / +4)
+- **Vitest unit tests (149 / +4, `src/media/videoEffects/videoEffects.test.ts`)**: Added tests for MediaPipe empty-scene zero-person masks + GPU->CPU fallback + mask disposal, fail-closed model load errors, Canvas/`captureStream` failure audio-only fallback, recording toggle lock rules, and delayed stale background race protection.
+- **Playwright WebRTC E2E (9, `e2e/meeting.spec.ts`)**: Upgraded Video Effects E2E to abort all external internet routes (`page.route`), verify local `selfie_segmenter.tflite` + WASM loading, confirm In-Use custom background delete lock, and inspect actual received pixels on the remote Guest `<video>` frame.
+
 ## v0.5.3 (2026-12-25)
 - **Stabilize Video Effects frame delivery & prevent redundant re-configuration (`src/media/videoEffects/VideoEffectsEngine.ts`, `e2e/meeting.spec.ts`)**:
   - Attached the internal offscreen `<video>` element cleanly off-viewport (`2x2px`, `aria-hidden="true"`) while active and removed it on `stop()`/`dispose()`, ensuring Chromium always decodes live camera frames into `outCanvas` and delivers non-zero video frames to remote WebRTC peers.

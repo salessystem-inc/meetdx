@@ -1,6 +1,6 @@
 {
   "name": "meetdx",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,10 +11,12 @@
     "test:e2e": "playwright test",
     "build:wasm": "wasm-pack build crates/meetdx-core --target web --out-dir ../../src/wasm",
     "build:wasm:release": "wasm-pack build crates/meetdx-core --target web --release --out-dir ../../src/wasm",
+    "prepare:models": "node scripts/prepare-mediapipe-assets.mjs",
     "build": "vite build",
     "tauri": "tauri"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^0.10.18",
     "@tauri-apps/api": "^2.2.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

@@ -1,74 +1,42 @@
-# MeetDX Backgrounds & Effects (Video Effects) Specification (v0.5.3)
+# MeetDX Backgrounds & Effects (Video Effects) Specification (v0.5.4)
 
-## 1. Overview & Design Principles
+## 1. Overview & Privacy Architecture
 
-MeetDX v0.5.3 introduces **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** as free, MIT-licensed open-source features with zero usage caps.
+MeetDX v0.5.4 delivers **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** powered by a real trained neural-network person segmentation model with zero runtime external traffic.
 
-* **100% On-Device Local Processing (Zero External Traffic):** Person segmentation, blur, background compositing, and chroma keying run strictly inside the user's device. Camera frames and custom background images are never sent to external AI APIs or CDNs.
-* **Closed-Network Ready:** All 12 built-in WebP backgrounds are bundled locally (`public/backgrounds/*.webp`), enabling offline and closed-intranet operation.
-* **Zero Idle Overhead:** When effect is set to `None`, no segmenter, canvases, or frame timers are allocated.
-* **Fail-Closed Privacy Protection:** If initialization, mask generation, background loading, processing timeout, or settings parsing fails while an effect is enabled, MeetDX pauses raw camera output with a zero-camera-pixel privacy frame instead of leaking unprocessed video.
-
----
-
-## 2. Feature Specification
-
-### 2-1. Background Blur
-* Three one-click presets: **Light Blur (25%)**, **Standard Blur (55%, Recommended)**, and **Strong Blur (88%)**.
-* `0–100` intensity slider under Advanced Settings synchronized with presets.
-* Portable 2-pass separable sliding-window box blur compatible across desktop WebViews and browsers.
-
-### 2-2. Virtual Backgrounds
-* Aspect-ratio-preserving `cover` crop prevents stretching across any camera resolution.
-* **12 Original Built-in WebP Backgrounds (`public/backgrounds/*.webp`, 52.3 KiB total):**
-  * Business (5): Bright Office, Modern Meeting Room, Executive Reception, Simple Study, Minimal Office
-  * Simple (4): White, Light Gray, Dark Gray, Navy Blue
-  * Gradient (3): Blue Gradient, Green Gradient, MeetDX Brand
-* **Custom Backgrounds:** Supports JPEG, PNG, and WebP (up to 20 MiB per file, up to 50 images, auto-optimized to <= 1920×1080) with file picker, drag-and-drop, batch upload, rename, single delete, and multi-select delete. Stored locally in `<data_dir>/backgrounds/` (Desktop & Portable) or IndexedDB (Web).
-
-### 2-3. Chroma Key (Green Screen)
-* Independent BT.601 YCbCr chroma-distance engine that never initializes or runs AI segmentation.
-* Supports Green (default), Blue, and Custom Color via color picker or mirror-compensated preview eyedropper.
-* Advanced controls: Color Tolerance, Edge Softness, Color Spill Removal, and Reset. Combinable with blur, built-in backgrounds, and custom backgrounds.
-
-### 2-4. Entry Points & Preview/Live Separation
-1. **Lobby Screen:** "Backgrounds & Effects" button on the camera preview stage.
-2. **In-Call Camera Split Menu:** Arrow button beside Camera ON/OFF -> "Backgrounds & Effects" (with active effect indicator & tooltip).
-3. **Devices Settings Modal:** "Backgrounds & Effects" button.
-
-Preview rendering runs in an isolated `VideoEffectsEngine` instance so live transmitted video during a meeting does not change until the user clicks **Apply**.
+* **Trained AI Person Segmentation (MediaPipe `ImageSegmenter` + `selfie_segmenter.tflite`):** Replaced color/ellipse heuristics with Google MediaPipe Tasks Vision (Apache-2.0) running a bundled TFLite Selfie Segmenter model locally via GPU delegate (with automatic local WASM CPU fallback). Empty scenes produce zero hallucinated person masks.
+* **100% On-Device / Zero Runtime CDN:** WASM runtime and `.tflite` weights are staged at build time (`npm run prepare:models`) into `dist/models/mediapipe/` and loaded strictly via local relative URLs (`./models/mediapipe/`). Works completely offline / air-gapped.
+* **Zero Idle Overhead & AI-Free Chroma Key:** Neither MediaPipe JS/WASM nor the `.tflite` model is imported or initialized when effects are `None` or when `Chroma Key` mode is selected.
+* **Strict Fail-Closed Privacy (P1-01 / P1-02):**
+  * Whenever an effect is active and processing cannot produce a live processed video track (Canvas unsupported, `captureStream()` failure, model init failure, missing background, corrupted settings), `resolveSafeOutboundCameraStream()` strips all raw camera video tracks and falls back to an **audio-only** stream instead of leaking unprocessed video.
+  * Currently active custom backgrounds display an **In Use** badge and block both single and batch deletion so deleting an image can never silently disable background effects.
 
 ---
 
-## 3. Quality Profiles & Privacy Disclaimer
+## 2. Feature & Recording Summary
 
-| Quality | Behavior |
-| :--- | :--- |
-| **Auto (Recommended)** | Dynamically scales mask resolution (256×144 down to 112×63) and inference stride (`frameSkip` 1–3) based on measured processing time |
-| **Performance** | Fixed lightweight profile (144×81, `frameSkip=2`, 20fps) |
-| **High Quality** | Fixed high-detail profile (256×144, `frameSkip=1`, 30fps) |
-
-> [!WARNING]
-> **Privacy Limitation Notice**
-> Local person segmentation cannot guarantee 100% concealment of confidential physical items under all lighting or motion conditions. Do not rely on background blur or virtual backgrounds as the sole safeguard for sensitive physical documents.
+* **Background Blur:** Light (25%) / Standard (55%, Recommended) / Strong (88%) presets + `0–100` slider with 2-pass separable box blur and temporal EMA smoothing.
+* **Virtual Backgrounds:** Aspect-ratio-preserving `cover` compositing, 12 original MIT-licensed WebP built-in backgrounds (`public/backgrounds/*.webp`), and up to 50 custom JPEG/PNG/WebP images (20 MiB max, local `<data_dir>/backgrounds/` on Desktop/Portable or IndexedDB on Web).
+* **Chroma Key:** Lightweight BT.601 YCbCr keying with Green/Blue/Custom presets, mirror-compensated preview eyedropper, tolerance/edge-softness/spill-removal sliders, and zero AI overhead.
+* **Recording Consistency (P2-02):** Switching between active effects while recording your camera updates the continuous `outCanvas` recording stream seamlessly; toggling between `None <-> Active` during an active camera recording is explicitly locked to avoid raw video leakage or broken recordings.
 
 ---
 
-## 4. License & Dependency Inventory
+## 3. Model, Dependency & Asset License Inventory
 
-| Component | Type | License | External Calls / Redistribution |
+| Component | Source / Version | License | Notes |
 | :--- | :--- | :--- | :--- |
-| `LocalPersonSegmenterBackend` | In-house TypeScript | MIT | Zero external CDN/model traffic |
-| `ChromaKey` / `BackgroundBlur` / `VideoCompositor` | In-house TypeScript | MIT | Zero third-party dependencies |
-| `public/backgrounds/*.webp` (12 files) | Original project-generated WebP assets | MIT | Commercial use & redistribution permitted |
-| `src-tauri/src/backgrounds.rs` | In-house Rust (std + existing `serde`) | MIT | Zero new Cargo crates added |
+| `@mediapipe/tasks-vision` (JS + WASM) | `^0.10.18` (Google MediaPipe Authors) | Apache-2.0 | Bundled locally into `dist/models/mediapipe/wasm/` at build time (zero runtime CDN) |
+| `selfie_segmenter_landscape.tflite` (fallback: `selfie_segmenter.tflite`) | Google MediaPipe Official Models | Apache-2.0 | Staged & verified (`TFL3` header) at build time into `dist/models/mediapipe/selfie_segmenter.tflite` |
+| `public/backgrounds/*.webp` (12 files) | Original MeetDX assets | MIT | Commercial use & redistribution permitted |
+| `ChromaKey` / `BackgroundBlur` / `VideoCompositor` / `src-tauri/src/backgrounds.rs` | In-house MeetDX code | MIT | Zero external network traffic |
 
 ---
 
-## 5. Platform Verification Matrix
+## 4. Platform Verification Matrix
 
-| Platform | Implementation | Verification Status in v0.5.3 |
-| :--- | :--- | :--- |
-| **Ubuntu Linux + Chromium (Playwright)** | Canvas 2D + `captureStream()` + WebRTC `replaceTrack()` | Automated CI E2E (including zero-external-request check) |
-| **Windows / macOS / Linux Desktop (Tauri)** | WebView + Rust local `backgrounds.rs` | Rust unit tests run on 3-OS CI; physical camera FPS/CPU benchmarks not yet measured |
-| **Chrome / Edge / Firefox / Safari / Mobile** | Standard Canvas 2D / `captureStream()` / IndexedDB | Cross-browser physical device QA & long-duration benchmarks not yet measured |
+| Platform | Verification Status in v0.5.4 |
+| :--- | :--- |
+| **Ubuntu Linux + Chromium (Playwright CI)** | Verified via automated E2E with all external internet routes aborted (`page.route`), confirming local `selfie_segmenter.tflite` loading, In-Use delete lock, and remote `<video>` pixel color inspection |
+| **Windows / macOS / Linux Physical Cameras & Benchmarks** | Rust unit tests and installers run on 3-OS CI; physical camera side-by-side visual comparisons and CPU/RAM/FPS benchmarks are not yet measured |
+| **Firefox / Safari / Mobile Physical Devices** | Standard Web API compatible design; physical cross-browser long-run QA not yet executed |

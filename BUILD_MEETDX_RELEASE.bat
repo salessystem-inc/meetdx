@@ -44,6 +44,8 @@ call "%~dp0test_all.bat" --no-pause || goto :fail
 
 echo.
 echo [Step 2/4] Building Rust WASM core and Web UI (release)...
+call npm run prepare:models
+if errorlevel 1 exit /b 1
 call npm run build:wasm:release || goto :fail
 call npm run build || goto :fail
 

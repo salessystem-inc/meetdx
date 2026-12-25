@@ -74,6 +74,8 @@ goto :success
 :do_build_web
 echo.
 echo --- Building Web Edition (WASM + Static UI + PHP API) ---
+call npm run prepare:models
+if errorlevel 1 exit /b 1
 call npm run build:wasm:release || exit /b 1
 call npm run build || exit /b 1
 

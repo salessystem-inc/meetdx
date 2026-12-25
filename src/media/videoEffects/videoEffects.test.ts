@@ -12,7 +12,9 @@ import {
 } from "./BackgroundImageStore";
 import {
   BackgroundSegmenter,
-  LocalPersonSegmenterBackend,
+  MediaPipePersonSegmenterBackend,
+  refineConfidenceMaskToUint8,
+  selectPersonMaskIndex,
   type SegmentationBackend,
 } from "./BackgroundSegmenter";
 import { BUILTIN_BACKGROUNDS, isLocalOnlyAssetUrl } from "./builtinBackgrounds";
@@ -28,8 +30,12 @@ import {
   type VideoEffectsSettings,
 } from "./types";
 import { compositeVideoFrameRgba } from "./VideoCompositor";
-import { VideoEffectsEngine } from "./VideoEffectsEngine";
-import { computeCoverCropRect } from "./VirtualBackground";
+import {
+  isCameraRecordingEffectToggleBlocked,
+  resolveSafeOutboundCameraStream,
+  VideoEffectsEngine,
+} from "./VideoEffectsEngine";
+import { computeCoverCropRect, VirtualBackgroundCache, type DecodedBackgroundRgba } from "./VirtualBackground";
 
 function makeSolidRgba(w: number, h: number, r: number, g: number, b: number): Uint8ClampedArray {
   const buf = new Uint8ClampedArray(w * h * 4);
@@ -42,8 +48,8 @@ function makeSolidRgba(w: number, h: number, r: number, g: number, b: number): U
   return buf;
 }
 
-describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)", () => {
-  it("maps blur presets <-> intensity sliders and visibly blurs high-frequency backgrounds while keeping sharp foreground", () => {
+describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed Privacy)", () => {
+  it("maps blur presets <-> intensity sliders and visibly blurs high-frequency backgrounds", () => {
     expect(blurPresetToIntensity("light")).toBe(25);
     expect(blurPresetToIntensity("standard")).toBe(55);
     expect(blurPresetToIntensity("strong")).toBe(88);
@@ -52,7 +58,6 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
     expect(blurIntensityToPreset(90)).toBe("strong");
     expect(blurRadiusForIntensity(88, 640)).toBeGreaterThan(blurRadiusForIntensity(25, 640));
 
-    // Create 32x32 checkerboard background -> box blur must dramatically reduce adjacent-pixel contrast
     const w = 32;
     const h = 32;
     const checker = new Uint8ClampedArray(w * h * 4);
@@ -67,16 +72,15 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
       }
     }
     const blurred = applySeparableBoxBlur(checker, w, h, 3, 2);
-    const center = ((16 * w) + 16) * 4;
+    const center = (16 * w + 16) * 4;
     expect(blurred[center]).toBeGreaterThan(90);
     expect(blurred[center]).toBeLessThan(170);
   });
 
-  it("Chroma Key removes green/blue background, suppresses green color spill, and works with ZERO AI initialization", async () => {
+  it("Chroma Key removes green/blue background, suppresses green color spill, and NEVER loads AI model", async () => {
     const w = 16;
     const h = 16;
-    const frame = makeSolidRgba(w, h, 0, 180, 60); // Green screen background
-    // Center 4x4 red/skin-like foreground person
+    const frame = makeSolidRgba(w, h, 0, 180, 60);
     for (let y = 6; y < 10; y += 1) {
       for (let x = 6; x < 10; x += 1) {
         const p = (y * w + x) * 4;
@@ -85,7 +89,6 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
         frame[p + 2] = 120;
       }
     }
-    // Edge pixel with green spill (red=120, green=175, blue=110)
     const spillIdx = (6 * w + 5) * 4;
     frame[spillIdx] = 120;
     frame[spillIdx + 1] = 175;
@@ -93,24 +96,19 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
 
     const despilled = new Uint8ClampedArray(frame);
     const mask = computeChromaKeyMask(frame, w, h, createDefaultChromaKeySettings(), undefined, despilled);
-
-    // Corner green background keyed out (alpha === 0)
     expect(mask[0]).toBe(0);
-    // Center person preserved (alpha === 255)
     expect(mask[7 * w + 7]).toBe(255);
-    // Green spill reduced on fringe pixel
     expect(despilled[spillIdx + 1]).toBeLessThan(frame[spillIdx + 1]);
 
-    // Verify Chroma Key mode in VideoEffectsEngine NEVER initializes AI segmenter!
     const initSpy = vi.fn(async () => {});
-    const fakeAiBackend: SegmentationBackend = {
+    const spyAi: SegmentationBackend = {
       name: "spy-ai",
       init: initSpy,
       segment: vi.fn(() => null),
       dispose: vi.fn(),
     };
-    const engine = new VideoEffectsEngine({ segmenterBackend: fakeAiBackend });
-    const bgRgba = makeSolidRgba(w, h, 20, 40, 200); // Blue virtual background
+    const engine = new VideoEffectsEngine({ segmenterBackend: spyAi });
+    const bgRgba = makeSolidRgba(w, h, 20, 40, 200);
     const chromaSettings: VideoEffectsSettings = {
       ...createDefaultVideoEffectsSettings(),
       effect: "virtual_background",
@@ -118,7 +116,6 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
       detectionMode: "chroma_key",
     };
     await engine.configure(null, chromaSettings);
-    // Directly invoke RGBA compositor via engine settings by temporarily setting settings
     const out = compositeVideoFrameRgba({
       foregroundRgba: frame,
       width: w,
@@ -126,7 +123,6 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
       settings: chromaSettings,
       backgroundRgba: bgRgba,
     });
-    // Corner pixel replaced by blue virtual background (b=200), center remains person (r=210)
     expect(out[2]).toBe(200);
     expect(out[(7 * w + 7) * 4]).toBe(210);
     expect(initSpy).not.toHaveBeenCalled();
@@ -140,28 +136,23 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
     for (let y = 0; y < h; y += 1) {
       for (let x = 0; x < w; x += 1) {
         const p = (y * w + x) * 4;
-        // Left half red (#e02020), Right half blue (#2020e0)
         frame[p] = x < 5 ? 0xe0 : 0x20;
         frame[p + 1] = 0x20;
         frame[p + 2] = x < 5 ? 0x20 : 0xe0;
         frame[p + 3] = 255;
       }
     }
-    // Unmirrored click on left (x=0.1) -> red
     expect(sampleChromaColorFromRgba(frame, w, h, 0.1, 0.5, false)).toBe("#e02020");
-    // Mirrored click on left (x=0.1) corresponds to raw right half -> blue!
     expect(sampleChromaColorFromRgba(frame, w, h, 0.1, 0.5, true)).toBe("#2020e0");
   });
 
   it("computes aspect-ratio-preserving cover crop rectangles without stretching", () => {
-    // 16:9 image into 4:3 target -> crops width symmetrically
     const wideTo43 = computeCoverCropRect(1600, 900, 800, 600);
     expect(wideTo43.sy).toBe(0);
     expect(wideTo43.sh).toBe(900);
     expect(wideTo43.sw).toBeCloseTo(1200, 1);
     expect(wideTo43.sx).toBeCloseTo(200, 1);
 
-    // Portrait 9:16 image into 16:9 target -> crops height symmetrically
     const tallTo169 = computeCoverCropRect(900, 1600, 1280, 720);
     expect(tallTo169.sx).toBe(0);
     expect(tallTo169.sw).toBe(900);
@@ -169,7 +160,7 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
     expect(tallTo169.sy).toBeCloseTo((1600 - 506.25) / 2, 1);
   });
 
-  it("ships 12 local built-in WebP backgrounds and strictly rejects external CDN URLs", () => {
+  it("ships 12 local built-in WebP backgrounds and strictly rejects external CDN URLs for model & WASM", () => {
     expect(BUILTIN_BACKGROUNDS.length).toBe(12);
     for (const bg of BUILTIN_BACKGROUNDS) {
       expect(bg.url.startsWith("./backgrounds/")).toBe(true);
@@ -182,43 +173,300 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
     expect(isLocalOnlyAssetUrl("./../secret.png")).toBe(false);
     expect(isLocalOnlyAssetUrl("data:image/png;base64,iVBORw0KGgo=")).toBe(true);
 
-    // BackgroundSegmenter rejects external CDN model URLs at construction time!
     expect(
       () => new BackgroundSegmenter({ localModelUrl: "https://cdn.jsdelivr.net/mediapipe/selfie.tflite" })
     ).toThrow("External CDN");
+    expect(
+      () => new BackgroundSegmenter({ localWasmDirUrl: "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm" })
+    ).toThrow("External CDN");
   });
 
-  it("LocalPersonSegmenterBackend preserves center skin-tone person and suppresses corner background", async () => {
-    const backend = new LocalPersonSegmenterBackend();
+  it("P2-01 (v0.5.4): MediaPipePersonSegmenterBackend uses trained confidence masks, creates ZERO fake person blob in empty scenes, falls back GPU->CPU, and closes native masks", async () => {
+    expect(selectPersonMaskIndex(1, [])).toBe(0);
+    expect(selectPersonMaskIndex(2, ["background", "person"])).toBe(1);
+    expect(selectPersonMaskIndex(2, ["selfie", "background"])).toBe(0);
+
+    const w = 16;
+    const h = 16;
+    let maskCloseCount = 0;
+    let resultCloseCount = 0;
+    let currentConfidence = new Float32Array(w * h); // All 0.0 -> empty scene!
+
+    const createFromOptionsSpy = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("WebGL GPU delegate unavailable in headless"))
+      .mockResolvedValueOnce({
+        getLabels: () => ["background", "person"],
+        segmentForVideo: vi.fn(() => ({
+          confidenceMasks: [
+            {
+              width: w,
+              height: h,
+              getAsFloat32Array: () => new Float32Array(w * h).fill(1.0),
+              close: () => { maskCloseCount += 1; },
+            },
+            {
+              width: w,
+              height: h,
+              getAsFloat32Array: () => currentConfidence,
+              close: () => { maskCloseCount += 1; },
+            },
+          ],
+          close: () => { resultCloseCount += 1; },
+        })),
+        close: vi.fn(),
+      });
+
+    const backend = new MediaPipePersonSegmenterBackend({
+      visionLoader: async () => ({
+        FilesetResolver: { forVisionTasks: vi.fn(async () => ({ wasm: "local" })) },
+        ImageSegmenter: { createFromOptions: createFromOptionsSpy },
+      }),
+    });
+
     await backend.init();
+    // Confirmed GPU attempt -> clean local WASM CPU fallback (2 calls)
+    expect(createFromOptionsSpy).toHaveBeenCalledTimes(2);
 
-    const w = 64;
-    const h = 36;
-    const frame = makeSolidRgba(w, h, 235, 240, 245); // Light office wall
-    // Draw skin-toned head & dark shirt in center
-    for (let y = 7; y < 17; y += 1) {
-      for (let x = 26; x < 38; x += 1) {
+    // 1. Empty uniform scene with white center object -> trained model outputs 0.0 -> ZERO hallucinated person pixels!
+    const emptyWithBox = makeSolidRgba(w, h, 180, 180, 180);
+    for (let y = 6; y < 10; y += 1) {
+      for (let x = 6; x < 10; x += 1) {
         const p = (y * w + x) * 4;
-        frame[p] = 215;
-        frame[p + 1] = 165;
-        frame[p + 2] = 138;
+        emptyWithBox[p] = 255;
+        emptyWithBox[p + 1] = 255;
+        emptyWithBox[p + 2] = 255;
       }
     }
-    for (let y = 17; y < 35; y += 1) {
-      for (let x = 20; x < 44; x += 1) {
-        const p = (y * w + x) * 4;
-        frame[p] = 45;
-        frame[p + 1] = 55;
-        frame[p + 2] = 85;
+    const emptyMask = backend.segment(emptyWithBox, w, h);
+    const nonZeroInEmpty = emptyMask.reduce((acc, v) => acc + (v > 0 ? 1 : 0), 0);
+    expect(nonZeroInEmpty).toBe(0);
+    expect(resultCloseCount).toBe(1);
+    expect(maskCloseCount).toBe(2);
+
+    // 2. Person present in center-right (0.96 confidence) -> isolated cleanly without touching left background!
+    currentConfidence = new Float32Array(w * h);
+    for (let y = 4; y < 14; y += 1) {
+      for (let x = 8; x < 14; x += 1) {
+        currentConfidence[y * w + x] = 0.96;
       }
     }
+    const personMask = backend.segment(emptyWithBox, w, h);
+    expect(personMask[8 * w + 10]).toBeGreaterThan(180);
+    expect(personMask[2 * w + 2]).toBe(0);
 
-    const mask = backend.segment(frame, w, h);
-    expect(mask.length).toBe(w * h);
-    // Face center high foreground confidence, top-left corner background
-    expect(mask[12 * w + 32]).toBeGreaterThan(200);
-    expect(mask[1 * w + 1]).toBeLessThan(40);
+    // Also verify refineConfidenceMaskToUint8 directly preserves zero-person empty scenes
+    const refined = refineConfidenceMaskToUint8({
+      confidence: new Float32Array(w * h).fill(0.05),
+      srcW: w,
+      srcH: h,
+      dstW: w,
+      dstH: h,
+      prevMask: null,
+    });
+    expect(refined.mask.every((v) => v === 0)).toBe(true);
+
     backend.dispose();
+  });
+
+  it("P2-01 (v0.5.4): model initialization failure NEVER falls back to heuristics or raw video", async () => {
+    const failingMediaPipe = new MediaPipePersonSegmenterBackend({
+      visionLoader: async () => {
+        throw new Error("Missing local selfie_segmenter.tflite");
+      },
+    });
+    const seg = new BackgroundSegmenter({ backend: failingMediaPipe });
+    await expect(seg.ensureInitialized()).rejects.toThrow("selfie_segmenter.tflite");
+    expect(seg.isInitialized).toBe(false);
+    seg.dispose();
+  });
+
+  it("P1-01 (v0.5.4): Canvas/captureStream failure NEVER falls back to raw camera video (returns audio-only stream with 0 video tracks)", async () => {
+    const fakeAudioTrack = { kind: "audio", id: "mic-1", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+    const fakeRawVideoTrack = { kind: "video", id: "raw-cam-1", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+
+    // Minimal MediaStream polyfill for Node/Vitest environment
+    const OrigMediaStream = globalThis.MediaStream;
+    class FakeMediaStream {
+      private tracks: MediaStreamTrack[];
+      constructor(tracks: MediaStreamTrack[] = []) {
+        this.tracks = [...tracks];
+      }
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+    }
+    (globalThis as unknown as { MediaStream: typeof FakeMediaStream }).MediaStream = FakeMediaStream;
+
+    try {
+      const rawStream = new FakeMediaStream([fakeRawVideoTrack, fakeAudioTrack]) as unknown as MediaStream;
+
+      // 1. Engine in headless Node (document === undefined -> CANVAS_UNSUPPORTED) returns null & enters failed_closed
+      const failures: string[] = [];
+      const engine = new VideoEffectsEngine({
+        callbacks: { onFailure: (f) => failures.push(f.code) },
+      });
+      const processed = await engine.configure(rawStream, {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "builtin_grad_meetdx",
+      });
+      expect(processed).toBeNull();
+      expect(engine.currentPhase).toBe("failed_closed");
+      expect(failures).toEqual(["CANVAS_UNSUPPORTED"]);
+
+      // 2. Authoritative privacy guard MUST strip raw video and preserve audio only!
+      const outbound = resolveSafeOutboundCameraStream({
+        rawStream,
+        processedStream: processed,
+        effectsActive: true,
+      });
+      expect(outbound).not.toBeNull();
+      expect(outbound).not.toBe(rawStream);
+      expect(outbound!.getVideoTracks().length).toBe(0);
+      expect(outbound!.getAudioTracks().map((t) => t.id)).toEqual(["mic-1"]);
+
+      // 3. Even if processedStream had an ended video track (e.g. captureStream track died), still strips raw video!
+      const deadProcessed = new FakeMediaStream([
+        { kind: "video", id: "dead-canvas-v", readyState: "ended", enabled: true } as unknown as MediaStreamTrack,
+      ]) as unknown as MediaStream;
+      const outboundAfterDead = resolveSafeOutboundCameraStream({
+        rawStream,
+        processedStream: deadProcessed,
+        effectsActive: true,
+      });
+      expect(outboundAfterDead!.getVideoTracks().length).toBe(0);
+      expect(outboundAfterDead!.getAudioTracks().length).toBe(1);
+
+      // 4. Only when effectsActive === false does it return rawStream!
+      expect(
+        resolveSafeOutboundCameraStream({ rawStream, processedStream: null, effectsActive: false })
+      ).toBe(rawStream);
+
+      engine.dispose();
+    } finally {
+      (globalThis as unknown as { MediaStream: typeof MediaStream }).MediaStream = OrigMediaStream;
+    }
+  });
+
+  it("P2-02 (v0.5.4): camera recording blocks none<->active effect toggle while allowing seamless active->active switches", () => {
+    const noneSettings = createDefaultVideoEffectsSettings();
+    const blurSettings: VideoEffectsSettings = { ...noneSettings, effect: "blur", blurPreset: "standard" };
+    const vbgSettings: VideoEffectsSettings = {
+      ...noneSettings,
+      effect: "virtual_background",
+      backgroundId: "builtin_grad_meetdx",
+    };
+
+    // Not recording -> all transitions allowed
+    expect(isCameraRecordingEffectToggleBlocked({ isRecordingCamera: false, currentSettings: noneSettings, nextSettings: blurSettings })).toBe(false);
+    expect(isCameraRecordingEffectToggleBlocked({ isRecordingCamera: false, currentSettings: blurSettings, nextSettings: noneSettings })).toBe(false);
+
+    // Recording camera with effect active -> switching blur <-> virtual_background allowed (same outCanvas track!)
+    expect(isCameraRecordingEffectToggleBlocked({ isRecordingCamera: true, currentSettings: blurSettings, nextSettings: vbgSettings })).toBe(false);
+    // Recording camera with effect active -> disabling to "none" BLOCKED!
+    expect(isCameraRecordingEffectToggleBlocked({ isRecordingCamera: true, currentSettings: blurSettings, nextSettings: noneSettings })).toBe(true);
+    // Recording camera without effect -> enabling effect mid-recording BLOCKED!
+    expect(isCameraRecordingEffectToggleBlocked({ isRecordingCamera: true, currentSettings: noneSettings, nextSettings: blurSettings })).toBe(true);
+  });
+
+  it("P2-03 (v0.5.4): delayed stale background image load resolving AFTER a newer selection NEVER overwrites newer background", async () => {
+    let resolveSlowBg!: (val: DecodedBackgroundRgba) => void;
+    const slowBgPromise = new Promise<DecodedBackgroundRgba>((resolve) => {
+      resolveSlowBg = resolve;
+    });
+    const fastBgRgba: DecodedBackgroundRgba = {
+      rgba: makeSolidRgba(16, 16, 10, 20, 240), // Blue (newer B)
+      width: 16,
+      height: 16,
+    };
+    const slowBgRgba: DecodedBackgroundRgba = {
+      rgba: makeSolidRgba(16, 16, 240, 20, 10), // Red (stale A)
+      width: 16,
+      height: 16,
+    };
+
+    const fakeBgCache = {
+      loadRgba: vi.fn((url: string) => {
+        if (url.includes("biz_bright_office")) {
+          return slowBgPromise;
+        }
+        return Promise.resolve(fastBgRgba);
+      }),
+      clear: vi.fn(),
+    } as unknown as VirtualBackgroundCache;
+
+    // Minimal DOM/Canvas mocks so configure() reaches bgCache.loadRgba()!
+    const OrigDoc = globalThis.document;
+    const OrigMediaStream = globalThis.MediaStream;
+    const liveTrack = { kind: "video", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ width: 16, height: 16 }) };
+    class FakeMS {
+      constructor(public tracks: unknown[] = []) {}
+      getVideoTracks() { return this.tracks; }
+      getAudioTracks() { return []; }
+      removeTrack() {}
+      addTrack() {}
+    }
+    const fakeCtx = {
+      save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+      fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+      getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 0, 180, 60) })),
+    };
+    const fakeDoc = {
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn((tag: string) => {
+        if (tag === "canvas") {
+          return {
+            width: 16,
+            height: 16,
+            getContext: () => fakeCtx,
+            captureStream: () => new FakeMS([liveTrack]),
+          };
+        }
+        return {
+          muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+          isConnected: true, readyState: 0, videoWidth: 0, videoHeight: 0,
+          setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
+        };
+      }),
+    };
+    (globalThis as unknown as { document: unknown }).document = fakeDoc;
+    (globalThis as unknown as { MediaStream: unknown }).MediaStream = FakeMS;
+
+    try {
+      const engine = new VideoEffectsEngine({ bgCache: fakeBgCache });
+      const rawStream = new FakeMS([liveTrack]) as unknown as MediaStream;
+
+      // 1. Start slow Background A (Red)
+      const pSlow = engine.configure(rawStream, {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "builtin_biz_bright_office",
+        detectionMode: "chroma_key",
+      });
+      await Promise.resolve();
+
+      // 2. Immediately switch to fast Background B (Blue) -> resolves first!
+      const resFast = await engine.configure(rawStream, {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "builtin_grad_blue",
+        detectionMode: "chroma_key",
+      });
+      expect(resFast).not.toBeNull();
+      expect(engine.activeBackgroundDebugInfo?.firstPixel).toEqual([10, 20, 240, 255]);
+
+      // 3. Stale slow Background A (Red) finally resolves -> MUST be discarded & NOT overwrite Blue!
+      resolveSlowBg(slowBgRgba);
+      const resSlow = await pSlow;
+      expect(resSlow).toBeNull();
+      expect(engine.activeBackgroundDebugInfo?.firstPixel).toEqual([10, 20, 240, 255]);
+
+      engine.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = OrigDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+    }
   });
 
   it("fails closed when AI mask is unavailable or virtual background image is missing (NEVER outputs raw frame)", () => {
@@ -304,21 +552,18 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
     const initialW = perf.profile.maskWidth;
     expect(initialW).toBe(192);
 
-    // 10 consecutive slow frames (50ms total > 85% of 41.6ms budget) -> auto downgrade!
     for (let i = 0; i < 10; i += 1) {
       perf.recordFrameTiming(38, 12, 1000 + i * 50);
     }
     expect(perf.profile.maskWidth).toBeLessThan(initialW);
     expect(perf.profile.frameSkip).toBeGreaterThanOrEqual(2);
 
-    // 50 consecutive fast frames (4ms total) -> recovers upward!
     const degradedW = perf.profile.maskWidth;
     for (let i = 0; i < 50; i += 1) {
       perf.recordFrameTiming(2, 2, 2000 + i * 33);
     }
     expect(perf.profile.maskWidth).toBeGreaterThan(degradedW);
 
-    // Fixed Performance mode locks lightweight tier
     perf.setQualityMode("performance");
     expect(perf.profile.maskWidth).toBe(144);
     expect(perf.profile.frameSkip).toBe(2);
@@ -365,14 +610,11 @@ describe("MeetDX v0.5.0 Video Effects Engine (100% Local & Privacy Fail-Closed)"
     };
 
     const engine = new VideoEffectsEngine({ segmenterBackend: failingBackend });
-    // Configure settings directly via internal test path: simulate failure via processSingleRgbaFrame
-    const settings: VideoEffectsSettings = {
+    await engine.configure(null, {
       ...createDefaultVideoEffectsSettings(),
       effect: "blur",
       detectionMode: "ai",
-    };
-    await engine.configure(null, settings);
-    // Trigger fail-closed on explicit crash
+    });
     await expect(
       engine.processSingleRgbaFrame(makeSolidRgba(32, 18, 120, 120, 120), 32, 18)
     ).rejects.toThrow("segmentation crash");

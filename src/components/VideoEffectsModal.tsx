@@ -15,7 +15,10 @@ import {
   type ProcessingQualityMode,
   type VideoEffectsSettings,
 } from "../media/videoEffects/types";
-import { VideoEffectsEngine } from "../media/videoEffects/VideoEffectsEngine";
+import {
+  isCameraRecordingEffectToggleBlocked,
+  VideoEffectsEngine,
+} from "../media/videoEffects/VideoEffectsEngine";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -36,6 +39,8 @@ export interface VideoEffectsModalProps {
   rawCameraStream: MediaStream | null;
   cameraOff: boolean;
   appliedSettings: VideoEffectsSettings;
+  activeBackgroundId?: string | null;
+  isRecordingCamera?: boolean;
   customBackgrounds: ReadonlyArray<CustomBackgroundItem>;
   t: (key: MessageKey, params?: Record<string, string | number>) => string;
   onClose: () => void;
@@ -68,6 +73,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   rawCameraStream,
   cameraOff,
   appliedSettings,
+  activeBackgroundId = null,
+  isRecordingCamera = false,
   customBackgrounds,
   t,
   onClose,
@@ -94,6 +101,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const previewEngineRef = useRef<VideoEffectsEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
+  const previewSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) {
@@ -130,13 +138,15 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       return;
     }
 
-    let cancelled = false;
+    const myPreviewSeq = ++previewSeqRef.current;
     if (!previewEngineRef.current) {
       previewEngineRef.current = new VideoEffectsEngine({
         isPreview: true,
         callbacks: {
           onFailure: (info) => {
-            if (!cancelled) setLocalError(info.message);
+            if (previewSeqRef.current === myPreviewSeq) {
+              setLocalError(info.message);
+            }
           },
         },
       });
@@ -144,10 +154,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     const engine = previewEngineRef.current;
     engine.setCustomBackgrounds(customBackgrounds);
     void engine.configure(rawCameraStream, draft, customBackgrounds).then((out) => {
-      if (!cancelled) setPreviewStream(out);
+      if (previewSeqRef.current !== myPreviewSeq) return;
+      setPreviewStream(out);
     });
     return () => {
-      cancelled = true;
+      previewSeqRef.current += 1;
     };
   }, [open, cameraOff, rawCameraStream, draft, customBackgrounds]);
 
@@ -269,25 +280,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
   const handleDeleteOne = async (bgId: string, ev: React.MouseEvent) => {
     ev.stopPropagation();
+    if (activeBackgroundId && bgId === activeBackgroundId) {
+      setLocalError(t("effectsDeleteBlockedInUse"));
+      return;
+    }
     try {
       await onDeleteBackgrounds([bgId]);
       setSelectedBgIds((prev) => prev.filter((x) => x !== bgId));
-      setDraft((prev) => (prev.backgroundId === bgId ? { ...prev, effect: "none", backgroundId: null } : prev));
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleDeleteSelectedBatch = async () => {
-    if (selectedBgIds.length === 0) return;
-    const toDelete = [...selectedBgIds];
-    try {
-      await onDeleteBackgrounds(toDelete);
-      setSelectedBgIds([]);
-      setSelectMode(false);
+      // Only update local modal draft if the user was previewing the deleted non-active image
       setDraft((prev) =>
-        prev.backgroundId && toDelete.includes(prev.backgroundId)
-          ? { ...prev, effect: "none", backgroundId: null }
+        prev.backgroundId === bgId
+          ? { ...appliedSettings, chromaKey: { ...appliedSettings.chromaKey } }
           : prev
       );
     } catch (err) {
@@ -295,7 +298,39 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
   };
 
+  const handleDeleteSelectedBatch = async () => {
+    const deletable = selectedBgIds.filter((id) => id !== activeBackgroundId);
+    if (deletable.length === 0) {
+      if (selectedBgIds.length > 0) {
+        setLocalError(t("effectsDeleteBlockedInUse"));
+      }
+      return;
+    }
+    try {
+      await onDeleteBackgrounds(deletable);
+      setSelectedBgIds([]);
+      setSelectMode(false);
+      setDraft((prev) =>
+        prev.backgroundId && deletable.includes(prev.backgroundId)
+          ? { ...appliedSettings, chromaKey: { ...appliedSettings.chromaKey } }
+          : prev
+      );
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const recordingToggleBlocked = isCameraRecordingEffectToggleBlocked({
+    isRecordingCamera,
+    currentSettings: appliedSettings,
+    nextSettings: draft,
+  });
+
   const handleApplyClick = async () => {
+    if (recordingToggleBlocked) {
+      setLocalError(t("effectsRecordingToggleLocked"));
+      return;
+    }
     setLocalError("");
     setApplying(true);
     try {
@@ -463,9 +498,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
                 {customBackgrounds.map((bg) => {
                   const selected = draft.effect === "virtual_background" && draft.backgroundId === bg.id;
-                  const checkedForDelete = selectedBgIds.includes(bg.id);
+                  const inUse = Boolean(activeBackgroundId && bg.id === activeBackgroundId);
+                  const checkedForDelete = !inUse && selectedBgIds.includes(bg.id);
                   return (
-                    <div key={bg.id} className={`effect-card effect-card--wrap${selected ? " is-selected" : ""}`} data-testid={`effect-card-custom-${bg.id}`} title={bg.name}>
+                    <div key={bg.id} className={`effect-card effect-card--wrap${selected ? " is-selected" : ""}${inUse ? " is-in-use" : ""}`} data-testid={`effect-card-custom-${bg.id}`} title={bg.name}>
                       <button
                         type="button"
                         role="radio"
@@ -473,6 +509,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         className="effect-card-hit"
                         onClick={() => {
                           if (selectMode) {
+                            if (inUse) {
+                              setLocalError(t("effectsDeleteBlockedInUse"));
+                              return;
+                            }
                             setSelectedBgIds((prev) => prev.includes(bg.id) ? prev.filter((x) => x !== bg.id) : [...prev, bg.id]);
                           } else {
                             handleSelectBackground(bg.id);
@@ -482,19 +522,37 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         <img src={bg.dataUrl} alt={bg.name} className="effect-card-img" />
                         <span className="effect-card-label">{bg.name}</span>
                       </button>
+                      {inUse && (
+                        <span className="effect-in-use-badge" data-testid="effect-in-use-badge">
+                          {t("effectsInUseBadge")}
+                        </span>
+                      )}
                       {selectMode ? (
                         <input
                           type="checkbox"
                           className="effect-card-select-chk"
                           checked={checkedForDelete}
-                          onChange={() => setSelectedBgIds((prev) => prev.includes(bg.id) ? prev.filter((x) => x !== bg.id) : [...prev, bg.id])}
+                          disabled={inUse}
+                          title={inUse ? t("effectsDeleteBlockedInUse") : undefined}
+                          onChange={() => {
+                            if (inUse) return;
+                            setSelectedBgIds((prev) => prev.includes(bg.id) ? prev.filter((x) => x !== bg.id) : [...prev, bg.id]);
+                          }}
                         />
                       ) : (
                         <div className="effect-card-hover-actions">
                           <button type="button" className="effect-mini-btn" title={t("effectsRenameImage")} aria-label={t("effectsRenameImage")} onClick={(e) => void handleRenameClick(bg, e)}>
                             <EditIcon size={11} />
                           </button>
-                          <button type="button" className="effect-mini-btn" title={t("effectsDeleteImage")} aria-label={t("effectsDeleteImage")} onClick={(e) => void handleDeleteOne(bg.id, e)}>
+                          <button
+                            type="button"
+                            className="effect-mini-btn"
+                            data-testid={`effect-delete-custom-${bg.id}`}
+                            disabled={inUse}
+                            title={inUse ? t("effectsDeleteBlockedInUse") : t("effectsDeleteImage")}
+                            aria-label={inUse ? t("effectsDeleteBlockedInUse") : t("effectsDeleteImage")}
+                            onClick={(e) => void handleDeleteOne(bg.id, e)}
+                          >
                             <TrashIcon size={11} />
                           </button>
                         </div>
@@ -633,6 +691,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
           </div>
         </div>
 
+        {isRecordingCamera && (
+          <div className="banner info" data-testid="effects-recording-lock-banner">
+            {t("effectsRecordingToggleLocked")}
+          </div>
+        )}
         {localError && <div className="banner error">{localError}</div>}
 
         <div className="modal-footer modal-footer--split">
@@ -644,7 +707,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
             <button type="button" data-testid="effects-cancel-btn" onClick={requestClose} disabled={applying}>
               {t("cancel")}
             </button>
-            <button type="button" className="primary" data-testid="effects-apply-btn" onClick={() => void handleApplyClick()} disabled={applying}>
+            <button type="button" className="primary" data-testid="effects-apply-btn" onClick={() => void handleApplyClick()} disabled={applying || recordingToggleBlocked}>
               <CheckIcon size={15} />
               {t("effectsApply")}
             </button>

@@ -24,6 +24,64 @@ const DEFAULT_OUTPUT_WIDTH = 640;
 const DEFAULT_OUTPUT_HEIGHT = 360;
 const FRAME_TIMEOUT_MS = 4000;
 
+/**
+ * P1-01 (v0.5.4): Authoritative Fail-Closed Outbound Stream Resolver.
+ * Used across Join, Camera Switch, Camera Unmute, Mid-Call Apply, Recording, and Reconnect.
+ *
+ * Rules:
+ *  - When `effectsActive === false`: returns `rawStream` normally.
+ *  - When `effectsActive === true`:
+ *      * If `processedStream` exists and has a live video track -> returns `processedStream`.
+ *      * Otherwise (Canvas unsupported, captureStream() failed, model failed before canvas, etc.) ->
+ *        NEVER falls back to `rawStream`! Returns an AUDIO-ONLY MediaStream (zero video tracks)
+ *        so microphone audio and chat continue without ever leaking raw camera pixels!
+ */
+export function resolveSafeOutboundCameraStream(params: {
+  rawStream: MediaStream | null;
+  processedStream: MediaStream | null;
+  effectsActive: boolean;
+}): MediaStream | null {
+  const { rawStream, processedStream, effectsActive } = params;
+  if (!effectsActive) {
+    return rawStream;
+  }
+
+  const hasLiveProcessedVideo = Boolean(
+    processedStream
+      ?.getVideoTracks()
+      .some((tr) => tr.readyState === "live")
+  );
+  if (processedStream && hasLiveProcessedVideo) {
+    return processedStream;
+  }
+
+  // FAIL-CLOSED PRIVACY: strip ALL raw video tracks, retain audio tracks only!
+  if (typeof MediaStream === "undefined") {
+    return null;
+  }
+  const audioTracks = rawStream ? rawStream.getAudioTracks() : [];
+  return new MediaStream(audioTracks);
+}
+
+/**
+ * P2-02 (v0.5.4): Determines whether switching between `currentSettings` and `nextSettings`
+ * is safe while a local camera recording is active.
+ * - Active -> Active (e.g., blur <-> virtual_background <-> chroma_key): SAFE! Updates the SAME
+ *   `outCanvas` & `outputVideoTrack` continuously so `MediaRecorder` records the new effect seamlessly.
+ * - None -> Active or Active -> None during camera recording: BLOCKED to prevent recording raw
+ *   unprocessed video or abruptly killing the active canvas video track.
+ */
+export function isCameraRecordingEffectToggleBlocked(params: {
+  isRecordingCamera: boolean;
+  currentSettings: VideoEffectsSettings;
+  nextSettings: VideoEffectsSettings;
+}): boolean {
+  if (!params.isRecordingCamera) {
+    return false;
+  }
+  return isEffectActive(params.currentSettings) !== isEffectActive(params.nextSettings);
+}
+
 export interface VideoEffectsEngineCallbacks {
   onPhaseChange?: (phase: VideoEffectsEnginePhase) => void;
   onFailure?: (failure: VideoEffectsFailureInfo) => void;
@@ -35,6 +93,8 @@ export interface VideoEffectsEngineOptions {
   callbacks?: VideoEffectsEngineCallbacks;
   segmenterBackend?: SegmentationBackend;
   localModelUrl?: string;
+  localWasmDirUrl?: string;
+  bgCache?: VirtualBackgroundCache;
   postProcessors?: VideoEffectPostProcessor[];
   privacyPausedLabel?: string;
 }
@@ -44,9 +104,10 @@ export class VideoEffectsEngine {
   private readonly callbacks: VideoEffectsEngineCallbacks;
   private readonly segmenterBackend?: SegmentationBackend;
   private readonly localModelUrl?: string;
+  private readonly localWasmDirUrl?: string;
   private readonly postProcessors: VideoEffectPostProcessor[];
   private readonly perf: EffectsPerformanceManager;
-  private readonly bgCache = new VirtualBackgroundCache();
+  private readonly bgCache: VirtualBackgroundCache;
 
   private privacyPausedLabel: string;
   private settings: VideoEffectsSettings = createDefaultVideoEffectsSettings();
@@ -83,6 +144,8 @@ export class VideoEffectsEngine {
     this.callbacks = options.callbacks ?? {};
     this.segmenterBackend = options.segmenterBackend;
     this.localModelUrl = options.localModelUrl;
+    this.localWasmDirUrl = options.localWasmDirUrl;
+    this.bgCache = options.bgCache ?? new VirtualBackgroundCache();
     this.postProcessors = [...(options.postProcessors ?? [])];
     this.perf = new EffectsPerformanceManager("auto");
     this.privacyPausedLabel = options.privacyPausedLabel ?? "Camera paused for privacy";
@@ -112,6 +175,20 @@ export class VideoEffectsEngine {
     return this.segmenter !== null && this.segmenter.isInitialized;
   }
 
+  public get activeBackgroundDebugInfo(): { width: number; height: number; firstPixel: number[] } | null {
+    if (!this.activeBgRgba || this.activeBgRgba.rgba.length < 4) return null;
+    return {
+      width: this.activeBgRgba.width,
+      height: this.activeBgRgba.height,
+      firstPixel: [
+        this.activeBgRgba.rgba[0],
+        this.activeBgRgba.rgba[1],
+        this.activeBgRgba.rgba[2],
+        this.activeBgRgba.rgba[3],
+      ],
+    };
+  }
+
   public setPrivacyPausedLabel(label: string): void {
     this.privacyPausedLabel = label;
   }
@@ -134,6 +211,11 @@ export class VideoEffectsEngine {
     );
   }
 
+  /**
+   * P2-03 (v0.5.4): Strictly epoch-guarded async `configure()`.
+   * Every async step writes into local variables FIRST and verifies `this.runEpoch === myEpoch && !this.disposed`
+   * BEFORE mutating shared engine state (`activeBgRgba`, `rawStream`, `phase`, timers).
+   */
   public async configure(
     rawStream: MediaStream | null,
     nextSettings: VideoEffectsSettings,
@@ -142,8 +224,11 @@ export class VideoEffectsEngine {
     if (this.disposed) return null;
     if (customBackgrounds) this.customBackgrounds = customBackgrounds;
 
-    // Idempotent fast-path: if already actively rendering the exact same stream & settings,
-    // keep the running frame loop intact instead of restarting/cancelling it.
+    const normalizedNext: VideoEffectsSettings = {
+      ...nextSettings,
+      chromaKey: { ...nextSettings.chromaKey },
+    };
+
     if (
       this.phase === "active" &&
       rawStream !== null &&
@@ -151,21 +236,21 @@ export class VideoEffectsEngine {
       this.outputStream !== null &&
       this.outputVideoTrack !== null &&
       this.outputVideoTrack.readyState === "live" &&
-      this.isSameSettings(this.settings, nextSettings)
+      this.isSameSettings(this.settings, normalizedNext)
     ) {
       this.syncAudioTracksFrom(rawStream);
       return this.outputStream;
     }
 
     const myEpoch = ++this.runEpoch;
-    this.settings = { ...nextSettings, chromaKey: { ...nextSettings.chromaKey } };
-    this.perf.setQualityMode(this.settings.quality);
+    this.settings = normalizedNext;
+    this.perf.setQualityMode(normalizedNext.quality);
 
     const liveVideoTrack = rawStream
       ?.getVideoTracks()
       .find((t) => t.readyState === "live" && t.enabled);
 
-    if (!isEffectActive(this.settings) || !rawStream || !liveVideoTrack) {
+    if (!isEffectActive(normalizedNext) || !rawStream || !liveVideoTrack) {
       this.stopProcessingResources();
       this.rawStream = rawStream;
       this.lastFailure = null;
@@ -176,7 +261,7 @@ export class VideoEffectsEngine {
     this.lastFailure = null;
     this.setPhase("initializing");
 
-    if (this.settings.detectionMode === "chroma_key" && this.segmenter) {
+    if (normalizedNext.detectionMode === "chroma_key" && this.segmenter) {
       this.segmenter.dispose();
       this.segmenter = null;
       this.cachedAiMask = null;
@@ -198,7 +283,7 @@ export class VideoEffectsEngine {
         "CANVAS_UNSUPPORTED",
         "Canvas 2D or captureStream() is not supported in this environment."
       );
-      return this.outputStream;
+      return null;
     }
 
     if (this.outCtx && this.outCanvas) {
@@ -208,31 +293,33 @@ export class VideoEffectsEngine {
         this.outCanvas.height,
         this.privacyPausedLabel
       );
+      this.requestCapturedFrame();
     }
 
     try {
       await this.attachSourceVideo(rawStream);
     } catch (err) {
-      if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+      if (this.runEpoch !== myEpoch || this.disposed) return null;
       this.enterFailedClosed(
         "ENGINE_ERROR",
         `Failed to read camera video stream: ${err instanceof Error ? err.message : String(err)}`
       );
       return this.outputStream;
     }
-    if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+    if (this.runEpoch !== myEpoch || this.disposed) return null;
 
-    if (this.settings.detectionMode === "ai") {
+    if (normalizedNext.detectionMode === "ai") {
       try {
         if (!this.segmenter) {
           this.segmenter = new BackgroundSegmenter({
             backend: this.segmenterBackend,
             localModelUrl: this.localModelUrl,
+            localWasmDirUrl: this.localWasmDirUrl,
           });
         }
         await this.segmenter.ensureInitialized();
       } catch (err) {
-        if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+        if (this.runEpoch !== myEpoch || this.disposed) return null;
         this.enterFailedClosed(
           "MODEL_LOAD_FAILED",
           `AI person segmentation initialization failed: ${err instanceof Error ? err.message : String(err)}`
@@ -240,31 +327,38 @@ export class VideoEffectsEngine {
         return this.outputStream;
       }
     }
-    if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+    if (this.runEpoch !== myEpoch || this.disposed) return null;
 
-    if (this.settings.effect === "virtual_background") {
-      const bgUrl = this.resolveBackgroundUrl(this.settings.backgroundId);
+    // P2-03 (v0.5.4): Load into local variable FIRST; commit ONLY if myEpoch is still current!
+    let nextBgRgba: DecodedBackgroundRgba | null = null;
+    if (normalizedNext.effect === "virtual_background") {
+      const bgUrl = this.resolveBackgroundUrl(normalizedNext.backgroundId);
       if (!bgUrl) {
         this.enterFailedClosed("BACKGROUND_IMAGE_FAILED", "No valid local background image is selected.");
         return this.outputStream;
       }
       try {
-        this.activeBgRgba = await this.bgCache.loadRgba(bgUrl, outW, outH);
+        const decoded = await this.bgCache.loadRgba(bgUrl, outW, outH);
+        if (this.runEpoch !== myEpoch || this.disposed) {
+          return null;
+        }
+        nextBgRgba = decoded;
       } catch (err) {
-        if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+        if (this.runEpoch !== myEpoch || this.disposed) return null;
         this.enterFailedClosed(
           "BACKGROUND_IMAGE_FAILED",
           `Failed to load background image: ${err instanceof Error ? err.message : String(err)}`
         );
         return this.outputStream;
       }
-    } else {
-      this.activeBgRgba = null;
     }
-    if (this.runEpoch !== myEpoch || this.disposed) return this.outputStream;
+    if (this.runEpoch !== myEpoch || this.disposed) return null;
 
+    // Commit state atomically ONLY after all async preparations succeeded for `myEpoch`
+    this.activeBgRgba = nextBgRgba;
     this.rawStream = rawStream;
     this.frameCounter = 0;
+    this.cachedAiMask = null;
     this.setPhase("active");
     this.scheduleNextFrame(myEpoch, 0);
     return this.outputStream;
@@ -291,10 +385,14 @@ export class VideoEffectsEngine {
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
-    overrideBackgroundRgba?: Uint8ClampedArray | null
+    overrideBackgroundRgba?: Uint8ClampedArray | null,
+    expectedEpoch?: number
   ): Promise<Uint8ClampedArray> {
     if (this.disposed) throw new Error("VideoEffectsEngine is disposed.");
-    if (!isEffectActive(this.settings)) return rgba;
+    const activeEpoch = expectedEpoch ?? this.runEpoch;
+    const snapSettings = this.settings;
+    const snapBgRgba = overrideBackgroundRgba ?? this.activeBgRgba?.rgba ?? null;
+    if (!isEffectActive(snapSettings)) return rgba;
 
     const t0 = performance.now();
     this.lastRawRgba = rgba;
@@ -306,11 +404,12 @@ export class VideoEffectsEngine {
     let aiMaskH = 0;
     let inferMs = 0;
 
-    if (this.settings.detectionMode === "ai") {
+    if (snapSettings.detectionMode === "ai") {
       if (!this.segmenter) {
         this.segmenter = new BackgroundSegmenter({
           backend: this.segmenterBackend,
           localModelUrl: this.localModelUrl,
+          localWasmDirUrl: this.localWasmDirUrl,
         });
       }
       const profile = this.perf.profile;
@@ -326,6 +425,10 @@ export class VideoEffectsEngine {
           this.segmenter.segmentFrame(small, profile.maskWidth, profile.maskHeight),
           FRAME_TIMEOUT_MS
         );
+        // P2-03 (v0.5.4): Discard stale AI mask if engine epoch changed while inferring!
+        if (this.disposed || this.runEpoch !== activeEpoch) {
+          return rgba;
+        }
         this.cachedAiMask = mask;
         this.cachedAiMaskW = profile.maskWidth;
         this.cachedAiMaskH = profile.maskHeight;
@@ -341,16 +444,18 @@ export class VideoEffectsEngine {
       foregroundRgba: rgba,
       width,
       height,
-      settings: this.settings,
+      settings: snapSettings,
       aiMask,
       aiMaskWidth: aiMaskW,
       aiMaskHeight: aiMaskH,
-      backgroundRgba: overrideBackgroundRgba ?? this.activeBgRgba?.rgba ?? null,
+      backgroundRgba: snapBgRgba,
       postProcessors: this.postProcessors,
     });
     const compMs = performance.now() - tc0;
-    this.frameCounter += 1;
-    this.perf.recordFrameTiming(inferMs, compMs);
+    if (!this.disposed && this.runEpoch === activeEpoch) {
+      this.frameCounter += 1;
+      this.perf.recordFrameTiming(inferMs, compMs);
+    }
     return out;
   }
 
@@ -385,35 +490,39 @@ export class VideoEffectsEngine {
     rawStream: MediaStream
   ): boolean {
     if (typeof document === "undefined") return false;
-    if (!this.readCanvas) this.readCanvas = document.createElement("canvas");
-    if (this.readCanvas.width !== width || this.readCanvas.height !== height) {
-      this.readCanvas.width = width;
-      this.readCanvas.height = height;
-    }
-    if (!this.readCtx) this.readCtx = this.readCanvas.getContext("2d", { willReadFrequently: true });
+    try {
+      if (!this.readCanvas) this.readCanvas = document.createElement("canvas");
+      if (this.readCanvas.width !== width || this.readCanvas.height !== height) {
+        this.readCanvas.width = width;
+        this.readCanvas.height = height;
+      }
+      if (!this.readCtx) this.readCtx = this.readCanvas.getContext("2d", { willReadFrequently: true });
 
-    if (!this.outCanvas) this.outCanvas = document.createElement("canvas");
-    if (this.outCanvas.width !== width || this.outCanvas.height !== height) {
-      this.outCanvas.width = width;
-      this.outCanvas.height = height;
-    }
-    if (!this.outCtx) this.outCtx = this.outCanvas.getContext("2d");
-    if (!this.readCtx || !this.outCtx) return false;
+      if (!this.outCanvas) this.outCanvas = document.createElement("canvas");
+      if (this.outCanvas.width !== width || this.outCanvas.height !== height) {
+        this.outCanvas.width = width;
+        this.outCanvas.height = height;
+      }
+      if (!this.outCtx) this.outCtx = this.outCanvas.getContext("2d");
+      if (!this.readCtx || !this.outCtx) return false;
 
-    if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
-      const captureFn = (
-        this.outCanvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
-      ).captureStream;
-      if (typeof captureFn !== "function") return false;
-      const captured = captureFn.call(this.outCanvas, this.perf.profile.targetFps);
-      const vTrack = captured.getVideoTracks()[0];
-      if (!vTrack) return false;
-      this.outputVideoTrack = vTrack;
-      this.outputStream = new MediaStream([vTrack, ...rawStream.getAudioTracks()]);
-    } else {
-      this.syncAudioTracksFrom(rawStream);
+      if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
+        const captureFn = (
+          this.outCanvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
+        ).captureStream;
+        if (typeof captureFn !== "function") return false;
+        const captured = captureFn.call(this.outCanvas, this.perf.profile.targetFps);
+        const vTrack = captured.getVideoTracks()[0];
+        if (!vTrack) return false;
+        this.outputVideoTrack = vTrack;
+        this.outputStream = new MediaStream([vTrack, ...rawStream.getAudioTracks()]);
+      } else {
+        this.syncAudioTracksFrom(rawStream);
+      }
+      return true;
+    } catch {
+      return false;
     }
-    return true;
   }
 
   private async attachSourceVideo(rawStream: MediaStream): Promise<void> {
@@ -478,6 +587,7 @@ export class VideoEffectsEngine {
       .find((t) => t.readyState === "live" && t.enabled);
     if (!liveTrack) {
       renderPrivacySafeCanvasFrame(outCtx, outCanvas.width, outCanvas.height, this.privacyPausedLabel);
+      this.requestCapturedFrame();
       this.scheduleNextFrame(epoch, 120);
       return;
     }
@@ -495,7 +605,7 @@ export class VideoEffectsEngine {
       const h = outCanvas.height;
       readCtx.drawImage(videoEl, 0, 0, w, h);
       const frame = readCtx.getImageData(0, 0, w, h);
-      const composited = await this.processSingleRgbaFrame(frame.data, w, h);
+      const composited = await this.processSingleRgbaFrame(frame.data, w, h, undefined, epoch);
       if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
       outCtx.putImageData(new ImageData(new Uint8ClampedArray(composited), w, h), 0, 0);
       this.requestCapturedFrame();
@@ -549,8 +659,18 @@ export class VideoEffectsEngine {
           this.outCanvas.height,
           this.privacyPausedLabel
         );
+        this.requestCapturedFrame();
       } catch {
-        // ignore
+        // Context lost -> stop output video track so caller drops video track cleanly
+        if (this.outputVideoTrack) {
+          try {
+            this.outputVideoTrack.stop();
+          } catch {
+            // ignore
+          }
+          this.outputVideoTrack = null;
+        }
+        this.outputStream = null;
       }
     }
     const info: VideoEffectsFailureInfo = { code, message, occurredAtMs: Date.now() };

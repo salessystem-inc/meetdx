@@ -59,12 +59,22 @@ jobs:
         run: npm run typecheck
       - name: Run frontend unit tests
         run: npm test
-      - name: Verify production Web build bundles Rust WASM (P1-02)
+      - name: Stage local MediaPipe AI person segmentation WASM & TFLite model (build-time only)
+        run: npm run prepare:models
+      - name: Verify production Web build bundles Rust WASM & local AI segmentation model (P1-02 / P2-01)
         run: |
           npm run build
           ls -la dist/assets
           find dist/assets -name '*.wasm' | grep -q '\.wasm$' || {
             echo "::error::Production Web build did not emit any .wasm asset in dist/assets/"
+            exit 1
+          }
+          test -s dist/models/mediapipe/selfie_segmenter.tflite || {
+            echo "::error::Missing bundled local AI model dist/models/mediapipe/selfie_segmenter.tflite"
+            exit 1
+          }
+          find dist/models/mediapipe/wasm -name '*.wasm' | grep -q '\.wasm$' || {
+            echo "::error::Missing bundled local MediaPipe WASM in dist/models/mediapipe/wasm/"
             exit 1
           }
       - name: Assemble & verify Web FTP ZIP contents (P1-02 / CI-01)
@@ -93,6 +103,10 @@ jobs:
 
           echo "$LIST" | grep -Eq '^meetdx-web/assets/.*\.wasm$' || {
             echo "::error::Missing bundled Rust .wasm asset inside Web FTP ZIP"
+            exit 1
+          }
+          echo "$LIST" | grep -Fxq 'meetdx-web/models/mediapipe/selfie_segmenter.tflite' || {
+            echo "::error::Missing bundled local MediaPipe TFLite model inside Web FTP ZIP"
             exit 1
           }
 
@@ -280,6 +294,7 @@ jobs:
         shell: pwsh
         run: |
           npm install
+          npm run prepare:models
           npm run build
           $wasmFiles = Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue
           if ($wasmFiles.Count -lt 1) {

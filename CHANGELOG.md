@@ -4,6 +4,29 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.4 (2026-12-25)
+v0.5.3 徹底レビューで指摘された **P1 全 2 件（元映像フォールバック防止・使用中背景削除保護）** および **P2 全 3 件（学習済み MediaPipe AI 人物セグメンテーション導入・録画中整合性・非同期世代管理）** を根本修正した品質改善リリースです。
+
+### P1：重大なプライバシー保護不具合の修正
+- **P1-01 映像加工失敗時の元映像送信を完全遮断 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`)**:
+  - 共通ガード関数 `resolveSafeOutboundCameraStream()` を新設し、背景効果が有効な状態で加工済み映像が生成できない場合（Canvas 非対応・`captureStream()` 失敗・モデル初期化失敗等）に `processed ?? camStream` / `processed ?? rawStream` で元カメラ映像へフォールバックしていた経路を全廃。音声トラックのみを含むストリーム（映像トラック 0 本）を送出し、音声・チャットを維持したまま元映像の流出を防止。
+  - 入室（`handleJoin`）・カメラ切替（`transformOutboundStream`）・エフェクト適用（`handleApplyVideoEffects`）・本番同期 `useEffect`・`onFailure` コールバック・ローカル表示（`effectiveLocalCameraStream`）の全経路へ統一適用。
+- **P1-02 使用中の独自背景画像削除による意図しないエフェクト解除を防止 (`src/components/VideoEffectsModal.tsx`, `src/App.tsx`, `src/i18n/messages.ts`, `src/styles.css`)**:
+  - 現在適用中の独自背景画像に「使用中 / In Use」バッジを表示し、個別削除ボタンおよび複数選択削除チェックボックスを無効化。`handleDeleteBackgrounds()` 側でも多層防御として適用中 ID の削除を拒否し、削除操作で背景効果が `"none"` へ戻る経路を完全に排除。
+
+### P2：学習済み AI 人物分離モデル導入・録画整合性・非同期世代管理
+- **P2-01 学習済み MediaPipe AI 人物セグメンテーションの導入 (`src/media/videoEffects/BackgroundSegmenter.ts`, `scripts/prepare-mediapipe-assets.mjs`, `package.json`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `src-tauri/tauri.conf.json`)**:
+  - 肌色・中央楕円推定の簡易処理（`LocalPersonSegmenterBackend`）を撤廃し、`@mediapipe/tasks-vision`（Apache-2.0）＋公式 `selfie_segmenter_landscape.tflite`（フォールバック `selfie_segmenter.tflite`・Apache-2.0）による学習済み AI 人物分離（`MediaPipePersonSegmenterBackend`）へ刷新。GPU デリゲート優先・ローカル WASM CPU 自動フォールバック・毎フレームの `result.close()` / `mask.close()` リソース解放を実装。
+  - ビルド時スクリプト `npm run prepare:models` で WASM ランタイムと TFLite モデル（`TFL3` ヘッダ検証済み）を `public/models/mediapipe/` → `dist/models/mediapipe/` へローカル同梱。実行時の外部 CDN 通信はゼロで、モデル読込失敗時は簡易推定や元映像へフォールバックせず Fail-Closed。クロマキー選択時は MediaPipe を一切読み込まない設計を維持。
+- **P2-02 録画と背景効果変更の整合性 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/components/VideoEffectsModal.tsx`, `src/App.tsx`)**:
+  - `isCameraRecordingEffectToggleBlocked()` を導入。エフェクト有効で開始したカメラ録画中は別の背景・ぼかし・クロマキーへ無切断切替して同一の加工済みトラックへ即時反映する一方、録画中の「なし ⇔ エフェクト有効」切替は未加工映像混入・録画中断を防ぐため明示的に制限・案内表示。
+- **P2-03 映像加工の非同期世代管理を徹底 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/components/VideoEffectsModal.tsx`, `src/App.tsx`)**:
+  - `configure()` の背景画像読込結果をローカル変数へ受け取り、`this.runEpoch === myEpoch && !this.disposed` を再確認してから `this.activeBgRgba` へ代入するよう修正（AI マスク更新にも同世代ガードを適用）。`App.tsx` の `effectsApplySeqRef` および `VideoEffectsModal.tsx` の `previewSeqRef` により、カメラ切替・連続クリック・退室時の古い非同期処理上書きを遮断。
+
+### CI・回帰テスト拡充（代表 OS 計 253 件 / +4 件）
+- **Vitest ユニットテスト（149 件 / +4 件、`src/media/videoEffects/videoEffects.test.ts`）:** ① MediaPipe 学習済みマスクで人物なし画像が 0 画素になること＆GPU→CPU フォールバック＆`close()` 解放、② モデル読込失敗時の非フォールバック Fail-Closed、③ Canvas/`captureStream()` 失敗時の音声のみストリーム返却（元映像非返却）、④ 録画中の `none ⇔ active` 制限と `active ⇔ active` 許可、⑤ 遅延した旧背景画像読込が新背景を上書きしない非同期競合テストを追加。
+- **Playwright WebRTC E2E（9 件、`e2e/meeting.spec.ts`）:** 外部インターネット全遮断（`page.route` で非 localhost を `abort`）下で、ローカル同梱 `selfie_segmenter.tflite` / WASM の読込・使用中カスタム背景の削除ロック・相手側受信 `<video>` の実画素色検査（加工済みマゼンタ背景の到達確認）を検証する E2E へ強化。
+
 ## v0.5.3 (2026-12-25)
 - **Video Effects のフレーム送出安定化と重複再初期化防止 (`src/media/videoEffects/VideoEffectsEngine.ts`, `e2e/meeting.spec.ts`)**:
   - `VideoEffectsEngine` の内部 `<video>` 要素を非表示（`2x2px`・画面外配置）で DOM へマウントし停止時に確実に `remove()` するよう改善。ヘッドレス Chromium 等で DOM 未接続 `<video>` のデコードが遅延し、相手側 `videoWidth` が `0` のままになる問題を解消。

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.5.3 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.5.4 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.5.3): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.5.4): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.5.3): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.5.4): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.5.3): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.5.4): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.5.3 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.5.4 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       });
     }
   });
-  test("v0.5.3 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.5.4 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       });
     }
   });
-  test("v0.5.3 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.5.4 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,31 +1202,33 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       });
     }
   });
-  test("v0.5.3 Video Effects E2E: configures blur/virtual-bg/chroma-key locally with ZERO external CDN requests, applies mid-call without disconnecting, and delivers video to remote peer", async ({
+  test("v0.5.4 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
     browser,
   }) => {
-    test.setTimeout(90_000);
+    test.setTimeout(120_000);
     const ctx1 = await browser.newContext({ permissions: ["camera", "microphone"] });
     const ctx2 = await browser.newContext({ permissions: ["camera", "microphone"] });
     const hostPage = await ctx1.newPage();
     const guestPage = await ctx2.newPage();
 
-    // Security audit: record ANY non-localhost external network requests during Video Effects usage!
+    // Strict air-gapped simulation: ABORT every non-localhost external HTTP/HTTPS request
+    // AND record local MediaPipe model/WASM fetches to prove real trained TFLite ran offline!
     const externalRequests: string[] = [];
+    const localModelRequests: string[] = [];
     for (const page of [hostPage, guestPage]) {
-      page.on("request", (req) => {
-        const url = req.url();
-        if (
-          url.startsWith("http://") ||
-          url.startsWith("https://")
-        ) {
-          if (
-            !url.startsWith("http://127.0.0.1:") &&
-            !url.startsWith("http://localhost:")
-          ) {
+      await page.route("**/*", async (route) => {
+        const url = route.request().url();
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+          if (!url.startsWith("http://127.0.0.1:") && !url.startsWith("http://localhost:")) {
             externalRequests.push(url);
+            await route.abort("internetdisconnected");
+            return;
+          }
+          if (url.includes("/models/mediapipe/")) {
+            localModelRequests.push(url);
           }
         }
+        await route.continue();
       });
     }
 
@@ -1234,29 +1236,49 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       await hostPage.goto("http://127.0.0.1:4173/");
       await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
 
-      // 1. Open "Backgrounds & Effects" from Lobby (Access Point #1)
+      // 1. Open "Backgrounds & Effects" from Lobby & upload a solid bright-magenta 64x64 PNG background
       await hostPage.getByTestId("lobby-effects-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toBeVisible();
       await expect(hostPage.getByTestId("effects-local-processing-note")).toBeVisible();
 
-      // Verify Chroma Key controls are hidden in AI mode and appear ONLY when Chroma Key is selected
+      // Verify Chroma Key controls appear ONLY when Chroma Key is selected
       await expect(hostPage.getByTestId("effects-chroma-controls")).toHaveCount(0);
       await hostPage.getByTestId("effects-detect-chroma").click();
       await expect(hostPage.getByTestId("effects-chroma-controls")).toBeVisible();
       await hostPage.getByTestId("effects-detect-ai").click();
       await expect(hostPage.getByTestId("effects-chroma-controls")).toHaveCount(0);
 
-      // Select Standard Blur preset & verify Advanced slider syncs to 55%
-      await hostPage.getByTestId("effect-card-blur-standard").click();
-      await hostPage.getByTestId("effects-advanced-toggle").click();
-      await expect(hostPage.getByTestId("effects-blur-slider")).toHaveValue("55");
+      // Generate a real valid 64x64 solid vivid magenta (#ee18cc) PNG inside the browser for testing!
+      const magentaPngBase64 = await hostPage.evaluate(() => {
+        const c = document.createElement("canvas");
+        c.width = 64;
+        c.height = 64;
+        const ctx = c.getContext("2d")!;
+        ctx.fillStyle = "#ee18cc";
+        ctx.fillRect(0, 0, 64, 64);
+        return c.toDataURL("image/png").split(",")[1];
+      });
+      await hostPage.getByTestId("effects-bg-file-input").setInputFiles({
+        name: "magenta-probe.png",
+        mimeType: "image/png",
+        buffer: Buffer.from(magentaPngBase64, "base64"),
+      });
 
-      // Select MeetDX Brand Virtual Background & click Apply
-      await hostPage.getByTestId("effect-card-builtin_grad_meetdx").click();
+      // Apply the uploaded custom magenta background with real MediaPipe AI segmentation!
+      await expect(hostPage.locator('[data-testid^="effect-card-custom-"]')).toHaveCount(1, {
+        timeout: 10_000,
+      });
       await hostPage.getByTestId("effects-apply-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
 
-      // 2. Create room & join with Virtual Background active
+      // Verify P1-02: re-open modal -> active custom background shows "In Use" badge & disabled delete button!
+      await hostPage.getByTestId("lobby-effects-btn").click();
+      await expect(hostPage.getByTestId("effect-in-use-badge")).toBeVisible();
+      await expect(hostPage.locator('[data-testid^="effect-delete-custom-"]').first()).toBeDisabled();
+      await hostPage.getByTestId("effects-cancel-btn").click();
+      await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
+
+      // 2. Create room & join with real MediaPipe AI Virtual Background active (external internet blocked!)
       await hostPage.getByTestId("display-name-input").fill("EffectsHost");
       await hostPage.getByTestId("create-room-btn").click();
       const roomIdInput = hostPage.getByTestId("room-id-input");
@@ -1266,6 +1288,13 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       await hostPage.getByTestId("join-room-btn").click();
       await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
       await expect(hostPage.getByTestId("call-effect-indicator")).toBeVisible();
+      await expect(hostPage.getByTestId("effects-fail-closed-banner")).toHaveCount(0);
+
+      // Confirm local bundled MediaPipe TFLite model + WASM actually loaded from 127.0.0.1!
+      await expect(async () => {
+        expect(localModelRequests.some((u) => u.includes("selfie_segmenter.tflite"))).toBe(true);
+        expect(localModelRequests.some((u) => u.includes("/models/mediapipe/wasm/"))).toBe(true);
+      }).toPass({ timeout: 25_000 });
 
       // 3. Guest joins & establishes P2P video + chat
       await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
@@ -1280,7 +1309,42 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
         { timeout: 25_000 }
       );
 
-      // 4. Switch effect mid-call via Camera Split Menu (Access Point #2) -> Strong Blur WITHOUT disconnecting!
+      // 4. PIXEL-LEVEL REMOTE VERIFICATION: inspect actual received frames on Guest's <video>!
+      //    On Chromium's synthetic non-person test feed, real MediaPipe selfie_segmenter.tflite
+      //    must replace the background with our vivid magenta (#ee18cc: high R & B, low G) —
+      //    proving BOTH real AI background replacement AND that raw test bars are NOT sent!
+      await expect(async () => {
+        const stats = await guestPage
+          .locator('[data-testid="remote-video-tile"] video')
+          .first()
+          .evaluate((vid: HTMLVideoElement) => {
+            if (vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
+              return { w: 0, h: 0, avgR: 0, avgG: 0, avgB: 0 };
+            }
+            const c = document.createElement("canvas");
+            c.width = 64;
+            c.height = 36;
+            const ctx = c.getContext("2d", { willReadFrequently: true })!;
+            ctx.drawImage(vid, 0, 0, 64, 36);
+            const data = ctx.getImageData(0, 0, 64, 36).data;
+            let r = 0, g = 0, b = 0;
+            const n = 64 * 36;
+            for (let i = 0; i < n; i += 1) {
+              r += data[i * 4];
+              g += data[i * 4 + 1];
+              b += data[i * 4 + 2];
+            }
+            return { w: vid.videoWidth, h: vid.videoHeight, avgR: r / n, avgG: g / n, avgB: b / n };
+          });
+        expect(stats.w).toBeGreaterThan(0);
+        expect(stats.h).toBeGreaterThan(0);
+        // Vivid magenta virtual background dominates received frame (R > 140, B > 120, G < 100)!
+        expect(stats.avgR).toBeGreaterThan(140);
+        expect(stats.avgB).toBeGreaterThan(120);
+        expect(stats.avgG).toBeLessThan(100);
+      }).toPass({ timeout: 30_000 });
+
+      // 5. Switch effect mid-call via Camera Split Menu -> Strong Blur WITHOUT disconnecting!
       await hostPage.getByTestId("call-camera-menu-btn").click();
       await expect(hostPage.getByTestId("call-camera-menu")).toBeVisible();
       await hostPage.getByTestId("call-menu-effects-btn").click();
@@ -1289,32 +1353,17 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.3)", () => {
       await hostPage.getByTestId("effect-card-blur-strong").click();
       await hostPage.getByTestId("effects-apply-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
+      await expect(hostPage.getByTestId("effects-fail-closed-banner")).toHaveCount(0);
 
       // Meeting remains live without reconnecting -> exchange chat cleanly!
       await expect(hostPage.getByTestId("call-screen")).toBeVisible();
       await expect(hostPage.getByTestId("participants-chip")).toContainText("2");
-      await hostPage.getByTestId("chat-input").fill("Mid-call video effect switched seamlessly!");
+      await hostPage.getByTestId("chat-input").fill("Real MediaPipe AI switched mid-call offline!");
       await hostPage.getByTestId("chat-send-btn").click();
       await expect(guestPage.getByTestId("chat-messages")).toContainText(
-        "Mid-call video effect switched seamlessly!",
+        "Real MediaPipe AI switched mid-call offline!",
         { timeout: 15_000 }
       );
-
-      // 5. Verify no fail-closed errors and remote video element on Guest renders live frames
-      await expect(hostPage.getByTestId("effects-fail-closed-banner")).toHaveCount(0);
-      await expect(async () => {
-        const remoteVideoSize = await guestPage
-          .locator('[data-testid="remote-video-tile"] video')
-          .first()
-          .evaluate((vid: HTMLVideoElement) => ({
-            readyState: vid.readyState,
-            w: vid.videoWidth,
-            h: vid.videoHeight,
-          }));
-        expect(remoteVideoSize.readyState).toBeGreaterThanOrEqual(2);
-        expect(remoteVideoSize.w).toBeGreaterThan(0);
-        expect(remoteVideoSize.h).toBeGreaterThan(0);
-      }).toPass({ timeout: 20_000 });
 
       // 6. Strict zero-CDN / zero-external-API verification!
       expect(externalRequests).toEqual([]);

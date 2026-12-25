@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.5.3). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.5.4). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -263,6 +263,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           npm install
           npm run build:wasm:release
+          npm run prepare:models
           npm run build
           $wasmFiles = @(Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue)
           if ($wasmFiles.Count -lt 1) {
@@ -402,6 +403,7 @@ jobs:
           set -euo pipefail
           npm install
           npm run build:wasm:release
+          npm run prepare:models
           npm run build
           find dist/assets -name '*.wasm' | grep -q '\.wasm$'
 
@@ -537,6 +539,7 @@ jobs:
           set -euo pipefail
           npm install
           npm run build:wasm:release
+          npm run prepare:models
           npm run build
           find dist/assets -name '*.wasm' | grep -q '\.wasm$'
 
@@ -612,6 +615,7 @@ jobs:
           set -euo pipefail
           npm install
           npm run build:wasm:release
+          npm run prepare:models
           npm run build
 
       - name: Assemble & verify Web FTP ZIP
