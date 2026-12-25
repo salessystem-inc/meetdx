@@ -110,7 +110,8 @@ const notes = `# MeetDX ${tag}
 | **Linux (DEB)** | \`MeetDX_${version}_amd64.deb\` | Ubuntu 22.04+ (x64, WebKitGTK 4.1) |
 | **Linux (AppImage)** | \`MeetDX_${version}_amd64.AppImage\` | Linux (x64) 単一実行ファイル形式 |
 | **Web (FTP Self-Host ZIP)** | \`MeetDX-Web-FTP-${tag}.zip\` | PHP 8.2+ / SQLite WAL + 本番 Rust WASM（FTP 設置用） |
-| **Checksums** | \`SHA256SUMS.txt\` | 全 7 配布ファイルの SHA-256 ハッシュ一覧 |
+| **Full Source (Verified ZIP)** | \`MeetDX_${tag}_Source.zip\` | Git 対象コミット完全ソース（\`package-lock.json\` 同梱・\`npm ci\` 検証済み） |
+| **Checksums** | \`SHA256SUMS.txt\` | 全 8 配布ファイルの SHA-256 ハッシュ一覧 |
 
 ### SHA-256 チェックサム検証 / Verify Checksums
 

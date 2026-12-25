@@ -113,6 +113,7 @@ if (!skipDocChecks || printVersionOnly) {
     `MeetDX_${pkgVer}_amd64.deb`,
     `MeetDX_${pkgVer}_amd64.AppImage`,
     `MeetDX-Web-FTP-v${pkgVer}.zip`,
+    `MeetDX_v${pkgVer}_Source.zip`,
   ];
 
   for (const readmeRel of ["README.md", "README.en.md"]) {

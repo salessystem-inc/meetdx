@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.5.18). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.5.19). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -702,7 +702,13 @@ jobs:
         with:
           path: downloaded_artifacts
 
-      - name: Consolidate, verify all 7 distribution files & compute unified SHA256SUMS.txt
+      - name: Build & verify official Full Source ZIP (with package-lock.json & npm ci check)
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          node scripts/build-verified-source-zip.mjs --out-dir release_assets --verify-npm-ci
+
+      - name: Consolidate, verify all 8 distribution files & compute unified SHA256SUMS.txt
         env:
           TAG: ${{ needs.verify-and-prepare.outputs.tag }}
           VER: ${{ needs.verify-and-prepare.outputs.version }}
@@ -720,23 +726,26 @@ jobs:
             "MeetDX_${VER}_amd64.deb"
             "MeetDX_${VER}_amd64.AppImage"
             "MeetDX-Web-FTP-${TAG}.zip"
+            "MeetDX_${TAG}_Source.zip"
           )
 
           for f in "${EXPECTED_BINARIES[@]}"; do
             if [ ! -s "release_assets/${f}" ]; then
-              echo "::error::Missing or empty required release binary: ${f}"
+              echo "::error::Missing or empty required release artifact: ${f}"
               exit 1
             fi
           done
 
           unzip -t "release_assets/MeetDX-Windows-Portable-${TAG}.zip" >/dev/null
           unzip -t "release_assets/MeetDX-Web-FTP-${TAG}.zip" >/dev/null
+          unzip -t "release_assets/MeetDX_${TAG}_Source.zip" >/dev/null
 
           (
             cd release_assets
             LC_ALL=C sha256sum \
               "MeetDX-Web-FTP-${TAG}.zip" \
               "MeetDX-Windows-Portable-${TAG}.zip" \
+              "MeetDX_${TAG}_Source.zip" \
               "MeetDX_${VER}_amd64.AppImage" \
               "MeetDX_${VER}_amd64.deb" \
               "MeetDX_${VER}_universal.dmg" \
@@ -779,7 +788,7 @@ jobs:
             exit 1
           fi
 
-          # P2-02: Upload exact 9 assets AND strictly audit remote draft (zero stray assets, exact sizes & SHA-256)
+          # P2-02 & P2-03: Upload exact 10 assets (8 distribution files + 2 checksum files) AND strictly audit remote draft
           GITHUB_TOKEN="${GH_TOKEN}" node scripts/upload-release-assets.mjs \
             --repo "${GITHUB_REPOSITORY}" \
             --release-id "${RELEASE_ID}" \
@@ -790,6 +799,7 @@ jobs:
             "release_assets/MeetDX_${VER}_amd64.deb" \
             "release_assets/MeetDX_${VER}_amd64.AppImage" \
             "release_assets/MeetDX-Web-FTP-${TAG}.zip" \
+            "release_assets/MeetDX_${TAG}_Source.zip" \
             "release_assets/SHA256SUMS.txt" \
             "release_assets/SHA256SUMS-web-${TAG}.txt"
 

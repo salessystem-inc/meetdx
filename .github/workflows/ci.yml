@@ -53,10 +53,12 @@ jobs:
           npm ci
       - name: Build WASM core (release)
         run: npm run build:wasm:release
-      - name: Verify 4-manifest, docs consistency & repository safety policy (P1-01)
+      - name: Verify 4-manifest, docs consistency, lockfile & verified Source ZIP (P1-01 / P2-03)
         run: |
           node scripts/verify-release-metadata.mjs --check-tree --check-lockfile
           node scripts/test-release-scripts.mjs
+          node scripts/build-verified-source-zip.mjs --out-dir /tmp/meetdx-ci-source-zip --verify-npm-ci
+          rm -rf /tmp/meetdx-ci-source-zip
       - name: TypeScript typecheck
         run: npm run typecheck
       - name: Run frontend unit tests

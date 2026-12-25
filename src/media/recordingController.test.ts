@@ -1089,4 +1089,90 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.currentPhase).toBe("idle");
     ctrl.dispose();
   });
+  it("P2-01 (v0.5.19): when rec.stop() throws during abortOrStopForDeviceSwitch, returns allowImmediateTrackDisposal=true, releases holdKey, and never strands old streams", async () => {
+    const releasedHolds: string[] = [];
+    const errors: string[] = [];
+    const ctrl = new RecordingController(
+      {
+        onRecordingHoldReleased: (key) => releasedHolds.push(key),
+        onError: (err) => errors.push(err.message),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-stop-throws",
+          stop: async () => {
+            throw new Error("Simulated MediaRecorder stop I/O failure");
+          },
+        }),
+      }
+    );
+
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    await ctrl.toggle({ roomId: "r-err", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 });
+    expect(ctrl.currentPhase).toBe("recording");
+
+    const guard = await ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-err",
+      reason: "auto_track_ended",
+      getCallEpoch: () => 1,
+    });
+
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(guard.status).toBe("failed_timeout");
+    expect(guard.allowDeviceRecovery).toBe(true);
+    expect(guard.allowImmediateTrackDisposal).toBe(true);
+    expect(guard.holdKey).toBeTruthy();
+    expect(ctrl.isHoldResolved(guard.holdKey!)).toBe(true);
+    expect(releasedHolds).toEqual([guard.holdKey]);
+    expect(errors.length).toBe(1);
+
+    ctrl.dispose();
+  });
+
+  it("P2-01 (v0.5.19): timed-out recording stop emits onRecordingHoldReleased(holdKey) exactly once when detached stop finally settles", async () => {
+    let resolveLateStop!: () => void;
+    const releasedHolds: string[] = [];
+    const ctrl = new RecordingController(
+      { onRecordingHoldReleased: (key) => releasedHolds.push(key) },
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-hold-token",
+          stop: () =>
+            new Promise((resolve) => {
+              resolveLateStop = () =>
+                resolve({
+                  outcome: "saved",
+                  recordingId: "rec-hold-token",
+                  location: "/tmp/rec-hold-token.webm",
+                  totalBytes: 4096,
+                });
+            }),
+        }),
+      }
+    );
+
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    await ctrl.toggle({ roomId: "r-token", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 });
+
+    const guard = await ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-token",
+      reason: "auto_device_change",
+      getCallEpoch: () => 1,
+      timeoutMs: 25,
+    });
+    expect(guard.status).toBe("detached_pending");
+    expect(guard.allowImmediateTrackDisposal).toBe(false);
+    expect(guard.holdKey).toBeTruthy();
+    expect(ctrl.isHoldResolved(guard.holdKey!)).toBe(false);
+    expect(releasedHolds).toEqual([]);
+
+    resolveLateStop();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ctrl.isHoldResolved(guard.holdKey!)).toBe(true);
+    expect(releasedHolds).toEqual([guard.holdKey]);
+
+    ctrl.dispose();
+  });
 });

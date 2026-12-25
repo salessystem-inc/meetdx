@@ -4,15 +4,15 @@
 
 # 04. Build, Release & Operations Guide
 
-## 1. Automated Test Suite (288 Representative-OS Tests)
+## 1. Automated Test Suite (296 Representative-OS Tests)
 
 GitHub Actions (`.github/workflows/ci.yml`) runs 10 jobs on every commit:
 
-| Test Suite | Command | Count (v0.5.18) |
+| Test Suite | Command | Count (v0.5.19) |
 | :--- | :--- | :--- |
 | **Rust Core (`meetdx-core`)** | `cargo test -p meetdx-core --all-features` | 5 (3 OSes) |
 | **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 36 (3 OSes) |
-| **TypeScript / Vitest** | `npm run typecheck && npm test` | 182 |
+| **TypeScript / Vitest** | `npm run typecheck && npm test` | 190 |
 | **PHP 8.2 / SQLite Integration** | `php server-php/tests/run_tests.php` | 50 |
 | **Playwright WebRTC E2E** | `npm run test:e2e` | 11 |
 | **Additional Verifications** | 4-manifest & docs consistency (`scripts/verify-release-metadata.mjs`), production WASM bundle check, Web FTP ZIP verification, live HTTP fail-closed SQLite check, Windows NSIS/MSI/Portable ZIP verification | — |
@@ -42,12 +42,12 @@ push_to_github.bat --release --no-pause      & rem Unattended run without pause
 
 Automated execution sequence:
 
-1. Reads the version automatically from `package.json` (e.g. `0.5.18`) and verifies alignment across all 4 manifests (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `crates/meetdx-core/Cargo.toml`), bilingual `README`, bilingual `CHANGELOG`, and expected artifact names.
+1. Reads the version automatically from `package.json` (e.g. `0.5.19`) and verifies alignment across all 4 manifests (`package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `crates/meetdx-core/Cargo.toml`), bilingual `README`, bilingual `CHANGELOG`, and expected artifact names.
 2. Safely attaches fresh extracted ZIP directories to `origin/main` history without `--force` and without losing commit history.
 3. Scans working tree and staged files to block secrets, `server-php/config.php`, SQLite DBs, recordings, certificates, or tokens from being committed.
 4. Displays a pre-execution summary and aborts if a published (non-draft) GitHub Release already exists for the target tag.
-5. Commits (`Release MeetDX v0.5.18`), pushes to `main`, and waits for all 10 jobs of `ci.yml` on the exact pushed commit SHA to succeed.
-6. In mode `[1]`, creates and pushes annotated tag `v0.5.18` (never deleting or moving an existing tag) and monitors `release.yml` through publication (closing the terminal does not interrupt GitHub Actions).
+5. Commits (`Release MeetDX v0.5.19`), pushes to `main`, and waits for all 10 jobs of `ci.yml` on the exact pushed commit SHA to succeed.
+6. In mode `[1]`, creates and pushes annotated tag `v0.5.19` (never deleting or moving an existing tag) and monitors `release.yml` through publication (closing the terminal does not interrupt GitHub Actions).
 
 ### `release.yml` Safety Guarantees & Artifacts
 
@@ -57,7 +57,7 @@ Automated execution sequence:
    - **macOS:** `MeetDX_<ver>_universal.dmg` (verified with `lipo -archs` for both `arm64` and `x86_64`)
    - **Linux:** `MeetDX_<ver>_amd64.deb`, `MeetDX_<ver>_amd64.AppImage`
    - **Web:** `MeetDX-Web-FTP-v<ver>.zip` (production WASM, PHP API, `.htaccess`, Nginx config example)
-3. **Unified Checksums & Bilingual Notes:** Computes and self-verifies (`sha256sum -c`) a unified `SHA256SUMS.txt` across all 7 binaries (plus backward-compatible `SHA256SUMS-web-v<ver>.txt`) and extracts Japanese + English release notes directly from `CHANGELOG.md` and `CHANGELOG.en.md`.
+3. **Unified Checksums & Bilingual Notes:** Computes and self-verifies (`sha256sum -c`) a unified `SHA256SUMS.txt` across all 8 distribution files (7 binaries + verified `MeetDX_v<ver>_Source.zip`) (plus backward-compatible `SHA256SUMS-web-v<ver>.txt`) and extracts Japanese + English release notes directly from `CHANGELOG.md` and `CHANGELOG.en.md`.
 4. **Pre-release vs. Stable Channel:** Defaults (`release_channel: auto`) to **Pre-release** for `v0.x` and hyphenated versions and **Stable** for `v1.0.0+` (overridable via `workflow_dispatch`).
 5. **Optional Code Signing & Notarization:** Builds are unsigned by default; configuring the following GitHub Secrets enables automatic signing/notarization:
    - Windows: `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD`, (optional) `WINDOWS_TIMESTAMP_URL`
@@ -79,7 +79,7 @@ Automated execution sequence:
 
 ## 4. Web Server Deployment (Plesk / Apache / Nginx)
 
-1. Download `MeetDX-Web-FTP-v0.5.18.zip` from [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases), extract it, and upload all contents of `meetdx-web/` to your HTTPS document root.
+1. Download `MeetDX-Web-FTP-v0.5.19.zip` from [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases), extract it, and upload all contents of `meetdx-web/` to your HTTPS document root.
 2. By default, SQLite is created outside `DOCUMENT_ROOT` under `../meetdx-data/<instance_id>/meetdx.sqlite`.
 3. Only if your host forbids writing outside `DOCUMENT_ROOT`, explicitly opt in via `config.php` (public fallback is fail-closed by default):
    ```php

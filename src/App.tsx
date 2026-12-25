@@ -463,13 +463,10 @@ export const App: React.FC = () => {
     recCtrlRef.current = new RecordingController({
       onPhaseChange: setRecordingPhase,
       onSourceKindChange: setRecordingSourceKind,
-      onAutoStop: (reason, res) => {
-        mediaCtrlRef.current?.releaseDeferredStreams();
-        presentRecordingOutcome(res, reason);
-      },
-      onSalvageResolved: (res) => {
-        mediaCtrlRef.current?.releaseDeferredStreams();
-        presentRecordingOutcome(res);
+      onAutoStop: (reason, res) => presentRecordingOutcome(res, reason),
+      onSalvageResolved: (res) => presentRecordingOutcome(res),
+      onRecordingHoldReleased: (holdKey) => {
+        mediaCtrlRef.current?.releaseDeferredStreams(holdKey);
       },
       onPendingSalvageDetailsChange: setPendingSalvageItems,
       onRetainedRecordingsChange: setRetainedRecordings,
@@ -525,6 +522,7 @@ export const App: React.FC = () => {
           return {
             proceed: guard.allowDeviceRecovery,
             deferOldStreamStop: !guard.allowImmediateTrackDisposal,
+            ...(guard.holdKey ? { deferHoldKey: guard.holdKey } : {}),
             ...(guard.error ? { error: guard.error } : {}),
           };
         }

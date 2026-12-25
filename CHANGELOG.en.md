@@ -4,6 +4,18 @@
 
 # Changelog
 
+## v0.5.19 (2026-12-26)
+Final v0.5 Video Effects completion release resolving all **3 remaining P2 issues** from the v0.5.18 review (ownership-keyed order-independent deferred stream release, retired-track mute enforcement with permanent non-reenable guard, and CI/Release-built official verified Full Source ZIP with `package-lock.json` and `npm ci` verification).
+
+### P2 Recording Hold Ownership, Retired-Track Mute & Official Verified Source ZIP
+- **P2-01 Ownership-keyed, order-independent deferred stream disposal (`src/media/recordingController.ts`, `src/media/callMediaController.ts`, `src/App.tsx`)**: Added unique recording hold tokens (`holdKey = "rec_epoch_<n>"`), `isHoldResolved()`, and `onRecordingHoldReleased` in `RecordingController` across every termination path (including releasing the hold and returning `allowImmediateTrackDisposal: true` when `rec.stop()` throws and returns to `idle`). Upgraded `CallMediaController` with `deferredCleanupByKey`, `resolvedDeferredHoldKeys` (handling early salvage arrival before `openStream` completes), and a bounded `maxDeferredStreamRetentionMs` safety ceiling.
+- **P2-02 Mute enforcement & permanent non-reenable guard for retiring deferred streams (`src/media/callMediaController.ts`)**: Added `retiredTracks` (`WeakSet<MediaStreamTrack>`) and `forEachDeferredStream()` so muting audio/video immediately disables retiring tracks and subsequent unmuting or `applyAuthoritativeMuteFlags()` never re-enables retired tracks.
+- **P2-03 Official CI/Release-verified Full Source ZIP distribution (`scripts/build-verified-source-zip.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify-release-metadata.mjs`, `scripts/generate-release-notes.mjs`, `scripts/test-release-scripts.mjs`, `README.md`, `README.en.md`, `docs/en/04_BUILD_AND_RELEASE_GUIDE.md`)**: Upgraded `build-verified-source-zip.mjs` with pure-Node extraction, 100% `git ls-tree -r HEAD` blob SHA-1 parity verification, fresh-extract `--check-lockfile`, and `--verify-npm-ci`; added `MeetDX_v0.5.19_Source.zip` as the official 8th distribution asset in GitHub Releases (10/10 strict draft audit + unified `SHA256SUMS.txt`).
+
+### CI & Regression Tests (296 Representative-OS Tests / +8)
+- **Vitest unit tests (190 / +8)**: Added 6 tests in `callMediaController.test.ts` (early salvage arrival, multi-recording hold isolation, retention-ceiling cleanup, deferred mute + non-reenable on unmute, pre-muted deferral, leave/rejoin isolation) and 2 tests in `recordingController.test.ts` (`rec.stop()` exception releasing hold with `allowImmediateTrackDisposal: true`, timed-out stop emitting `onRecordingHoldReleased` once upon completion).
+- **Source ZIP builder test (`scripts/test-release-scripts.mjs`)**: Added end-to-end execution of `build-verified-source-zip.mjs` verifying `--check-zip`, 100% Git HEAD blob parity, and extracted `--check-lockfile`.
+
 ## v0.5.18 (2026-12-26)
 - **Fix suppressed late `onSalvageResolved` notification after device-switch recording stop timeout (`src/media/recordingController.ts`)**: Added `detachedStopEpoch` tracking so `toggle()` does not prematurely call `markTerminalNotified()` when a stop was already detached by `abortOrStopForDeviceSwitch()` timeout, guaranteeing exactly-once late salvage delivery.
 - **Align mock frame/background dimensions (`160x90`) in P2-03 Vitest test (`src/media/videoEffects/videoEffects.test.ts`)**: Matched `VideoEffectsEngine`'s minimum valid output dimensions (`160x90`) so `compositeVideoFrameRgba` receives exact-size virtual background buffers.

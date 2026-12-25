@@ -4,6 +4,24 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.19 (2026-12-26)
+v0.5.18 徹底レビューで指摘された **P2 全 3 件（録画回収とデバイス切替の順序非依存な所有権解放・解放待ち旧ストリームのミュート制御＆再有効化禁止・GitHub Actions による検証済み完全ソース ZIP の自動生成と公式配布）** を根本修正した v0.5 系完成版リリースです。
+
+### P2：録画回収の所有権管理・解放待ちミュート制御・公式完全ソース ZIP 配布
+- **P2-01 録画世代（`holdKey`）に基づく順序非依存の旧ストリーム解放管理 (`src/media/recordingController.ts`, `src/media/callMediaController.ts`, `src/App.tsx`)**:
+  - `RecordingController` に録画世代固有の所有権トークン（`holdKey = "rec_epoch_<n>"`）・`isHoldResolved()`・`onRecordingHoldReleased` コールバックを導入し、通常停止・開始キャンセル・自動停止・停止例外・デタッチ回収・退室時のすべての終了経路で解放通知を発行。
+  - `abortOrStopForDeviceSwitch()` で録画停止処理が例外を送出した場合（`phase === "idle"` へ遷移済み）は、解放待ちを残留させず即座に `markHoldReleased()` と `allowImmediateTrackDisposal: true` を返すよう修正。
+  - `CallMediaController` を `deferredCleanupByKey`（所有権キー別管理）＋`resolvedDeferredHoldKeys`（先着回収記録）＋`maxDeferredStreamRetentionMs`（既定 30 秒の安全上限タイマー）へ刷新。新デバイス取得中に回収通知が先着しても即座に旧ストリームを解放し、別録画の回収通知による誤解放も防止。
+- **P2-02 解放待ち旧カメラ・マイクへのミュート適用と廃棄予定トラックの再有効化禁止 (`src/media/callMediaController.ts`)**:
+  - `retiredTracks`（`WeakSet<MediaStreamTrack>`）および `forEachDeferredStream()` を導入。旧ストリームが解放待ちへ移行した時点で全トラックを廃棄予定としてマークし、`setAudioMuted(true)` / `setVideoMuted(true)` で即座に `enabled = false` を適用。後続のミュート解除（`false`）や `applyAuthoritativeMuteFlags()` でも廃棄予定トラックは二度と再有効化されない設計へ統一。
+- **P2-03 GitHub Actions による完全ソース ZIP（`package-lock.json` 同梱）の自動生成・検証・公式配布 (`scripts/build-verified-source-zip.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify-release-metadata.mjs`, `scripts/generate-release-notes.mjs`, `scripts/test-release-scripts.mjs`, `README.md`, `README.en.md`, `docs/04_BUILD_AND_RELEASE_GUIDE.md`)**:
+  - `scripts/build-verified-source-zip.mjs` を純 Node ZIP 展開＋`git ls-tree -r HEAD` との全ファイル blob SHA-1 完全一致検証＋展開後 `--check-lockfile`＋`--verify-npm-ci`（クリーン展開先での `npm ci --ignore-scripts` 実行）へ強化。
+  - CI（`wasm-and-frontend`）で完全ソース ZIP の生成・検証・`npm ci` を毎回実行し、Release（`publish-release`）では `MeetDX_v0.5.19_Source.zip` を公式 8 番目の配布物として生成・検証・共通 `SHA256SUMS.txt` 記載・厳格ドラフト監査（全 10/10 アセット）のうえ GitHub Releases へ公開。
+
+### CI・回帰テスト拡充（代表 OS 計 296 件 / +8 件）
+- **Vitest ユニットテスト（190 件 / +8 件）:** 先着回収通知時の即時解放、複数録画の所有権分離、回収通知欠落時の上限タイマー解放、解放待ち旧トラックへのミュート適用＆ミュート解除時の非再有効化、事前ミュート状態の維持、退室・再入室時の旧通知隔離（`callMediaController.test.ts` +6）、録画停止例外時の即時解放＆`holdKey` 解放、タイムアウト後の `onRecordingHoldReleased` 1 回発火（`recordingController.test.ts` +2）を追加。
+- **リリース／ソース ZIP 検証 (`scripts/test-release-scripts.mjs`):** 独立 Git リポジトリ上で `build-verified-source-zip.mjs` を実実行し、生成された ZIP の `--check-zip`・Git HEAD blob SHA-1 全一致・展開後 `--check-lockfile` を検証するテストを追加。
+
 ## v0.5.18 (2026-12-26)
 - **録画停止タイムアウト後の遅延回収通知漏れを修正 (`src/media/recordingController.ts`)**: `abortOrStopForDeviceSwitch()` がタイムアウトして `detached_pending` へ移行した後に元の `rec.stop()` が遅延完了した際、`toggle()` が `markTerminalNotified()` を先に記録して `onSalvageResolved` 通知を抑制していた不具合を `detachedStopEpoch` 追跡により解消。
 - **P2-03 録画中カメラ OFF→背景変更→ON テストのモック解像度整合 (`src/media/videoEffects/videoEffects.test.ts`)**: `VideoEffectsEngine` の最小出力解像度（`160x90`）と一致する `160x90` の背景・フレームモックへ修正し、バーチャル背景バッファサイズ検証を通過するよう調整。

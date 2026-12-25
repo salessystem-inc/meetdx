@@ -292,7 +292,52 @@ try {
   const resZipValid = runVerifier(["--check-zip", zipValidLock]);
   assert.equal(resZipValid.ok, true, `Expected valid source ZIP with lockfile to pass: ${resZipValid.output}`);
 
-  console.log("[PASS] All P1-01 safety, P2-01 model SHA-256, P2-03 lockfile/Apache-2.0 & P2-04 ZIP lockfile checks passed!");
+  // 7. P2-03 (v0.5.19): End-to-end test of build-verified-source-zip.mjs on isolated Git repo!
+  const builderScript = path.resolve(process.cwd(), "scripts/build-verified-source-zip.mjs");
+  const cleanGitRepo = fs.mkdtempSync(path.join(os.tmpdir(), "meetdx-builder-e2e-"));
+  const zipOutDir = path.join(tmpDir, "builder-out");
+  try {
+    execFileSync("git", ["init"], { cwd: cleanGitRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@meetdx.local"], { cwd: cleanGitRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "MeetDX Builder Test"], { cwd: cleanGitRepo, stdio: "ignore" });
+    fs.mkdirSync(path.join(cleanGitRepo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cleanGitRepo, "src/app.ts"), "export const v = 1;\n");
+    fs.writeFileSync(path.join(cleanGitRepo, "package.json"), JSON.stringify(realPkg, null, 2));
+    fs.writeFileSync(
+      path.join(cleanGitRepo, "package-lock.json"),
+      JSON.stringify({
+        name: realPkg.name,
+        version: realPkg.version,
+        lockfileVersion: 3,
+        packages: {
+          "": {
+            name: realPkg.name,
+            version: realPkg.version,
+            dependencies: realPkg.dependencies,
+            devDependencies: realPkg.devDependencies,
+          },
+          "node_modules/@mediapipe/tasks-vision": {
+            version: realPkg.dependencies["@mediapipe/tasks-vision"],
+          },
+        },
+      })
+    );
+    execFileSync("git", ["add", "src/app.ts", "package.json", "package-lock.json"], { cwd: cleanGitRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "clean lockfile snapshot"], { cwd: cleanGitRepo, stdio: "ignore" });
+
+    const builderOut = execFileSync(
+      process.execPath,
+      [builderScript, "--root", cleanGitRepo, "--out-dir", zipOutDir, "--safety-only"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    assert.match(builderOut, /Verified 100% Git HEAD parity/);
+    const builtZip = path.join(zipOutDir, `MeetDX_v${realPkg.version}_Source.zip`);
+    assert.equal(fs.existsSync(builtZip), true, "build-verified-source-zip.mjs must output versioned Source ZIP");
+  } finally {
+    fs.rmSync(cleanGitRepo, { recursive: true, force: true });
+  }
+
+  console.log("[PASS] All P1-01 safety, P2-01 model SHA-256, P2-03 lockfile/Apache-2.0/Source-ZIP-builder regression checks passed!");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

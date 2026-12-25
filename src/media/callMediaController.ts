@@ -11,6 +11,8 @@ export type DeviceSwitchReason = "manual" | "auto_track_ended" | "auto_device_ch
 export interface DeviceSwitchGuardDecision {
   proceed?: boolean;
   deferOldStreamStop?: boolean;
+  /** Ownership token tying the deferred old stream to a specific recording epoch/ID */
+  deferHoldKey?: string;
   error?: string;
 }
 
@@ -49,6 +51,16 @@ export interface CallMediaControllerDeps {
     sel: Partial<CameraMicSelection>,
     options?: OpenMediaOptions
   ) => Promise<MediaStream | null>;
+  /** Hard ceiling (ms) for keeping a deferred recording stream alive if salvage never arrives */
+  maxDeferredStreamRetentionMs?: number;
+}
+
+interface DeferredStreamLease {
+  holdKey: string;
+  stream: MediaStream;
+  callEpoch: number;
+  client: MediaTrackClientAdapter | null;
+  safetyTimer: ReturnType<typeof setTimeout> | null;
 }
 
 function stopAllTracks(stream: MediaStream | null | undefined): void {
@@ -72,6 +84,7 @@ function stopAllTracks(stream: MediaStream | null | undefined): void {
  */
 export class CallMediaController {
   private readonly callbacks: CallMediaControllerCallbacks;
+  private readonly maxDeferredRetentionMs: number;
   private readonly openStreamFn: (
     sel: Partial<CameraMicSelection>,
     options?: OpenMediaOptions
@@ -90,7 +103,11 @@ export class CallMediaController {
   private activeStreamMicFallback = false;
 
   private pendingStreams = new Set<MediaStream>();
-  private deferredCleanupStreams = new Set<MediaStream>();
+  private deferredCleanupByKey = new Map<string, DeferredStreamLease>();
+  private resolvedDeferredHoldKeys = new Set<string>();
+  private resolvedDeferredHoldKeyOrder: string[] = [];
+  private retiredTracks = new WeakSet<MediaStreamTrack>();
+  private deferredHoldSeq = 0;
   /** P2-01 (v0.2.27): Per-acquisition-op partial stream registry so old ops NEVER stop new ops' tracks */
   private partialAcquireByOp = new Map<number, Set<MediaStream>>();
   private acquireOpSeq = 0;
@@ -112,6 +129,7 @@ export class CallMediaController {
     deps: CallMediaControllerDeps = {}
   ) {
     this.callbacks = callbacks;
+    this.maxDeferredRetentionMs = Math.max(50, deps.maxDeferredStreamRetentionMs ?? 30_000);
     this.openStreamFn = deps.openStream ?? openCameraMicStream;
   }
 
@@ -150,10 +168,10 @@ export class CallMediaController {
   public applyAuthoritativeMuteFlags(stream: MediaStream | null): void {
     if (!stream) return;
     for (const tr of stream.getAudioTracks()) {
-      tr.enabled = !this.audioMuted;
+      tr.enabled = this.retiredTracks.has(tr) ? false : !this.audioMuted;
     }
     for (const tr of stream.getVideoTracks()) {
-      tr.enabled = !this.videoMuted;
+      tr.enabled = this.retiredTracks.has(tr) ? false : !this.videoMuted;
     }
   }
 
@@ -198,6 +216,82 @@ export class CallMediaController {
         }
       }
     }
+  }
+
+  private forEachDeferredStream(fn: (stream: MediaStream) => void): void {
+    for (const lease of this.deferredCleanupByKey.values()) {
+      if (lease.stream !== this.activeStream) {
+        fn(lease.stream);
+      }
+    }
+  }
+
+  private rememberResolvedHoldKey(holdKey: string): void {
+    if (this.resolvedDeferredHoldKeys.has(holdKey)) return;
+    while (this.resolvedDeferredHoldKeyOrder.length >= 128) {
+      const oldest = this.resolvedDeferredHoldKeyOrder.shift();
+      if (oldest) this.resolvedDeferredHoldKeys.delete(oldest);
+    }
+    this.resolvedDeferredHoldKeyOrder.push(holdKey);
+    this.resolvedDeferredHoldKeys.add(holdKey);
+  }
+
+  private disposeDeferredLease(lease: DeferredStreamLease): void {
+    if (lease.safetyTimer !== null) {
+      clearTimeout(lease.safetyTimer);
+      lease.safetyTimer = null;
+    }
+    if (lease.stream !== this.activeStream) {
+      (lease.client ?? this.activeClient)?.releaseRawCameraStream?.(lease.stream);
+      stopAllTracks(lease.stream);
+    }
+  }
+
+  private deferStreamForRecordingHold(
+    oldStream: MediaStream,
+    holdKey: string,
+    callEpoch: number,
+    client: MediaTrackClientAdapter | null
+  ): void {
+    // Immediately detach any WebRTC raw transmit clone and mark tracks as retired
+    // so they can NEVER be re-enabled on a future unmute!
+    client?.releaseRawCameraStream?.(oldStream);
+    for (const tr of oldStream.getTracks()) {
+      this.retiredTracks.add(tr);
+      if (tr.kind === "audio" && this.audioMuted) {
+        tr.enabled = false;
+      }
+      if (tr.kind === "video" && this.videoMuted) {
+        tr.enabled = false;
+      }
+    }
+
+    // P2-01 (v0.5.19): Order-independent check — if salvage ALREADY arrived before
+    // this stream was registered, dispose immediately without leaking!
+    if (this.resolvedDeferredHoldKeys.has(holdKey)) {
+      this.resolvedDeferredHoldKeys.delete(holdKey);
+      stopAllTracks(oldStream);
+      return;
+    }
+
+    // Replace any existing lease for the same holdKey cleanly
+    const existing = this.deferredCleanupByKey.get(holdKey);
+    if (existing) {
+      this.deferredCleanupByKey.delete(holdKey);
+      this.disposeDeferredLease(existing);
+    }
+
+    const safetyTimer = setTimeout(() => {
+      this.releaseDeferredStreams(holdKey);
+    }, this.maxDeferredRetentionMs);
+
+    this.deferredCleanupByKey.set(holdKey, {
+      holdKey,
+      stream: oldStream,
+      callEpoch,
+      client,
+      safetyTimer,
+    });
   }
 
   private clearTrackEndedListeners(): void {
@@ -521,21 +615,33 @@ export class CallMediaController {
   }
 
   public get deferredStreamCount(): number {
-    return this.deferredCleanupStreams.size;
+    return this.deferredCleanupByKey.size;
   }
 
   /**
-   * P2-04 (v0.5.16): Stops streams whose disposal was deferred during a timed-out
-   * recording finalization once detached recording salvage completes (or on leave/dispose).
+   * P2-01 (v0.5.19): Ownership-keyed, order-independent release of deferred recording streams.
+   * - With `holdKey`: releases ONLY the lease matching `holdKey`; if not registered yet
+   *   (early salvage arrival), remembers `holdKey` so immediate disposal occurs upon registration.
+   * - Without `holdKey`: releases ALL deferred leases (used on leaveCall / dispose / legacy calls).
    */
-  public releaseDeferredStreams(): void {
-    for (const st of Array.from(this.deferredCleanupStreams)) {
-      if (st !== this.activeStream) {
-        this.activeClient?.releaseRawCameraStream?.(st);
-        stopAllTracks(st);
+  public releaseDeferredStreams(holdKey?: string): void {
+    if (holdKey) {
+      const lease = this.deferredCleanupByKey.get(holdKey);
+      if (lease) {
+        this.deferredCleanupByKey.delete(holdKey);
+        this.disposeDeferredLease(lease);
+      } else {
+        this.rememberResolvedHoldKey(holdKey);
       }
+      return;
     }
-    this.deferredCleanupStreams.clear();
+
+    for (const lease of Array.from(this.deferredCleanupByKey.values())) {
+      this.deferredCleanupByKey.delete(lease.holdKey);
+      this.disposeDeferredLease(lease);
+    }
+    this.resolvedDeferredHoldKeys.clear();
+    this.resolvedDeferredHoldKeyOrder = [];
   }
 
   public leaveCall(): number {
@@ -577,9 +683,18 @@ export class CallMediaController {
 
     this.forEachManagedStream((st) => {
       for (const tr of st.getAudioTracks()) {
-        tr.enabled = !muted;
+        tr.enabled = this.retiredTracks.has(tr) ? false : !muted;
       }
     });
+    // P2-02 (v0.5.19): Immediately silence deferred/retiring audio tracks on mute,
+    // and NEVER re-enable retired tracks when the user unmutes!
+    if (muted) {
+      this.forEachDeferredStream((st) => {
+        for (const tr of st.getAudioTracks()) {
+          tr.enabled = false;
+        }
+      });
+    }
     this.activeClient?.updateLocalMediaState({ audioMuted: muted });
 
     if (
@@ -601,9 +716,18 @@ export class CallMediaController {
 
     this.forEachManagedStream((st) => {
       for (const tr of st.getVideoTracks()) {
-        tr.enabled = !muted;
+        tr.enabled = this.retiredTracks.has(tr) ? false : !muted;
       }
     });
+    // P2-02 (v0.5.19): Immediately silence deferred/retiring video tracks on mute,
+    // and NEVER re-enable retired tracks when the user turns camera back ON!
+    if (muted) {
+      this.forEachDeferredStream((st) => {
+        for (const tr of st.getVideoTracks()) {
+          tr.enabled = false;
+        }
+      });
+    }
     this.activeClient?.updateLocalMediaState({ videoMuted: muted });
 
     if (
@@ -660,6 +784,7 @@ export class CallMediaController {
         }
 
         let deferOldStreamStop = false;
+        let deferHoldKey: string | undefined;
         try {
           const decision = await this.callbacks.onBeforeDeviceSwitch?.(reason);
           if (decision && decision.proceed === false) {
@@ -670,9 +795,9 @@ export class CallMediaController {
           }
           if (decision?.deferOldStreamStop) {
             deferOldStreamStop = true;
+            deferHoldKey = decision.deferHoldKey;
           }
         } catch (guardErr) {
-          // P2-04 (v0.5.16): Never silently swallow recording guard errors!
           deferOldStreamStop = true;
           this.callbacks.onError?.(
             guardErr instanceof Error ? guardErr : new Error(String(guardErr))
@@ -753,7 +878,8 @@ export class CallMediaController {
           this.setActiveStream(newStream, nextCameraId, nextMicId);
           if (oldStream && oldStream !== newStream) {
             if (deferOldStreamStop) {
-              this.deferredCleanupStreams.add(oldStream);
+              const key = deferHoldKey ?? `anon_hold_${++this.deferredHoldSeq}`;
+              this.deferStreamForRecordingHold(oldStream, key, myEpoch, myClient);
             } else {
               myClient.releaseRawCameraStream?.(oldStream);
               stopAllTracks(oldStream);

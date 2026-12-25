@@ -629,4 +629,288 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
 
     ctrl.dispose();
   });
+  it("P2-01 (v0.5.19): early recording hold release arriving BEFORE openStream completes immediately disposes oldStream once switch commits (zero leak)", async () => {
+    const makeLiveTrack = (kind: "audio" | "video", id: string) => {
+      const t = {
+        kind,
+        id,
+        readyState: "live",
+        enabled: true,
+        stop: vi.fn(() => { t.readyState = "ended"; }),
+        getSettings: () => ({ deviceId: id }),
+      };
+      return t;
+    };
+
+    const oldAudio = makeLiveTrack("audio", "old-mic");
+    const oldVideo = makeLiveTrack("video", "old-cam");
+    const newAudio = makeLiveTrack("audio", "new-mic");
+    const newVideo = makeLiveTrack("video", "new-cam");
+    const oldStream = { id: "s-old", getTracks: () => [oldAudio, oldVideo], getAudioTracks: () => [oldAudio], getVideoTracks: () => [oldVideo] } as unknown as MediaStream;
+    const newStream = { id: "s-new", getTracks: () => [newAudio, newVideo], getAudioTracks: () => [newAudio], getVideoTracks: () => [newVideo] } as unknown as MediaStream;
+
+    let resolveNewOpen!: (s: MediaStream) => void;
+    let markSecondOpenStarted!: () => void;
+    const secondOpenStarted = new Promise<void>((resolve) => { markSecondOpenStarted = resolve; });
+    let openCount = 0;
+
+    const openStream = vi.fn(() => {
+      openCount += 1;
+      if (openCount === 1) return Promise.resolve(oldStream);
+      markSecondOpenStarted();
+      return new Promise<MediaStream>((resolve) => { resolveNewOpen = resolve; });
+    });
+
+    const releaseRawSpy = vi.fn();
+    const clientAdapter = {
+      replaceLocalStreamTracks: vi.fn(async () => {}),
+      releaseRawCameraStream: releaseRawSpy,
+      updateLocalMediaState: vi.fn(),
+    };
+
+    const ctrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async () => ({
+          proceed: true,
+          deferOldStreamStop: true,
+          deferHoldKey: "rec_epoch_1",
+        }),
+      },
+      { openStream }
+    );
+
+    const joinRes = await ctrl.beginJoin({ cameraId: "old-cam", microphoneId: "old-mic", audioMuted: false, videoMuted: false });
+    ctrl.completeJoin(joinRes.epoch, clientAdapter);
+
+    // 1. Start device switch -> openStream #2 is in flight
+    const switchPromise = ctrl.switchDevices("new-cam", "new-mic", "auto_track_ended");
+    await secondOpenStarted;
+
+    // 2. Recording salvage notification arrives EARLY (while openStream #2 is STILL pending!)
+    ctrl.releaseDeferredStreams("rec_epoch_1");
+
+    // 3. openStream #2 finishes -> oldStream MUST be disposed IMMEDIATELY (deferredStreamCount === 0)!
+    resolveNewOpen(newStream);
+    await switchPromise;
+
+    expect(ctrl.deferredStreamCount).toBe(0);
+    expect(oldAudio.readyState).toBe("ended");
+    expect(oldVideo.readyState).toBe("ended");
+    expect(oldAudio.stop).toHaveBeenCalledTimes(1);
+    expect(oldVideo.stop).toHaveBeenCalledTimes(1);
+    expect(releaseRawSpy).toHaveBeenCalledWith(oldStream);
+    expect(newAudio.readyState).toBe("live");
+    expect(newVideo.readyState).toBe("live");
+
+    ctrl.dispose();
+  });
+
+  it("P2-01 (v0.5.19): releasing holdKey for Recording #1 NEVER prematurely disposes the deferred stream still held by Recording #2", async () => {
+    const makeStream = (tag: string) => {
+      const a = { kind: "audio", id: `${tag}-a`, readyState: "live", enabled: true, stop: vi.fn(() => { a.readyState = "ended"; }), getSettings: () => ({ deviceId: tag }) };
+      return { track: a, stream: { id: tag, getTracks: () => [a], getAudioTracks: () => [a], getVideoTracks: () => [] } as unknown as MediaStream };
+    };
+    const s1 = makeStream("s1");
+    const s2 = makeStream("s2");
+    const s3 = makeStream("s3");
+    const seq = [s1.stream, s2.stream, s3.stream];
+    let idx = 0;
+
+    let nextHoldKey = "rec_epoch_1";
+    const ctrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async () => ({
+          proceed: true,
+          deferOldStreamStop: true,
+          deferHoldKey: nextHoldKey,
+        }),
+      },
+      { openStream: vi.fn(async () => seq[idx++]) }
+    );
+    const clientAdapter = { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() };
+    const joinRes = await ctrl.beginJoin({ cameraId: "", microphoneId: "s1", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(joinRes.epoch, clientAdapter);
+
+    // Switch 1: s1 deferred under rec_epoch_1
+    await ctrl.switchDevices("", "s2", "auto_track_ended");
+    // Switch 2: s2 deferred under rec_epoch_2
+    nextHoldKey = "rec_epoch_2";
+    await ctrl.switchDevices("", "s3", "auto_track_ended");
+    expect(ctrl.deferredStreamCount).toBe(2);
+
+    // Release ONLY rec_epoch_1 -> s1 stops, s2 stays live for Recording #2!
+    ctrl.releaseDeferredStreams("rec_epoch_1");
+    expect(ctrl.deferredStreamCount).toBe(1);
+    expect(s1.track.readyState).toBe("ended");
+    expect(s2.track.readyState).toBe("live");
+    expect(s3.track.readyState).toBe("live");
+
+    // Release rec_epoch_2 -> s2 stops cleanly, active s3 remains untouched!
+    ctrl.releaseDeferredStreams("rec_epoch_2");
+    expect(ctrl.deferredStreamCount).toBe(0);
+    expect(s2.track.readyState).toBe("ended");
+    expect(s3.track.readyState).toBe("live");
+
+    ctrl.dispose();
+  });
+
+  it("P2-01 (v0.5.19): missing/dropped salvage notification is bounded by maxDeferredStreamRetentionMs so oldStream is never retained forever", async () => {
+    const a1 = { kind: "audio", id: "a1", readyState: "live", enabled: true, stop: vi.fn(() => { a1.readyState = "ended"; }), getSettings: () => ({ deviceId: "m1" }) };
+    const a2 = { kind: "audio", id: "a2", readyState: "live", enabled: true, stop: vi.fn(() => { a2.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const s1 = { id: "s1", getTracks: () => [a1], getAudioTracks: () => [a1], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s2 = { id: "s2", getTracks: () => [a2], getAudioTracks: () => [a2], getVideoTracks: () => [] } as unknown as MediaStream;
+    let i = 0;
+
+    const ctrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async () => ({
+          proceed: true,
+          deferOldStreamStop: true,
+          deferHoldKey: "rec_epoch_lost",
+        }),
+      },
+      {
+        openStream: vi.fn(async () => (++i === 1 ? s1 : s2)),
+        maxDeferredStreamRetentionMs: 50,
+      }
+    );
+    const joinRes = await ctrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(joinRes.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    await ctrl.switchDevices("", "m2", "auto_device_change");
+    expect(ctrl.deferredStreamCount).toBe(1);
+    expect(a1.readyState).toBe("live");
+
+    // Wait past retention ceiling without ever calling releaseDeferredStreams()
+    await new Promise((r) => setTimeout(r, 90));
+    expect(ctrl.deferredStreamCount).toBe(0);
+    expect(a1.readyState).toBe("ended");
+    expect(a2.readyState).toBe("live");
+
+    ctrl.dispose();
+  });
+
+  it("P2-02 (v0.5.19): muting mic & camera immediately disables deferred/retiring old tracks, and unmuting NEVER re-enables retired old tracks", async () => {
+    const oldA = { kind: "audio", id: "old-a", readyState: "live", enabled: true, stop: vi.fn(() => { oldA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m1" }) };
+    const oldV = { kind: "video", id: "old-v", readyState: "live", enabled: true, stop: vi.fn(() => { oldV.readyState = "ended"; }), getSettings: () => ({ deviceId: "c1" }) };
+    const newA = { kind: "audio", id: "new-a", readyState: "live", enabled: true, stop: vi.fn(() => { newA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const newV = { kind: "video", id: "new-v", readyState: "live", enabled: true, stop: vi.fn(() => { newV.readyState = "ended"; }), getSettings: () => ({ deviceId: "c2" }) };
+    const oldS = { id: "s-old", getTracks: () => [oldA, oldV], getAudioTracks: () => [oldA], getVideoTracks: () => [oldV] } as unknown as MediaStream;
+    const newS = { id: "s-new", getTracks: () => [newA, newV], getAudioTracks: () => [newA], getVideoTracks: () => [newV] } as unknown as MediaStream;
+    let i = 0;
+
+    const ctrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async () => ({
+          proceed: true,
+          deferOldStreamStop: true,
+          deferHoldKey: "rec_epoch_mute",
+        }),
+      },
+      { openStream: vi.fn(async () => (++i === 1 ? oldS : newS)) }
+    );
+    const joinRes = await ctrl.beginJoin({ cameraId: "c1", microphoneId: "m1", audioMuted: false, videoMuted: false });
+    ctrl.completeJoin(joinRes.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    await ctrl.switchDevices("c2", "m2", "auto_track_ended");
+    expect(ctrl.deferredStreamCount).toBe(1);
+
+    // 1. User mutes BOTH mic and camera -> BOTH active AND deferred old tracks MUST become enabled=false!
+    ctrl.setAudioMuted(true);
+    ctrl.setVideoMuted(true);
+    expect(newA.enabled).toBe(false);
+    expect(newV.enabled).toBe(false);
+    expect(oldA.enabled).toBe(false);
+    expect(oldV.enabled).toBe(false);
+
+    // 2. User unmutes mic & camera -> ONLY active new tracks re-enable; retired old tracks STAY enabled=false!
+    ctrl.setAudioMuted(false);
+    ctrl.setVideoMuted(false);
+    expect(newA.enabled).toBe(true);
+    expect(newV.enabled).toBe(true);
+    expect(oldA.enabled).toBe(false);
+    expect(oldV.enabled).toBe(false);
+
+    // 3. Even explicit applyAuthoritativeMuteFlags(oldS) MUST NEVER re-enable retired tracks!
+    ctrl.applyAuthoritativeMuteFlags(oldS);
+    expect(oldA.enabled).toBe(false);
+    expect(oldV.enabled).toBe(false);
+
+    ctrl.dispose();
+  });
+
+  it("P2-01 & P2-02 (v0.5.19): leaving a call disposes old deferred streams and late old hold release NEVER affects a rejoined new call's streams", async () => {
+    const oldA = { kind: "audio", id: "call1-a", readyState: "live", enabled: true, stop: vi.fn(() => { oldA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m1" }) };
+    const call1NewA = { kind: "audio", id: "call1-a2", readyState: "live", enabled: true, stop: vi.fn(() => { call1NewA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const call2A = { kind: "audio", id: "call2-a", readyState: "live", enabled: true, stop: vi.fn(() => { call2A.readyState = "ended"; }), getSettings: () => ({ deviceId: "m3" }) };
+    const s1 = { id: "s1", getTracks: () => [oldA], getAudioTracks: () => [oldA], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s2 = { id: "s2", getTracks: () => [call1NewA], getAudioTracks: () => [call1NewA], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s3 = { id: "s3", getTracks: () => [call2A], getAudioTracks: () => [call2A], getVideoTracks: () => [] } as unknown as MediaStream;
+    const seq = [s1, s2, s3];
+    let idx = 0;
+
+    const ctrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async () => ({
+          proceed: true,
+          deferOldStreamStop: true,
+          deferHoldKey: "rec_epoch_call1",
+        }),
+      },
+      { openStream: vi.fn(async () => seq[idx++]) }
+    );
+    const client1 = { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() };
+    const j1 = await ctrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(j1.epoch, client1);
+
+    await ctrl.switchDevices("", "m2", "auto_device_change");
+    expect(ctrl.deferredStreamCount).toBe(1);
+
+    // Leave call #1 -> disposes both deferred s1 AND active s2
+    ctrl.leaveCall();
+    expect(ctrl.deferredStreamCount).toBe(0);
+    expect(oldA.readyState).toBe("ended");
+    expect(call1NewA.readyState).toBe("ended");
+
+    // Rejoin call #2 with fresh stream s3
+    const client2 = { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() };
+    const j2 = await ctrl.beginJoin({ cameraId: "", microphoneId: "m3", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(j2.epoch, client2);
+
+    // Late release notification for call #1's recording arrives -> MUST NOT disturb call #2's active stream!
+    ctrl.releaseDeferredStreams("rec_epoch_call1");
+    expect(call2A.readyState).toBe("live");
+    expect(call2A.enabled).toBe(true);
+    expect(call2A.stop).not.toHaveBeenCalled();
+
+    ctrl.dispose();
+  });
+
+  it("P2-02 (v0.5.19): already-muted call keeps retiring deferred stream tracks muted when deferred", async () => {
+    const oldA = { kind: "audio", id: "pre-mute-old-a", readyState: "live", enabled: false, stop: vi.fn(() => { oldA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m1" }) };
+    const newA = { kind: "audio", id: "pre-mute-new-a", readyState: "live", enabled: false, stop: vi.fn(() => { newA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const s1 = { id: "s1", getTracks: () => [oldA], getAudioTracks: () => [oldA], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s2 = { id: "s2", getTracks: () => [newA], getAudioTracks: () => [newA], getVideoTracks: () => [] } as unknown as MediaStream;
+    let i = 0;
+
+    const ctrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async () => ({
+          proceed: true,
+          deferOldStreamStop: true,
+          deferHoldKey: "rec_epoch_premute",
+        }),
+      },
+      { openStream: vi.fn(async () => (++i === 1 ? s1 : s2)) }
+    );
+    const j1 = await ctrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: true, videoMuted: true });
+    ctrl.completeJoin(j1.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    await ctrl.switchDevices("", "m2", "auto_device_change");
+    expect(oldA.enabled).toBe(false);
+    ctrl.setAudioMuted(false);
+    expect(newA.enabled).toBe(true);
+    expect(oldA.enabled).toBe(false);
+    ctrl.dispose();
+  });
 });

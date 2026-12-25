@@ -24,6 +24,8 @@ export interface DeviceSwitchRecordingGuardResult {
   status: DeviceSwitchRecordingGuardStatus;
   allowDeviceRecovery: boolean;
   allowImmediateTrackDisposal: boolean;
+  /** Unique ownership token tying deferred stream disposal to this exact recording epoch */
+  holdKey?: string;
   output: RecordingStopOutput | null;
   error?: string;
 }
@@ -48,6 +50,7 @@ export interface RecordingControllerCallbacks {
   onSourceKindChange?: (sourceKind: RecordingSourceKind | null) => void;
   onAutoStop?: (reason: string, result: RecordingStopOutput) => void;
   onSalvageResolved?: (result: RecordingStopOutput) => void;
+  onRecordingHoldReleased?: (holdKey: string) => void;
   onPendingSalvageChange?: (recordingIds: string[]) => void;
   onPendingSalvageDetailsChange?: (items: PendingSalvageInfo[]) => void;
   onRetainedRecordingsChange?: (recordings: RetainedWebRecording[]) => void;
@@ -202,6 +205,8 @@ export class RecordingController {
   private cancelledStartEpoch: number | null = null;
   private detachedStopEpoch: number | null = null;
   private lastCancelledStartOutput: RecordingStopOutput | null = null;
+  private resolvedHoldKeys = new Set<string>();
+  private resolvedHoldKeyOrder: string[] = [];
   private activeRec: ActiveLocalRecording | null = null;
   private activeReservationKey: string | null = null;
   private recordingEpoch = 0;
@@ -414,6 +419,7 @@ export class RecordingController {
         if (this.getRecordingEpoch() === myRecEpoch) {
           this.setPhase("idle");
         }
+        this.markHoldReleased(this.holdKeyForEpoch(myRecEpoch));
       }
     }
 
@@ -480,6 +486,7 @@ export class RecordingController {
             this.activeRec = null;
             this.activeReservationKey = null;
             this.setPhase("idle");
+            this.markHoldReleased(this.holdKeyForEpoch(myRecEpoch));
             if (params.getCallEpoch() === myCallEpoch) {
               if (this.shouldDeliverNotification(res)) {
                 this.callbacks.onAutoStop?.(reason, res);
@@ -546,6 +553,7 @@ export class RecordingController {
             if (cancelledByDeviceSwitch && this.getRecordingEpoch() === myRecEpoch) {
               this.setPhase("idle");
             }
+            this.markHoldReleased(this.holdKeyForEpoch(myRecEpoch));
           }
         };
 
@@ -587,6 +595,7 @@ export class RecordingController {
       if (this.getRecordingEpoch() === myRecEpoch) {
         this.setPhase("idle");
       }
+      this.markHoldReleased(this.holdKeyForEpoch(myRecEpoch));
       if (leftDuringStart && !this.disposed) {
         const failOut: RecordingStopOutput = {
           outcome: "failed",
@@ -899,6 +908,7 @@ export class RecordingController {
 
     if (phaseNow === "starting") {
       const targetEpoch = this.recordingEpoch;
+      const holdKey = this.holdKeyForEpoch(targetEpoch);
       this.cancelledStartEpoch = targetEpoch;
       this.lastCancelledStartOutput = null;
       const pendingStart = this.activeStartPromise;
@@ -914,6 +924,7 @@ export class RecordingController {
             status: "detached_pending",
             allowDeviceRecovery: true,
             allowImmediateTrackDisposal: false,
+            holdKey,
             output: {
               outcome: "failed",
               location: "",
@@ -928,23 +939,29 @@ export class RecordingController {
       if (this.getPhase() === "recording") {
         return await this.abortOrStopForDeviceSwitch(params);
       }
+      this.markHoldReleased(holdKey);
       const out = this.getLastCancelledStartOutput();
       return {
         status: "start_cancelled",
         allowDeviceRecovery: true,
         allowImmediateTrackDisposal: true,
+        holdKey,
         output: out,
         ...(out?.error ? { error: out.error } : {}),
       };
     }
 
     if (phaseNow === "stopping") {
+      const targetEpoch = this.recordingEpoch;
+      const holdKey = this.holdKeyForEpoch(targetEpoch);
       const pendingStop = this.activeStopPromise;
       if (!pendingStop) {
+        this.markHoldReleased(holdKey);
         return {
-          status: "detached_pending",
+          status: "stopped_saved",
           allowDeviceRecovery: true,
-          allowImmediateTrackDisposal: false,
+          allowImmediateTrackDisposal: true,
+          holdKey,
           output: null,
         };
       }
@@ -954,13 +971,14 @@ export class RecordingController {
         timedOutSentinel
       );
       if (result === timedOutSentinel) {
-        this.detachedStopEpoch = this.recordingEpoch;
+        this.detachedStopEpoch = targetEpoch;
         const msg = `Recording finalization timed out after ${waitLimitMs}ms during device recovery (${params.reason}); keeping recording tracks until detached save completes.`;
         this.callbacks.onError?.(new Error(msg));
         return {
           status: "detached_pending",
           allowDeviceRecovery: true,
           allowImmediateTrackDisposal: false,
+          holdKey,
           output: {
             outcome: "failed",
             location: "",
@@ -971,16 +989,20 @@ export class RecordingController {
           error: msg,
         };
       }
+      this.markHoldReleased(holdKey);
       return {
         status: "stopped_saved",
         allowDeviceRecovery: true,
         allowImmediateTrackDisposal: true,
+        holdKey,
         output: result,
         ...(result?.error ? { error: result.error } : {}),
       };
     }
 
     // phaseNow === "recording" — race stop against waitLimitMs so hung stop detaches cleanly
+    const targetEpoch = this.recordingEpoch;
+    const holdKey = this.holdKeyForEpoch(targetEpoch);
     const stopAttemptPromise = this.toggle({
       roomId: params.roomId,
       targetStream: null,
@@ -1011,10 +1033,9 @@ export class RecordingController {
     >(stopAttemptPromise, timedOutSentinel);
 
     if (raced === timedOutSentinel) {
-      this.detachedStopEpoch = this.recordingEpoch;
+      this.detachedStopEpoch = targetEpoch;
       const msg = `Recording stop timed out after ${waitLimitMs}ms during device recovery (${params.reason}); deferring old track disposal until detached save finishes.`;
       this.callbacks.onError?.(new Error(msg));
-      // When stopAttemptPromise eventually settles in background, emit outcome via onSalvageResolved
       void stopAttemptPromise.then((lateRes) => {
         if (this.disposed) return;
         if (lateRes.kind === "ok" && lateRes.output) {
@@ -1029,11 +1050,13 @@ export class RecordingController {
             error: lateErr,
           });
         }
+        this.markHoldReleased(holdKey);
       });
       return {
         status: "detached_pending",
         allowDeviceRecovery: true,
         allowImmediateTrackDisposal: false,
+        holdKey,
         output: {
           outcome: "failed",
           location: "",
@@ -1046,12 +1069,19 @@ export class RecordingController {
     }
 
     if (raced.kind === "err") {
+      // P2-01 (v0.5.19): Stop threw an exception and toggle() already transitioned phase -> "idle"!
+      // There is NO pending salvage waiting on old tracks, so release the hold & allow immediate disposal!
       const msg = raced.err instanceof Error ? raced.err.message : String(raced.err);
       this.callbacks.onError?.(raced.err instanceof Error ? raced.err : new Error(msg));
+      const isNowIdle = this.getPhase() === "idle";
+      if (isNowIdle) {
+        this.markHoldReleased(holdKey);
+      }
       return {
         status: "failed_timeout",
         allowDeviceRecovery: true,
-        allowImmediateTrackDisposal: false,
+        allowImmediateTrackDisposal: isNowIdle,
+        holdKey,
         output: {
           outcome: "failed",
           location: "",
@@ -1063,16 +1093,20 @@ export class RecordingController {
       };
     }
 
+    this.markHoldReleased(holdKey);
     return {
       status: "stopped_saved",
       allowDeviceRecovery: true,
       allowImmediateTrackDisposal: true,
+      holdKey,
       output: raced.output,
       ...(raced.output?.error ? { error: raced.output.error } : {}),
     };
   }
 
   public forceStopDetached(timeoutMs = 10_000): void {
+    const prevEpoch = this.recordingEpoch;
+    const prevHoldKey = this.holdKeyForEpoch(prevEpoch);
     this.recordingEpoch += 1;
     const rec = this.activeRec;
     const detachedReservationKey = this.activeReservationKey;
@@ -1114,13 +1148,19 @@ export class RecordingController {
             partial: true,
             error: stopErr instanceof Error ? stopErr.message : String(stopErr),
           });
+        })
+        .finally(() => {
+          this.markHoldReleased(prevHoldKey);
         });
       void Promise.race([
         stopPromise,
         new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
       ]);
-    } else if (detachedReservationKey) {
-      this.reservedWebBudgets.delete(detachedReservationKey);
+    } else {
+      if (detachedReservationKey) {
+        this.reservedWebBudgets.delete(detachedReservationKey);
+      }
+      this.markHoldReleased(prevHoldKey);
     }
   }
 
@@ -1304,6 +1344,27 @@ export class RecordingController {
 
   private getLastCancelledStartOutput(): RecordingStopOutput | null {
     return this.lastCancelledStartOutput;
+  }
+
+  private holdKeyForEpoch(epoch: number): string {
+    return `rec_epoch_${epoch}`;
+  }
+
+  public isHoldResolved(holdKey: string): boolean {
+    return this.resolvedHoldKeys.has(holdKey);
+  }
+
+  private markHoldReleased(holdKey: string): void {
+    if (this.resolvedHoldKeys.has(holdKey)) return;
+    while (this.resolvedHoldKeyOrder.length >= MAX_NOTIFIED_TERMINAL_IDS) {
+      const oldest = this.resolvedHoldKeyOrder.shift();
+      if (oldest) this.resolvedHoldKeys.delete(oldest);
+    }
+    this.resolvedHoldKeyOrder.push(holdKey);
+    this.resolvedHoldKeys.add(holdKey);
+    if (!this.disposed) {
+      this.callbacks.onRecordingHoldReleased?.(holdKey);
+    }
   }
 
   private getRecordingEpoch(): number {
