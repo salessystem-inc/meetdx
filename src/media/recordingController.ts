@@ -13,6 +13,21 @@ import {
 export type RecordingPhase = "idle" | "starting" | "recording" | "stopping";
 export type RecordingSourceKind = "camera" | "screen";
 
+export type DeviceSwitchRecordingGuardStatus =
+  | "no_recording"
+  | "stopped_saved"
+  | "start_cancelled"
+  | "detached_pending"
+  | "failed_timeout";
+
+export interface DeviceSwitchRecordingGuardResult {
+  status: DeviceSwitchRecordingGuardStatus;
+  allowDeviceRecovery: boolean;
+  allowImmediateTrackDisposal: boolean;
+  output: RecordingStopOutput | null;
+  error?: string;
+}
+
 export interface RetainedWebRecording {
   id: string;
   filename: string;
@@ -830,20 +845,28 @@ export class RecordingController {
    * cannot over-allocate Web memory while the previous recording is still finalizing!
    */
   /**
-   * P2-03 (v0.5.14): Unified recording safeguard for automatic USB camera/mic recovery.
-   * Covers ALL non-idle phases ("starting", "recording", "stopping") without swallowing errors.
+   * P2-03 & P2-04 (v0.5.16): Unified recording safeguard for automatic USB camera/mic recovery.
+   * Covers ALL non-idle phases ("starting", "recording", "stopping") with explicit structured status:
+   *  - Clean stop / cancel -> `allowDeviceRecovery: true, allowImmediateTrackDisposal: true`
+   *  - Timeout / detached finalization -> `allowDeviceRecovery: true, allowImmediateTrackDisposal: false`
+   *    so meeting recovery proceeds WITHOUT prematurely killing tracks still used by detached salvage!
    */
   public async abortOrStopForDeviceSwitch(params: {
     roomId: string;
     reason: string;
     getCallEpoch: () => number;
     timeoutMs?: number;
-  }): Promise<RecordingStopOutput | null> {
+  }): Promise<DeviceSwitchRecordingGuardResult> {
     const phaseNow = this.getPhase();
     if (phaseNow === "idle") {
-      return null;
+      return {
+        status: "no_recording",
+        allowDeviceRecovery: true,
+        allowImmediateTrackDisposal: true,
+        output: null,
+      };
     }
-    const waitLimitMs = Math.max(50, params.timeoutMs ?? 6_000);
+    const waitLimitMs = Math.max(25, params.timeoutMs ?? 6_000);
 
     const raceBounded = <T>(p: Promise<T>, fallbackVal: T): Promise<T> =>
       new Promise<T>((resolve) => {
@@ -880,73 +903,166 @@ export class RecordingController {
           false
         );
         if (!finished) {
-          const timeoutErr = new Error(
-            `Recording start did not finish within ${waitLimitMs}ms during device recovery (${params.reason}).`
-          );
-          this.callbacks.onError?.(timeoutErr);
+          const msg = `Recording start did not finish within ${waitLimitMs}ms during device recovery (${params.reason}); detached cleanup remains active.`;
+          this.callbacks.onError?.(new Error(msg));
           return {
-            outcome: "failed",
-            location: "",
-            totalBytes: 0,
-            partial: true,
-            error: timeoutErr.message,
+            status: "detached_pending",
+            allowDeviceRecovery: true,
+            allowImmediateTrackDisposal: false,
+            output: {
+              outcome: "failed",
+              location: "",
+              totalBytes: 0,
+              partial: true,
+              error: msg,
+            },
+            error: msg,
           };
         }
       }
       if (this.getPhase() === "recording") {
         return await this.abortOrStopForDeviceSwitch(params);
       }
-      return this.lastCancelledStartOutput;
+      const out = this.lastCancelledStartOutput;
+      return {
+        status: "start_cancelled",
+        allowDeviceRecovery: true,
+        allowImmediateTrackDisposal: true,
+        output: out,
+        ...(out?.error ? { error: out.error } : {}),
+      };
     }
 
     if (phaseNow === "stopping") {
       const pendingStop = this.activeStopPromise;
       if (!pendingStop) {
-        return null;
-      }
-      const timedOutSentinel: RecordingStopOutput = {
-        outcome: "failed",
-        location: "",
-        totalBytes: 0,
-        partial: true,
-        error: `Recording finalization timed out after ${waitLimitMs}ms during device recovery (${params.reason}).`,
-      };
-      const result = await raceBounded(pendingStop, timedOutSentinel);
-      if (result === timedOutSentinel) {
-        this.callbacks.onError?.(new Error(timedOutSentinel.error));
-      }
-      return result;
-    }
-
-    try {
-      const stopped = await this.toggle({
-        roomId: params.roomId,
-        targetStream: null,
-        getCallEpoch: params.getCallEpoch,
-      });
-      if (stopped.kind === "stopped") {
         return {
-          outcome: stopped.outcome,
-          ...(stopped.recordingId ? { recordingId: stopped.recordingId } : {}),
-          location: stopped.location,
-          totalBytes: stopped.totalBytes,
-          ...(stopped.downloadUrl ? { downloadUrl: stopped.downloadUrl } : {}),
-          ...(stopped.partial ? { partial: true } : {}),
-          ...(stopped.error ? { error: stopped.error } : {}),
+          status: "detached_pending",
+          allowDeviceRecovery: true,
+          allowImmediateTrackDisposal: false,
+          output: null,
         };
       }
-      return null;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.callbacks.onError?.(err instanceof Error ? err : new Error(msg));
+      const timedOutSentinel = Symbol("stop-timeout");
+      const result = await raceBounded<RecordingStopOutput | null | typeof timedOutSentinel>(
+        pendingStop,
+        timedOutSentinel
+      );
+      if (result === timedOutSentinel) {
+        const msg = `Recording finalization timed out after ${waitLimitMs}ms during device recovery (${params.reason}); keeping recording tracks until detached save completes.`;
+        this.callbacks.onError?.(new Error(msg));
+        return {
+          status: "detached_pending",
+          allowDeviceRecovery: true,
+          allowImmediateTrackDisposal: false,
+          output: {
+            outcome: "failed",
+            location: "",
+            totalBytes: 0,
+            partial: true,
+            error: msg,
+          },
+          error: msg,
+        };
+      }
       return {
-        outcome: "failed",
-        location: "",
-        totalBytes: 0,
-        partial: true,
+        status: "stopped_saved",
+        allowDeviceRecovery: true,
+        allowImmediateTrackDisposal: true,
+        output: result,
+        ...(result?.error ? { error: result.error } : {}),
+      };
+    }
+
+    // phaseNow === "recording" — race stop against waitLimitMs so hung stop detaches cleanly
+    const stopAttemptPromise = this.toggle({
+      roomId: params.roomId,
+      targetStream: null,
+      getCallEpoch: params.getCallEpoch,
+    })
+      .then((stopped): { kind: "ok"; output: RecordingStopOutput | null } => {
+        if (stopped.kind !== "stopped") {
+          return { kind: "ok", output: null };
+        }
+        return {
+          kind: "ok",
+          output: {
+            outcome: stopped.outcome,
+            ...(stopped.recordingId ? { recordingId: stopped.recordingId } : {}),
+            location: stopped.location,
+            totalBytes: stopped.totalBytes,
+            ...(stopped.downloadUrl ? { downloadUrl: stopped.downloadUrl } : {}),
+            ...(stopped.partial ? { partial: true } : {}),
+            ...(stopped.error ? { error: stopped.error } : {}),
+          },
+        };
+      })
+      .catch((err): { kind: "err"; err: unknown } => ({ kind: "err", err }));
+
+    const timedOutSentinel = Symbol("recording-stop-timeout");
+    const raced = await raceBounded<
+      { kind: "ok"; output: RecordingStopOutput | null } | { kind: "err"; err: unknown } | typeof timedOutSentinel
+    >(stopAttemptPromise, timedOutSentinel);
+
+    if (raced === timedOutSentinel) {
+      const msg = `Recording stop timed out after ${waitLimitMs}ms during device recovery (${params.reason}); deferring old track disposal until detached save finishes.`;
+      this.callbacks.onError?.(new Error(msg));
+      // When stopAttemptPromise eventually settles in background, emit outcome via onSalvageResolved
+      void stopAttemptPromise.then((lateRes) => {
+        if (this.disposed) return;
+        if (lateRes.kind === "ok" && lateRes.output) {
+          this.emitSalvageResolvedOnce(lateRes.output);
+        } else if (lateRes.kind === "err") {
+          const lateErr = lateRes.err instanceof Error ? lateRes.err.message : String(lateRes.err);
+          this.emitSalvageResolvedOnce({
+            outcome: "failed",
+            location: "",
+            totalBytes: 0,
+            partial: true,
+            error: lateErr,
+          });
+        }
+      });
+      return {
+        status: "detached_pending",
+        allowDeviceRecovery: true,
+        allowImmediateTrackDisposal: false,
+        output: {
+          outcome: "failed",
+          location: "",
+          totalBytes: 0,
+          partial: true,
+          error: msg,
+        },
         error: msg,
       };
     }
+
+    if (raced.kind === "err") {
+      const msg = raced.err instanceof Error ? raced.err.message : String(raced.err);
+      this.callbacks.onError?.(raced.err instanceof Error ? raced.err : new Error(msg));
+      return {
+        status: "failed_timeout",
+        allowDeviceRecovery: true,
+        allowImmediateTrackDisposal: false,
+        output: {
+          outcome: "failed",
+          location: "",
+          totalBytes: 0,
+          partial: true,
+          error: msg,
+        },
+        error: msg,
+      };
+    }
+
+    return {
+      status: "stopped_saved",
+      allowDeviceRecovery: true,
+      allowImmediateTrackDisposal: true,
+      output: raced.output,
+      ...(raced.output?.error ? { error: raced.output.error } : {}),
+    };
   }
 
   public forceStopDetached(timeoutMs = 10_000): void {

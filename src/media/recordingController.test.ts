@@ -911,8 +911,10 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(stopSpy).toHaveBeenCalledTimes(1);
     expect(ctrl.currentPhase).toBe("idle");
     expect(ctrl.isCameraRecordingLocked).toBe(false);
-    expect(guardRes?.outcome).toBe("saved");
-    expect(guardRes?.totalBytes).toBe(4096);
+    expect(guardRes.status).toBe("start_cancelled");
+    expect(guardRes.allowImmediateTrackDisposal).toBe(true);
+    expect(guardRes.output?.outcome).toBe("saved");
+    expect(guardRes.output?.totalBytes).toBe(4096);
     expect(toggleRes.kind).toBe("stopped");
     ctrl.dispose();
   });
@@ -981,8 +983,109 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     const [, guardOut] = await Promise.all([userStopPromise, guardPromise]);
     expect(guardReturned).toBe(true);
     expect(stopFinished).toBe(true);
-    expect(guardOut?.outcome).toBe("saved");
-    expect(guardOut?.totalBytes).toBe(8192);
+    expect(guardOut.status).toBe("stopped_saved");
+    expect(guardOut.allowImmediateTrackDisposal).toBe(true);
+    expect(guardOut.output?.outcome).toBe("saved");
+    expect(guardOut.output?.totalBytes).toBe(8192);
+    expect(ctrl.currentPhase).toBe("idle");
+    ctrl.dispose();
+  });
+  it("P2-04 (v0.5.16): abortOrStopForDeviceSwitch timeout during 'starting' returns detached_pending (allowImmediateTrackDisposal=false) and still stops & salvages late-resolving recording", async () => {
+    let resolveLateStart!: () => void;
+    const salvageResults: Array<{ outcome: string; totalBytes: number }> = [];
+    const errorCalls: string[] = [];
+    const lateStopSpy = vi.fn(async () => ({
+      outcome: "saved" as const,
+      recordingId: "rec-late-start-to",
+      location: "/tmp/rec-late-start-to.webm",
+      totalBytes: 2048,
+      partial: true,
+    }));
+
+    const ctrl = new RecordingController(
+      {
+        onSalvageResolved: (res) => salvageResults.push({ outcome: res.outcome, totalBytes: res.totalBytes }),
+        onError: (err) => errorCalls.push(err.message),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: () =>
+          new Promise((resolve) => {
+            resolveLateStart = () => resolve({ id: "rec-late-start-to", stop: lateStopSpy });
+          }),
+      }
+    );
+
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    const startP = ctrl.toggle({ roomId: "r-to-start", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 });
+
+    // Timeout after 30ms -> MUST return detached_pending & allowImmediateTrackDisposal=false!
+    const guard = await ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-to-start",
+      reason: "auto_track_ended",
+      getCallEpoch: () => 1,
+      timeoutMs: 30,
+    });
+    expect(guard.status).toBe("detached_pending");
+    expect(guard.allowDeviceRecovery).toBe(true);
+    expect(guard.allowImmediateTrackDisposal).toBe(false);
+    expect(errorCalls.length).toBe(1);
+
+    // Late startRecording finally resolves -> MUST still stop & deliver salvage cleanly!
+    resolveLateStart();
+    await startP;
+    expect(lateStopSpy).toHaveBeenCalledTimes(1);
+    expect(salvageResults).toEqual([{ outcome: "saved", totalBytes: 2048 }]);
+    expect(ctrl.currentPhase).toBe("idle");
+    ctrl.dispose();
+  });
+
+  it("P2-04 (v0.5.16): abortOrStopForDeviceSwitch timeout during 'recording' detaches cleanly (allowImmediateTrackDisposal=false) and delivers late saved outcome via onSalvageResolved", async () => {
+    let resolveHungStop!: () => void;
+    const salvageResults: Array<{ outcome: string; totalBytes: number }> = [];
+    const errorCalls: string[] = [];
+
+    const ctrl = new RecordingController(
+      {
+        onSalvageResolved: (res) => salvageResults.push({ outcome: res.outcome, totalBytes: res.totalBytes }),
+        onError: (err) => errorCalls.push(err.message),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-hung-stop",
+          stop: () =>
+            new Promise((resolve) => {
+              resolveHungStop = () =>
+                resolve({
+                  outcome: "saved",
+                  recordingId: "rec-hung-stop",
+                  location: "/tmp/rec-hung-stop.webm",
+                  totalBytes: 16384,
+                });
+            }),
+        }),
+      }
+    );
+
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    await ctrl.toggle({ roomId: "r-hung-stop", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 });
+
+    const guard = await ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-hung-stop",
+      reason: "auto_device_change",
+      getCallEpoch: () => 1,
+      timeoutMs: 30,
+    });
+    expect(guard.status).toBe("detached_pending");
+    expect(guard.allowDeviceRecovery).toBe(true);
+    expect(guard.allowImmediateTrackDisposal).toBe(false);
+    expect(errorCalls.length).toBe(1);
+
+    // Hung stop completes later -> delivers saved recording via onSalvageResolved!
+    resolveHungStop();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(salvageResults).toEqual([{ outcome: "saved", totalBytes: 16384 }]);
     expect(ctrl.currentPhase).toBe("idle");
     ctrl.dispose();
   });

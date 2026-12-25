@@ -549,6 +549,33 @@ export class VideoEffectsEngine {
    * so an active MediaRecorder continues smoothly and resumes processed video on the EXACT SAME
    * track when the camera is turned back ON!
    */
+  /**
+   * P2-03 (v0.5.16): Updates pending background/blur/chroma-key settings while paused for
+   * camera OFF during an active camera recording, WITHOUT stopping `outputVideoTrack` or
+   * interrupting the keepalive "Camera Off" frame. The updated settings take effect immediately
+   * when the camera is turned back ON and `configure()` resumes the render loop.
+   */
+  public updatePendingSettingsWhilePaused(
+    nextSettings: VideoEffectsSettings,
+    customBackgrounds?: ReadonlyArray<CustomBackgroundItem>
+  ): void {
+    if (this.disposed) return;
+    const normalized: VideoEffectsSettings = {
+      ...nextSettings,
+      chromaKey: { ...nextSettings.chromaKey },
+    };
+    this.settings = normalized;
+    this.perf.setQualityMode(normalized.quality);
+    if (customBackgrounds) {
+      this.customBackgrounds = customBackgrounds;
+    }
+    if (normalized.detectionMode === "chroma_key" && this.segmenter) {
+      this.segmenter.dispose();
+      this.segmenter = null;
+      this.cachedAiMask = null;
+    }
+  }
+
   public pauseForCameraOff(label?: string): MediaStream | null {
     if (this.disposed) return null;
     const myPauseEpoch = ++this.runEpoch;

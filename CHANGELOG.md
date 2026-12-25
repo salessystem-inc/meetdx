@@ -4,6 +4,28 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.16 (2026-12-26)
+v0.5.15 徹底レビューで指摘された **P2 全 5 件（不要な映像送信用クローンの解放・旧接続による共有加工映像の無効化防止・録画中カメラ OFF 時の背景変更保護・録画保護タイムアウト後の遅延トラック解放・検証済み完全ソース ZIP 生成スクリプト）** を修正した v0.5 系総仕上げリリースです。
+
+### P2：リソース解放・所有権管理・録画複合操作・納品検証の修正
+- **P2-01 不要な映像送信用クローンの確実な解放 (`src/rtc/meetClient.ts`, `src/media/callMediaController.ts`)**:
+  - `prepareOutboundStreamForTag()` で新しい `"camera"` ストリームを用意した直後に、参照されなくなった旧送信専用クローンを `pruneRawTransmitClonesExcept()` で即時 `enabled = false` ＋ `stop()` ＋管理マップ解放するよう修正（100 回連続カメラ切替後も生存クローンは常に 1 本のみ）。
+  - 取得元トラックの `"ended"` イベント連携による自動クローン解放、`detachLocalStream("camera")` 時の全解放、およびデバイス切替失敗・キャンセル時の `releaseRawCameraStream()` を追加。
+- **P2-02 古い接続による共有加工済みトラックの誤無効化防止＆タイムアウト所有権確認 (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**:
+  - `PeerLink.replaceTrackForTag()` の遅延完了ガード `enforcePostResolveSafety()` で、送信禁止トラックと許可済み共有加工トラックを厳密に区別し、許可済み共有トラックに対しては `disableTrackSynchronously()` を一切呼ばず旧 `ownerPc` のみを静かに閉じるよう修正。
+  - `PeerLink.captureOwnershipSnapshot()` / `triggerRecoveryIfOwner()` を新設し、`MeetClient.replaceLocalStreamTracks()` の通常タイムアウトや再アタッチ失敗でも旧世代の処理が新しく復旧した `PeerConnection` を切断・再構築しないよう保護。
+- **P2-03 録画中のカメラ OFF 状態での背景設定変更保護 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`)**:
+  - `VideoEffectsEngine.updatePendingSettingsWhilePaused()` を新設し、`App.tsx` の `useEffect` と `handleApplyVideoEffects()` の双方で録画中カメラ OFF 時の共通保護ルールを適用。カメラ OFF 中に別の背景・ぼかし・クロマキーを適用しても `effectsEngine.stop()` を呼ばず同一の録画用 `outputVideoTrack` を維持し、カメラ再 ON 時に新しい背景を即時描画再開。
+- **P2-04 録画保護タイムアウト後の遅延ストリーム解放と明示的エラー伝播 (`src/media/recordingController.ts`, `src/media/callMediaController.ts`, `src/App.tsx`)**:
+  - `RecordingController.abortOrStopForDeviceSwitch()` が構造化ステータス `DeviceSwitchRecordingGuardResult`（`no_recording` / `stopped_saved` / `start_cancelled` / `detached_pending` / `failed_timeout`、`allowDeviceRecovery`、`allowImmediateTrackDisposal`）を返すよう拡張し、`"recording"` 停止自体にもタイムアウトとデタッチ回収経路を導入。
+  - `CallMediaController` に `DeviceSwitchGuardDecision`・`deferredCleanupStreams`・`releaseDeferredStreams()` を追加。録画保護コールバックの例外を握り潰さず `onError` へ通知し、タイムアウト・デタッチ時は会議のデバイス復旧を継続しつつ旧ストリームの破棄を録画回収完了まで安全に延期。
+- **P2-05 Git HEAD 準拠の検証済みソース ZIP 生成スクリプト (`scripts/build-verified-source-zip.mjs`, `push_to_github.bat`)**:
+  - `git archive HEAD` から `package-lock.json` を含む `MeetDX_v<ver>_Source.zip` を生成し、実アーカイブに対する `--check-zip` および一時展開先での `--check-lockfile` を自動実行する `scripts/build-verified-source-zip.mjs` を新設し、`push_to_github.bat --export-zip` へ統合。
+
+### CI・回帰テスト拡充（代表 OS 計 288 件 / +8 件）
+- **Vitest ユニットテスト（182 件 / +8 件）:** 100 回カメラ切替後のクローン 1 本維持、`releaseRawCameraStream`＆`"ended"` 解放、旧 PC 遅延解決時の共有加工トラック `enabled === true` 維持、旧 PC タイムアウト時の新 PC 非切断（`meetClient.test.ts` +4）、カメラ OFF 中の背景変更→カメラ ON 時の新背景再開（`videoEffects.test.ts` +1）、録画 `starting` / `recording` タイムアウト時の `detached_pending`＆遅延回収（`recordingController.test.ts` +2）、`deferOldStreamStop`＆`releaseDeferredStreams()`＆`proceed: false`（`callMediaController.test.ts` +1）を追加。
+- **Playwright WebRTC E2E（11 件、`e2e/meeting.spec.ts`）:** E2E #11 を強化し、録画中カメラ ON（マゼンタ）→ カメラ OFF（暗い停止画面）→ カメラ OFF 中にブルー系背景へ変更 → カメラ ON（相手側 Guest でブルー系背景画素 `avgB > 100, avgB > avgR + 20` を確認）→ WebM デコードまで実通信で検証。
+
 ## v0.5.15 (2026-12-26)
 - **TypeScript 型チェックエラー（TS2345 / TS2353）の修正 (`src/rtc/peerLink.ts`, `src/media/recordingController.test.ts`)**: `PeerLink.isCurrentOwner()` が `RTCPeerConnection | null` を安全に受け取れるよう `pc !== null` ガード付きで拡張し、`recordingController.test.ts` の `ActiveLocalRecording` モックから型に存在しない `mode` プロパティを削除。
 

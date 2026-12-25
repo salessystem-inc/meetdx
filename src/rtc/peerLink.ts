@@ -53,6 +53,11 @@ function estimateIceBytes(cand: RTCIceCandidateInit): number {
   }
 }
 
+export interface PeerConnectionOwnerSnapshot {
+  readonly pc: RTCPeerConnection | null;
+  readonly generation: number;
+}
+
 export interface PeerLinkCallbacks {
   sendSignal: (
     toPeerId: string,
@@ -321,9 +326,30 @@ export class PeerLink {
    * - If still the current owner, immediately silences all senders AND closes `this.pc`
    *   EVEN IF `recoveryAttempts >= MAX_RECOVERY_ATTEMPTS`.
    */
+  public captureOwnershipSnapshot(): PeerConnectionOwnerSnapshot {
+    return { pc: this.pc, generation: this.generation };
+  }
+
+  /**
+   * P2-02 (v0.5.16): Ownership-guarded recovery trigger.
+   * If `expectedOwner` no longer matches `(this.pc, this.generation)`, closes ONLY the
+   * stale `expectedOwner.pc` quietly without disturbing the newly recovered PeerConnection.
+   */
+  public triggerRecoveryIfOwner(
+    reason: string,
+    expectedOwner: PeerConnectionOwnerSnapshot
+  ): void {
+    if (this.disposed) return;
+    if (!this.isCurrentOwner(expectedOwner.pc, expectedOwner.generation)) {
+      this.closeSpecificPcQuietly(expectedOwner.pc);
+      return;
+    }
+    this.triggerRecovery(reason);
+  }
+
   public forceCloseForPrivacy(
     reason: string,
-    expectedOwner?: { pc: RTCPeerConnection | null; generation: number }
+    expectedOwner?: PeerConnectionOwnerSnapshot
   ): void {
     if (this.disposed) return;
     if (expectedOwner && !this.isCurrentOwner(expectedOwner.pc, expectedOwner.generation)) {
@@ -397,25 +423,36 @@ export class PeerLink {
       if (this.disposed) return;
 
       const superseded = !stillOwner || this.videoReplaceSeqByTag.get(tag) !== mySeq;
-      const nowForbidden = newTrack !== null && Boolean(isAllowed && !isAllowed(newTrack));
-      if (!superseded && !nowForbidden) return;
+      const isTrackForbidden = (tr: MediaStreamTrack | null): boolean =>
+        tr !== null && Boolean(isAllowed && !isAllowed(tr));
 
+      const newTrackForbidden = isTrackForbidden(newTrack);
       const attachedTrack = target.sender.track;
-      const mustRevert =
-        (newTrack !== null && attachedTrack === newTrack) ||
-        (attachedTrack !== null && Boolean(isAllowed && !isAllowed(attachedTrack)));
-      if (!mustRevert) return;
+      const attachedTrackForbidden = isTrackForbidden(attachedTrack);
 
-      // P1-01 (v0.5.14): SYNCHRONOUSLY disable the unauthorized track BEFORE async revert
-      // so zero new raw frames can be emitted even if revert replaceTrack(null) is delayed!
-      this.disableTrackSynchronously(newTrack);
-      this.disableTrackSynchronously(attachedTrack);
+      if (!superseded && !newTrackForbidden && !attachedTrackForbidden) {
+        return;
+      }
+
+      // P2-02 (v0.5.16): ONLY disable tracks that are actually FORBIDDEN!
+      // NEVER disable an allowed/certified processed track shared with a newer PC, other peers, or recording!
+      if (newTrackForbidden) {
+        this.disableTrackSynchronously(newTrack);
+      }
+      if (attachedTrackForbidden) {
+        this.disableTrackSynchronously(attachedTrack);
+      }
 
       if (!stillOwner) {
-        // P2-02 (v0.5.14): Stale PeerConnection -> close ONLY the stale PC, NEVER touch current PC!
+        // Stale PeerConnection -> close ONLY the stale PC; shared processed tracks stay enabled!
         this.closeSpecificPcQuietly(ownerPc);
         return;
       }
+
+      const mustRevert =
+        (newTrack !== null && attachedTrack === newTrack && (newTrackForbidden || superseded)) ||
+        attachedTrackForbidden;
+      if (!mustRevert) return;
 
       try {
         void this.raceWithTimeout(

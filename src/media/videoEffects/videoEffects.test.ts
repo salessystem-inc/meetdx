@@ -1164,4 +1164,121 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
     }
   });
+  it("P2-03 (v0.5.16): updating background settings while camera is OFF during recording preserves outputVideoTrack and resumes with the NEW settings on camera ON", async () => {
+    const OrigDoc = globalThis.document;
+    const OrigMediaStream = globalThis.MediaStream;
+    const OrigImageData = globalThis.ImageData;
+
+    const trackStopSpy = vi.fn();
+    const canvasVideoTrack = {
+      kind: "video",
+      id: "rec-track-compound",
+      readyState: "live",
+      enabled: true,
+      stop: trackStopSpy,
+      requestFrame: vi.fn(),
+      getSettings: () => ({ width: 16, height: 16 }),
+    } as unknown as MediaStreamTrack;
+    const rawVideoTrack = {
+      kind: "video",
+      id: "raw-cam-compound",
+      readyState: "live",
+      enabled: true,
+      getSettings: () => ({ width: 16, height: 16 }),
+    } as unknown as MediaStreamTrack;
+    const micTrack = { kind: "audio", id: "mic-c", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    const fakeCtx = {
+      save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+      fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+      getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 0, 180, 60) })),
+    };
+    const fakeDoc = {
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn((tag: string) => {
+        if (tag === "canvas") {
+          return { width: 16, height: 16, getContext: () => fakeCtx, captureStream: () => new SimpleMS([canvasVideoTrack]) };
+        }
+        return {
+          muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+          isConnected: true, readyState: 4, videoWidth: 16, videoHeight: 16,
+          setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
+        };
+      }),
+    };
+
+    const redBg: DecodedBackgroundRgba = { rgba: makeSolidRgba(16, 16, 230, 20, 30), width: 16, height: 16 };
+    const blueBg: DecodedBackgroundRgba = { rgba: makeSolidRgba(16, 16, 20, 40, 240), width: 16, height: 16 };
+    const fakeBgCache = {
+      loadRgba: vi.fn(async (url: string) => (url.includes("grad_blue") ? blueBg : redBg)),
+      clear: vi.fn(),
+    } as unknown as VirtualBackgroundCache;
+
+    (globalThis as unknown as { document: unknown }).document = fakeDoc;
+    (globalThis as unknown as { MediaStream: unknown }).MediaStream = SimpleMS;
+    (globalThis as unknown as { ImageData: unknown }).ImageData = SimpleImageData;
+
+    try {
+      const engine = new VideoEffectsEngine({ bgCache: fakeBgCache });
+      const rawStream = new SimpleMS([rawVideoTrack, micTrack]) as unknown as MediaStream;
+
+      const bgA: VideoEffectsSettings = {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "builtin_grad_meetdx",
+        detectionMode: "chroma_key",
+      };
+      const bgB: VideoEffectsSettings = {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "builtin_grad_blue",
+        detectionMode: "chroma_key",
+      };
+
+      // 1. Start with bgA (Red) & take recording snapshot
+      const outA = await engine.configure(rawStream, bgA);
+      const recSnap = engine.createRecordingStreamSnapshot(rawStream);
+      expect(engine.activeBackgroundDebugInfo?.firstPixel).toEqual([230, 20, 30, 255]);
+
+      // 2. Camera OFF during recording -> paused, outputVideoTrack kept live
+      engine.pauseForCameraOff("Camera Off");
+      expect(engine.currentPhase).toBe("paused");
+      expect(trackStopSpy).not.toHaveBeenCalled();
+
+      // 3. While Camera is OFF, user changes background from bgA -> bgB!
+      engine.updatePendingSettingsWhilePaused(bgB);
+      expect(engine.currentPhase).toBe("paused");
+      expect(engine.hasActiveKeepaliveTimer).toBe(true);
+      expect(trackStopSpy).not.toHaveBeenCalled();
+      expect(recSnap!.getVideoTracks()[0]).toBe(canvasVideoTrack);
+
+      // 4. Camera back ON -> configure(rawStream, bgB) resumes on SAME outputVideoTrack with bgB (Blue)!
+      const outB = await engine.configure(rawStream, bgB);
+      expect(outB).toBe(outA);
+      expect(outB!.getVideoTracks()[0]).toBe(canvasVideoTrack);
+      expect(engine.currentPhase).toBe("active");
+      expect(engine.hasActiveKeepaliveTimer).toBe(false);
+      expect(engine.hasActiveRenderLoop).toBe(true);
+      expect(engine.activeBackgroundDebugInfo?.firstPixel).toEqual([20, 40, 240, 255]);
+      expect(trackStopSpy).not.toHaveBeenCalled();
+
+      engine.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = OrigDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
+    }
+  });
 });

@@ -463,8 +463,14 @@ export const App: React.FC = () => {
     recCtrlRef.current = new RecordingController({
       onPhaseChange: setRecordingPhase,
       onSourceKindChange: setRecordingSourceKind,
-      onAutoStop: (reason, res) => presentRecordingOutcome(res, reason),
-      onSalvageResolved: (res) => presentRecordingOutcome(res),
+      onAutoStop: (reason, res) => {
+        mediaCtrlRef.current?.releaseDeferredStreams();
+        presentRecordingOutcome(res, reason);
+      },
+      onSalvageResolved: (res) => {
+        mediaCtrlRef.current?.releaseDeferredStreams();
+        presentRecordingOutcome(res);
+      },
       onPendingSalvageDetailsChange: setPendingSalvageItems,
       onRetainedRecordingsChange: setRetainedRecordings,
       onError: (err) => setError(err.message),
@@ -498,25 +504,31 @@ export const App: React.FC = () => {
         setSelectedMicId(prevMic);
       },
       onBeforeDeviceSwitch: async (reason) => {
-        // P2-03 (v0.5.14): Protect ALL non-idle camera recording phases ("starting", "recording", "stopping")
-        // during automatic USB device recovery, and surface any stop/save failure clearly to the user!
+        // P2-03 & P2-04 (v0.5.16): Protect ALL non-idle camera recording phases and return an
+        // explicit guard decision so timed-out/detached recording tracks are NEVER destroyed prematurely!
         const recCtrl = recCtrlRef.current;
         if (reason !== "manual" && recCtrl && recCtrl.isCameraRecordingLocked) {
-          const stoppedOut = await recCtrl.abortOrStopForDeviceSwitch({
+          const guard = await recCtrl.abortOrStopForDeviceSwitch({
             roomId: roomId || "room",
             reason,
             getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
           });
           const recoveryLabel = translate(detectInitialLocale(), "recordingAutoStoppedDeviceRecovery");
-          if (stoppedOut) {
-            if (stoppedOut.outcome === "failed") {
-              setError(stoppedOut.error ?? recoveryLabel);
+          if (guard.output) {
+            if (guard.output.outcome === "failed" || guard.status === "detached_pending" || guard.status === "failed_timeout") {
+              setError(guard.error ?? guard.output.error ?? recoveryLabel);
             } else {
-              presentRecordingOutcome(stoppedOut, recoveryLabel);
+              presentRecordingOutcome(guard.output, recoveryLabel);
             }
           }
           setNotice(recoveryLabel);
+          return {
+            proceed: guard.allowDeviceRecovery,
+            deferOldStreamStop: !guard.allowImmediateTrackDisposal,
+            ...(guard.error ? { error: guard.error } : {}),
+          };
         }
+        return { proceed: true, deferOldStreamStop: false };
       },
       transformOutboundStream: async (rawStream) => {
         clientRef.current?.registerRawCameraStream(rawStream);
@@ -1136,11 +1148,13 @@ export const App: React.FC = () => {
 
     const camOff = inCall ? videoMuted : joinMutedVideo;
     if (effectEnabled && camOff && recCtrlRef.current?.isCameraRecordingLocked && effectsEngineRef.current?.processedStream) {
-      // P2-02 (v0.5.11): Camera OFF while actively recording camera with effects enabled ->
-      // pause camera reading & paint safe "Camera Off" frame on the SAME outputVideoTrack
-      // so MediaRecorder keeps recording seamlessly and resumes processed video on camera ON!
+      // P2-03 (v0.5.16): Keep outputVideoTrack alive on camera OFF during recording AND sync
+      // any updated background/blur/chroma settings to take effect automatically on camera ON!
       effectsApplySeqRef.current += 1;
-      const keptStream = effectsEngineRef.current.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
+      effectsEngineRef.current.updatePendingSettingsWhilePaused(videoEffectsSettings, customBackgrounds);
+      const keptStream = effectsEngineRef.current.isPausedForCameraOff
+        ? effectsEngineRef.current.processedStream
+        : effectsEngineRef.current.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
       if (keptStream) {
         setProcessedCameraStream(keptStream);
         return;
@@ -1272,6 +1286,27 @@ export const App: React.FC = () => {
       clientRef.current?.registerRawCameraStream(raw);
     }
     clientRef.current?.setCameraEffectsRequired(willBeActive);
+
+    // P2-03 (v0.5.16): If camera is OFF during an active camera recording and user changes
+    // background/blur/chroma settings (willBeActive === true), NEVER call engine.stop()!
+    if (
+      willBeActive &&
+      camOff &&
+      recCtrlRef.current?.isCameraRecordingLocked &&
+      effectsEngineRef.current?.processedStream
+    ) {
+      effectsEngineRef.current.updatePendingSettingsWhilePaused(
+        normalized,
+        customBackgroundsRef.current
+      );
+      const keptStream = effectsEngineRef.current.isPausedForCameraOff
+        ? effectsEngineRef.current.processedStream
+        : effectsEngineRef.current.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
+      if (keptStream) {
+        setProcessedCameraStream(keptStream);
+        return;
+      }
+    }
 
     if (!willBeActive || camOff || !raw) {
       effectsEngineRef.current?.stop();

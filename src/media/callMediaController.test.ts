@@ -568,4 +568,65 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
 
     ctrl.dispose();
   });
+  it("P2-04 (v0.5.16): deferOldStreamStop preserves oldStream tracks until releaseDeferredStreams() and onBeforeDeviceSwitch errors are surfaced (never swallowed)", async () => {
+    const errors: string[] = [];
+    const oldTrackStop = vi.fn();
+    const newTrackStop = vi.fn();
+    const oldTrack = { kind: "audio", id: "old-a", readyState: "live", enabled: true, stop: oldTrackStop, getSettings: () => ({ deviceId: "m1" }) } as unknown as MediaStreamTrack;
+    const newTrack = { kind: "audio", id: "new-a", readyState: "live", enabled: true, stop: newTrackStop, getSettings: () => ({ deviceId: "m2" }) } as unknown as MediaStreamTrack;
+    const oldStream = { id: "st-old", getTracks: () => [oldTrack], getAudioTracks: () => [oldTrack], getVideoTracks: () => [] } as unknown as MediaStream;
+    const newStream = { id: "st-new", getTracks: () => [newTrack], getAudioTracks: () => [newTrack], getVideoTracks: () => [] } as unknown as MediaStream;
+
+    let openIdx = 0;
+    const openStream = vi.fn(async () => (++openIdx === 1 ? oldStream : newStream));
+    const releaseRawSpy = vi.fn();
+    const clientAdapter = {
+      replaceLocalStreamTracks: vi.fn(async () => {}),
+      releaseRawCameraStream: releaseRawSpy,
+      updateLocalMediaState: vi.fn(),
+    };
+
+    let guardMode: "block" | "defer" | "throw" = "block";
+    const ctrl = new CallMediaController(
+      {
+        onError: (err) => errors.push(err.message),
+        onBeforeDeviceSwitch: async () => {
+          if (guardMode === "block") {
+            return { proceed: false, error: "blocked by recording policy" };
+          }
+          if (guardMode === "throw") {
+            throw new Error("recording guard failed");
+          }
+          return { proceed: true, deferOldStreamStop: true };
+        },
+      },
+      { openStream }
+    );
+
+    const joinRes = await ctrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(joinRes.epoch, clientAdapter);
+
+    // 1. proceed=false aborts switch cleanly without calling openStream again or stopping oldTrack
+    await ctrl.switchDevices("", "m2", "auto_device_change");
+    expect(openStream).toHaveBeenCalledTimes(1);
+    expect(oldTrackStop).not.toHaveBeenCalled();
+    expect(errors).toEqual(["blocked by recording policy"]);
+
+    // 2. deferOldStreamStop=true switches meeting to newStream WITHOUT stopping oldTrack yet!
+    guardMode = "defer";
+    await ctrl.switchDevices("", "m2", "auto_device_change");
+    expect(openStream).toHaveBeenCalledTimes(2);
+    expect(ctrl.stream).toBe(newStream);
+    expect(ctrl.deferredStreamCount).toBe(1);
+    expect(oldTrackStop).not.toHaveBeenCalled();
+
+    // 3. Once detached recording finishes, releaseDeferredStreams() stops & frees oldStream!
+    ctrl.releaseDeferredStreams();
+    expect(ctrl.deferredStreamCount).toBe(0);
+    expect(oldTrackStop).toHaveBeenCalledTimes(1);
+    expect(releaseRawSpy).toHaveBeenCalledWith(oldStream);
+    expect(newTrackStop).not.toHaveBeenCalled();
+
+    ctrl.dispose();
+  });
 });

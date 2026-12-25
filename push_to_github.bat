@@ -9,6 +9,7 @@ set "REPO_URL=https://github.com/%REPO_SLUG%.git"
 set "BRANCH=main"
 set "AUTO_RELEASE=1"
 set "WAIT_ACTIONS=0"
+set "EXPORT_ZIP=0"
 set "NO_PAUSE=0"
 set "TMP_VER=%TEMP%\meetdx_ver_%RANDOM%.tmp"
 set "TMP_REL=%TEMP%\meetdx_rel_%RANDOM%.tmp"
@@ -18,6 +19,7 @@ if "%~1"=="" goto :args_done
 if /i "%~1"=="--release" goto :arg_release
 if /i "%~1"=="--push-only" goto :arg_push_only
 if /i "%~1"=="--wait" goto :arg_wait
+if /i "%~1"=="--export-zip" goto :arg_export_zip
 if /i "%~1"=="--no-pause" goto :arg_no_pause
 echo [ERROR] Unknown option: %~1
 echo Usage: push_to_github.bat [--release or --push-only] [--wait] [--no-pause]
@@ -35,6 +37,11 @@ goto :parse_args
 
 :arg_wait
 set "WAIT_ACTIONS=1"
+shift
+goto :parse_args
+
+:arg_export_zip
+set "EXPORT_ZIP=1"
 shift
 goto :parse_args
 
@@ -274,6 +281,13 @@ git push -u origin %BRANCH% || goto :fail
 set "HEAD_SHA="
 for /f "delims=" %%h in ('git rev-parse HEAD') do set "HEAD_SHA=%%h"
 echo [OK] Pushed %BRANCH% at commit %HEAD_SHA%
+
+if "%EXPORT_ZIP%"=="1" (
+    echo.
+    echo [EXPORT] Building verified source ZIP including package-lock.json...
+    node scripts\build-verified-source-zip.mjs --out-dir ".."
+    if errorlevel 1 goto :fail
+)
 
 if "%AUTO_RELEASE%"=="0" goto :done_push_only
 if "%WAIT_ACTIONS%"=="1" goto :wait_on_actions

@@ -4,6 +4,20 @@
 
 # Changelog
 
+## v0.5.16 (2026-12-26)
+Final v0.5 Video Effects hardening release resolving all **5 P2 issues** from the v0.5.15 review (transmit clone lifecycle pruning, shared processed track & PC ownership isolation, mid-recording camera-OFF background switching, detached recording timeout track protection, and verified Git-based source archive generation).
+
+### P2 Resource Lifecycle, Ownership, Recording & Packaging Fixes
+- **P2-01 Prune superseded raw transmit clones (`src/rtc/meetClient.ts`, `src/media/callMediaController.ts`)**: Added `pruneRawTransmitClonesExcept()`, automatic clone cleanup on source capture track `"ended"`, `detachLocalStream("camera")` cleanup, and `releaseRawCameraStream()` on switch rollback/cancellation so live transmit clones never accumulate across camera switches.
+- **P2-02 Preserve shared processed tracks & guard timeout recovery by PC ownership (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`)**: Restricted `disableTrackSynchronously()` inside `enforcePostResolveSafety()` strictly to forbidden tracks so superseded PCs close cleanly without disabling shared certified processed tracks, and added `captureOwnershipSnapshot()` / `triggerRecoveryIfOwner()` for `MeetClient` timeout/reattach errors.
+- **P2-03 Preserve recording track when changing backgrounds while camera is OFF (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`)**: Added `updatePendingSettingsWhilePaused()` and unified camera-OFF recording protection across both `useEffect` and `handleApplyVideoEffects()` so switching backgrounds while camera is OFF never calls `engine.stop()` and resumes with the new background on camera ON.
+- **P2-04 Structured recording timeout guard & deferred old-stream cleanup (`src/media/recordingController.ts`, `src/media/callMediaController.ts`, `src/App.tsx`)**: Returned structured `DeviceSwitchRecordingGuardResult` from `abortOrStopForDeviceSwitch()` (including bounded `"recording"` stop timeout with detached background salvage), added `deferredCleanupStreams` / `releaseDeferredStreams()` in `CallMediaController`, and surfaced guard errors via `onError` instead of swallowing them.
+- **P2-05 Verified Git-based source archive builder (`scripts/build-verified-source-zip.mjs`, `push_to_github.bat`)**: Added `scripts/build-verified-source-zip.mjs` and `push_to_github.bat --export-zip` to archive Git `HEAD` (including `package-lock.json`) and self-verify with `--check-zip` and fresh-extracted `--check-lockfile`.
+
+### CI & Regression Tests (288 Representative-OS Tests / +8)
+- **Vitest unit tests (182 / +8)**: Added 4 tests in `meetClient.test.ts` (100 camera switches keeping 1 clone, `releaseRawCameraStream` + `"ended"` cleanup, stale PC resolve keeping shared processed track enabled, old PC timeout not disturbing rebuilt PC), 1 test in `videoEffects.test.ts` (mid-recording camera-OFF background change resuming with new background on same track), 2 tests in `recordingController.test.ts` (`starting` & `recording` timeouts detaching & salvaging late outcomes), and 1 test in `callMediaController.test.ts` (`proceed: false` & `deferOldStreamStop` + `releaseDeferredStreams()`).
+- **Playwright WebRTC E2E (11, `e2e/meeting.spec.ts`)**: Extended E2E #11 to verify Camera ON (Magenta) -> Camera OFF (dark slate) -> switch to Blue Gradient while Camera OFF -> Camera ON (remote Guest pixels verify Blue Gradient) -> valid decoded WebM.
+
 ## v0.5.15 (2026-12-26)
 - **Fix TypeScript typecheck errors (`src/rtc/peerLink.ts`, `src/media/recordingController.test.ts`)**: Widened `PeerLink.isCurrentOwner()` to accept `RTCPeerConnection | null` with an explicit `pc !== null` guard (TS2345), and removed the extraneous `mode` property from `ActiveLocalRecording` test mocks (TS2353).
 

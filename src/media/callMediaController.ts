@@ -8,6 +8,12 @@ import {
 export type MediaLifecyclePhase = "lobby" | "joining" | "in_call" | "leaving";
 export type DeviceSwitchReason = "manual" | "auto_track_ended" | "auto_device_change" | "auto_unmute_reacquire";
 
+export interface DeviceSwitchGuardDecision {
+  proceed?: boolean;
+  deferOldStreamStop?: boolean;
+  error?: string;
+}
+
 export interface ResolvedDeviceInfo {
   cameraId: string;
   microphoneId: string;
@@ -19,6 +25,7 @@ export interface ResolvedDeviceInfo {
 
 export interface MediaTrackClientAdapter {
   replaceLocalStreamTracks: (tag: string, newStream: MediaStream) => Promise<void>;
+  releaseRawCameraStream?: (stream: MediaStream | null) => void;
   updateLocalMediaState: (partial: {
     audioMuted?: boolean;
     videoMuted?: boolean;
@@ -32,7 +39,7 @@ export interface CallMediaControllerCallbacks {
   onPhaseChange?: (phase: MediaLifecyclePhase) => void;
   onDeviceResolved?: (info: ResolvedDeviceInfo) => void;
   onDeviceRollback?: (prevCameraId: string, prevMicId: string) => void;
-  onBeforeDeviceSwitch?: (reason: DeviceSwitchReason) => Promise<void> | void;
+  onBeforeDeviceSwitch?: (reason: DeviceSwitchReason) => Promise<DeviceSwitchGuardDecision | void> | DeviceSwitchGuardDecision | void;
   transformOutboundStream?: (rawStream: MediaStream) => Promise<MediaStream>;
   onError?: (err: Error) => void;
 }
@@ -83,6 +90,7 @@ export class CallMediaController {
   private activeStreamMicFallback = false;
 
   private pendingStreams = new Set<MediaStream>();
+  private deferredCleanupStreams = new Set<MediaStream>();
   /** P2-01 (v0.2.27): Per-acquisition-op partial stream registry so old ops NEVER stop new ops' tracks */
   private partialAcquireByOp = new Map<number, Set<MediaStream>>();
   private acquireOpSeq = 0;
@@ -512,6 +520,24 @@ export class CallMediaController {
     }
   }
 
+  public get deferredStreamCount(): number {
+    return this.deferredCleanupStreams.size;
+  }
+
+  /**
+   * P2-04 (v0.5.16): Stops streams whose disposal was deferred during a timed-out
+   * recording finalization once detached recording salvage completes (or on leave/dispose).
+   */
+  public releaseDeferredStreams(): void {
+    for (const st of Array.from(this.deferredCleanupStreams)) {
+      if (st !== this.activeStream) {
+        this.activeClient?.releaseRawCameraStream?.(st);
+        stopAllTracks(st);
+      }
+    }
+    this.deferredCleanupStreams.clear();
+  }
+
   public leaveCall(): number {
     this.setPhase("leaving");
     this.lobbySeq += 1;
@@ -528,6 +554,7 @@ export class CallMediaController {
 
     this.clearAllTrackedPartials();
 
+    this.releaseDeferredStreams();
     for (const pending of Array.from(this.pendingStreams)) {
       stopAllTracks(pending);
     }
@@ -632,10 +659,24 @@ export class CallMediaController {
           return;
         }
 
+        let deferOldStreamStop = false;
         try {
-          await this.callbacks.onBeforeDeviceSwitch?.(reason);
-        } catch {
-          // ignore callback errors so device recovery still completes
+          const decision = await this.callbacks.onBeforeDeviceSwitch?.(reason);
+          if (decision && decision.proceed === false) {
+            if (decision.error) {
+              this.callbacks.onError?.(new Error(decision.error));
+            }
+            return;
+          }
+          if (decision?.deferOldStreamStop) {
+            deferOldStreamStop = true;
+          }
+        } catch (guardErr) {
+          // P2-04 (v0.5.16): Never silently swallow recording guard errors!
+          deferOldStreamStop = true;
+          this.callbacks.onError?.(
+            guardErr instanceof Error ? guardErr : new Error(String(guardErr))
+          );
         }
         if (
           this.getEpoch() !== myEpoch ||
@@ -701,6 +742,7 @@ export class CallMediaController {
             this.getPhase() !== "in_call" ||
             this.getClient() !== myClient
           ) {
+            myClient.releaseRawCameraStream?.(newStream);
             stopAllTracks(newStream);
             return;
           }
@@ -710,9 +752,15 @@ export class CallMediaController {
           const oldStream = this.activeStream;
           this.setActiveStream(newStream, nextCameraId, nextMicId);
           if (oldStream && oldStream !== newStream) {
-            stopAllTracks(oldStream);
+            if (deferOldStreamStop) {
+              this.deferredCleanupStreams.add(oldStream);
+            } else {
+              myClient.releaseRawCameraStream?.(oldStream);
+              stopAllTracks(oldStream);
+            }
           }
         } catch (err) {
+          myClient.releaseRawCameraStream?.(newStream);
           stopAllTracks(newStream);
           if (this.getEpoch() === myEpoch) {
             this.selectedCameraId = prevCamId;
@@ -744,6 +792,7 @@ export class CallMediaController {
     this.epochMediaAbort?.abort();
     this.epochMediaAbort = null;
     this.clearAllTrackedPartials();
+    this.releaseDeferredStreams();
     for (const pending of Array.from(this.pendingStreams)) {
       stopAllTracks(pending);
     }
