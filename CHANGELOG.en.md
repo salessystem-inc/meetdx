@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.17 (2026-12-26)
+- **Fix TypeScript control-flow narrowing error (TS2339) in `RecordingController.abortOrStopForDeviceSwitch()` (`src/media/recordingController.ts`)**: Added `getLastCancelledStartOutput(): RecordingStopOutput | null` so reading `lastCancelledStartOutput` after `await` is not narrowed to `null` / `never` by `tsc --noEmit`.
+
 ## v0.5.16 (2026-12-26)
 Final v0.5 Video Effects hardening release resolving all **5 P2 issues** from the v0.5.15 review (transmit clone lifecycle pruning, shared processed track & PC ownership isolation, mid-recording camera-OFF background switching, detached recording timeout track protection, and verified Git-based source archive generation).
 

@@ -923,7 +923,7 @@ export class RecordingController {
       if (this.getPhase() === "recording") {
         return await this.abortOrStopForDeviceSwitch(params);
       }
-      const out = this.lastCancelledStartOutput;
+      const out = this.getLastCancelledStartOutput();
       return {
         status: "start_cancelled",
         allowDeviceRecovery: true,
@@ -1293,6 +1293,10 @@ export class RecordingController {
 
   private getPhase(): RecordingPhase {
     return this.phase;
+  }
+
+  private getLastCancelledStartOutput(): RecordingStopOutput | null {
+    return this.lastCancelledStartOutput;
   }
 
   private getRecordingEpoch(): number {

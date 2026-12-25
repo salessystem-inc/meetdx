@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.17 (2026-12-26)
+- **`RecordingController.abortOrStopForDeviceSwitch()` の TypeScript 制御フロー絞り込みエラー（TS2339）修正 (`src/media/recordingController.ts`)**: `this.lastCancelledStartOutput = null` 代入後の非同期 `await` を跨いだ参照が TypeScript に `null` / `never` と誤絞り込みされていたため、既存の `getPhase()` 等と揃えて `getLastCancelledStartOutput(): RecordingStopOutput | null` 経由で読み取るよう修正。
+
 ## v0.5.16 (2026-12-26)
 v0.5.15 徹底レビューで指摘された **P2 全 5 件（不要な映像送信用クローンの解放・旧接続による共有加工映像の無効化防止・録画中カメラ OFF 時の背景変更保護・録画保護タイムアウト後の遅延トラック解放・検証済み完全ソース ZIP 生成スクリプト）** を修正した v0.5 系総仕上げリリースです。
 
