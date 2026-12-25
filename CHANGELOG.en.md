@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.15 (2026-12-26)
+- **Fix TypeScript typecheck errors (`src/rtc/peerLink.ts`, `src/media/recordingController.test.ts`)**: Widened `PeerLink.isCurrentOwner()` to accept `RTCPeerConnection | null` with an explicit `pc !== null` guard (TS2345), and removed the extraneous `mode` property from `ActiveLocalRecording` test mocks (TS2353).
+
 ## v0.5.14 (2026-12-26)
 Resolved all **1 P1 privacy issue** and **4 P2 recording/ownership/packaging issues** from the v0.5.13 review.
 

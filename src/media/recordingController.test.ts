@@ -818,7 +818,6 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
         isNativeRuntime: () => true,
         startRecording: async () => ({
           id: "rec-cam-1",
-          mode: "native_streaming",
           stop: async () => ({ outcome: "saved", recordingId: "rec-cam-1", location: "/tmp/rec-cam-1.webm", totalBytes: 128 }),
         }),
       }
@@ -846,7 +845,6 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
         isNativeRuntime: () => true,
         startRecording: async () => ({
           id: "rec-stop-lock",
-          mode: "native_streaming",
           stop: () => new Promise((resolve) => {
             resolveStop = () => resolve({ outcome: "saved", recordingId: "rec-stop-lock", location: "/tmp/rec-stop-lock.webm", totalBytes: 256 });
           }),
@@ -883,7 +881,6 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
             resolveStart = () =>
               resolve({
                 id: "rec-start-cancel",
-                mode: "native_streaming",
                 stop: stopSpy,
               });
           }),
@@ -929,7 +926,6 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
         isNativeRuntime: () => true,
         startRecording: async () => ({
           id: "rec-stopping-guard",
-          mode: "native_streaming",
           stop: () =>
             new Promise((resolve) => {
               resolveStop = () => {

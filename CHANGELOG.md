@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.15 (2026-12-26)
+- **TypeScript 型チェックエラー（TS2345 / TS2353）の修正 (`src/rtc/peerLink.ts`, `src/media/recordingController.test.ts`)**: `PeerLink.isCurrentOwner()` が `RTCPeerConnection | null` を安全に受け取れるよう `pc !== null` ガード付きで拡張し、`recordingController.test.ts` の `ActiveLocalRecording` モックから型に存在しない `mode` プロパティを削除。
+
 ## v0.5.14 (2026-12-26)
 v0.5.13 徹底レビューで指摘された **P1 全 1 件（映像停止遅延時の同期遮断＆取得/送信トラック分離）** および **P2 全 4 件（録画中カメラ OFF→ON 後の加工再開・旧停止失敗による新 PC 切断防止・録画 `starting`/`stopping` 中の自動復旧保護・ローカル BAT の `npm ci` 統一＆ZIP ロックファイル検証）** を根本修正したリリースです。
 

@@ -16,7 +16,7 @@
 
 ブラウザから URL だけで参加できる Web アプリと、Tauri v2 + Rust で動作するデスクトップアプリの両方に対応した、セルフホスト型のオープンソースオンライン会議システムです。PHP 8.2 以上と SQLite（WAL モード）による常駐プロセス不要の基本構成で、HTTPS 対応サーバーへ FTP アップロードするだけで導入できます。
 
-- **Version:** `v0.5.14`
+- **Version:** `v0.5.15`
 - **Author:** [salessystem-inc](https://github.com/salessystem-inc)
 - **Repository:** https://github.com/salessystem-inc/meetdx
 - **License:** [MIT License](./LICENSE)
@@ -55,12 +55,12 @@
 
 | OS | 配布ファイル | 特徴・動作要件 |
 | :--- | :--- | :--- |
-| **Windows（インストーラ）** | `MeetDX_0.5.14_x64-setup.exe`<br>`MeetDX_0.5.14_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
-| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.5.14.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag`・日英マニュアル・`LICENSE` により設定・録画・ダウンロードデータを同階層へ保存。 |
-| **macOS** | `MeetDX_0.5.14_universal.dmg` | Apple Silicon (arm64) / Intel (x86_64) 両対応 Universal Binary（`lipo -archs` で両アーキテクチャ検証済み）。 |
-| **Linux** | `MeetDX_0.5.14_amd64.deb`<br>`MeetDX_0.5.14_amd64.AppImage` | Ubuntu 22.04 以降 (x64, WebKitGTK 4.1 ベース)。DEB パッケージおよび単一実行ファイル形式 AppImage を提供。 |
-| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.5.14.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
-| **チェックサム** | `SHA256SUMS.txt` | 上記全 7 配布ファイルを対象とした共通 SHA-256 チェックサム一覧（Web 単体互換の `SHA256SUMS-web-v0.5.14.txt` も併設）。 |
+| **Windows（インストーラ）** | `MeetDX_0.5.15_x64-setup.exe`<br>`MeetDX_0.5.15_x64_en-US.msi` | Windows 10 / 11 (x64) + WebView2 ランタイム。NSIS はユーザー領域インストール（日本語・英語対応）、MSI は標準 Windows インストーラ形式。 |
+| **Windows（ポータブル版）** | `MeetDX-Windows-Portable-v0.5.15.zip` | 解凍して `meetdx.exe` をそのまま起動。同梱の `portable.flag`・日英マニュアル・`LICENSE` により設定・録画・ダウンロードデータを同階層へ保存。 |
+| **macOS** | `MeetDX_0.5.15_universal.dmg` | Apple Silicon (arm64) / Intel (x86_64) 両対応 Universal Binary（`lipo -archs` で両アーキテクチャ検証済み）。 |
+| **Linux** | `MeetDX_0.5.15_amd64.deb`<br>`MeetDX_0.5.15_amd64.AppImage` | Ubuntu 22.04 以降 (x64, WebKitGTK 4.1 ベース)。DEB パッケージおよび単一実行ファイル形式 AppImage を提供。 |
+| **Web 版（セルフホスト）** | `MeetDX-Web-FTP-v0.5.15.zip` | PHP 8.2 以上（`pdo_sqlite`, `sqlite3`, `mbstring`）+ HTTPS 対応 Web サーバー（Apache / Nginx / Plesk）。解凍した `meetdx-web/` の中身を FTP アップロードして導入。 |
+| **チェックサム** | `SHA256SUMS.txt` | 上記全 7 配布ファイルを対象とした共通 SHA-256 チェックサム一覧（Web 単体互換の `SHA256SUMS-web-v0.5.15.txt` も併設）。 |
 
 ### チェックサムの検証方法
 
@@ -68,7 +68,7 @@
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\MeetDX_0.5.14_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\MeetDX_0.5.15_x64-setup.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -132,7 +132,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
 
 ### Web 版の FTP 設置（Plesk / レンタルサーバー）
 
-1. `MeetDX-Web-FTP-v0.5.14.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
+1. `MeetDX-Web-FTP-v0.5.15.zip` を解凍し、`meetdx-web/` 内のすべてのファイル（`.htaccess`・`data/.htaccess`・`index.html`・`assets/*.wasm`・`api/*.php`・`config.example.php`・`nginx.meetdx.conf.example`）を HTTPS 対応サーバーへ FTP アップロードします。
 2. 必要に応じて `config.example.php` を `config.php` にコピーして設定します。
    - **SQLite 保存先:** 既定（`'db_path' => 'auto'`）では `DOCUMENT_ROOT` の 1 階層上の `meetdx-data/<instance_id>/meetdx.sqlite` へ自動隔離されます。共有レンタルサーバー等で親ディレクトリへ書き込めない場合は、非公開ディレクトリの絶対パスを `db_path` に明示指定してください。
    - **Nginx / Plesk Nginx プロキシ:** `.htaccess` が効かない構成では `nginx.meetdx.conf.example` の拒否ルールを適用してください。
@@ -142,7 +142,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing       # Linux
 
 ### GitHub Actions リリース
 
-Windows 環境では `push_to_github.bat` をダブルクリックするだけで、許可リスト＋秘密情報検証 → `main` プッシュまで即完了します。GitHub Actions 上で `ci.yml` 全 10 ジョブが成功した後にのみ `release.yml` が自動で `v0.5.14` 注釈付きタグを発行し、全 OS ビルド・厳格アセット監査・共通 `SHA256SUMS.txt` 生成・[GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) への自動公開（`v0.x` 系は Pre-release）を実行します。詳細は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
+Windows 環境では `push_to_github.bat` をダブルクリックするだけで、許可リスト＋秘密情報検証 → `main` プッシュまで即完了します。GitHub Actions 上で `ci.yml` 全 10 ジョブが成功した後にのみ `release.yml` が自動で `v0.5.15` 注釈付きタグを発行し、全 OS ビルド・厳格アセット監査・共通 `SHA256SUMS.txt` 生成・[GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) への自動公開（`v0.x` 系は Pre-release）を実行します。詳細は [ビルド・配布・運用ガイド](./docs/04_BUILD_AND_RELEASE_GUIDE.md) を参照してください。
 
 ---
 

@@ -542,8 +542,8 @@ export class PeerLink {
     return Promise.all(tasks).then((results) => results.every(Boolean));
   }
 
-  private isCurrentOwner(pc: RTCPeerConnection, gen: number): boolean {
-    return !this.disposed && this.pc === pc && this.generation === gen;
+  private isCurrentOwner(pc: RTCPeerConnection | null, gen: number): boolean {
+    return !this.disposed && pc !== null && this.pc === pc && this.generation === gen;
   }
 
   /**
