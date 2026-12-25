@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.13 (2026-12-25)
+- **`MeetClient.haltRawCameraVideoImmediately()` の無条件厳格許可リスト適用 (`src/rtc/meetClient.ts`, `src/rtc/meetClient.test.ts`)**: `setCameraEffectsRequired(true)` よりも先に `haltRawCameraVideoImmediately()` が単独呼び出しされた場合でも、`isStrictlyCertifiedProcessedVideoTrack()` により未認証・生カメラ映像トラックを無条件に停止・サニタイズするよう修正。あわせて `meetClient.test.ts` の `FakePeerConnection.close` スパイ検証を `vi.spyOn(pcs[0], "close")`＋`pcs[0].closed` 確認へ修正。
+
 ## v0.5.12 (2026-12-25)
 - **`MeetClient` コンストラクタの初期化漏れ（TS2564）を修正 (`src/rtc/meetClient.ts`)**: `trackReplaceTimeoutMs`（既定 `4,000ms`）および `privacyHaltTimeoutMs`（既定 `1,500ms`）を `constructor(options)` 内で確実に初期化するよう修正。
 

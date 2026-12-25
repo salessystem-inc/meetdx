@@ -406,7 +406,7 @@ export class MeetClient {
     this.trackReplaceGenByTag.set("camera", (this.trackReplaceGenByTag.get("camera") ?? 0) + 1);
     const existingCam = this.localStreams.get("camera");
     if (existingCam) {
-      const sanitized = this.sanitizeOutboundStreamForTag("camera", existingCam);
+      const sanitized = this.sanitizeOutboundStreamForTag("camera", existingCam, true);
       if (sanitized) this.localStreams.set("camera", sanitized);
       else this.localStreams.delete("camera");
     }
@@ -415,7 +415,9 @@ export class MeetClient {
     if (links.length === 0) {
       return Promise.resolve();
     }
-    const allowCheck = (tr: MediaStreamTrack | null) => this.isCameraVideoTrackAllowed(tr);
+    // Always evaluate strict processed-video allowlist unconditionally on explicit privacy halt!
+    const allowCheck = (tr: MediaStreamTrack | null) =>
+      this.isStrictlyCertifiedProcessedVideoTrack(tr);
     return Promise.allSettled(
       links.map((link) =>
         link.haltVideoSendersForTag("camera", allowCheck, this.privacyHaltTimeoutMs)
@@ -431,17 +433,28 @@ export class MeetClient {
     return Boolean(track && track.id && this.rawCameraVideoTrackIds.has(track.id));
   }
 
-  private isCameraVideoTrackAllowed(track: MediaStreamTrack | null): boolean {
-    if (!this.cameraEffectsRequired) return true;
+  private isStrictlyCertifiedProcessedVideoTrack(track: MediaStreamTrack | null): boolean {
     if (!track) return true;
     if (this.isRawCameraVideoTrack(track)) return false;
     return Boolean(track.id && this.allowedProcessedVideoTrackIds.has(track.id));
   }
 
-  private sanitizeOutboundStreamForTag(tag: StreamKind | string, stream: MediaStream): MediaStream | null {
-    if (tag !== "camera" || !this.cameraEffectsRequired) return stream;
+  private isCameraVideoTrackAllowed(track: MediaStreamTrack | null): boolean {
+    if (!this.cameraEffectsRequired) return true;
+    return this.isStrictlyCertifiedProcessedVideoTrack(track);
+  }
+
+  private sanitizeOutboundStreamForTag(
+    tag: StreamKind | string,
+    stream: MediaStream,
+    forceStrictCameraAllowlist = false
+  ): MediaStream | null {
+    const enforceStrict = forceStrictCameraAllowlist || this.cameraEffectsRequired;
+    if (tag !== "camera" || !enforceStrict) return stream;
     const videoTracks = stream.getVideoTracks();
-    const hasUnauthorizedVideo = videoTracks.some((tr) => !this.isCameraVideoTrackAllowed(tr));
+    const hasUnauthorizedVideo = videoTracks.some(
+      (tr) => !this.isStrictlyCertifiedProcessedVideoTrack(tr)
+    );
     if (!hasUnauthorizedVideo) return stream;
     const safeAudio = stream.getAudioTracks();
     if (typeof MediaStream !== "undefined") return new MediaStream(safeAudio);

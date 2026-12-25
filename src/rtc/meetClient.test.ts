@@ -1313,11 +1313,14 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
       initialStreams: { camera: rawStream },
       rawCameraStream: rawStream,
     });
-    expect(pcs[0].close).not.toHaveBeenCalled();
+    const closeSpy = vi.spyOn(pcs[0], "close");
+    expect(pcs[0].closed).toBe(false);
+    expect(closeSpy).not.toHaveBeenCalled();
 
     // Halt times out after 25ms -> PeerConnection MUST be force-closed immediately!
     await client.haltRawCameraVideoImmediately();
-    expect(pcs[0].close).toHaveBeenCalledTimes(1);
+    expect(pcs[0].closed).toBe(true);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
 
     await client.leave();
   });

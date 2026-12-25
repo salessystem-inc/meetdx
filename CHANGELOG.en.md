@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.13 (2026-12-25)
+- **Unconditionally enforce strict processed-track allowlist in `MeetClient.haltRawCameraVideoImmediately()` (`src/rtc/meetClient.ts`, `src/rtc/meetClient.test.ts`)**: Evaluated `isStrictlyCertifiedProcessedVideoTrack()` unconditionally when `haltRawCameraVideoImmediately()` is called directly (even prior to `setCameraEffectsRequired(true)`), and spied on `FakePeerConnection.close` via `vi.spyOn(pcs[0], "close")` in the halt-timeout test.
+
 ## v0.5.12 (2026-12-25)
 - **Fix TS2564 uninitialized timeout fields in `MeetClient` constructor (`src/rtc/meetClient.ts`)**: Assigned `this.trackReplaceTimeoutMs` (default `4_000`) and `this.privacyHaltTimeoutMs` (default `1_500`) inside `constructor(options)`.
 
