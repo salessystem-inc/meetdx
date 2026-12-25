@@ -1,8 +1,8 @@
-# MeetDX 背景とエフェクト（Video Effects）実装仕様書 (v0.5.0)
+# MeetDX 背景とエフェクト（Video Effects）実装仕様書 (v0.5.1)
 
 ## 1. 概要と基本原則
 
-MeetDX v0.5.0 の「背景とエフェクト（Video Effects）」機能は、**背景ぼかし・バーチャル背景・クロマキー**の 3 種類の映像加工を、無料・MIT ライセンスの OSS として標準提供します。
+MeetDX v0.5.1 の「背景とエフェクト（Video Effects）」機能は、**背景ぼかし・バーチャル背景・クロマキー**の 3 種類の映像加工を、無料・MIT ライセンスの OSS として標準提供します。
 
 * **完全端末内ローカル処理（外部通信ゼロ）:** カメラ映像の人物分離・ぼかし・背景合成・クロマキーはすべて利用者の端末内（Canvas 2D / TypeScript ローカルセグメンター）で完結します。外部 AI API や外部 CDN への通信は一切行いません。
 * **閉域環境対応:** 標準背景画像 12 種はアプリおよび Web 版（`public/backgrounds/*.webp`）へ同梱されており、外部インターネット接続がない環境でも動作します。
@@ -67,7 +67,7 @@ MeetDX v0.5.0 の「背景とエフェクト（Video Effects）」機能は、**
 
 ## 5. プラットフォーム対応状況と検証範囲
 
-| 環境 | 実装方針 | v0.5.0 時点の検証状況 |
+| 環境 | 実装方針 | v0.5.1 時点の検証状況 |
 | :--- | :--- | :--- |
 | **Ubuntu Linux + Chromium (Playwright)** | Canvas 2D + `captureStream()` + WebRTC `replaceTrack()` | GitHub Actions CI の自動 E2E（外部リクエスト 0 件確認含む）で検証対象 |
 | **Windows / macOS / Linux デスクトップ (Tauri)** | 既存 WebView + Rust ローカル背景保存（`backgrounds.rs`） | Rust 単体テストは 3 OS CI で検証対象。実機 UI・カメラでのフレームレート／CPU 実測は未実施 |

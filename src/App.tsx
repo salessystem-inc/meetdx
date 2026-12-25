@@ -88,6 +88,26 @@ import {
   saveTheme,
   type ThemeMode,
 } from "./media/themeStore";
+import {
+  addCustomBackgroundFiles,
+  deleteCustomBackgrounds,
+  listCustomBackgrounds,
+  renameCustomBackground,
+} from "./media/videoEffects/BackgroundImageStore";
+import { findBuiltinBackground } from "./media/videoEffects/builtinBackgrounds";
+import {
+  loadVideoEffectsSettings,
+  saveVideoEffectsSettingsLocal,
+} from "./media/videoEffects/EffectsSettingsStore";
+import {
+  createDefaultVideoEffectsSettings,
+  getActiveChromaHex,
+  isEffectActive,
+  type CustomBackgroundItem,
+  type VideoEffectsFailureInfo,
+  type VideoEffectsSettings,
+} from "./media/videoEffects/types";
+import { VideoEffectsEngine } from "./media/videoEffects/VideoEffectsEngine";
 import type { CaptureSourceInfo } from "./media/tauriNativeShare";
 import {
   DEFAULT_MAX_HISTORY_ITEMS,

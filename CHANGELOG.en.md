@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.1 (2026-12-25)
+- **Fix TypeScript typecheck errors (`src/App.tsx`, `src/media/videoEffects/BackgroundImageStore.ts`)**: Restored missing Video Effects imports in `src/App.tsx` and passed an explicit `ArrayBuffer` slice to `new Blob(...)` in `BackgroundImageStore.ts` to satisfy TypeScript 5.7's strict `BlobPart` typing.
+
 ## v0.5.0 (2026-12-25)
 MeetDX v0.5.0 **Video Effects** milestone release—introducing 100% on-device **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** with zero external AI/CDN traffic and fail-closed privacy protection, alongside fixes for all **3 remaining P2 issues** from the v0.4.12 review.
 

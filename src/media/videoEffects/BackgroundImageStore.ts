@@ -88,7 +88,11 @@ async function decodeAndOptimizeImage(
     };
   }
 
-  const blob = new Blob([rawBytes], { type: detectedMime });
+  const arrayBuf: ArrayBuffer =
+    rawBytes.buffer instanceof ArrayBuffer
+      ? rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength)
+      : new Uint8Array(rawBytes).buffer;
+  const blob = new Blob([arrayBuf], { type: detectedMime });
   const objectUrl = URL.createObjectURL(blob);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {

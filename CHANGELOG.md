@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.1 (2026-12-25)
+- **TypeScript 型チェックエラー（TS2304 / TS2322）修正 (`src/App.tsx`, `src/media/videoEffects/BackgroundImageStore.ts`)**: `src/App.tsx` に漏れていた Video Effects 関連インポート（`VideoEffectsEngine`・`loadVideoEffectsSettings`・`BackgroundImageStore`・`findBuiltinBackground`・`types`）を追加し、`BackgroundImageStore.ts` で TypeScript 5.7 の `BlobPart` 厳格型に適合するよう明示的な `ArrayBuffer` へ変換して `new Blob([arrayBuf], ...)` を生成するよう修正。
+
 ## v0.5.0 (2026-12-25)
 MeetDX v0.5.0 **Video Effects** メジャー機能リリースです。**背景ぼかし・バーチャル背景・クロマキー**の 3 種類の完全ローカル映像加工機能を無料・外部通信ゼロ・Fail-Closed プライバシー保護付きで標準搭載し、あわせて v0.4.12 レビュー指摘の残存 **P2 全 3 件** を根本修正しました。
 
