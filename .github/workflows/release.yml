@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.5.9). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.5.10). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -261,10 +261,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          if (Test-Path package-lock.json) { npm ci } else { npm install }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build:wasm:release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run prepare:models
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $wasmFiles = @(Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue)
           if ($wasmFiles.Count -lt 1) {
             throw 'Production dist\assets\*.wasm missing before Windows Tauri build!'

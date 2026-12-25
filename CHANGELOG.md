@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.10 (2026-12-25)
+- **Windows Release ジョブの PowerShell 構文エラー修正 (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**: `release.yml` の Windows ビルド工程（`shell: pwsh`）内に残っていた bash 構文（`if [ -f package-lock.json ]; then ... fi`）を PowerShell 構文（`if (Test-Path package-lock.json) { npm ci } else { npm install }`）および `$LASTEXITCODE` チェックへ修正。
+
 ## v0.5.9 (2026-12-25)
 - **非同期 Vitest テスト 3 件のマイクロタスク同期を決定論化 (`src/rtc/meetClient.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: v0.5.8 の映像優先 `replaceLocalStreamTracks()`（video → audio 順）および `runWithTimeoutAndAbort` ラッパー導入に伴い、固定回数の `await Promise.resolve()` 待機では音声 `replaceTrack` 停滞や `createFromOptions` 到達前に次ステップへ進んでいた 3 テストを、それぞれ明示的な待機 Promise（`slowReplaceEntered`・`audioStallEntered`・`oldCreateStarted`）へ置き換えて解消。
 

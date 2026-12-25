@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.10 (2026-12-25)
+- **Fix PowerShell syntax error in Windows Release job (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**: Replaced the stray bash `if [ -f package-lock.json ]` statement inside the Windows `shell: pwsh` step with valid PowerShell (`if (Test-Path package-lock.json) { npm ci } else { npm install }`) and explicit `$LASTEXITCODE` checks.
+
 ## v0.5.9 (2026-12-25)
 - **Make 3 async Vitest tests deterministic (`src/rtc/meetClient.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: Replaced fixed `await Promise.resolve()` tick counts with explicit readiness promises (`slowReplaceEntered`, `audioStallEntered`, and `oldCreateStarted`) to match the video-first `replaceLocalStreamTracks()` ordering and `runWithTimeoutAndAbort` microtask chain introduced in v0.5.8.
 
