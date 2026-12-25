@@ -1124,14 +1124,7 @@ export const App: React.FC = () => {
     const engine = ensureProductionEffectsEngine();
 
     if (inCall && clientRef.current && !engine.processedStream) {
-      const immediateSafe = resolveSafeOutboundCameraStream({
-        rawStream: localCameraStream,
-        processedStream: null,
-        effectsActive: true,
-      });
-      if (immediateSafe) {
-        void clientRef.current.replaceLocalStreamTracks("camera", immediateSafe);
-      }
+      void clientRef.current.haltRawCameraVideoImmediately();
     }
 
     void engine
@@ -1251,14 +1244,8 @@ export const App: React.FC = () => {
     }
 
     if (inCall && clientRef.current && !wasActive) {
-      const immediateSafe = resolveSafeOutboundCameraStream({
-        rawStream: raw,
-        processedStream: null,
-        effectsActive: true,
-      });
-      if (immediateSafe) {
-        await clientRef.current.replaceLocalStreamTracks("camera", immediateSafe);
-      }
+      // P1-01 (v0.5.8): Out-of-band immediate raw video halt across ALL peers BEFORE AI init!
+      await clientRef.current.haltRawCameraVideoImmediately();
       if (effectsApplySeqRef.current !== mySeq) return;
     }
 
@@ -1556,6 +1543,11 @@ export const App: React.FC = () => {
    * and per-meeting isolated device-switch queue.
    */
   const handleSwitchInCallDevices = (nextCamId: string, nextMicId: string) => {
+    // P2-03 (v0.5.8): Guard against disruptive camera/mic switches while actively recording camera
+    if (recCtrlRef.current?.isCameraRecordingLocked) {
+      setNotice(t("effectsRecordingToggleLocked"));
+      return;
+    }
     setSelectedCameraId(nextCamId);
     setSelectedMicId(nextMicId);
     void mediaCtrlRef.current?.switchDevices(nextCamId, nextMicId);
@@ -1673,7 +1665,14 @@ export const App: React.FC = () => {
     const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
     const shareStream = screenShareCtrlRef.current?.currentShare?.stream ?? null;
     const sourceKind: RecordingSourceKind = shareStream ? "screen" : "camera";
-    const targetStream = shareStream ?? effectiveLocalCameraStream;
+    // P2-03 (v0.5.8): Use an isolated recording MediaStream snapshot when effects are active so
+    // MediaRecorder never sees track add/remove mutations from outbound WebRTC stream changes!
+    const cameraRecStream =
+      isEffectActive(videoEffectsSettingsRef.current)
+        ? (effectsEngineRef.current?.createRecordingStreamSnapshot(localCameraStream) ??
+            effectiveLocalCameraStream)
+        : effectiveLocalCameraStream;
+    const targetStream = shareStream ?? cameraRecStream;
     try {
       const res = await recCtrl.toggle({
         roomId: roomId || "room",

@@ -270,6 +270,65 @@ export class PeerLink {
     return true;
   }
 
+  /**
+   * P1-01 (v0.5.8): High-priority out-of-band privacy halt for video senders.
+   * Immediately invokes `sender.replaceTrack(null)` WITHOUT waiting for audio track
+   * switches or queued stream replacements. If halting fails on this peer, detaches
+   * the stream and triggers fail-closed PeerConnection recovery.
+   */
+  public haltVideoSendersForTag(
+    tag: string,
+    blockedTrackIds?: ReadonlySet<string>
+  ): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(true);
+    const entries = this.sendersByTag.get(tag);
+    if (!entries || entries.length === 0) {
+      return Promise.resolve(true);
+    }
+
+    const tasks: Array<Promise<boolean>> = [];
+    for (const entry of entries) {
+      if (entry.kind !== "video") continue;
+      const currentTrack = entry.sender.track;
+      if (!currentTrack) continue;
+      if (
+        blockedTrackIds &&
+        blockedTrackIds.size > 0 &&
+        currentTrack.id &&
+        !blockedTrackIds.has(currentTrack.id)
+      ) {
+        continue;
+      }
+      if (typeof entry.sender.replaceTrack !== "function") {
+        this.detachStream(tag);
+        this.triggerRecovery("privacy-video-halt-unsupported");
+        return Promise.resolve(false);
+      }
+      try {
+        // Trigger replaceTrack(null) SYNCHRONOUSLY on this tick before returning!
+        const p = Promise.resolve(entry.sender.replaceTrack(null))
+          .then(() => true)
+          .catch(() => {
+            if (!this.disposed) {
+              this.detachStream(tag);
+              this.triggerRecovery("privacy-video-halt-failed");
+            }
+            return false;
+          });
+        tasks.push(p);
+      } catch {
+        this.detachStream(tag);
+        this.triggerRecovery("privacy-video-halt-failed");
+        return Promise.resolve(false);
+      }
+    }
+
+    if (tasks.length === 0) {
+      return Promise.resolve(true);
+    }
+    return Promise.all(tasks).then((results) => results.every(Boolean));
+  }
+
   private isCurrentOwner(pc: RTCPeerConnection, gen: number): boolean {
     return !this.disposed && this.pc === pc && this.generation === gen;
   }

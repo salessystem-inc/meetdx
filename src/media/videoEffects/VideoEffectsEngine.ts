@@ -390,16 +390,55 @@ export class VideoEffectsEngine {
     return this.outputStream;
   }
 
+  /**
+   * P2-03 (v0.5.8): Diff-only audio track synchronization.
+   * Performs ZERO `removeTrack` / `addTrack` calls when the audio track list is unchanged,
+   * preventing `MediaRecorder` `InvalidModificationError` during mid-recording effect switches.
+   */
   public syncAudioTracksFrom(rawStream: MediaStream | null): void {
     if (!this.outputStream) return;
-    for (const oldAudio of this.outputStream.getAudioTracks()) {
-      this.outputStream.removeTrack(oldAudio);
+    const current = this.outputStream.getAudioTracks();
+    const desired = rawStream ? rawStream.getAudioTracks() : [];
+
+    if (
+      current.length === desired.length &&
+      current.every((tr, idx) => tr === desired[idx])
+    ) {
+      return;
     }
-    if (rawStream) {
-      for (const audioTr of rawStream.getAudioTracks()) {
+
+    const desiredSet = new Set(desired);
+    for (const oldAudio of current) {
+      if (!desiredSet.has(oldAudio)) {
+        this.outputStream.removeTrack(oldAudio);
+      }
+    }
+    const afterRemSet = new Set(this.outputStream.getAudioTracks());
+    for (const audioTr of desired) {
+      if (!afterRemSet.has(audioTr)) {
         this.outputStream.addTrack(audioTr);
       }
     }
+  }
+
+  /**
+   * P2-03 (v0.5.8): Creates a dedicated MediaStream for MediaRecorder separated from the WebRTC
+   * outbound `outputStream`. Shares the continuous `outputVideoTrack` (so background/blur/chroma
+   * updates appear seamlessly in the recording) while isolating MediaRecorder from any future
+   * `addTrack`/`removeTrack` mutations on the outbound stream.
+   */
+  public createRecordingStreamSnapshot(rawStream: MediaStream | null): MediaStream | null {
+    if (
+      !this.outputVideoTrack ||
+      this.outputVideoTrack.readyState !== "live" ||
+      typeof MediaStream === "undefined"
+    ) {
+      return this.outputStream;
+    }
+    const audioTracks = rawStream
+      ? rawStream.getAudioTracks()
+      : (this.outputStream?.getAudioTracks() ?? []);
+    return new MediaStream([this.outputVideoTrack, ...audioTracks]);
   }
 
   public triggerFailClosed(code: VideoEffectsErrorCode, message: string): void {

@@ -817,4 +817,232 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
     }
   });
+  it("P2-02 (v0.5.8): starting a new AI initialization immediately after cancelling an older one succeeds cleanly (never inherits old AbortError)", async () => {
+    let initCallCount = 0;
+    const backend: SegmentationBackend = {
+      name: "cancel-then-succeed",
+      init: (signal?: AbortSignal) => {
+        initCallCount += 1;
+        const callNum = initCallCount;
+        if (callNum === 1) {
+          return new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => {
+              const e = new Error("Aborted #1");
+              e.name = "AbortError";
+              reject(e);
+            });
+          });
+        }
+        return Promise.resolve();
+      },
+      segment: vi.fn((_rgba: Uint8ClampedArray, w: number, h: number) => new Uint8ClampedArray(w * h).fill(0)),
+      dispose: vi.fn(),
+    };
+
+    const seg = new BackgroundSegmenter({ backend });
+    const abortA = new AbortController();
+    const abortB = new AbortController();
+
+    const pOld = seg.ensureInitialized(abortA.signal);
+    // Cancel old init A, and SYNCHRONOUSLY start new init B on the very next line!
+    abortA.abort();
+    const pNew = seg.ensureInitialized(abortB.signal);
+
+    await expect(pOld).rejects.toThrow(/aborted/i);
+    await expect(pNew).resolves.toBeUndefined();
+    expect(seg.isInitialized).toBe(true);
+    expect(initCallCount).toBe(2);
+    seg.dispose();
+  });
+
+  it("P2-02 (v0.5.8): delayed completion of a cancelled older MediaPipe init closes its stale model and NEVER overwrites the newer active model", async () => {
+    type FakeMpSeg = {
+      getLabels?: () => string[];
+      segmentForVideo: () => {
+        confidenceMasks?: Array<{ width: number; height: number; getAsFloat32Array: () => Float32Array; close?: () => void }>;
+        close?: () => void;
+      };
+      close: () => void;
+    };
+    let resolveOldCreate!: (inst: FakeMpSeg) => void;
+    const oldCloseSpy = vi.fn();
+    const newCloseSpy = vi.fn();
+    const newSegmentSpy = vi.fn(() => ({
+      confidenceMasks: [{ width: 4, height: 4, getAsFloat32Array: () => new Float32Array(16).fill(0) }],
+    }));
+
+    let callCount = 0;
+    const createSpy = vi.fn((): Promise<FakeMpSeg> => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<FakeMpSeg>((resolve) => {
+          resolveOldCreate = resolve;
+        });
+      }
+      return Promise.resolve<FakeMpSeg>({
+        getLabels: () => ["person"],
+        segmentForVideo: newSegmentSpy,
+        close: newCloseSpy,
+      });
+    });
+
+    const backend = new MediaPipePersonSegmenterBackend({
+      gpuTimeoutMs: 5_000,
+      cpuTimeoutMs: 5_000,
+      visionLoader: async () => ({
+        FilesetResolver: { forVisionTasks: vi.fn(async () => ({})) },
+        ImageSegmenter: { createFromOptions: createSpy },
+      }),
+    });
+
+    const abort1 = new AbortController();
+    const p1 = backend.init(abort1.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    abort1.abort();
+    await expect(p1).rejects.toThrow(/aborted/i);
+
+    // Start newer init #2 -> succeeds with newSegmentSpy!
+    const abort2 = new AbortController();
+    await backend.init(abort2.signal);
+
+    // Now delayed old init #1 resolves with a stale model instance -> MUST be closed immediately!
+    resolveOldCreate({
+      getLabels: () => ["person"],
+      segmentForVideo: () => {
+        throw new Error("Stale model MUST never be called");
+      },
+      close: oldCloseSpy,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(oldCloseSpy).toHaveBeenCalledTimes(1);
+    expect(newCloseSpy).not.toHaveBeenCalled();
+
+    // Verify backend uses the NEW model, NOT the stale one!
+    const mask = backend.segment(makeSolidRgba(4, 4, 100, 100, 100), 4, 4);
+    expect(mask.length).toBe(16);
+    expect(newSegmentSpy).toHaveBeenCalledTimes(1);
+
+    backend.dispose();
+    expect(newCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("P2-03 (v0.5.8): syncAudioTracksFrom performs ZERO removeTrack/addTrack on identical audio tracks and createRecordingStreamSnapshot isolates MediaRecorder", async () => {
+    const OrigDoc = globalThis.document;
+    const OrigMediaStream = globalThis.MediaStream;
+
+    const removeTrackSpy = vi.fn();
+    const addTrackSpy = vi.fn();
+    const audioTrack1 = { kind: "audio", id: "mic-a", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+    const audioTrack2 = { kind: "audio", id: "mic-b", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+    const canvasVideoTrack = {
+      kind: "video",
+      id: "canvas-v",
+      readyState: "live",
+      enabled: true,
+      stop: vi.fn(),
+      requestFrame: vi.fn(),
+      getSettings: () => ({ width: 16, height: 16 }),
+    } as unknown as MediaStreamTrack;
+    const rawVideoTrack = {
+      kind: "video",
+      id: "raw-v",
+      readyState: "live",
+      enabled: true,
+      getSettings: () => ({ width: 16, height: 16 }),
+    } as unknown as MediaStreamTrack;
+
+    class TrackedMediaStream {
+      public tracks: MediaStreamTrack[];
+      constructor(tracks: MediaStreamTrack[] = []) {
+        this.tracks = [...tracks];
+      }
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) {
+        removeTrackSpy(tr);
+        this.tracks = this.tracks.filter((t) => t !== tr);
+      }
+      addTrack(tr: MediaStreamTrack) {
+        addTrackSpy(tr);
+        this.tracks.push(tr);
+      }
+    }
+
+    const fakeCtx = {
+      save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+      fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+      getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 0, 180, 60) })),
+    };
+    const fakeDoc = {
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn((tag: string) => {
+        if (tag === "canvas") {
+          return {
+            width: 16,
+            height: 16,
+            getContext: () => fakeCtx,
+            captureStream: () => new TrackedMediaStream([canvasVideoTrack]),
+          };
+        }
+        return {
+          muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+          isConnected: true, readyState: 0, videoWidth: 0, videoHeight: 0,
+          setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
+        };
+      }),
+    };
+
+    (globalThis as unknown as { document: unknown }).document = fakeDoc;
+    (globalThis as unknown as { MediaStream: unknown }).MediaStream = TrackedMediaStream;
+
+    try {
+      const engine = new VideoEffectsEngine();
+      const rawStream1 = new TrackedMediaStream([rawVideoTrack, audioTrack1]) as unknown as MediaStream;
+
+      // Configure chroma_key blur (effect #1)
+      const out1 = await engine.configure(rawStream1, {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "blur",
+        blurPreset: "light",
+        detectionMode: "chroma_key",
+      });
+      expect(out1).not.toBeNull();
+
+      // Take isolated recording stream snapshot
+      const recStream = engine.createRecordingStreamSnapshot(rawStream1);
+      expect(recStream).not.toBeNull();
+      expect(recStream).not.toBe(out1);
+      expect(recStream!.getVideoTracks()).toEqual([canvasVideoTrack]);
+      expect(recStream!.getAudioTracks()).toEqual([audioTrack1]);
+
+      removeTrackSpy.mockClear();
+      addTrackSpy.mockClear();
+
+      // Switch to strong blur with the SAME rawStream1 -> ZERO removeTrack / addTrack calls!
+      await engine.configure(rawStream1, {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "blur",
+        blurPreset: "strong",
+        detectionMode: "chroma_key",
+      });
+      expect(removeTrackSpy).not.toHaveBeenCalled();
+      expect(addTrackSpy).not.toHaveBeenCalled();
+
+      // Even if outbound audio later changes to mic-b, the isolated recStream keeps its tracks untouched!
+      const rawStream2 = new TrackedMediaStream([rawVideoTrack, audioTrack2]) as unknown as MediaStream;
+      engine.syncAudioTracksFrom(rawStream2);
+      expect(out1!.getAudioTracks()).toEqual([audioTrack2]);
+      expect(recStream!.getAudioTracks()).toEqual([audioTrack1]);
+
+      engine.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = OrigDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+    }
+  });
 });

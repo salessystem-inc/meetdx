@@ -907,4 +907,232 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     expect(pcs[1].senders[0].track).toBeNull();
     await client.leave();
   });
+  it("P1-01 (v0.5.8): setCameraEffectsRequired(true) IMMEDIATELY halts raw video sender even while an audio replaceTrack is stalled", async () => {
+    const pcs: FakePeerConnection[] = [];
+    let releaseStalledAudio!: () => void;
+    let audioStalled = false;
+
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true,
+        room_id: "room-halt-audio",
+        title: "Halt Room",
+        peer_id: "peer-a",
+        token: "tok-a",
+        role: "host" as const,
+        mode: "p2p" as const,
+        locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 5000,
+        heartbeat_interval_ms: 10000,
+        server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({
+        ok: true,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        locked: false,
+        server_time: 1001,
+      })),
+      heartbeat: vi.fn(async () => ({
+        ok: true,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+        ],
+        locked: false,
+        pending_signals: 0,
+        server_time: 1002,
+      })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const micTrack1 = { kind: "audio", id: "mic-1", enabled: true } as unknown as MediaStreamTrack;
+    const micTrack2 = { kind: "audio", id: "mic-2", enabled: true } as unknown as MediaStreamTrack;
+    const rawCamTrack = { kind: "video", id: "raw-cam-stall", enabled: true } as unknown as MediaStreamTrack;
+    const rawStream1 = {
+      id: "stream-raw-1",
+      getTracks: () => [micTrack1, rawCamTrack],
+      getAudioTracks: () => [micTrack1],
+      getVideoTracks: () => [rawCamTrack],
+    } as unknown as MediaStream;
+    const rawStream2 = {
+      id: "stream-raw-2",
+      getTracks: () => [micTrack2, rawCamTrack],
+      getAudioTracks: () => [micTrack2],
+      getVideoTracks: () => [rawCamTrack],
+    } as unknown as MediaStream;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        const origAddTrack = pc.addTrack.bind(pc);
+        pc.addTrack = (track: MediaStreamTrack) => {
+          const sender = origAddTrack(track) as unknown as {
+            track: MediaStreamTrack | null;
+            replaceTrack: ReturnType<typeof vi.fn>;
+          };
+          sender.replaceTrack = vi.fn(async (next: MediaStreamTrack | null) => {
+            if (track.kind === "audio" && next === micTrack2) {
+              audioStalled = true;
+              await new Promise<void>((resolve) => {
+                releaseStalledAudio = resolve;
+              });
+            }
+            sender.track = next;
+          });
+          return sender as unknown as RTCRtpSender;
+        };
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({
+      roomId: "room-halt-audio",
+      displayName: "A",
+      initialStreams: { camera: rawStream1 },
+      rawCameraStream: rawStream1,
+    });
+
+    // 1. Start a mic switch that stalls inside audio sender.replaceTrack()
+    const stalledSwitch = client.replaceLocalStreamTracks("camera", rawStream2);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(audioStalled).toBe(true);
+    expect(pcs[0].senders[1].track).toBe(rawCamTrack);
+
+    // 2. Enable background effects WHILE audio replaceTrack is STILL stalled -> raw video MUST halt IMMEDIATELY!
+    client.setCameraEffectsRequired(true);
+    expect(pcs[0].senders[1].track).toBeNull();
+
+    // 3. Even after stalled audio replaceTrack resolves, raw video MUST stay null (never restored)!
+    releaseStalledAudio();
+    await stalledSwitch;
+    expect(pcs[0].senders[1].track).toBeNull();
+
+    await client.leave();
+  });
+
+  it("P1-01 (v0.5.8): in a multi-peer room, stalling replaceTrack on Peer #1 does NOT delay halting raw video on Peer #2", async () => {
+    const pcs: FakePeerConnection[] = [];
+    let releasePeer1Halt!: () => void;
+
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true,
+        room_id: "room-halt-multi",
+        title: "Multi Halt Room",
+        peer_id: "peer-a",
+        token: "tok-a",
+        role: "host" as const,
+        mode: "p2p" as const,
+        locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          { peer_id: "peer-c", display_name: "C", role: "participant" as const },
+        ],
+        ice_servers: [],
+        sfu: { enabled: false },
+        poll_interval_ms: 5000,
+        heartbeat_interval_ms: 10000,
+        server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({
+        ok: true,
+        signals: [],
+        last_id: 0,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          { peer_id: "peer-c", display_name: "C", role: "participant" as const },
+        ],
+        locked: false,
+        server_time: 1001,
+      })),
+      heartbeat: vi.fn(async () => ({
+        ok: true,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "host" as const },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const },
+          { peer_id: "peer-c", display_name: "C", role: "participant" as const },
+        ],
+        locked: false,
+        pending_signals: 0,
+        server_time: 1002,
+      })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const rawTrack = { kind: "video", id: "raw-v-multi", enabled: true } as unknown as MediaStreamTrack;
+    const rawStream = {
+      id: "raw-s-multi",
+      getTracks: () => [rawTrack],
+      getAudioTracks: () => [],
+      getVideoTracks: () => [rawTrack],
+    } as unknown as MediaStream;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        const myIdx = pcs.length;
+        const origAddTrack = pc.addTrack.bind(pc);
+        pc.addTrack = (track: MediaStreamTrack) => {
+          const sender = origAddTrack(track) as unknown as {
+            track: MediaStreamTrack | null;
+            replaceTrack: ReturnType<typeof vi.fn>;
+          };
+          sender.replaceTrack = vi.fn(async (next: MediaStreamTrack | null) => {
+            if (myIdx === 0 && next === null) {
+              await new Promise<void>((resolve) => {
+                releasePeer1Halt = resolve;
+              });
+            }
+            sender.track = next;
+          });
+          return sender as unknown as RTCRtpSender;
+        };
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({
+      roomId: "room-halt-multi",
+      displayName: "A",
+      initialStreams: { camera: rawStream },
+      rawCameraStream: rawStream,
+    });
+    expect(pcs.length).toBe(2);
+
+    // Trigger immediate halt: Peer #1's replaceTrack(null) stalls, yet Peer #2 MUST stop immediately!
+    const haltPromise = client.haltRawCameraVideoImmediately();
+    await Promise.resolve();
+    expect(pcs[1].senders[0].track).toBeNull();
+    expect(pcs[0].senders[0].replaceTrack).toHaveBeenCalledWith(null);
+
+    releasePeer1Halt();
+    await haltPromise;
+    expect(pcs[0].senders[0].track).toBeNull();
+
+    await client.leave();
+  });
 });

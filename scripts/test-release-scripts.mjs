@@ -87,7 +87,7 @@ try {
   assert.equal(failAllowlist.ok, false, "Unexpected top-level directory MUST fail allowlist check");
   assert.match(failAllowlist.output, /outside repository allowlist/);
 
-  // 4. P2-02 (v0.5.5): Verify MediaPipe model manifest & strict SHA-256 tamper rejection!
+  // 4. P2-01 (v0.5.8): Verify pinned MediaPipe model manifest, mandatory SHA-256 pin & same-size TFL3 tamper rejection!
   const {
     computeSha256Hex,
     loadModelManifest,
@@ -96,6 +96,22 @@ try {
   const modelManifest = loadModelManifest();
   assert.equal(modelManifest.model.url.includes("/latest/"), false, "Model URL must NOT use /latest/");
   assert.equal(modelManifest.runtimePackage.version, "0.10.18", "MediaPipe runtime version must be pinned");
+  assert.match(modelManifest.model.expectedSha256, /^[0-9a-f]{64}$/, "Model manifest MUST have a pinned 64-hex expectedSha256");
+
+  // Manifest with expectedSha256: null MUST be rejected by loadModelManifest()
+  const nullPinManifestPath = path.join(tmpDir, "null-pin-manifest.json");
+  fs.writeFileSync(
+    nullPinManifestPath,
+    JSON.stringify({
+      runtimePackage: { name: "@mediapipe/tasks-vision", version: "0.10.18" },
+      model: { url: modelManifest.model.url, expectedBytes: 60_000, expectedSha256: null },
+    })
+  );
+  assert.throws(
+    () => loadModelManifest(nullPinManifestPath),
+    /expectedSha256/,
+    "Manifest with expectedSha256=null MUST be rejected"
+  );
 
   const validDummyTflite = Buffer.alloc(60_000, 0x11);
   validDummyTflite[4] = 0x54;
@@ -103,6 +119,10 @@ try {
   validDummyTflite[6] = 0x4c;
   validDummyTflite[7] = 0x33;
   const goodHash = computeSha256Hex(validDummyTflite);
+
+  // Modified dummy with EXACT SAME size (60,000) and EXACT SAME TFL3 header!
+  const tamperedSameSizeTflite = Buffer.from(validDummyTflite);
+  tamperedSameSizeTflite[128] = 0x99;
 
   const verifiedOk = verifyModelBufferIntegrity(validDummyTflite, {
     expectedBytes: 60_000,
@@ -112,9 +132,14 @@ try {
   assert.equal(verifiedOk.sha256VerifiedAgainstPin, true);
 
   assert.throws(
-    () => verifyModelBufferIntegrity(validDummyTflite, { expectedBytes: 60_000, expectedSha256: "0".repeat(64) }),
+    () => verifyModelBufferIntegrity(validDummyTflite, { expectedBytes: 60_000, expectedSha256: null }),
+    /expectedSha256/,
+    "verifyModelBufferIntegrity MUST reject expectedSha256=null"
+  );
+  assert.throws(
+    () => verifyModelBufferIntegrity(tamperedSameSizeTflite, { expectedBytes: 60_000, expectedSha256: goodHash }),
     /SHA-256 integrity mismatch/,
-    "Tampered/mismatched model SHA-256 MUST abort build"
+    "Tampered same-size TFL3 model MUST abort build"
   );
   assert.throws(
     () => verifyModelBufferIntegrity(validDummyTflite, { expectedBytes: 60_001, expectedSha256: goodHash }),
@@ -122,12 +147,12 @@ try {
     "Model byte-size mismatch MUST abort build"
   );
   assert.throws(
-    () => verifyModelBufferIntegrity(Buffer.from("not a tflite file"), { expectedBytes: 17, expectedSha256: null }),
+    () => verifyModelBufferIntegrity(Buffer.from("not a tflite file"), { expectedBytes: 17, expectedSha256: goodHash }),
     /TFL3/,
     "Non-TFLite payload MUST abort build"
   );
 
-  console.log("[PASS] All P1-01 release safety & P2-02 model SHA-256 integrity regression checks passed!");
+  console.log("[PASS] All P1-01 release safety & P2-01 mandatory model SHA-256 integrity regression checks passed!");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

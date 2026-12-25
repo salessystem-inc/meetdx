@@ -4,6 +4,31 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.8 (2026-12-25)
+v0.5.7 徹底レビューで指摘された **P1 全 1 件（元映像の即時送信停止）** および **P2 全 3 件（AI モデル SHA-256 必須照合・AI 初期化の世代管理・録画中トラック変更防止）** を根本修正したリリースです。
+
+### P1：重大なプライバシー保護不具合の修正
+- **P1-01 音声切替や通常キューを待たない元映像の即時送信停止 (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**:
+  - `PeerLink.haltVideoSendersForTag()` および `MeetClient.haltRawCameraVideoImmediately()` を新設。`setCameraEffectsRequired(true)` 呼び出し時点で即座に `"camera"` タグの切替世代を進め、通常の `trackReplaceChainByTag` キューや音声 `replaceTrack` の完了を待たず、全参加者の生カメラ映像 `RTCRtpSender` へ並列で `replaceTrack(null)` を発行（失敗時は即座に `detachStream`＋`triggerRecovery` で Fail-Closed）。
+  - `replaceLocalStreamTracks()` も全参加者並列化（`Promise.allSettled`）＋映像優先順（video → audio）へ改善し、1 人の参加者で切替が遅延・停止しても他参加者の元映像停止を妨げない構成へ刷新。
+
+### P2：モデル完全性・AI 初期化競合・録画整合性の修正
+- **P2-01 AI モデル期待 SHA-256 の必須照合とピン留め (`scripts/mediapipe-model-manifest.json`, `scripts/prepare-mediapipe-assets.mjs`, `scripts/test-release-scripts.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - `mediapipe-model-manifest.json` に v0.5.7 CI（Linux / Windows）で確認済みの公式モデル SHA-256（`490e9ea734313e0de10fa0cd9e3c6133e36ea4db2b7a49bde9ef019f72796b8e`）を固定。
+  - `loadModelManifest()` および `verifyModelBufferIntegrity()` で `expectedSha256` が `null` / 空文字 / 形式不正の場合はビルドを無条件拒否し、環境変数による緩和経路も撤廃。同一サイズ・同一 `TFL3` の改変データも確実に拒否。
+  - CI・Release で `package-lock.json` 存在時に自動で `npm ci` を使用する構成へ対応。
+- **P2-02 AI モデル初期化の待機者・世代分離管理 (`src/media/videoEffects/BackgroundSegmenter.ts`)**:
+  - `BackgroundSegmenter` に `ActiveSegmenterInit`（世代 ID・専用 `backendAbort`・待機者セット `waiters`）を導入。古い呼び出しがキャンセルされて待機者が 0 になった時点で同期的に `activeInit = null` ＆ `backendAbort.abort()` を行うため、キャンセル直後に開始した新しい初期化が古い `AbortError` を共有しない構造へ刷新。
+  - `MediaPipePersonSegmenterBackend` にも `initSeq` 世代管理を追加し、遅延完了した旧初期化が新しいモデルを上書きせず即座に `.close()` することを保証。
+- **P2-03 録画中 `MediaStream` の不要なトラック変更防止 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`)**:
+  - `syncAudioTracksFrom()` を差分適用方式へ修正し、音声トラック構成が同一の場合は `removeTrack` / `addTrack` を一切実行しないよう改善。
+  - `createRecordingStreamSnapshot()` を新設して `MediaRecorder` 用の `MediaStream` を WebRTC 送信用 `outputStream` から分離し、カメラ録画中の背景画像・ぼかし強度・クロマキー切替が `InvalidModificationError` を起こさず連続録画へ反映されるよう修正（録画中のデバイス切替も安全に抑止）。
+
+### CI・回帰テスト拡充（代表 OS 計 268 件 / +6 件）
+- **Vitest ユニットテスト（162 件 / +5 件）:** 音声 `replaceTrack` 保留中の即時生映像停止、複数参加者のうち 1 人停滞時の他参加者即時停止（`meetClient.test.ts` +2）、キャンセル直後の新規 AI 初期化成功、遅延旧初期化の `.close()` ＆非上書き、同一音声同期時の `removeTrack`/`addTrack` ゼロ＆録画ストリーム分離（`videoEffects.test.ts` +3）を追加。
+- **モデル検証スクリプト (`scripts/test-release-scripts.mjs`):** `expectedSha256: null` マニフェスト拒否および同一サイズ・同一 `TFL3` 改変モデル拒否テストを追加。
+- **Playwright WebRTC E2E（11 件 / +1 件、`e2e/meeting.spec.ts`）:** バーチャル背景有効で実 `MediaRecorder` 録画を開始し、録画中に別バーチャル背景・強いぼかしへ連続切替（「なし」解除ロック確認含む）しても `InvalidModificationError` なく有効な WebM としてデコード・再生できることを検証する E2E #11 を追加。
+
 ## v0.5.7 (2026-12-25)
 - **`PeerLink.detachStream()` / `attachStream()` の即時無音・無映像化（P1-02 補強） (`src/rtc/peerLink.ts`)**: `detachStream()` で `pc.removeTrack()` の前に各 `RTCRtpSender` へ `replaceTrack(null)` を即座に実行し、`attachStream()` が `addTrack()` 途中で失敗した場合も部分追加トラックをロールバックするよう修正。これにより SDP 再ネゴシエーションや再アタッチ失敗時でも生カメラ映像の送出が確実に停止されることを保証。
 - **P2-03 中断テストの決定論化 (`src/media/videoEffects/videoEffects.test.ts`)**: `aborting model initialization` テストの `await Promise.resolve()` 2 回を、GPU `createFromOptions` 到達後に解決する明示的な `gpuStarted` Promise 待機へ置き換え。

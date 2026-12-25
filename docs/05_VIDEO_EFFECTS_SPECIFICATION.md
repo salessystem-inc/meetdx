@@ -1,8 +1,8 @@
-# MeetDX 背景とエフェクト（Video Effects）実装仕様書 (v0.5.7)
+# MeetDX 背景とエフェクト（Video Effects）実装仕様書 (v0.5.8)
 
 ## 1. 概要と基本原則
 
-MeetDX v0.5.7 の「背景とエフェクト（Video Effects）」機能は、**背景ぼかし・バーチャル背景・クロマキー**の 3 種類の映像加工を、無料・オープンソースとして標準提供します。
+MeetDX v0.5.8 の「背景とエフェクト（Video Effects）」機能は、**背景ぼかし・バーチャル背景・クロマキー**の 3 種類の映像加工を、無料・オープンソースとして標準提供します。
 
 * **学習済み AI 人物セグメンテーション（MediaPipe `ImageSegmenter` + `selfie_segmenter.tflite`）:** 肌色・中央楕円などの簡易推定を廃止し、Google MediaPipe Tasks Vision（Apache-2.0）の学習済み TFLite モデル（`selfie_segmenter_landscape.tflite` / `selfie_segmenter.tflite`）による人物分離を採用しました。GPU デリゲートを優先し、非対応環境ではローカル WASM CPU へ自動フォールバックします。
 * **完全端末内ローカル処理・外部 CDN ゼロ:** WASM ランタイムと TFLite モデルはビルド時（`npm run prepare:models`）に `dist/models/mediapipe/` へ同梱され、実行時は `./models/mediapipe/` のみを参照します。外部 AI API・外部 CDN への通信は一切発生せず、完全閉域環境でも動作します。
@@ -28,11 +28,11 @@ MeetDX v0.5.7 の「背景とエフェクト（Video Effects）」機能は、**
 * AI モデルを一切読み込まない軽量 BT.601 YCbCr 色差キーイング。
 * グリーン（既定）・ブルー・カスタム（カラーピッカー＋左右反転補正付きスポイト）、許容範囲・輪郭の滑らかさ・色かぶり除去・リセットに対応。
 
-### 2-4. 送信保護・録画整合性・初期化タイムアウト（v0.5.7 強化）
+### 2-4. 送信保護・録画整合性・初期化タイムアウト（v0.5.8 強化）
 * **初期化中の元映像即時遮断（P1-01）:** 通話中に「なし → エフェクト有効」へ切り替えた瞬間、AI モデル／WASM の初期化を待つ前に全参加者への元カメラ映像送出を即座に停止（音声のみストリームへ切替）し、最初の正常な加工済みフレームを確認してから加工映像を送出します。
 * **送信トラック世代管理＆直列化（P1-02）:** `MeetClient` 内部にタグ別の世代管理・直列化キューと最終段の元カメラ映像遮断ガード（`cameraEffectsRequired` / `registerRawCameraStream`）を実装し、遅延した旧処理・部分失敗・遅着参加者・再接続経路での元映像流出を防止します。
 * **モデル初期化タイムアウト＆リーク防止（P2-03）:** モジュール読込・WASM 初期化・GPU 作成・CPU 代替作成の各段階にタイムアウトと `AbortSignal` キャンセルを設け、タイムアウト／キャンセル後に遅延解決したモデルインスタンスも自動 `.close()` します。
-* **モデル配布の完全性管理（P2-02）:** `scripts/mediapipe-model-manifest.json` により `@mediapipe/tasks-vision` を `0.10.18` 固定、モデル URL をバージョン `1` 固定（`/latest/` 廃止）、サイズ `250,177` バイト＋`TFL3`＋SHA-256 検証（不一致時は即座にビルド中止）および `LICENSE.txt` / `NOTICE.txt` / `MODEL_INTEGRITY.json` の同梱を実装しています。
+* **モデル配布の完全性管理（P2-02）:** `scripts/mediapipe-model-manifest.json` により `@mediapipe/tasks-vision` を `0.10.18` 固定、モデル URL をバージョン `1` 固定（`/latest/` 廃止）、サイズ `250,177` バイト＋`TFL3`＋必須ピン留め SHA-256（`490e9ea734313e0de10fa0cd9e3c6133e36ea4db2b7a49bde9ef019f72796b8e`・未設定や不一致時は即座にビルド中止）および `LICENSE.txt` / `NOTICE.txt` / `MODEL_INTEGRITY.json` の同梱を実装しています。
 
 ### 2-5. 録画との整合性（P2-01）
 * 背景効果有効状態で開始したカメラ録画では、録画中に別の背景画像・ぼかし強度・クロマキーへ切り替えても同一の加工済み出力トラック（`outCanvas`）へ即時反映されます。
@@ -53,7 +53,7 @@ MeetDX v0.5.7 の「背景とエフェクト（Video Effects）」機能は、**
 
 ## 4. プラットフォーム検証状況（未検証項目の明示）
 
-| 環境 | 検証状況（v0.5.7） |
+| 環境 | 検証状況（v0.5.8） |
 | :--- | :--- |
 | **Ubuntu Linux + Chromium (Playwright CI)** | 外部インターネット遮断（`page.route` で非 localhost を全遮断）下での同梱 MediaPipe `selfie_segmenter.tflite` 読込・使用中画像削除ロック・受信側 `<video>` 画素検証を含む E2E を CI で自動実行 |
 | **Windows / macOS / Linux 実機カメラ・3 OS 性能測定** | Rust 単体テストおよび配布ビルドは 3 OS CI で実行。実機カメラでの新旧人物分離映像比較、CPU・メモリ・FPS の実測値は未計測 |

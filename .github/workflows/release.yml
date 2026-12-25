@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.5.7). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.5.8). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -261,7 +261,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          npm install
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
           npm run build:wasm:release
           npm run prepare:models
           npm run build
@@ -401,7 +401,7 @@ jobs:
       - name: Install Node dependencies & build WASM + Web UI
         run: |
           set -euo pipefail
-          npm install
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
           npm run build:wasm:release
           npm run prepare:models
           npm run build
@@ -537,7 +537,7 @@ jobs:
       - name: Install Node dependencies & build WASM + Web UI
         run: |
           set -euo pipefail
-          npm install
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
           npm run build:wasm:release
           npm run prepare:models
           npm run build
@@ -613,7 +613,7 @@ jobs:
       - name: Build Web static assets + Rust WASM
         run: |
           set -euo pipefail
-          npm install
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
           npm run build:wasm:release
           npm run prepare:models
           npm run build

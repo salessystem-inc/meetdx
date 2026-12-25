@@ -242,6 +242,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
   private prevMask: Float32Array | null = null;
   private lastTimestampMs = 0;
   private activeDelegate: "GPU" | "CPU" | null = null;
+  private initSeq = 0;
   private disposed = false;
 
   constructor(options: MediaPipeBackendOptions = {}) {
@@ -281,6 +282,12 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     if (this.disposed) throw new Error("MediaPipePersonSegmenterBackend has been disposed.");
     if (this.segmenter) return;
 
+    // P2-02 (v0.5.8): Track monotonic init generation so a late-completing superseded init
+    // ALWAYS closes its created model and NEVER overwrites a newer initialization!
+    const myInitId = ++this.initSeq;
+    const isStale = (): boolean =>
+      this.disposed || Boolean(signal?.aborted) || this.initSeq !== myInitId;
+
     const resolvedWasm = resolveLocalRuntimeAssetUrl(this.wasmDirUrl);
     const resolvedModel = resolveLocalRuntimeAssetUrl(this.modelAssetPath);
 
@@ -290,7 +297,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
       "mediapipe-module-load",
       signal
     );
-    if (this.disposed || signal?.aborted) throw makeAbortError("post-module-load");
+    if (isStale()) throw makeAbortError("post-module-load");
 
     const fileset = await runWithTimeoutAndAbort(
       visionMod.FilesetResolver.forVisionTasks(resolvedWasm),
@@ -298,7 +305,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
       "mediapipe-wasm-init",
       signal
     );
-    if (this.disposed || signal?.aborted) throw makeAbortError("post-wasm-init");
+    if (isStale()) throw makeAbortError("post-wasm-init");
 
     let created: MediaPipeImageSegmenterLike | null = null;
     let chosenDelegate: "GPU" | "CPU" = "GPU";
@@ -317,7 +324,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
         (lateInstance) => this.closeQuietly(lateInstance)
       );
     } catch (gpuErr) {
-      if (this.disposed || signal?.aborted || (gpuErr instanceof Error && gpuErr.name === "AbortError")) {
+      if (isStale() || (gpuErr instanceof Error && gpuErr.name === "AbortError")) {
         throw gpuErr;
       }
       chosenDelegate = "CPU";
@@ -335,11 +342,14 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
       );
     }
 
-    if (this.disposed || signal?.aborted) {
+    if (isStale()) {
       this.closeQuietly(created);
       throw makeAbortError("post-create");
     }
 
+    if (this.segmenter && this.segmenter !== created) {
+      this.closeQuietly(this.segmenter);
+    }
     this.segmenter = created;
     this.activeDelegate = chosenDelegate;
     this.labels = typeof created.getLabels === "function" ? created.getLabels() : [];
@@ -425,12 +435,20 @@ export interface BackgroundSegmenterOptions {
   initTimeoutMs?: number;
 }
 
+interface ActiveSegmenterInit {
+  id: number;
+  backendAbort: AbortController;
+  waiters: Set<symbol>;
+  promise: Promise<void>;
+}
+
 export class BackgroundSegmenter {
   private readonly backend: SegmentationBackend;
   private readonly localModelUrl: string;
   private readonly initTimeoutMs: number;
   private initialized = false;
-  private initPromise: Promise<void> | null = null;
+  private initSeq = 0;
+  private activeInit: ActiveSegmenterInit | null = null;
   private disposed = false;
 
   constructor(options: BackgroundSegmenterOptions = {}) {
@@ -458,26 +476,115 @@ export class BackgroundSegmenter {
   public get modelUrl(): string { return this.localModelUrl; }
   public get backendName(): string { return this.backend.name; }
 
-  public async ensureInitialized(signal?: AbortSignal): Promise<void> {
-    if (this.disposed) throw new Error("BackgroundSegmenter has been disposed.");
-    if (signal?.aborted) throw makeAbortError("ensureInitialized-entry");
-    if (this.initialized) return;
-    if (!this.initPromise) {
-      this.initPromise = runWithTimeoutAndAbort(
-        this.backend.init(signal),
+  /**
+   * P2-02 (v0.5.8): Generation- and waiter-managed initialization.
+   * - Deduplicates concurrent live callers onto one backend init.
+   * - If a caller aborts its AbortSignal, rejects ONLY that caller and synchronously detaches
+   *   `activeInit` + aborts the backend when no live waiters remain — so a new initialization
+   *   started immediately after cancelling an older one NEVER inherits the old AbortError!
+   */
+  public ensureInitialized(signal?: AbortSignal): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error("BackgroundSegmenter has been disposed."));
+    if (signal?.aborted) return Promise.reject(makeAbortError("ensureInitialized-entry"));
+    if (this.initialized) return Promise.resolve();
+
+    if (this.activeInit && this.activeInit.backendAbort.signal.aborted) {
+      this.activeInit = null;
+    }
+
+    if (!this.activeInit) {
+      const myId = ++this.initSeq;
+      const backendAbort = new AbortController();
+      const waiters = new Set<symbol>();
+      const rawPromise = runWithTimeoutAndAbort(
+        this.backend.init(backendAbort.signal),
         this.initTimeoutMs,
         "segmenter-init",
-        signal
+        backendAbort.signal
       )
         .then(() => {
-          if (!this.disposed && !signal?.aborted) this.initialized = true;
+          if (
+            !this.disposed &&
+            !backendAbort.signal.aborted &&
+            this.activeInit?.id === myId
+          ) {
+            this.initialized = true;
+            this.activeInit = null;
+          }
         })
         .catch((err) => {
-          this.initPromise = null;
+          if (this.activeInit?.id === myId) {
+            this.activeInit = null;
+          }
           throw err;
         });
+
+      // Prevent unhandled rejection if all waiters abort before backend promise settles
+      rawPromise.catch(() => {});
+
+      this.activeInit = {
+        id: myId,
+        backendAbort,
+        waiters,
+        promise: rawPromise,
+      };
     }
-    await this.initPromise;
+
+    const currentInit = this.activeInit;
+    const waiterToken = Symbol("init-waiter");
+    currentInit.waiters.add(waiterToken);
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const detachWaiter = () => {
+        currentInit.waiters.delete(waiterToken);
+        if (signal) {
+          signal.removeEventListener("abort", onCallerAbort);
+        }
+      };
+
+      const onCallerAbort = () => {
+        if (settled) return;
+        settled = true;
+        detachWaiter();
+        // Synchronously invalidate activeInit when the last live waiter cancels!
+        if (currentInit.waiters.size === 0) {
+          if (this.activeInit === currentInit) {
+            this.activeInit = null;
+          }
+          currentInit.backendAbort.abort();
+        }
+        reject(makeAbortError("caller-aborted"));
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+
+      currentInit.promise.then(
+        () => {
+          if (settled) return;
+          settled = true;
+          detachWaiter();
+          if (this.disposed) {
+            reject(new Error("BackgroundSegmenter has been disposed."));
+            return;
+          }
+          if (signal?.aborted) {
+            reject(makeAbortError("post-init-aborted"));
+            return;
+          }
+          resolve();
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          detachWaiter();
+          reject(err);
+        }
+      );
+    });
   }
 
   public async segmentFrame(
@@ -498,7 +605,13 @@ export class BackgroundSegmenter {
     if (this.disposed) return;
     this.disposed = true;
     this.initialized = false;
-    this.initPromise = null;
+    this.initSeq += 1;
+    if (this.activeInit) {
+      const stale = this.activeInit;
+      this.activeInit = null;
+      stale.waiters.clear();
+      stale.backendAbort.abort();
+    }
     this.backend.dispose();
   }
 }

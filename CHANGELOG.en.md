@@ -4,6 +4,22 @@
 
 # Changelog
 
+## v0.5.8 (2026-12-25)
+Resolved all **1 P1 privacy issue** and **3 P2 integrity/concurrency/recording issues** from the v0.5.7 review—enforcing out-of-band immediate raw video halting across all peers, mandatory SHA-256 verification on the pinned MediaPipe model, waiter-isolated generation-managed AI initialization, and mutation-free recording streams.
+
+### P1 Critical Privacy Fix
+- **P1-01 Immediate out-of-band raw video halt (`src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**: Added `PeerLink.haltVideoSendersForTag()` and `MeetClient.haltRawCameraVideoImmediately()`. Calling `setCameraEffectsRequired(true)` now advances the `"camera"` replacement generation immediately and invokes `replaceTrack(null)` concurrently across all peers WITHOUT waiting for audio `replaceTrack` or `trackReplaceChainByTag` (falling back to `detachStream` + `triggerRecovery` on error). Also made `replaceLocalStreamTracks()` video-first and concurrent across peers so one stalled peer never delays halting video for others.
+
+### P2 Model Integrity, AI Init Race & Recording Stability Fixes
+- **P2-01 Mandatory pinned SHA-256 verification (`scripts/mediapipe-model-manifest.json`, `scripts/prepare-mediapipe-assets.mjs`, `scripts/test-release-scripts.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Pinned `expectedSha256` to `490e9ea734313e0de10fa0cd9e3c6133e36ea4db2b7a49bde9ef019f72796b8e` (observed consistently in Linux & Windows CI runs), rejected null/missing pins unconditionally, removed env-var pin overrides, added same-size `TFL3` tamper rejection tests, and enabled automatic `npm ci` when `package-lock.json` is present.
+- **P2-02 Waiter-isolated generation-managed AI initialization (`src/media/videoEffects/BackgroundSegmenter.ts`)**: Replaced shared bare `initPromise` with `ActiveSegmenterInit` (`id`, `backendAbort`, `waiters`) and `MediaPipePersonSegmenterBackend.initSeq` so cancelling an older init synchronously releases `activeInit` without causing `AbortError` on a new init started immediately afterward, while closing any late-resolved stale model instance.
+- **P2-03 Prevent `MediaStream` track mutations during recording (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`)**: Made `syncAudioTracksFrom()` strictly diff-only (zero `removeTrack`/`addTrack` when audio tracks are unchanged), added `createRecordingStreamSnapshot()` to isolate `MediaRecorder` from outbound stream mutations, and guarded in-call device switching while `isCameraRecordingLocked` is active.
+
+### CI & Regression Tests (268 Representative-OS Tests / +6)
+- **Vitest unit tests (162 / +5)**: Added 2 tests in `meetClient.test.ts` (immediate raw halt during stalled audio `replaceTrack`, multi-peer halt isolation when Peer #1 stalls) and 3 tests in `videoEffects.test.ts` (new init succeeds immediately after old init cancel, delayed cancelled model closed without overwriting active model, diff-only audio sync & isolated recording stream snapshot).
+- **Model integrity tests (`scripts/test-release-scripts.mjs`)**: Added tests rejecting `expectedSha256: null` manifests and tampered same-size `TFL3` models.
+- **Playwright WebRTC E2E (11 / +1, `e2e/meeting.spec.ts`)**: Added E2E #11 recording processed camera video with real `MediaRecorder` across mid-recording virtual background & strong blur switches (confirming `None` disable lock, zero `InvalidModificationError`, and valid decoded WebM playback).
+
 ## v0.5.7 (2026-12-25)
 - **Silence detached `RTCRtpSender` immediately in `PeerLink.detachStream()` / transactional `attachStream()` (`src/rtc/peerLink.ts`)**: Called `entry.sender.replaceTrack(null)` before `pc.removeTrack()` inside `detachStream()` and rolled back partially added tracks when `attachStream()` throws, guaranteeing raw camera video stops immediately on partial multi-peer track replacement failures without waiting for SDP renegotiation.
 - **Make P2-03 abort test deterministic (`src/media/videoEffects/videoEffects.test.ts`)**: Replaced two bare `await Promise.resolve()` ticks with an explicit `gpuStarted` promise resolved inside `createSpy` before calling `abortCtrl.abort()`.

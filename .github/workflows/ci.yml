@@ -48,7 +48,7 @@ jobs:
         with:
           node-version: 22
       - name: Install Node dependencies
-        run: npm install
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
       - name: Build WASM core (release)
         run: npm run build:wasm:release
       - name: Verify 4-manifest, docs consistency & repository safety policy (P1-01)
@@ -231,7 +231,7 @@ jobs:
           node-version: 22
       - name: Install Node dependencies & Playwright Chromium
         run: |
-          npm install
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
           npx playwright install --with-deps chromium
       - name: Install local coturn for real Forced-TURN WebRTC E2E verification
         run: |
@@ -305,7 +305,7 @@ jobs:
       - name: Install Node dependencies & build Web UI (with Rust WASM)
         shell: pwsh
         run: |
-          npm install
+          if (Test-Path package-lock.json) { npm ci } else { npm install }
           npm run prepare:models
           npm run build
           $wasmFiles = Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue

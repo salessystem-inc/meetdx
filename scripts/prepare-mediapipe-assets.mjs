@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 /**
- * Build-time staging & integrity verification script for MeetDX v0.5.5+ local AI segmentation.
+ * Build-time staging & mandatory cryptographic integrity verification script
+ * for MeetDX v0.5.8+ local AI person segmentation.
  *
- * P2-02 (v0.5.5):
+ * P2-01 (v0.5.8):
  *  - Reads version-pinned model metadata from `scripts/mediapipe-model-manifest.json` (NO `/latest/` URL).
- *  - Verifies installed `@mediapipe/tasks-vision` version matches manifest exact version.
- *  - Verifies BOTH newly downloaded and pre-existing local model files against:
- *      1. TFLite FlatBuffer `TFL3` magic bytes
+ *  - REQUIRES a valid 64-hex `expectedSha256` pin in the manifest (aborts immediately if null or missing).
+ *  - NEVER allows environment variables to weaken or bypass the manifest SHA-256 pin.
+ *  - Verifies installed `@mediapipe/tasks-vision` exact version matches manifest.
+ *  - Verifies BOTH pre-existing local model files and freshly downloaded files against:
+ *      1. TFLite FlatBuffer `TFL3` header
  *      2. Exact `expectedBytes` (250,177 bytes)
- *      3. Exact SHA-256 digest (whenever `expectedSha256` is configured in manifest or env `MEETDX_MODEL_SHA256`)
- *  - Aborts build immediately on any integrity mismatch (never uses unverified or tampered weights).
- *  - Bundles Apache-2.0 `LICENSE.txt`, `NOTICE.txt`, and `MODEL_INTEGRITY.json` alongside the model.
+ *      3. Exact pinned `expectedSha256` digest
+ *  - Bundles Apache-2.0 `LICENSE.txt`, `NOTICE.txt`, and `MODEL_INTEGRITY.json`.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -37,6 +39,16 @@ export function loadModelManifest(customPath = manifestPath) {
   if (!manifest?.model?.url || manifest.model.url.includes("/latest/")) {
     throw new Error("Model manifest URL must be version-pinned (must NOT contain '/latest/').");
   }
+  const pin =
+    typeof manifest.model.expectedSha256 === "string"
+      ? manifest.model.expectedSha256.trim().toLowerCase()
+      : "";
+  if (!/^[0-9a-f]{64}$/.test(pin)) {
+    throw new Error(
+      "Model manifest MUST specify a valid 64-character hex expectedSha256 pin (null or empty is forbidden)."
+    );
+  }
+  manifest.model.expectedSha256 = pin;
   return manifest;
 }
 
@@ -56,9 +68,22 @@ export function isValidTfliteBuffer(buf, minBytes = 50_000) {
   );
 }
 
+/**
+ * Verifies a TFLite model buffer against TFL3 header, exact expected byte length,
+ * and MANDATORY pinned expectedSha256 digest (throws on missing pin or mismatch).
+ */
 export function verifyModelBufferIntegrity(buf, spec) {
   if (!Buffer.isBuffer(buf)) {
     throw new Error("Model buffer is invalid.");
+  }
+  const expectedSha256 =
+    typeof spec?.expectedSha256 === "string"
+      ? spec.expectedSha256.trim().toLowerCase()
+      : "";
+  if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    throw new Error(
+      "Mandatory expectedSha256 pin is missing or invalid; refusing unverified model."
+    );
   }
   if (!isValidTfliteBuffer(buf)) {
     throw new Error(
@@ -73,26 +98,16 @@ export function verifyModelBufferIntegrity(buf, spec) {
     }
   }
   const actualSha256 = computeSha256Hex(buf);
-  const expectedSha256 =
-    typeof spec.expectedSha256 === "string" && spec.expectedSha256.trim() !== ""
-      ? spec.expectedSha256.trim().toLowerCase()
-      : null;
-
-  if (expectedSha256 !== null) {
-    if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
-      throw new Error(`Invalid expectedSha256 format in model manifest: "${expectedSha256}".`);
-    }
-    if (actualSha256 !== expectedSha256) {
-      throw new Error(
-        `Model SHA-256 integrity mismatch! Expected ${expectedSha256}, got ${actualSha256}. Aborting build.`
-      );
-    }
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(
+      `Model SHA-256 integrity mismatch! Expected ${expectedSha256}, got ${actualSha256}. Aborting build.`
+    );
   }
 
   return {
     bytes: buf.byteLength,
     sha256: actualSha256,
-    sha256VerifiedAgainstPin: expectedSha256 !== null,
+    sha256VerifiedAgainstPin: true,
   };
 }
 
@@ -153,10 +168,10 @@ async function downloadModelOnce(url) {
 
 async function ensureVerifiedLocalModel(manifest) {
   fs.mkdirSync(outDir, { recursive: true });
-  const envSha = process.env.MEETDX_MODEL_SHA256?.trim() || null;
+  // P2-01 (v0.5.8): Always enforce pinned manifest SHA-256; never allow env var to weaken/override!
   const spec = {
     expectedBytes: manifest.model.expectedBytes,
-    expectedSha256: envSha ?? manifest.model.expectedSha256 ?? null,
+    expectedSha256: manifest.model.expectedSha256,
   };
 
   if (fs.existsSync(modelDest)) {
@@ -186,7 +201,11 @@ async function ensureVerifiedLocalModel(manifest) {
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("SHA-256") || msg.includes("byte-size mismatch")) {
+      if (
+        msg.includes("SHA-256") ||
+        msg.includes("byte-size mismatch") ||
+        msg.includes("expectedSha256")
+      ) {
         throw err;
       }
       console.warn(`[prepare:models] Attempt ${attempt} failed: ${msg}`);
@@ -208,17 +227,22 @@ function writeLicenseAndIntegrityFiles(manifest, installedVersion, modelInfo, wa
     fs.writeFileSync(
       licenseDest,
       [
-        "Apache License, Version 2.0",
+        "Apache License, Version 2.0 (January 2004)",
+        "http://www.apache.org/licenses/LICENSE-2.0",
+        "",
         "Copyright 2023 The MediaPipe Authors.",
         "",
         "Licensed under the Apache License, Version 2.0 (the 'License');",
-        "you may not use these files except in compliance with the License.",
-        "You may obtain a copy of the License at:",
+        "you may not use this file except in compliance with the License.",
+        "You may obtain a copy of the License at",
+        "",
         "    http://www.apache.org/licenses/LICENSE-2.0",
         "",
         "Unless required by applicable law or agreed to in writing, software",
         "distributed under the License is distributed on an 'AS IS' BASIS,",
         "WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.",
+        "See the License for the specific language governing permissions and",
+        "limitations under the License.",
         "",
       ].join("\n"),
       "utf8"
