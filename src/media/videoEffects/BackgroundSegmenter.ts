@@ -3,9 +3,14 @@ import { isLocalOnlyAssetUrl } from "./builtinBackgrounds";
 export const DEFAULT_LOCAL_MEDIAPIPE_WASM_DIR = "./models/mediapipe/wasm";
 export const DEFAULT_LOCAL_MEDIAPIPE_MODEL_PATH = "./models/mediapipe/selfie_segmenter.tflite";
 
+export const DEFAULT_MODULE_LOAD_TIMEOUT_MS = 10_000;
+export const DEFAULT_WASM_INIT_TIMEOUT_MS = 15_000;
+export const DEFAULT_GPU_CREATE_TIMEOUT_MS = 8_000;
+export const DEFAULT_CPU_CREATE_TIMEOUT_MS = 15_000;
+
 export interface SegmentationBackend {
   readonly name: string;
-  init(): Promise<void>;
+  init(signal?: AbortSignal): Promise<void>;
   segment(
     rgba: Uint8ClampedArray,
     width: number,
@@ -55,6 +60,85 @@ interface MediaPipeTasksVisionModule {
   };
 }
 
+function makeAbortError(label: string): Error {
+  const err = new Error(`Model initialization aborted (${label})`);
+  err.name = "AbortError";
+  return err;
+}
+
+function makeTimeoutError(label: string, timeoutMs: number): Error {
+  const err = new Error(`Model initialization timed out after ${timeoutMs}ms (${label})`);
+  err.name = "TimeoutError";
+  return err;
+}
+
+export function runWithTimeoutAndAbort<T>(
+  workPromise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  signal?: AbortSignal,
+  onLateResolve?: (value: T) => void
+): Promise<T> {
+  if (signal?.aborted) {
+    void workPromise.then(
+      (v) => onLateResolve?.(v),
+      () => {}
+    );
+    return Promise.reject(makeAbortError(label));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(makeAbortError(label));
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(makeTimeoutError(label, timeoutMs));
+    }, Math.max(1, timeoutMs));
+
+    workPromise.then(
+      (val) => {
+        if (settled) {
+          onLateResolve?.(val);
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
 function resolveLocalRuntimeAssetUrl(relativePath: string): string {
   if (!isLocalOnlyAssetUrl(relativePath)) {
     throw new Error(
@@ -71,28 +155,16 @@ function resolveLocalRuntimeAssetUrl(relativePath: string): string {
   return relativePath;
 }
 
-/**
- * Selects the person/foreground confidence mask index from MediaPipe Selfie Segmenter outputs.
- * - Single-channel models (`selfie_segmenter_landscape.tflite`): index 0 = person confidence [0..1].
- * - Two-channel models (`["background", "person"]` or `["background", "selfie"]`): index 1 = person.
- */
 export function selectPersonMaskIndex(
   maskCount: number,
   labels: ReadonlyArray<string> = []
 ): number {
   if (maskCount <= 1) return 0;
   const idx = labels.findIndex((l) => /person|selfie|foreground/i.test(l));
-  if (idx >= 0 && idx < maskCount) {
-    return idx;
-  }
+  if (idx >= 0 && idx < maskCount) return idx;
   return 1;
 }
 
-/**
- * Resamples a Float32 confidence mask `(srcW x srcH)` to `(dstW x dstH)` Uint8ClampedArray
- * with gentle temporal EMA smoothing to prevent contour flicker without adding any
- * artificial spatial prior or hallucinated foreground in empty scenes.
- */
 export function refineConfidenceMaskToUint8(params: {
   confidence: Float32Array;
   srcW: number;
@@ -108,7 +180,6 @@ export function refineConfidenceMaskToUint8(params: {
   const out = new Uint8ClampedArray(total);
   const nextPrev = new Float32Array(total);
   const usePrev = prevMask !== null && prevMask.length === total;
-
   const scaleX = srcW / dstW;
   const scaleY = srcH / dstH;
 
@@ -120,8 +191,6 @@ export function refineConfidenceMaskToUint8(params: {
       const sx = Math.min(srcW - 1, Math.floor((x + 0.5) * scaleX));
       const rawP = confidence[sRow + sx];
       const clampedP = Number.isFinite(rawP) ? Math.max(0, Math.min(1, rawP)) : 0;
-
-      // Soft confidence S-curve that keeps background noise near 0 and person solid at 1
       const shaped =
         clampedP <= 0.15
           ? 0
@@ -131,7 +200,6 @@ export function refineConfidenceMaskToUint8(params: {
                 const t = (clampedP - 0.15) / 0.7;
                 return t * t * (3 - 2 * t);
               })();
-
       const idx = dRow + x;
       let finalP = shaped;
       if (usePrev && prevMask) {
@@ -144,7 +212,6 @@ export function refineConfidenceMaskToUint8(params: {
       out[idx] = Math.max(0, Math.min(255, Math.round(finalP * 255)));
     }
   }
-
   return { mask: out, nextPrev };
 }
 
@@ -152,20 +219,21 @@ export interface MediaPipeBackendOptions {
   wasmDirUrl?: string;
   modelAssetPath?: string;
   visionLoader?: () => Promise<MediaPipeTasksVisionModule>;
+  moduleTimeoutMs?: number;
+  wasmTimeoutMs?: number;
+  gpuTimeoutMs?: number;
+  cpuTimeoutMs?: number;
 }
 
-/**
- * Production Trained Neural-Network Person Segmenter powered by Google MediaPipe Tasks Vision
- * (`@mediapipe/tasks-vision` + locally bundled Apache-2.0 `selfie_segmenter.tflite`).
- *
- * Strictly offline / zero-CDN: loads ONLY from local relative URLs (`./models/mediapipe/...`).
- * Never falls back to heuristic color/ellipse estimation or raw video on failure.
- */
 export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
   public readonly name = "mediapipe-selfie-segmenter-tflite";
   private readonly wasmDirUrl: string;
   private readonly modelAssetPath: string;
   private readonly visionLoader: () => Promise<MediaPipeTasksVisionModule>;
+  private readonly moduleTimeoutMs: number;
+  private readonly wasmTimeoutMs: number;
+  private readonly gpuTimeoutMs: number;
+  private readonly cpuTimeoutMs: number;
 
   private segmenter: MediaPipeImageSegmenterLike | null = null;
   private labels: string[] = [];
@@ -173,6 +241,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
   private workCtx: CanvasRenderingContext2D | null = null;
   private prevMask: Float32Array | null = null;
   private lastTimestampMs = 0;
+  private activeDelegate: "GPU" | "CPU" | null = null;
   private disposed = false;
 
   constructor(options: MediaPipeBackendOptions = {}) {
@@ -186,73 +255,102 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     }
     this.wasmDirUrl = wasmRaw;
     this.modelAssetPath = modelRaw;
+    this.moduleTimeoutMs = options.moduleTimeoutMs ?? DEFAULT_MODULE_LOAD_TIMEOUT_MS;
+    this.wasmTimeoutMs = options.wasmTimeoutMs ?? DEFAULT_WASM_INIT_TIMEOUT_MS;
+    this.gpuTimeoutMs = options.gpuTimeoutMs ?? DEFAULT_GPU_CREATE_TIMEOUT_MS;
+    this.cpuTimeoutMs = options.cpuTimeoutMs ?? DEFAULT_CPU_CREATE_TIMEOUT_MS;
     this.visionLoader =
       options.visionLoader ??
       (async () => (await import("@mediapipe/tasks-vision")) as unknown as MediaPipeTasksVisionModule);
   }
 
-  public async init(): Promise<void> {
-    if (this.disposed) {
-      throw new Error("MediaPipePersonSegmenterBackend has been disposed.");
+  public get currentDelegate(): "GPU" | "CPU" | null {
+    return this.activeDelegate;
+  }
+
+  private closeQuietly(instance: MediaPipeImageSegmenterLike | null | undefined): void {
+    if (!instance) return;
+    try {
+      instance.close();
+    } catch {
+      // ignore
     }
+  }
+
+  public async init(signal?: AbortSignal): Promise<void> {
+    if (this.disposed) throw new Error("MediaPipePersonSegmenterBackend has been disposed.");
     if (this.segmenter) return;
 
     const resolvedWasm = resolveLocalRuntimeAssetUrl(this.wasmDirUrl);
     const resolvedModel = resolveLocalRuntimeAssetUrl(this.modelAssetPath);
 
-    const visionMod = await this.visionLoader();
-    const fileset = await visionMod.FilesetResolver.forVisionTasks(resolvedWasm);
+    const visionMod = await runWithTimeoutAndAbort(
+      this.visionLoader(),
+      this.moduleTimeoutMs,
+      "mediapipe-module-load",
+      signal
+    );
+    if (this.disposed || signal?.aborted) throw makeAbortError("post-module-load");
+
+    const fileset = await runWithTimeoutAndAbort(
+      visionMod.FilesetResolver.forVisionTasks(resolvedWasm),
+      this.wasmTimeoutMs,
+      "mediapipe-wasm-init",
+      signal
+    );
+    if (this.disposed || signal?.aborted) throw makeAbortError("post-wasm-init");
 
     let created: MediaPipeImageSegmenterLike | null = null;
+    let chosenDelegate: "GPU" | "CPU" = "GPU";
+
     try {
-      created = await visionMod.ImageSegmenter.createFromOptions(fileset, {
-        baseOptions: {
-          modelAssetPath: resolvedModel,
-          delegate: "GPU",
-        },
-        runningMode: "VIDEO",
-        outputCategoryMask: false,
-        outputConfidenceMasks: true,
-      });
-    } catch {
-      // Headless / WebGL-restricted environments cleanly use local WASM CPU delegate
-      created = await visionMod.ImageSegmenter.createFromOptions(fileset, {
-        baseOptions: {
-          modelAssetPath: resolvedModel,
-          delegate: "CPU",
-        },
-        runningMode: "VIDEO",
-        outputCategoryMask: false,
-        outputConfidenceMasks: true,
-      });
+      created = await runWithTimeoutAndAbort(
+        visionMod.ImageSegmenter.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: resolvedModel, delegate: "GPU" },
+          runningMode: "VIDEO",
+          outputCategoryMask: false,
+          outputConfidenceMasks: true,
+        }),
+        this.gpuTimeoutMs,
+        "mediapipe-gpu-create",
+        signal,
+        (lateInstance) => this.closeQuietly(lateInstance)
+      );
+    } catch (gpuErr) {
+      if (this.disposed || signal?.aborted || (gpuErr instanceof Error && gpuErr.name === "AbortError")) {
+        throw gpuErr;
+      }
+      chosenDelegate = "CPU";
+      created = await runWithTimeoutAndAbort(
+        visionMod.ImageSegmenter.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: resolvedModel, delegate: "CPU" },
+          runningMode: "VIDEO",
+          outputCategoryMask: false,
+          outputConfidenceMasks: true,
+        }),
+        this.cpuTimeoutMs,
+        "mediapipe-cpu-create",
+        signal,
+        (lateInstance) => this.closeQuietly(lateInstance)
+      );
     }
 
-    if (this.disposed) {
-      try {
-        created.close();
-      } catch {
-        // ignore
-      }
-      throw new Error("MediaPipePersonSegmenterBackend disposed during initialization.");
+    if (this.disposed || signal?.aborted) {
+      this.closeQuietly(created);
+      throw makeAbortError("post-create");
     }
 
     this.segmenter = created;
+    this.activeDelegate = chosenDelegate;
     this.labels = typeof created.getLabels === "function" ? created.getLabels() : [];
     this.lastTimestampMs = 0;
   }
 
-  public segment(
-    rgba: Uint8ClampedArray,
-    width: number,
-    height: number
-  ): Uint8ClampedArray {
-    if (this.disposed || !this.segmenter) {
-      throw new Error("MediaPipe ImageSegmenter is not initialized.");
-    }
+  public segment(rgba: Uint8ClampedArray, width: number, height: number): Uint8ClampedArray {
+    if (this.disposed || !this.segmenter) throw new Error("MediaPipe ImageSegmenter is not initialized.");
     if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
       throw new Error("Invalid RGBA frame buffer passed to MediaPipe segmenter.");
     }
-
     const inputSource = this.prepareInputSource(rgba, width, height);
     const nowMs = Math.max(this.lastTimestampMs + 1, Math.round(performance.now()));
     this.lastTimestampMs = nowMs;
@@ -263,17 +361,11 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
       if (!masks || masks.length === 0) {
         throw new Error("MediaPipe ImageSegmenter returned no confidence masks.");
       }
-      const personIdx = selectPersonMaskIndex(masks.length, this.labels);
-      const targetMask = masks[personIdx];
-      if (!targetMask) {
-        throw new Error("MediaPipe person confidence mask missing.");
-      }
-
-      // Copy float32 values before closing native WASM/WebGL result memory
+      const targetMask = masks[selectPersonMaskIndex(masks.length, this.labels)];
+      if (!targetMask) throw new Error("MediaPipe person confidence mask missing.");
       const rawFloats = targetMask.getAsFloat32Array();
       const copiedFloats = new Float32Array(rawFloats.length);
       copiedFloats.set(rawFloats);
-
       const { mask, nextPrev } = refineConfidenceMaskToUint8({
         confidence: copiedFloats,
         srcW: targetMask.width || width,
@@ -287,37 +379,21 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     } finally {
       if (result.confidenceMasks) {
         for (const m of result.confidenceMasks) {
-          try {
-            m.close?.();
-          } catch {
-            // ignore
-          }
+          try { m.close?.(); } catch { /* ignore */ }
         }
       }
-      try {
-        result.close?.();
-      } catch {
-        // ignore
-      }
+      try { result.close?.(); } catch { /* ignore */ }
     }
   }
 
-  private prepareInputSource(
-    rgba: Uint8ClampedArray,
-    width: number,
-    height: number
-  ): HTMLCanvasElement | ImageData {
+  private prepareInputSource(rgba: Uint8ClampedArray, width: number, height: number): HTMLCanvasElement | ImageData {
     if (typeof document !== "undefined") {
-      if (!this.workCanvas) {
-        this.workCanvas = document.createElement("canvas");
-      }
+      if (!this.workCanvas) this.workCanvas = document.createElement("canvas");
       if (this.workCanvas.width !== width || this.workCanvas.height !== height) {
         this.workCanvas.width = width;
         this.workCanvas.height = height;
       }
-      if (!this.workCtx) {
-        this.workCtx = this.workCanvas.getContext("2d", { willReadFrequently: true });
-      }
+      if (!this.workCtx) this.workCtx = this.workCanvas.getContext("2d", { willReadFrequently: true });
       if (this.workCtx && typeof ImageData !== "undefined") {
         this.workCtx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
         return this.workCanvas;
@@ -326,21 +402,15 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     if (typeof ImageData !== "undefined") {
       return new ImageData(new Uint8ClampedArray(rgba), width, height);
     }
-    // Non-DOM test environment with injected mock segmentForVideo
     return { data: rgba, width, height, colorSpace: "srgb" } as ImageData;
   }
 
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.segmenter) {
-      try {
-        this.segmenter.close();
-      } catch {
-        // ignore
-      }
-      this.segmenter = null;
-    }
+    this.closeQuietly(this.segmenter);
+    this.segmenter = null;
+    this.activeDelegate = null;
     this.workCtx = null;
     this.workCanvas = null;
     this.prevMask = null;
@@ -352,16 +422,13 @@ export interface BackgroundSegmenterOptions {
   backend?: SegmentationBackend;
   localModelUrl?: string;
   localWasmDirUrl?: string;
+  initTimeoutMs?: number;
 }
 
-/**
- * Manages lazy initialization, strict local-only model URL enforcement, and cleanup of
- * trained AI person segmentation. Never fetches from external CDNs and never silently
- * falls back to unverified heuristics or raw video.
- */
 export class BackgroundSegmenter {
   private readonly backend: SegmentationBackend;
   private readonly localModelUrl: string;
+  private readonly initTimeoutMs: number;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private disposed = false;
@@ -370,44 +437,40 @@ export class BackgroundSegmenter {
     const modelUrl = options.localModelUrl ?? DEFAULT_LOCAL_MEDIAPIPE_MODEL_PATH;
     const wasmDirUrl = options.localWasmDirUrl ?? DEFAULT_LOCAL_MEDIAPIPE_WASM_DIR;
     if (!isLocalOnlyAssetUrl(modelUrl)) {
-      throw new Error(
-        `External CDN model URLs are forbidden for offline/closed-network privacy: ${modelUrl}`
-      );
+      throw new Error(`External CDN model URLs are forbidden for offline/closed-network privacy: ${modelUrl}`);
     }
     if (!isLocalOnlyAssetUrl(wasmDirUrl)) {
-      throw new Error(
-        `External CDN WASM URLs are forbidden for offline/closed-network privacy: ${wasmDirUrl}`
-      );
+      throw new Error(`External CDN WASM URLs are forbidden for offline/closed-network privacy: ${wasmDirUrl}`);
     }
     this.localModelUrl = modelUrl;
+    this.initTimeoutMs =
+      options.initTimeoutMs ??
+      DEFAULT_MODULE_LOAD_TIMEOUT_MS +
+        DEFAULT_WASM_INIT_TIMEOUT_MS +
+        DEFAULT_GPU_CREATE_TIMEOUT_MS +
+        DEFAULT_CPU_CREATE_TIMEOUT_MS;
     this.backend =
       options.backend ??
-      new MediaPipePersonSegmenterBackend({
-        modelAssetPath: modelUrl,
-        wasmDirUrl,
-      });
+      new MediaPipePersonSegmenterBackend({ modelAssetPath: modelUrl, wasmDirUrl });
   }
 
-  public get isInitialized(): boolean {
-    return this.initialized;
-  }
+  public get isInitialized(): boolean { return this.initialized; }
+  public get modelUrl(): string { return this.localModelUrl; }
+  public get backendName(): string { return this.backend.name; }
 
-  public get modelUrl(): string {
-    return this.localModelUrl;
-  }
-
-  public get backendName(): string {
-    return this.backend.name;
-  }
-
-  public async ensureInitialized(): Promise<void> {
+  public async ensureInitialized(signal?: AbortSignal): Promise<void> {
     if (this.disposed) throw new Error("BackgroundSegmenter has been disposed.");
+    if (signal?.aborted) throw makeAbortError("ensureInitialized-entry");
     if (this.initialized) return;
     if (!this.initPromise) {
-      this.initPromise = this.backend
-        .init()
+      this.initPromise = runWithTimeoutAndAbort(
+        this.backend.init(signal),
+        this.initTimeoutMs,
+        "segmenter-init",
+        signal
+      )
         .then(() => {
-          if (!this.disposed) this.initialized = true;
+          if (!this.disposed && !signal?.aborted) this.initialized = true;
         })
         .catch((err) => {
           this.initPromise = null;
@@ -420,9 +483,10 @@ export class BackgroundSegmenter {
   public async segmentFrame(
     rgba: Uint8ClampedArray,
     width: number,
-    height: number
+    height: number,
+    signal?: AbortSignal
   ): Promise<Uint8ClampedArray> {
-    await this.ensureInitialized();
+    await this.ensureInitialized(signal);
     const mask = await this.backend.segment(rgba, width, height);
     if (!mask || mask.length !== width * height) {
       throw new Error("Segmentation mask unavailable or invalid dimensions.");

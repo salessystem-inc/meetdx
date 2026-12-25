@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "runtimePackage": {
+    "name": "@mediapipe/tasks-vision",
+    "version": "0.10.18",
+    "license": "Apache-2.0"
+  },
+  "model": {
+    "id": "selfie_segmenter_landscape",
+    "version": "1",
+    "precision": "float16",
+    "url": "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter_landscape/float16/1/selfie_segmenter_landscape.tflite",
+    "expectedBytes": 250177,
+    "expectedSha256": null,
+    "tfliteHeader": "TFL3",
+    "license": "Apache-2.0",
+    "sourceAttribution": "Google MediaPipe Authors (https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter)"
+  }
+}

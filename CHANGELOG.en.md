@@ -4,6 +4,22 @@
 
 # Changelog
 
+## v0.5.5 (2026-12-25)
+Resolved all **2 P1 privacy issues** and **3 P2 reliability/supply-chain issues** from the v0.5.4 review—halting raw video before AI model initialization begins, serializing generation-guarded track replacements in `MeetClient`, tracking explicit recording source kinds, pinning MediaPipe runtime/model versions with SHA-256 verification and Apache-2.0 notices, and enforcing bounded timeouts/cancellation on model initialization.
+
+### P1 Security & Privacy Fixes
+- **P1-01 Stop raw camera video BEFORE AI model initialization (`src/App.tsx`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: When enabling effects (`None -> Active`) mid-call, immediately marks `cameraEffectsRequired` and replaces outbound camera video with an audio-only safe stream BEFORE awaiting MediaPipe WASM/model/background loading, and verifies the first processed frame inside `configure()` before transmitting processed video.
+- **P1-02 Generation-guarded, serialized track replacement & final-stage privacy guard (`src/rtc/meetClient.ts`, `src/App.tsx`)**: Added per-tag monotonic generations (`trackReplaceGenByTag`), serialized queues (`trackReplaceChainByTag`), and final-stage raw-camera track stripping (`cameraEffectsRequired` + `registerRawCameraStream` + `sanitizeOutboundStreamForTag`) enforced across `join()`, `attachLocalStream()`, `replaceLocalStreamTracks()`, late joiners, `PeerConnection` rebuilds, and partial multi-peer failures.
+
+### P2 Recording, Model Integrity & Timeout Fixes
+- **P2-01 Explicit recording source state (`src/media/recordingController.ts`, `src/App.tsx`)**: Added `RecordingSourceKind` (`"camera" | "screen"`), `currentSourceKind`, and `isCameraRecordingLocked` (true across `starting`, `recording`, and `stopping` for camera recordings) so starting screen share mid-recording or stopping a camera recording cannot bypass effect toggle locks.
+- **P2-02 Pinned MediaPipe runtime/model & SHA-256 verification (`scripts/mediapipe-model-manifest.json`, `scripts/prepare-mediapipe-assets.mjs`, `scripts/test-release-scripts.mjs`, `package.json`, `.github/workflows/ci.yml`)**: Pinned `@mediapipe/tasks-vision` to exact `0.10.18` and model URL to version `1` (removed `/latest/`), enforced `TFL3` + exact byte-size (`250,177`) + SHA-256 verification on both downloaded and existing files (aborting build on mismatch), bundled Apache-2.0 `LICENSE.txt` / `NOTICE.txt` / `MODEL_INTEGRITY.json`, and added tampered-hash rejection tests in `test-release-scripts.mjs`.
+- **P2-03 Bounded model initialization timeouts, cancellation & late-instance disposal (`src/media/videoEffects/BackgroundSegmenter.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: Added per-stage timeouts (module/WASM/GPU/CPU) and `AbortSignal` cancellation with automatic `.close()` on any late-resolving hung GPU or CPU `ImageSegmenter`, clean GPU->CPU timeout fallback, and clean retry after failures.
+
+### CI & Regression Tests (262 Representative-OS Tests / +9)
+- **Vitest unit tests (157 / +8)**: Added 4 model timeout/abort/late-close & delayed-init privacy tests (`videoEffects.test.ts`), 2 track-race & multi-peer partial-failure fail-closed tests (`meetClient.test.ts`), and 2 explicit recording source & stopping-phase lock tests (`recordingController.test.ts`).
+- **Playwright WebRTC E2E (10 / +1, `e2e/meeting.spec.ts`)**: Upgraded E2E #9 to 3-frame + 4-corner pixel monitoring and added E2E #10 injecting `.tflite` load failure mid-call to verify Host's fail-closed banner, dark/paused remote Guest video, and uninterrupted chat.
+
 ## v0.5.4 (2026-12-25)
 Resolved all **2 P1 privacy issues** and **3 P2 quality/architecture issues** from the v0.5.3 review—replacing heuristic person estimation with a real bundled MediaPipe AI segmentation model, enforcing strict audio-only fail-closed video protection, locking deletion of in-use custom backgrounds, harmonizing recording with effect changes, and hardening async generation guards.
 

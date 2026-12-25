@@ -87,7 +87,47 @@ try {
   assert.equal(failAllowlist.ok, false, "Unexpected top-level directory MUST fail allowlist check");
   assert.match(failAllowlist.output, /outside repository allowlist/);
 
-  console.log("[PASS] All P1-01 release safety & allowlist regression checks passed!");
+  // 4. P2-02 (v0.5.5): Verify MediaPipe model manifest & strict SHA-256 tamper rejection!
+  const {
+    computeSha256Hex,
+    loadModelManifest,
+    verifyModelBufferIntegrity,
+  } = await import("./prepare-mediapipe-assets.mjs");
+  const modelManifest = loadModelManifest();
+  assert.equal(modelManifest.model.url.includes("/latest/"), false, "Model URL must NOT use /latest/");
+  assert.equal(modelManifest.runtimePackage.version, "0.10.18", "MediaPipe runtime version must be pinned");
+
+  const validDummyTflite = Buffer.alloc(60_000, 0x11);
+  validDummyTflite[4] = 0x54;
+  validDummyTflite[5] = 0x46;
+  validDummyTflite[6] = 0x4c;
+  validDummyTflite[7] = 0x33;
+  const goodHash = computeSha256Hex(validDummyTflite);
+
+  const verifiedOk = verifyModelBufferIntegrity(validDummyTflite, {
+    expectedBytes: 60_000,
+    expectedSha256: goodHash,
+  });
+  assert.equal(verifiedOk.sha256, goodHash);
+  assert.equal(verifiedOk.sha256VerifiedAgainstPin, true);
+
+  assert.throws(
+    () => verifyModelBufferIntegrity(validDummyTflite, { expectedBytes: 60_000, expectedSha256: "0".repeat(64) }),
+    /SHA-256 integrity mismatch/,
+    "Tampered/mismatched model SHA-256 MUST abort build"
+  );
+  assert.throws(
+    () => verifyModelBufferIntegrity(validDummyTflite, { expectedBytes: 60_001, expectedSha256: goodHash }),
+    /byte-size mismatch/,
+    "Model byte-size mismatch MUST abort build"
+  );
+  assert.throws(
+    () => verifyModelBufferIntegrity(Buffer.from("not a tflite file"), { expectedBytes: 17, expectedSha256: null }),
+    /TFL3/,
+    "Non-TFLite payload MUST abort build"
+  );
+
+  console.log("[PASS] All P1-01 release safety & P2-02 model SHA-256 integrity regression checks passed!");
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

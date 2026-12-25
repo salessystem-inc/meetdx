@@ -70,6 +70,7 @@ import {
   RecordingController,
   type PendingSalvageInfo,
   type RecordingPhase,
+  type RecordingSourceKind,
   type RetainedWebRecording,
 } from "./media/recordingController";
 import {
@@ -372,6 +373,7 @@ export const App: React.FC = () => {
   const [captureSources, setCaptureSources] = useState<CaptureSourceInfo[]>([]);
   const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
   const [recordingPhase, setRecordingPhase] = useState<RecordingPhase>("idle");
+  const [recordingSourceKind, setRecordingSourceKind] = useState<RecordingSourceKind | null>(null);
   const [pendingSalvageItems, setPendingSalvageItems] = useState<PendingSalvageInfo[]>([]);
   const [retainedRecordings, setRetainedRecordings] = useState<RetainedWebRecording[]>([]);
 
@@ -460,6 +462,7 @@ export const App: React.FC = () => {
   if (!recCtrlRef.current) {
     recCtrlRef.current = new RecordingController({
       onPhaseChange: setRecordingPhase,
+      onSourceKindChange: setRecordingSourceKind,
       onAutoStop: (reason, res) => presentRecordingOutcome(res, reason),
       onSalvageResolved: (res) => presentRecordingOutcome(res),
       onPendingSalvageDetailsChange: setPendingSalvageItems,
@@ -494,8 +497,11 @@ export const App: React.FC = () => {
         setSelectedMicId(prevMic);
       },
       transformOutboundStream: async (rawStream) => {
+        clientRef.current?.registerRawCameraStream(rawStream);
         const curSettings = videoEffectsSettingsRef.current;
-        if (!isEffectActive(curSettings)) {
+        const active = isEffectActive(curSettings);
+        clientRef.current?.setCameraEffectsRequired(active);
+        if (!active) {
           return rawStream;
         }
         const mySeq = ++effectsApplySeqRef.current;
@@ -506,7 +512,6 @@ export const App: React.FC = () => {
         if (effectsApplySeqRef.current === mySeq) {
           setProcessedCameraStream(processed);
         }
-        // P1-01 (v0.5.4): NEVER fall back to rawStream when effects are active!
         const safe = resolveSafeOutboundCameraStream({
           rawStream,
           processedStream: processed,
@@ -1098,12 +1103,18 @@ export const App: React.FC = () => {
   }, [t]);
 
   useEffect(() => {
+    if (localCameraStream) {
+      clientRef.current?.registerRawCameraStream(localCameraStream);
+    }
+    const effectEnabled = isEffectActive(videoEffectsSettings);
+    clientRef.current?.setCameraEffectsRequired(effectEnabled);
+
     const camOff = inCall ? videoMuted : joinMutedVideo;
-    if (!isEffectActive(videoEffectsSettings) || camOff || !localCameraStream) {
+    if (!effectEnabled || camOff || !localCameraStream) {
       effectsApplySeqRef.current += 1;
       effectsEngineRef.current?.stop();
       setProcessedCameraStream(null);
-      if (!isEffectActive(videoEffectsSettings) && effectsFailure?.code !== "SETTINGS_CORRUPTED") {
+      if (!effectEnabled && effectsFailure?.code !== "SETTINGS_CORRUPTED") {
         setEffectsFailure(null);
       }
       return;
@@ -1111,6 +1122,18 @@ export const App: React.FC = () => {
 
     const mySeq = ++effectsApplySeqRef.current;
     const engine = ensureProductionEffectsEngine();
+
+    if (inCall && clientRef.current && !engine.processedStream) {
+      const immediateSafe = resolveSafeOutboundCameraStream({
+        rawStream: localCameraStream,
+        processedStream: null,
+        effectsActive: true,
+      });
+      if (immediateSafe) {
+        void clientRef.current.replaceLocalStreamTracks("camera", immediateSafe);
+      }
+    }
+
     void engine
       .configure(localCameraStream, videoEffectsSettings, customBackgrounds)
       .then(async (processed) => {
@@ -1120,7 +1143,6 @@ export const App: React.FC = () => {
           setEffectsFailure(null);
         }
         if (inCall && clientRef.current) {
-          // P1-01 (v0.5.4): ALWAYS resolve via fail-closed privacy guard (audio-only if processed is null!)
           const safeOutbound = resolveSafeOutboundCameraStream({
             rawStream: localCameraStream,
             processedStream: processed,
@@ -1151,8 +1173,7 @@ export const App: React.FC = () => {
     ? processedCameraStream
     : localCameraStream;
 
-  const isRecordingCamera =
-    (recordingPhase === "recording" || recordingPhase === "starting") && !activeShare;
+  const isRecordingCamera = recordingSourceKind === "camera" && recordingPhase !== "idle";
 
   const activeAppliedBackgroundId =
     isEffectActive(videoEffectsSettings) && videoEffectsSettings.effect === "virtual_background"
@@ -1203,6 +1224,8 @@ export const App: React.FC = () => {
       throw new Error(t("effectsRecordingToggleLocked"));
     }
 
+    const wasActive = isEffectActive(videoEffectsSettingsRef.current);
+    const willBeActive = isEffectActive(normalized);
     const mySeq = ++effectsApplySeqRef.current;
     videoEffectsSettingsRef.current = normalized;
     setVideoEffectsSettings(normalized);
@@ -1213,21 +1236,38 @@ export const App: React.FC = () => {
     const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
     const camOff = inCall ? videoMuted : joinMutedVideo;
 
-    if (!isEffectActive(normalized) || camOff || !raw) {
+    if (raw) {
+      clientRef.current?.registerRawCameraStream(raw);
+    }
+    clientRef.current?.setCameraEffectsRequired(willBeActive);
+
+    if (!willBeActive || camOff || !raw) {
       effectsEngineRef.current?.stop();
       setProcessedCameraStream(null);
-      if (inCall && clientRef.current && raw && !isEffectActive(normalized)) {
+      if (inCall && clientRef.current && raw && !willBeActive) {
         await clientRef.current.replaceLocalStreamTracks("camera", raw);
       }
       return;
+    }
+
+    if (inCall && clientRef.current && !wasActive) {
+      const immediateSafe = resolveSafeOutboundCameraStream({
+        rawStream: raw,
+        processedStream: null,
+        effectsActive: true,
+      });
+      if (immediateSafe) {
+        await clientRef.current.replaceLocalStreamTracks("camera", immediateSafe);
+      }
+      if (effectsApplySeqRef.current !== mySeq) return;
     }
 
     const engine = ensureProductionEffectsEngine();
     const processed = await engine.configure(raw, normalized, customBackgroundsRef.current);
     if (effectsApplySeqRef.current !== mySeq) return;
     setProcessedCameraStream(processed);
+
     if (inCall && clientRef.current) {
-      // P1-01 (v0.5.4): Fail closed to audio-only stream if processed is null (NEVER send raw!)
       const safeOutbound = resolveSafeOutboundCameraStream({
         rawStream: raw,
         processedStream: processed,
@@ -1466,6 +1506,8 @@ export const App: React.FC = () => {
         passcode: passcode.trim() || undefined,
         hostSecret: hostSecret.trim() || undefined,
         initialStreams: outboundJoinStream ? { camera: outboundJoinStream } : undefined,
+        cameraEffectsRequired: isEffectActive(videoEffectsSettingsRef.current),
+        rawCameraStream: camStream,
         initialMediaFlags: {
           audioMuted: joinMutedAudio,
           videoMuted: joinMutedVideo,
@@ -1629,11 +1671,14 @@ export const App: React.FC = () => {
     const recCtrl = recCtrlRef.current;
     if (!recCtrl) return;
     const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
-    const targetStream = screenShareCtrlRef.current?.currentShare?.stream ?? effectiveLocalCameraStream;
+    const shareStream = screenShareCtrlRef.current?.currentShare?.stream ?? null;
+    const sourceKind: RecordingSourceKind = shareStream ? "screen" : "camera";
+    const targetStream = shareStream ?? effectiveLocalCameraStream;
     try {
       const res = await recCtrl.toggle({
         roomId: roomId || "room",
         targetStream,
+        sourceKind,
         getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
       });
       if (res.kind === "stopped" && !res.detachedNotified) {

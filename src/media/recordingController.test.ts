@@ -810,4 +810,58 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
       URL.revokeObjectURL(realUrl);
     }
   });
+  it("P2-01 (v0.5.5): explicit sourceKind='camera' stays locked across recording even if screen share starts mid-recording, while sourceKind='screen' never locks camera effects", async () => {
+    const sourceEvents: Array<"camera" | "screen" | null> = [];
+    const ctrl = new RecordingController(
+      { onSourceKindChange: (kind) => sourceEvents.push(kind) },
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-cam-1",
+          mode: "native_streaming",
+          stop: async () => ({ outcome: "saved", recordingId: "rec-cam-1", location: "/tmp/rec-cam-1.webm", totalBytes: 128 }),
+        }),
+      }
+    );
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    await ctrl.toggle({ roomId: "r-cam", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 });
+    expect(ctrl.currentSourceKind).toBe("camera");
+    expect(ctrl.isCameraRecordingLocked).toBe(true);
+    await ctrl.toggle({ roomId: "r-cam", targetStream: dummyStream, getCallEpoch: () => 1 });
+    expect(ctrl.currentSourceKind).toBeNull();
+    expect(ctrl.isCameraRecordingLocked).toBe(false);
+    await ctrl.toggle({ roomId: "r-scr", targetStream: dummyStream, sourceKind: "screen", getCallEpoch: () => 1 });
+    expect(ctrl.currentSourceKind).toBe("screen");
+    expect(ctrl.isCameraRecordingLocked).toBe(false);
+    await ctrl.toggle({ roomId: "r-scr", targetStream: dummyStream, getCallEpoch: () => 1 });
+    expect(sourceEvents).toEqual(["camera", null, "screen", null]);
+    ctrl.dispose();
+  });
+
+  it("P2-01 (v0.5.5): isCameraRecordingLocked remains TRUE throughout 'stopping' phase until stop resolves", async () => {
+    let resolveStop!: () => void;
+    const ctrl = new RecordingController(
+      {},
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-stop-lock",
+          mode: "native_streaming",
+          stop: () => new Promise((resolve) => {
+            resolveStop = () => resolve({ outcome: "saved", recordingId: "rec-stop-lock", location: "/tmp/rec-stop-lock.webm", totalBytes: 256 });
+          }),
+        }),
+      }
+    );
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+    await ctrl.toggle({ roomId: "r-stop", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 });
+    const stopPromise = ctrl.toggle({ roomId: "r-stop", targetStream: dummyStream, getCallEpoch: () => 1 });
+    expect(ctrl.currentPhase).toBe("stopping");
+    expect(ctrl.isCameraRecordingLocked).toBe(true);
+    resolveStop();
+    await stopPromise;
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.isCameraRecordingLocked).toBe(false);
+    ctrl.dispose();
+  });
 });

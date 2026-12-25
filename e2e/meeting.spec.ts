@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.5)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.5.4 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.5.5 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.5.4): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.5.5): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.5.4): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.5.5): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.5.4): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.5.5): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.5.4 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.5.5 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       });
     }
   });
-  test("v0.5.4 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.5.5 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       });
     }
   });
-  test("v0.5.4 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.5.5 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,7 +1202,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
       });
     }
   });
-  test("v0.5.4 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
+  test("v0.5.5 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1317,31 +1317,44 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
         const stats = await guestPage
           .locator('[data-testid="remote-video-tile"] video')
           .first()
-          .evaluate((vid: HTMLVideoElement) => {
+          .evaluate(async (vid: HTMLVideoElement) => {
             if (vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
-              return { w: 0, h: 0, avgR: 0, avgG: 0, avgB: 0 };
+              return { w: 0, h: 0, samples: [] as Array<{ avgR: number; avgG: number; avgB: number; cornerMagenta: boolean }> };
             }
             const c = document.createElement("canvas");
             c.width = 64;
             c.height = 36;
             const ctx = c.getContext("2d", { willReadFrequently: true })!;
-            ctx.drawImage(vid, 0, 0, 64, 36);
-            const data = ctx.getImageData(0, 0, 64, 36).data;
-            let r = 0, g = 0, b = 0;
-            const n = 64 * 36;
-            for (let i = 0; i < n; i += 1) {
-              r += data[i * 4];
-              g += data[i * 4 + 1];
-              b += data[i * 4 + 2];
+            const samples: Array<{ avgR: number; avgG: number; avgB: number; cornerMagenta: boolean }> = [];
+            for (let s = 0; s < 3; s += 1) {
+              ctx.drawImage(vid, 0, 0, 64, 36);
+              const data = ctx.getImageData(0, 0, 64, 36).data;
+              let r = 0, g = 0, b = 0;
+              const n = 64 * 36;
+              for (let i = 0; i < n; i += 1) {
+                r += data[i * 4];
+                g += data[i * 4 + 1];
+                b += data[i * 4 + 2];
+              }
+              const corners = [[4, 4], [59, 4], [4, 31], [59, 31]];
+              const cornerMagenta = corners.every(([cx, cy]) => {
+                const idx = (cy * 64 + cx) * 4;
+                return data[idx] > 140 && data[idx + 2] > 120 && data[idx + 1] < 100;
+              });
+              samples.push({ avgR: r / n, avgG: g / n, avgB: b / n, cornerMagenta });
+              await new Promise((res) => setTimeout(res, 120));
             }
-            return { w: vid.videoWidth, h: vid.videoHeight, avgR: r / n, avgG: g / n, avgB: b / n };
+            return { w: vid.videoWidth, h: vid.videoHeight, samples };
           });
         expect(stats.w).toBeGreaterThan(0);
         expect(stats.h).toBeGreaterThan(0);
-        // Vivid magenta virtual background dominates received frame (R > 140, B > 120, G < 100)!
-        expect(stats.avgR).toBeGreaterThan(140);
-        expect(stats.avgB).toBeGreaterThan(120);
-        expect(stats.avgG).toBeLessThan(100);
+        expect(stats.samples.length).toBe(3);
+        for (const frameSample of stats.samples) {
+          expect(frameSample.avgR).toBeGreaterThan(140);
+          expect(frameSample.avgB).toBeGreaterThan(120);
+          expect(frameSample.avgG).toBeLessThan(100);
+          expect(frameSample.cornerMagenta).toBe(true);
+        }
       }).toPass({ timeout: 30_000 });
 
       // 5. Switch effect mid-call via Camera Split Menu -> Strong Blur WITHOUT disconnecting!
@@ -1367,6 +1380,83 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.4)", () => {
 
       // 6. Strict zero-CDN / zero-external-API verification!
       expect(externalRequests).toEqual([]);
+    } finally {
+      await ctx1.close();
+      await ctx2.close();
+    }
+  });
+  test("v0.5.5 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
+    browser,
+  }) => {
+    test.setTimeout(90_000);
+    const ctx1 = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctx2 = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctx1.newPage();
+    const guestPage = await ctx2.newPage();
+
+    await hostPage.route("**/models/mediapipe/*.tflite", async (route) => {
+      await route.abort("failed");
+    });
+
+    try {
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("display-name-input").fill("PrivacyHost");
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await guestPage.getByTestId("display-name-input").fill("PrivacyGuest");
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 25_000 });
+      await expect(hostPage.getByTestId("cadence-chip")).toHaveAttribute("data-cadence", "idle_heartbeat", { timeout: 25_000 });
+
+      await hostPage.getByTestId("call-camera-menu-btn").click();
+      await hostPage.getByTestId("call-menu-effects-btn").click();
+      await expect(hostPage.getByTestId("video-effects-modal")).toBeVisible();
+      await hostPage.getByTestId("effect-card-blur-standard").click();
+      await hostPage.getByTestId("effects-apply-btn").click();
+
+      await expect(hostPage.getByTestId("effects-fail-closed-banner")).toBeVisible({ timeout: 20_000 });
+
+      await expect(async () => {
+        const frameInfo = await guestPage.evaluate(() => {
+          const vid = document.querySelector('[data-testid="remote-video-tile"] video') as HTMLVideoElement | null;
+          if (!vid || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
+            return { pausedOrSafe: true, avgLuma: 0, maxGreenExcess: 0 };
+          }
+          const c = document.createElement("canvas");
+          c.width = 64;
+          c.height = 36;
+          const ctx = c.getContext("2d", { willReadFrequently: true })!;
+          ctx.drawImage(vid, 0, 0, 64, 36);
+          const data = ctx.getImageData(0, 0, 64, 36).data;
+          let sumLuma = 0;
+          let maxGreenExcess = 0;
+          const n = 64 * 36;
+          for (let i = 0; i < n; i += 1) {
+            const r = data[i * 4];
+            const g = data[i * 4 + 1];
+            const b = data[i * 4 + 2];
+            sumLuma += 0.299 * r + 0.587 * g + 0.114 * b;
+            const ge = g - Math.max(r, b);
+            if (ge > maxGreenExcess) maxGreenExcess = ge;
+          }
+          const avgLuma = sumLuma / n;
+          return { pausedOrSafe: avgLuma < 75 && maxGreenExcess < 40, avgLuma, maxGreenExcess };
+        });
+        expect(frameInfo.pausedOrSafe).toBe(true);
+      }).toPass({ timeout: 20_000 });
+
+      await hostPage.getByTestId("chat-input").fill("Fail-closed privacy active; chat works!");
+      await hostPage.getByTestId("chat-send-btn").click();
+      await expect(guestPage.getByTestId("chat-messages")).toContainText("Fail-closed privacy active; chat works!", { timeout: 15_000 });
     } finally {
       await ctx1.close();
       await ctx2.close();

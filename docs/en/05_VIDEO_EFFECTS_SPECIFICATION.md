@@ -1,8 +1,8 @@
-# MeetDX Backgrounds & Effects (Video Effects) Specification (v0.5.4)
+# MeetDX Backgrounds & Effects (Video Effects) Specification (v0.5.5)
 
 ## 1. Overview & Privacy Architecture
 
-MeetDX v0.5.4 delivers **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** powered by a real trained neural-network person segmentation model with zero runtime external traffic.
+MeetDX v0.5.5 delivers **Background Blur**, **Virtual Backgrounds**, and **Chroma Key (Green Screen)** powered by a real trained neural-network person segmentation model with zero runtime external traffic.
 
 * **Trained AI Person Segmentation (MediaPipe `ImageSegmenter` + `selfie_segmenter.tflite`):** Replaced color/ellipse heuristics with Google MediaPipe Tasks Vision (Apache-2.0) running a bundled TFLite Selfie Segmenter model locally via GPU delegate (with automatic local WASM CPU fallback). Empty scenes produce zero hallucinated person masks.
 * **100% On-Device / Zero Runtime CDN:** WASM runtime and `.tflite` weights are staged at build time (`npm run prepare:models`) into `dist/models/mediapipe/` and loaded strictly via local relative URLs (`./models/mediapipe/`). Works completely offline / air-gapped.
@@ -22,11 +22,17 @@ MeetDX v0.5.4 delivers **Background Blur**, **Virtual Backgrounds**, and **Chrom
 
 ---
 
+## 2-B. v0.5.5 Transition Privacy, Track Serialization & Integrity Hardening
+* **Immediate Raw Video Stop During Init (P1-01):** Switching `None -> Active` mid-call immediately replaces outbound camera video with an audio-only safe stream BEFORE awaiting MediaPipe WASM/model initialization, and verifies the first processed frame prior to resuming video.
+* **Serialized Generation-Guarded Track Replacement (P1-02):** `MeetClient` serializes per-tag `replaceLocalStreamTracks()` calls with monotonic generation checks and a final-stage raw-camera track blocklist (`cameraEffectsRequired` / `registerRawCameraStream`) across all peers, late joiners, and reconnects.
+* **Explicit Recording Source Tracking (P2-01):** `RecordingController` records `sourceKind: "camera" | "screen"` explicitly at recording start and keeps `isCameraRecordingLocked` active across `starting`, `recording`, and `stopping` even if screen sharing starts mid-recording.
+* **Model Pinning & Init Timeouts (P2-02 / P2-03):** `@mediapipe/tasks-vision` is pinned to `0.10.18`, model URL is pinned to version `1` (`scripts/mediapipe-model-manifest.json`, zero `/latest/`) with byte-size (`250,177`), `TFL3`, and SHA-256 verification plus `LICENSE.txt`/`NOTICE.txt`/`MODEL_INTEGRITY.json`; module/WASM/GPU/CPU initialization enforces timeouts, `AbortSignal`, and automatic `.close()` of late-resolved instances.
+
 ## 3. Model, Dependency & Asset License Inventory
 
 | Component | Source / Version | License | Notes |
 | :--- | :--- | :--- | :--- |
-| `@mediapipe/tasks-vision` (JS + WASM) | `^0.10.18` (Google MediaPipe Authors) | Apache-2.0 | Bundled locally into `dist/models/mediapipe/wasm/` at build time (zero runtime CDN) |
+| `@mediapipe/tasks-vision` (JS + WASM) | `0.10.18` (Google MediaPipe Authors) | Apache-2.0 | Bundled locally into `dist/models/mediapipe/wasm/` at build time (zero runtime CDN) |
 | `selfie_segmenter_landscape.tflite` (fallback: `selfie_segmenter.tflite`) | Google MediaPipe Official Models | Apache-2.0 | Staged & verified (`TFL3` header) at build time into `dist/models/mediapipe/selfie_segmenter.tflite` |
 | `public/backgrounds/*.webp` (12 files) | Original MeetDX assets | MIT | Commercial use & redistribution permitted |
 | `ChromaKey` / `BackgroundBlur` / `VideoCompositor` / `src-tauri/src/backgrounds.rs` | In-house MeetDX code | MIT | Zero external network traffic |
@@ -35,7 +41,7 @@ MeetDX v0.5.4 delivers **Background Blur**, **Virtual Backgrounds**, and **Chrom
 
 ## 4. Platform Verification Matrix
 
-| Platform | Verification Status in v0.5.4 |
+| Platform | Verification Status in v0.5.5 |
 | :--- | :--- |
 | **Ubuntu Linux + Chromium (Playwright CI)** | Verified via automated E2E with all external internet routes aborted (`page.route`), confirming local `selfie_segmenter.tflite` loading, In-Use delete lock, and remote `<video>` pixel color inspection |
 | **Windows / macOS / Linux Physical Cameras & Benchmarks** | Rust unit tests and installers run on 3-OS CI; physical camera side-by-side visual comparisons and CPU/RAM/FPS benchmarks are not yet measured |

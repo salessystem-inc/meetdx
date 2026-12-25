@@ -94,6 +94,7 @@ export interface VideoEffectsEngineOptions {
   segmenterBackend?: SegmentationBackend;
   localModelUrl?: string;
   localWasmDirUrl?: string;
+  initTimeoutMs?: number;
   bgCache?: VirtualBackgroundCache;
   postProcessors?: VideoEffectPostProcessor[];
   privacyPausedLabel?: string;
@@ -105,6 +106,7 @@ export class VideoEffectsEngine {
   private readonly segmenterBackend?: SegmentationBackend;
   private readonly localModelUrl?: string;
   private readonly localWasmDirUrl?: string;
+  private readonly initTimeoutMs?: number;
   private readonly postProcessors: VideoEffectPostProcessor[];
   private readonly perf: EffectsPerformanceManager;
   private readonly bgCache: VirtualBackgroundCache;
@@ -136,6 +138,7 @@ export class VideoEffectsEngine {
   private frameCounter = 0;
   private processingInFlight = false;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
+  private initAbortController: AbortController | null = null;
   private runEpoch = 0;
   private disposed = false;
 
@@ -145,6 +148,7 @@ export class VideoEffectsEngine {
     this.segmenterBackend = options.segmenterBackend;
     this.localModelUrl = options.localModelUrl;
     this.localWasmDirUrl = options.localWasmDirUrl;
+    this.initTimeoutMs = options.initTimeoutMs;
     this.bgCache = options.bgCache ?? new VirtualBackgroundCache();
     this.postProcessors = [...(options.postProcessors ?? [])];
     this.perf = new EffectsPerformanceManager("auto");
@@ -242,6 +246,10 @@ export class VideoEffectsEngine {
       return this.outputStream;
     }
 
+    this.initAbortController?.abort();
+    const myInitAbort = new AbortController();
+    this.initAbortController = myInitAbort;
+
     const myEpoch = ++this.runEpoch;
     this.settings = normalizedNext;
     this.perf.setQualityMode(normalizedNext.quality);
@@ -315,14 +323,21 @@ export class VideoEffectsEngine {
             backend: this.segmenterBackend,
             localModelUrl: this.localModelUrl,
             localWasmDirUrl: this.localWasmDirUrl,
+            initTimeoutMs: this.initTimeoutMs,
           });
         }
-        await this.segmenter.ensureInitialized();
+        await this.segmenter.ensureInitialized(myInitAbort.signal);
       } catch (err) {
-        if (this.runEpoch !== myEpoch || this.disposed) return null;
+        if (this.runEpoch !== myEpoch || this.disposed || myInitAbort.signal.aborted) {
+          return null;
+        }
+        this.segmenter?.dispose();
+        this.segmenter = null;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTimeout = (err instanceof Error && err.name === "TimeoutError") || msg.includes("timed out");
         this.enterFailedClosed(
-          "MODEL_LOAD_FAILED",
-          `AI person segmentation initialization failed: ${err instanceof Error ? err.message : String(err)}`
+          isTimeout ? "PROCESSING_TIMEOUT" : "MODEL_LOAD_FAILED",
+          `AI person segmentation initialization failed: ${msg}`
         );
         return this.outputStream;
       }
@@ -354,12 +369,23 @@ export class VideoEffectsEngine {
     }
     if (this.runEpoch !== myEpoch || this.disposed) return null;
 
-    // Commit state atomically ONLY after all async preparations succeeded for `myEpoch`
     this.activeBgRgba = nextBgRgba;
     this.rawStream = rawStream;
     this.frameCounter = 0;
     this.cachedAiMask = null;
     this.setPhase("active");
+
+    if (
+      this.sourceVideoEl &&
+      this.sourceVideoEl.readyState >= 2 &&
+      this.sourceVideoEl.videoWidth > 0 &&
+      this.sourceVideoEl.videoHeight > 0
+    ) {
+      await this.tickFrame(myEpoch);
+      if (this.runEpoch !== myEpoch || this.disposed) return null;
+      return this.outputStream;
+    }
+
     this.scheduleNextFrame(myEpoch, 0);
     return this.outputStream;
   }
@@ -680,6 +706,8 @@ export class VideoEffectsEngine {
   }
 
   private stopProcessingResources(): void {
+    this.initAbortController?.abort();
+    this.initAbortController = null;
     if (this.loopTimer) {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;

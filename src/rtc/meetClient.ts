@@ -135,6 +135,10 @@ export class MeetClient {
   private peerLinks = new Map<string, PeerLink>();
   private peerAbortControllers = new Map<string, AbortController>();
   private localStreams = new Map<string, MediaStream>();
+  private trackReplaceGenByTag = new Map<string, number>();
+  private trackReplaceChainByTag = new Map<string, Promise<void>>();
+  private cameraEffectsRequired = false;
+  private rawCameraVideoTrackIds = new Set<string>();
   private sdpSendSeqByKey = new Map<string, number>();
   private outboundSignalSeq = 0;
 
@@ -255,6 +259,8 @@ export class MeetClient {
     hostSecret?: string;
     initialStreams?: Record<string, MediaStream | null | undefined>;
     initialMediaFlags?: Partial<LocalMediaFlags>;
+    cameraEffectsRequired?: boolean;
+    rawCameraStream?: MediaStream | null;
   }): Promise<JoinRoomResponse> {
     if (this.running) {
       await this.leave();
@@ -319,10 +325,20 @@ export class MeetClient {
     }
 
     this.localStreams.clear();
+    this.trackReplaceGenByTag.clear();
+    this.trackReplaceChainByTag.clear();
+    this.rawCameraVideoTrackIds.clear();
+    this.cameraEffectsRequired = Boolean(params.cameraEffectsRequired);
+    if (params.rawCameraStream) {
+      this.registerRawCameraStream(params.rawCameraStream);
+    }
     if (params.initialStreams) {
       for (const [tag, stream] of Object.entries(params.initialStreams)) {
         if (stream) {
-          this.localStreams.set(tag, stream);
+          const safe = this.sanitizeOutboundStreamForTag(tag, stream);
+          if (safe) {
+            this.localStreams.set(tag, safe);
+          }
         }
       }
     }
@@ -338,17 +354,70 @@ export class MeetClient {
     return joined;
   }
 
+  public registerRawCameraStream(stream: MediaStream | null): void {
+    if (!stream) return;
+    for (const tr of stream.getVideoTracks()) {
+      if (tr.id) this.rawCameraVideoTrackIds.add(tr.id);
+    }
+  }
+
+  public setCameraEffectsRequired(required: boolean): void {
+    this.cameraEffectsRequired = required;
+    if (required) {
+      const existingCam = this.localStreams.get("camera");
+      if (existingCam) {
+        const sanitized = this.sanitizeOutboundStreamForTag("camera", existingCam);
+        if (sanitized) this.localStreams.set("camera", sanitized);
+        else this.localStreams.delete("camera");
+      }
+    }
+  }
+
+  public get isCameraEffectsRequired(): boolean {
+    return this.cameraEffectsRequired;
+  }
+
+  private isRawCameraVideoTrack(track: MediaStreamTrack | null): boolean {
+    return Boolean(track && track.id && this.rawCameraVideoTrackIds.has(track.id));
+  }
+
+  private sanitizeOutboundStreamForTag(tag: StreamKind | string, stream: MediaStream): MediaStream | null {
+    if (tag !== "camera" || !this.cameraEffectsRequired) return stream;
+    const hasBlockedRawVideo = stream.getVideoTracks().some((tr) => this.isRawCameraVideoTrack(tr));
+    if (!hasBlockedRawVideo) return stream;
+    const safeAudio = stream.getAudioTracks();
+    if (typeof MediaStream !== "undefined") return new MediaStream(safeAudio);
+    return {
+      id: `${stream.id}_privacy_audio_only`,
+      getTracks: () => [...safeAudio],
+      getAudioTracks: () => [...safeAudio],
+      getVideoTracks: () => [],
+    } as unknown as MediaStream;
+  }
+
+  private getSanitizedLocalStreamsMap(): Map<string, MediaStream> {
+    if (!this.cameraEffectsRequired) return this.localStreams;
+    const out = new Map<string, MediaStream>();
+    for (const [tag, stream] of this.localStreams.entries()) {
+      const safe = this.sanitizeOutboundStreamForTag(tag, stream);
+      if (safe) out.set(tag, safe);
+    }
+    return out;
+  }
+
   public attachLocalStream(tag: StreamKind | string, stream: MediaStream): void {
-    this.localStreams.set(tag, stream);
+    const safe = this.sanitizeOutboundStreamForTag(tag, stream);
+    if (!safe) return;
+    this.localStreams.set(tag, safe);
     this.wakeFastSignaling();
     for (const link of this.peerLinks.values()) {
-      link.attachStream(tag, stream);
+      link.attachStream(tag, safe);
     }
     if (tag === "camera" || tag === "screen") {
       this.broadcastDcMessage({
         type: "stream_meta",
         peer_id: this.localPeerId,
-        stream_id: stream.id,
+        stream_id: safe.id,
         kind: tag,
         active: true,
       });
@@ -388,48 +457,94 @@ export class MeetClient {
    * - If newStream lacks a kind that was previously sent, explicitly clears that sender via replaceTrack(null).
    * - If a peer lacks a sender for a newly added kind OR replaceTrack fails, re-attaches cleanly with renegotiation.
    */
-  public async replaceLocalStreamTracks(
+  public replaceLocalStreamTracks(
     tag: StreamKind | string,
     newStream: MediaStream
   ): Promise<void> {
-    this.localStreams.set(tag, newStream);
-    const audioTrack = newStream.getAudioTracks()[0] ?? null;
-    const videoTrack = newStream.getVideoTracks()[0] ?? null;
+    const myEpoch = this.sessionEpoch;
+    const myGen = (this.trackReplaceGenByTag.get(tag) ?? 0) + 1;
+    this.trackReplaceGenByTag.set(tag, myGen);
 
-    for (const link of this.peerLinks.values()) {
-      let needsReattach = false;
-      try {
-        if (audioTrack) {
-          const ok = await link.replaceTrackForTag(tag, "audio", audioTrack);
-          if (!ok) needsReattach = true;
-        } else if (link.hasSenderForTag(tag, "audio")) {
-          await link.replaceTrackForTag(tag, "audio", null);
-        }
+    const initialSafe = this.sanitizeOutboundStreamForTag(tag, newStream);
+    if (initialSafe) this.localStreams.set(tag, initialSafe);
 
-        if (videoTrack) {
-          const ok = await link.replaceTrackForTag(tag, "video", videoTrack);
-          if (!ok) needsReattach = true;
-        } else if (link.hasSenderForTag(tag, "video")) {
-          await link.replaceTrackForTag(tag, "video", null);
-        }
-      } catch {
-        needsReattach = true;
-      }
+    const prevChain = this.trackReplaceChainByTag.get(tag) ?? Promise.resolve();
+    const isStillLatest = (): boolean =>
+      this.running &&
+      this.sessionEpoch === myEpoch &&
+      this.trackReplaceGenByTag.get(tag) === myGen;
 
-      if (needsReattach) {
-        try {
-          this.wakeFastSignaling();
-          link.attachStream(tag, newStream);
-        } catch {
+    const task = prevChain
+      .catch(() => {})
+      .then(async () => {
+        if (!isStillLatest()) return;
+
+        const safeStream = this.sanitizeOutboundStreamForTag(tag, newStream);
+        if (!safeStream) return;
+        this.localStreams.set(tag, safeStream);
+
+        const audioTrack = safeStream.getAudioTracks()[0] ?? null;
+        const candidateVideoTrack = safeStream.getVideoTracks()[0] ?? null;
+        const videoTrack =
+          tag === "camera" &&
+          this.cameraEffectsRequired &&
+          this.isRawCameraVideoTrack(candidateVideoTrack)
+            ? null
+            : candidateVideoTrack;
+
+        for (const link of Array.from(this.peerLinks.values())) {
+          if (!isStillLatest()) return;
+          let needsReattach = false;
           try {
-            await link.replaceTrackForTag(tag, "video", null);
+            if (audioTrack) {
+              const ok = await link.replaceTrackForTag(tag, "audio", audioTrack);
+              if (!isStillLatest()) return;
+              if (!ok) needsReattach = true;
+            } else if (link.hasSenderForTag(tag, "audio")) {
+              await link.replaceTrackForTag(tag, "audio", null);
+              if (!isStillLatest()) return;
+            }
+
+            const finalVideoTrack =
+              tag === "camera" &&
+              this.cameraEffectsRequired &&
+              this.isRawCameraVideoTrack(videoTrack)
+                ? null
+                : videoTrack;
+
+            if (finalVideoTrack) {
+              const ok = await link.replaceTrackForTag(tag, "video", finalVideoTrack);
+              if (!isStillLatest()) return;
+              if (!ok) needsReattach = true;
+            } else if (link.hasSenderForTag(tag, "video")) {
+              await link.replaceTrackForTag(tag, "video", null);
+              if (!isStillLatest()) return;
+            }
           } catch {
-            // ignore
+            needsReattach = true;
           }
-          link.triggerRecovery("track-replace-failed");
+
+          if (!isStillLatest()) return;
+
+          if (needsReattach) {
+            const reattachStream = this.sanitizeOutboundStreamForTag(tag, safeStream);
+            try {
+              this.wakeFastSignaling();
+              if (reattachStream) link.attachStream(tag, reattachStream);
+            } catch {
+              try {
+                await link.replaceTrackForTag(tag, "video", null);
+              } catch {
+                // ignore
+              }
+              link.triggerRecovery("track-replace-failed");
+            }
+          }
         }
-      }
-    }
+      });
+
+    this.trackReplaceChainByTag.set(tag, task.then(() => undefined, () => undefined));
+    return task;
   }
 
   public async setRoomLocked(locked: boolean): Promise<void> {
@@ -593,6 +708,10 @@ export class MeetClient {
     }
     this.peerLinks.clear();
     this.localStreams.clear();
+    this.trackReplaceGenByTag.clear();
+    this.trackReplaceChainByTag.clear();
+    this.cameraEffectsRequired = false;
+    this.rawCameraVideoTrackIds.clear();
     this.sdpSendSeqByKey.clear();
     this.sessionCore?.dispose();
     this.sessionCore = null;
@@ -1253,7 +1372,7 @@ export class MeetClient {
           },
           onTelemetryChange: (telemetry) =>
             this.events.onPeerTelemetry?.(telemetry),
-          getLocalStreams: () => this.localStreams,
+          getLocalStreams: () => this.getSanitizedLocalStreamsMap(),
         },
       });
     this.peerLinks.set(addedId, link);

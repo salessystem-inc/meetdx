@@ -629,4 +629,162 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     engine.dispose();
     engine2.dispose();
   });
+  it("P2-03 (v0.5.5): hung GPU createFromOptions times out, closes late GPU instance automatically, and falls back to CPU delegate", async () => {
+    let resolveHungGpu!: (inst: { segmentForVideo: () => never; close: () => void }) => void;
+    const gpuCloseSpy = vi.fn();
+    const cpuCloseSpy = vi.fn();
+    const createSpy = vi.fn((_fileset, opts: { baseOptions: { delegate?: "GPU" | "CPU" } }) => {
+      if (opts.baseOptions.delegate === "GPU") {
+        return new Promise((resolve) => { resolveHungGpu = resolve as typeof resolveHungGpu; });
+      }
+      return Promise.resolve({ getLabels: () => ["person"], segmentForVideo: vi.fn(() => ({ confidenceMasks: [] })), close: cpuCloseSpy });
+    });
+    const backend = new MediaPipePersonSegmenterBackend({
+      gpuTimeoutMs: 25,
+      cpuTimeoutMs: 500,
+      visionLoader: async () => ({
+        FilesetResolver: { forVisionTasks: vi.fn(async () => ({})) },
+        ImageSegmenter: { createFromOptions: createSpy },
+      }),
+    });
+    await backend.init();
+    expect(backend.currentDelegate).toBe("CPU");
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    resolveHungGpu({ segmentForVideo: () => { throw new Error("unused"); }, close: gpuCloseSpy });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(gpuCloseSpy).toHaveBeenCalledTimes(1);
+    backend.dispose();
+    expect(cpuCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("P2-03 (v0.5.5): hung GPU AND CPU model initialization times out into failed_closed, closes late instances, and allows clean retry", async () => {
+    let resolveLateCpu!: (inst: { segmentForVideo: () => never; close: () => void }) => void;
+    const lateCpuClose = vi.fn();
+    let shouldHang = true;
+    const createSpy = vi.fn(() => {
+      if (shouldHang) {
+        return new Promise((resolve) => { resolveLateCpu = resolve as typeof resolveLateCpu; });
+      }
+      return Promise.resolve({
+        getLabels: () => ["person"],
+        segmentForVideo: vi.fn(() => ({ confidenceMasks: [{ width: 4, height: 4, getAsFloat32Array: () => new Float32Array(16).fill(0) }] })),
+        close: vi.fn(),
+      });
+    });
+    const backend = new MediaPipePersonSegmenterBackend({
+      gpuTimeoutMs: 20,
+      cpuTimeoutMs: 25,
+      visionLoader: async () => ({
+        FilesetResolver: { forVisionTasks: vi.fn(async () => ({})) },
+        ImageSegmenter: { createFromOptions: createSpy },
+      }),
+    });
+    const seg = new BackgroundSegmenter({ backend, initTimeoutMs: 200 });
+    await expect(seg.ensureInitialized()).rejects.toThrow(/timed out/i);
+    expect(seg.isInitialized).toBe(false);
+    resolveLateCpu({ segmentForVideo: () => { throw new Error("unused"); }, close: lateCpuClose });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateCpuClose).toHaveBeenCalledTimes(1);
+    shouldHang = false;
+    await seg.ensureInitialized();
+    expect(seg.isInitialized).toBe(true);
+    seg.dispose();
+  });
+
+  it("P2-03 (v0.5.5): aborting model initialization cancels immediately without falling back to CPU", async () => {
+    const createSpy = vi.fn(() => new Promise(() => {}));
+    const backend = new MediaPipePersonSegmenterBackend({
+      gpuTimeoutMs: 5_000,
+      cpuTimeoutMs: 5_000,
+      visionLoader: async () => ({
+        FilesetResolver: { forVisionTasks: vi.fn(async () => ({})) },
+        ImageSegmenter: { createFromOptions: createSpy },
+      }),
+    });
+    const abortCtrl = new AbortController();
+    const initPromise = backend.init(abortCtrl.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    abortCtrl.abort();
+    await expect(initPromise).rejects.toThrow(/aborted/i);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    backend.dispose();
+  });
+
+  it("P1-01 (v0.5.5): enabling AI effect with delayed model init keeps privacy-safe output during init and renders first processed frame before resolving configure()", async () => {
+    let resolveModelInit!: () => void;
+    const segmentSpy = vi.fn((_rgba: Uint8ClampedArray, w: number, h: number) => new Uint8ClampedArray(w * h).fill(0));
+    const delayedBackend: SegmentationBackend = {
+      name: "delayed-ai",
+      init: () => new Promise<void>((resolve) => { resolveModelInit = resolve; }),
+      segment: segmentSpy,
+      dispose: vi.fn(),
+    };
+    const OrigDoc = globalThis.document;
+    const OrigMediaStream = globalThis.MediaStream;
+    const OrigImageData = globalThis.ImageData;
+    const liveTrack = { kind: "video", id: "canvas-v-1", readyState: "live", enabled: true, stop: vi.fn(), requestFrame: vi.fn(), getSettings: () => ({ width: 16, height: 16 }) };
+    const rawCamTrack = { kind: "video", id: "raw-cam-1", readyState: "live", enabled: true, getSettings: () => ({ width: 16, height: 16 }) };
+    class FakeMS {
+      constructor(public tracks: unknown[] = []) {}
+      getVideoTracks() { return this.tracks; }
+      getAudioTracks() { return []; }
+      removeTrack() {}
+      addTrack() {}
+    }
+    class FakeImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+    const putImageDataSpy = vi.fn();
+    const fillRectSpy = vi.fn();
+    const fakeCtx = {
+      save: vi.fn(), restore: vi.fn(), fillRect: fillRectSpy, beginPath: vi.fn(), arc: vi.fn(),
+      fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: putImageDataSpy,
+      getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 40, 200, 40) })),
+    };
+    const fakeDoc = {
+      body: { appendChild: vi.fn() },
+      createElement: vi.fn((tag: string) => {
+        if (tag === "canvas") {
+          return { width: 16, height: 16, getContext: () => fakeCtx, captureStream: () => new FakeMS([liveTrack]) };
+        }
+        return {
+          muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+          isConnected: true, readyState: 4, videoWidth: 16, videoHeight: 16,
+          setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
+        };
+      }),
+    };
+    (globalThis as unknown as { document: unknown }).document = fakeDoc;
+    (globalThis as unknown as { MediaStream: unknown }).MediaStream = FakeMS;
+    (globalThis as unknown as { ImageData: unknown }).ImageData = FakeImageData;
+    try {
+      const engine = new VideoEffectsEngine({ segmenterBackend: delayedBackend });
+      const rawStream = new FakeMS([rawCamTrack]) as unknown as MediaStream;
+      const cfgPromise = engine.configure(rawStream, {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "blur",
+        blurPreset: "strong",
+        detectionMode: "ai",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(engine.currentPhase).toBe("initializing");
+      expect(fillRectSpy).toHaveBeenCalled();
+      expect(putImageDataSpy).not.toHaveBeenCalled();
+      resolveModelInit();
+      const out = await cfgPromise;
+      expect(out).not.toBeNull();
+      expect(engine.currentPhase).toBe("active");
+      expect(segmentSpy).toHaveBeenCalledTimes(1);
+      expect(putImageDataSpy).toHaveBeenCalledTimes(1);
+      engine.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = OrigDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
+    }
+  });
 });

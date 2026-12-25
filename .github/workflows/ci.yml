@@ -69,10 +69,16 @@ jobs:
             echo "::error::Production Web build did not emit any .wasm asset in dist/assets/"
             exit 1
           }
-          test -s dist/models/mediapipe/selfie_segmenter.tflite || {
-            echo "::error::Missing bundled local AI model dist/models/mediapipe/selfie_segmenter.tflite"
-            exit 1
-          }
+          for f in \
+            dist/models/mediapipe/selfie_segmenter.tflite \
+            dist/models/mediapipe/LICENSE.txt \
+            dist/models/mediapipe/NOTICE.txt \
+            dist/models/mediapipe/MODEL_INTEGRITY.json; do
+            test -s "$f" || {
+              echo "::error::Missing bundled local AI asset: $f"
+              exit 1
+            }
+          done
           find dist/models/mediapipe/wasm -name '*.wasm' | grep -q '\.wasm$' || {
             echo "::error::Missing bundled local MediaPipe WASM in dist/models/mediapipe/wasm/"
             exit 1
@@ -105,10 +111,16 @@ jobs:
             echo "::error::Missing bundled Rust .wasm asset inside Web FTP ZIP"
             exit 1
           }
-          echo "$LIST" | grep -Fxq 'meetdx-web/models/mediapipe/selfie_segmenter.tflite' || {
-            echo "::error::Missing bundled local MediaPipe TFLite model inside Web FTP ZIP"
-            exit 1
-          }
+          for reqm in \
+            'meetdx-web/models/mediapipe/selfie_segmenter.tflite' \
+            'meetdx-web/models/mediapipe/LICENSE.txt' \
+            'meetdx-web/models/mediapipe/NOTICE.txt' \
+            'meetdx-web/models/mediapipe/MODEL_INTEGRITY.json'; do
+            echo "$LIST" | grep -Fxq "$reqm" || {
+              echo "::error::Missing bundled MediaPipe asset inside Web FTP ZIP: $reqm"
+              exit 1
+            }
+          done
 
           if echo "$LIST" | grep -Eq '(server-php/tests|meetdx-web/tests|meetdx-web/config\.php$)'; then
             echo "::error::Forbidden file found inside Web FTP ZIP"

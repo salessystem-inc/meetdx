@@ -4,6 +4,30 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.5 (2026-12-25)
+v0.5.4 徹底レビューで指摘された **P1 全 2 件（初期化中の元映像送信防止・トラック切替の世代管理と直列化）** および **P2 全 3 件（録画対象の明示管理・MediaPipe モデルと依存関係の完全性管理・モデル初期化タイムアウト＆キャンセル）** を根本修正したリリースです。
+
+### P1：重大なプライバシー保護不具合の修正
+- **P1-01 映像加工初期化中の元映像送信を即時遮断 (`src/App.tsx`, `src/media/videoEffects/VideoEffectsEngine.ts`)**:
+  - 通話中に背景効果を「なし → 有効」へ切り替えた瞬間、AI モデル・WASM・背景画像の初期化完了を待つ前に `client.setCameraEffectsRequired(true)` および音声のみ安全ストリームへの即時切替を実行し、初期化待機中も全参加者への元映像送出を停止。
+  - `VideoEffectsEngine.configure()` でソース映像が準備済みの場合は最初の正常な加工済みフレームを描画・検証してから完了を返すよう強化。
+- **P1-02 映像トラック切替の世代管理・直列化・最終段プライバシー保護 (`src/rtc/meetClient.ts`, `src/App.tsx`)**:
+  - `MeetClient` 内部にタグ別の単調増加世代（`trackReplaceGenByTag`）と直列化キュー（`trackReplaceChainByTag`）を導入し、遅延した旧 `replaceLocalStreamTracks()` が新しい加工済み映像を上書きする競合を遮断。
+  - 最終送信境界に `cameraEffectsRequired` と生カメラトラック登録（`registerRawCameraStream`）による `sanitizeOutboundStreamForTag()` を導入し、複数参加者への切替・部分失敗時の fail-closed ヌル化・遅着参加者・`PeerConnection` 再構築・TURN 障害復旧の全経路で元カメラ映像の送出を遮断。
+
+### P2：録画整合性・サプライチェーン保護・初期化タイムアウトの修正
+- **P2-01 録画対象の明示的な状態管理 (`src/media/recordingController.ts`, `src/App.tsx`)**:
+  - 画面共有状態からカメラ録画を推測する方式を廃止し、`RecordingController` に `RecordingSourceKind`（`"camera" | "screen"`）・`currentSourceKind`・`isCameraRecordingLocked`（`"starting" | "recording" | "stopping"` 全期間で有効）を導入。
+- **P2-02 MediaPipe モデルと依存関係のバージョン固定＆完全性検証 (`scripts/mediapipe-model-manifest.json`, `scripts/prepare-mediapipe-assets.mjs`, `scripts/test-release-scripts.mjs`, `package.json`, `.github/workflows/ci.yml`)**:
+  - `@mediapipe/tasks-vision` を完全固定バージョン `0.10.18`（キャレット除去）へ変更し、モデル取得先をバージョン固定 URL（`.../float16/1/selfie_segmenter_landscape.tflite`）へ変更。
+  - `verifyModelBufferIntegrity()` によりダウンロード時・既存ファイル利用時の双方で `TFL3` ヘッダ・厳密サイズ（`250,177` バイト）・SHA-256 ハッシュを検証し、不一致時はビルドを中止。公式 Apache-2.0 `LICENSE.txt`・`NOTICE.txt`・`MODEL_INTEGRITY.json` を同梱し、`test-release-scripts.mjs` に改ざんハッシュ検出テストを追加。
+- **P2-03 モデル初期化のタイムアウト・キャンセル・遅延解放 (`src/media/videoEffects/BackgroundSegmenter.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**:
+  - モジュール読込（10 秒）・WASM 初期化（15 秒）・GPU 作成（8 秒）・CPU 代替作成（15 秒）にタイムアウトと `AbortSignal` キャンセルを導入。遅延解決したモデルインスタンスも自動 `.close()` してリソースリークを防止。
+
+### CI・回帰テスト拡充（代表 OS 計 262 件 / +9 件）
+- **Vitest ユニットテスト（157 件 / +8 件）:** GPU/CPU タイムアウト＆遅延 `.close()`・Abort キャンセル・遅延初期化プライバシー保護（`videoEffects.test.ts` +4）、遅延生カメラ切替競合＆複数参加者部分失敗 fail-closed（`meetClient.test.ts` +2）、明示的録画対象＆`stopping` フェーズロック維持（`recordingController.test.ts` +2）を追加。
+- **Playwright WebRTC E2E（10 件 / +1 件、`e2e/meeting.spec.ts`）:** 既存 Video Effects E2E を 3 連続フレーム＋4 隅マーカー画素監視へ強化し、`.tflite` 読込障害注入時の Fail-Closed 検証 E2E #10 を追加。
+
 ## v0.5.4 (2026-12-25)
 v0.5.3 徹底レビューで指摘された **P1 全 2 件（元映像フォールバック防止・使用中背景削除保護）** および **P2 全 3 件（学習済み MediaPipe AI 人物セグメンテーション導入・録画中整合性・非同期世代管理）** を根本修正した品質改善リリースです。
 

@@ -11,6 +11,7 @@ import {
 } from "./platformMedia";
 
 export type RecordingPhase = "idle" | "starting" | "recording" | "stopping";
+export type RecordingSourceKind = "camera" | "screen";
 
 export interface RetainedWebRecording {
   id: string;
@@ -29,6 +30,7 @@ export interface PendingSalvageInfo {
 
 export interface RecordingControllerCallbacks {
   onPhaseChange?: (phase: RecordingPhase) => void;
+  onSourceKindChange?: (sourceKind: RecordingSourceKind | null) => void;
   onAutoStop?: (reason: string, result: RecordingStopOutput) => void;
   onSalvageResolved?: (result: RecordingStopOutput) => void;
   onPendingSalvageChange?: (recordingIds: string[]) => void;
@@ -179,6 +181,7 @@ export class RecordingController {
   private readonly isNativeRuntimeFn: () => boolean;
 
   private phase: RecordingPhase = "idle";
+  private activeSourceKind: RecordingSourceKind | null = null;
   private activeRec: ActiveLocalRecording | null = null;
   private activeReservationKey: string | null = null;
   private recordingEpoch = 0;
@@ -225,6 +228,14 @@ export class RecordingController {
 
   public get currentPhase(): RecordingPhase {
     return this.phase;
+  }
+
+  public get currentSourceKind(): RecordingSourceKind | null {
+    return this.activeSourceKind;
+  }
+
+  public get isCameraRecordingLocked(): boolean {
+    return this.activeSourceKind === "camera" && this.phase !== "idle";
   }
 
   public get isRecording(): boolean {
@@ -282,6 +293,7 @@ export class RecordingController {
   public async toggle(params: {
     roomId: string;
     targetStream: MediaStream | null;
+    sourceKind?: RecordingSourceKind;
     getCallEpoch: () => number;
     options?: StartRecordingOptions;
   }): Promise<ToggleRecordingResult> {
@@ -406,6 +418,7 @@ export class RecordingController {
 
     const myCallEpoch = params.getCallEpoch();
     const myRecEpoch = ++this.recordingEpoch;
+    this.setSourceKind(params.sourceKind ?? "camera");
     this.setPhase("starting");
 
     try {
@@ -983,7 +996,17 @@ export class RecordingController {
     return this.recordingEpoch;
   }
 
+  private setSourceKind(next: RecordingSourceKind | null): void {
+    if (this.activeSourceKind !== next) {
+      this.activeSourceKind = next;
+      this.callbacks.onSourceKindChange?.(next);
+    }
+  }
+
   private setPhase(next: RecordingPhase): void {
+    if (next === "idle") {
+      this.setSourceKind(null);
+    }
     if (this.phase !== next) {
       this.phase = next;
       this.callbacks.onPhaseChange?.(next);
