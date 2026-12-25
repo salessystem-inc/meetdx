@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.6 (2026-12-25)
+- **Fix strict TypeScript mock typing in P2-03 Vitest tests (`src/media/videoEffects/videoEffects.test.ts`)**: Added explicit `Promise<FakeMpSeg>` return annotations and `_fileset: unknown` typing to the 3 `MediaPipePersonSegmenterBackend` timeout/abort tests to satisfy `tsc --noEmit` (TS2322).
+
 ## v0.5.5 (2026-12-25)
 Resolved all **2 P1 privacy issues** and **3 P2 reliability/supply-chain issues** from the v0.5.4 review—halting raw video before AI model initialization begins, serializing generation-guarded track replacements in `MeetClient`, tracking explicit recording source kinds, pinning MediaPipe runtime/model versions with SHA-256 verification and Apache-2.0 notices, and enforcing bounded timeouts/cancellation on model initialization.
 

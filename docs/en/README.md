@@ -4,7 +4,7 @@
 
 # MeetDX Documentation Index
 
-Official documentation covering system specifications, functional details, internal architecture, and build/release operations for MeetDX `v0.5.5`.
+Official documentation covering system specifications, functional details, internal architecture, and build/release operations for MeetDX `v0.5.6`.
 
 | Document | Summary | 日本語 |
 | :--- | :--- | :--- |
@@ -22,4 +22,4 @@ Official documentation covering system specifications, functional details, inter
 - [Changelog](../../CHANGELOG.en.md) / [日本語](../../CHANGELOG.md)
 - [License (MIT)](../../LICENSE)
 
-- **[05_VIDEO_EFFECTS_SPECIFICATION.md](./05_VIDEO_EFFECTS_SPECIFICATION.md)** — Video Effects Specification (v0.5.5 — Architecture, Licenses & Platform Matrix)
+- **[05_VIDEO_EFFECTS_SPECIFICATION.md](./05_VIDEO_EFFECTS_SPECIFICATION.md)** — Video Effects Specification (v0.5.6 — Architecture, Licenses & Platform Matrix)

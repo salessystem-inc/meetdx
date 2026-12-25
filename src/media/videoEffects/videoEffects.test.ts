@@ -630,14 +630,26 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     engine2.dispose();
   });
   it("P2-03 (v0.5.5): hung GPU createFromOptions times out, closes late GPU instance automatically, and falls back to CPU delegate", async () => {
-    let resolveHungGpu!: (inst: { segmentForVideo: () => never; close: () => void }) => void;
+    type FakeMpSeg = {
+      getLabels?: () => string[];
+      segmentForVideo: () => {
+        confidenceMasks?: Array<{ width: number; height: number; getAsFloat32Array: () => Float32Array; close?: () => void }>;
+        close?: () => void;
+      };
+      close: () => void;
+    };
+    let resolveHungGpu!: (inst: FakeMpSeg) => void;
     const gpuCloseSpy = vi.fn();
     const cpuCloseSpy = vi.fn();
-    const createSpy = vi.fn((_fileset, opts: { baseOptions: { delegate?: "GPU" | "CPU" } }) => {
+    const createSpy = vi.fn((_fileset: unknown, opts: { baseOptions: { delegate?: "GPU" | "CPU" } }): Promise<FakeMpSeg> => {
       if (opts.baseOptions.delegate === "GPU") {
-        return new Promise((resolve) => { resolveHungGpu = resolve as typeof resolveHungGpu; });
+        return new Promise<FakeMpSeg>((resolve) => { resolveHungGpu = resolve; });
       }
-      return Promise.resolve({ getLabels: () => ["person"], segmentForVideo: vi.fn(() => ({ confidenceMasks: [] })), close: cpuCloseSpy });
+      return Promise.resolve<FakeMpSeg>({
+        getLabels: () => ["person"],
+        segmentForVideo: vi.fn(() => ({ confidenceMasks: [] })),
+        close: cpuCloseSpy,
+      });
     });
     const backend = new MediaPipePersonSegmenterBackend({
       gpuTimeoutMs: 25,
@@ -659,14 +671,22 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
   });
 
   it("P2-03 (v0.5.5): hung GPU AND CPU model initialization times out into failed_closed, closes late instances, and allows clean retry", async () => {
-    let resolveLateCpu!: (inst: { segmentForVideo: () => never; close: () => void }) => void;
+    type FakeMpSeg = {
+      getLabels?: () => string[];
+      segmentForVideo: () => {
+        confidenceMasks?: Array<{ width: number; height: number; getAsFloat32Array: () => Float32Array; close?: () => void }>;
+        close?: () => void;
+      };
+      close: () => void;
+    };
+    let resolveLateCpu!: (inst: FakeMpSeg) => void;
     const lateCpuClose = vi.fn();
     let shouldHang = true;
-    const createSpy = vi.fn(() => {
+    const createSpy = vi.fn((): Promise<FakeMpSeg> => {
       if (shouldHang) {
-        return new Promise((resolve) => { resolveLateCpu = resolve as typeof resolveLateCpu; });
+        return new Promise<FakeMpSeg>((resolve) => { resolveLateCpu = resolve; });
       }
-      return Promise.resolve({
+      return Promise.resolve<FakeMpSeg>({
         getLabels: () => ["person"],
         segmentForVideo: vi.fn(() => ({ confidenceMasks: [{ width: 4, height: 4, getAsFloat32Array: () => new Float32Array(16).fill(0) }] })),
         close: vi.fn(),
@@ -694,7 +714,11 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
   });
 
   it("P2-03 (v0.5.5): aborting model initialization cancels immediately without falling back to CPU", async () => {
-    const createSpy = vi.fn(() => new Promise(() => {}));
+    type FakeMpSeg = {
+      segmentForVideo: () => { confidenceMasks?: Array<{ width: number; height: number; getAsFloat32Array: () => Float32Array }> };
+      close: () => void;
+    };
+    const createSpy = vi.fn((): Promise<FakeMpSeg> => new Promise<FakeMpSeg>(() => {}));
     const backend = new MediaPipePersonSegmenterBackend({
       gpuTimeoutMs: 5_000,
       cpuTimeoutMs: 5_000,

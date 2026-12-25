@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.6 (2026-12-25)
+- **P2-03 Vitest モックの TypeScript 厳格型修正 (`src/media/videoEffects/videoEffects.test.ts`)**: `P2-03` テスト 3 件で型引数なしの `new Promise(...)` が `Promise<unknown>` と推論され `tsc --noEmit` の TS2322 が発生していたため、明示的な `Promise<FakeMpSeg>` 型注釈および `_fileset: unknown` を付与して解消。
+
 ## v0.5.5 (2026-12-25)
 v0.5.4 徹底レビューで指摘された **P1 全 2 件（初期化中の元映像送信防止・トラック切替の世代管理と直列化）** および **P2 全 3 件（録画対象の明示管理・MediaPipe モデルと依存関係の完全性管理・モデル初期化タイムアウト＆キャンセル）** を根本修正したリリースです。
 
