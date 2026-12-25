@@ -200,11 +200,30 @@ export class PeerLink {
     this.detachStream(tag);
 
     const entries: Array<{ kind: "audio" | "video"; sender: RTCRtpSender }> = [];
-    for (const track of stream.getTracks()) {
-      const kind: "audio" | "video" = track.kind === "audio" ? "audio" : "video";
-      entries.push({ kind, sender: this.pc.addTrack(track, stream) });
+    try {
+      for (const track of stream.getTracks()) {
+        const kind: "audio" | "video" = track.kind === "audio" ? "audio" : "video";
+        entries.push({ kind, sender: this.pc.addTrack(track, stream) });
+      }
+      this.sendersByTag.set(tag, entries);
+    } catch (err) {
+      // Transactional rollback of any partially attached tracks on failure
+      for (const entry of entries) {
+        if (typeof entry.sender.replaceTrack === "function") {
+          try {
+            void entry.sender.replaceTrack(null).catch(() => {});
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          this.pc.removeTrack(entry.sender);
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
     }
-    this.sendersByTag.set(tag, entries);
   }
 
   public detachStream(tag: string): void {
@@ -214,6 +233,15 @@ export class PeerLink {
       return;
     }
     for (const entry of entries) {
+      // P1-02 (v0.5.7): Immediately silence sender via replaceTrack(null) BEFORE removeTrack()
+      // so raw video frames stop immediately even before SDP renegotiation or if reattach throws!
+      if (typeof entry.sender.replaceTrack === "function") {
+        try {
+          void entry.sender.replaceTrack(null).catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
       try {
         this.pc.removeTrack(entry.sender);
       } catch {

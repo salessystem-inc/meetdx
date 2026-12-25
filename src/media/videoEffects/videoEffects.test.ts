@@ -718,7 +718,14 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       segmentForVideo: () => { confidenceMasks?: Array<{ width: number; height: number; getAsFloat32Array: () => Float32Array }> };
       close: () => void;
     };
-    const createSpy = vi.fn((): Promise<FakeMpSeg> => new Promise<FakeMpSeg>(() => {}));
+    let markGpuStarted!: () => void;
+    const gpuStarted = new Promise<void>((resolve) => {
+      markGpuStarted = resolve;
+    });
+    const createSpy = vi.fn((): Promise<FakeMpSeg> => {
+      markGpuStarted();
+      return new Promise<FakeMpSeg>(() => {});
+    });
     const backend = new MediaPipePersonSegmenterBackend({
       gpuTimeoutMs: 5_000,
       cpuTimeoutMs: 5_000,
@@ -729,8 +736,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     });
     const abortCtrl = new AbortController();
     const initPromise = backend.init(abortCtrl.signal);
-    await Promise.resolve();
-    await Promise.resolve();
+    await gpuStarted;
     abortCtrl.abort();
     await expect(initPromise).rejects.toThrow(/aborted/i);
     expect(createSpy).toHaveBeenCalledTimes(1);

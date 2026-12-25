@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.5.7 (2026-12-25)
+- **Silence detached `RTCRtpSender` immediately in `PeerLink.detachStream()` / transactional `attachStream()` (`src/rtc/peerLink.ts`)**: Called `entry.sender.replaceTrack(null)` before `pc.removeTrack()` inside `detachStream()` and rolled back partially added tracks when `attachStream()` throws, guaranteeing raw camera video stops immediately on partial multi-peer track replacement failures without waiting for SDP renegotiation.
+- **Make P2-03 abort test deterministic (`src/media/videoEffects/videoEffects.test.ts`)**: Replaced two bare `await Promise.resolve()` ticks with an explicit `gpuStarted` promise resolved inside `createSpy` before calling `abortCtrl.abort()`.
+
 ## v0.5.6 (2026-12-25)
 - **Fix strict TypeScript mock typing in P2-03 Vitest tests (`src/media/videoEffects/videoEffects.test.ts`)**: Added explicit `Promise<FakeMpSeg>` return annotations and `_fileset: unknown` typing to the 3 `MediaPipePersonSegmenterBackend` timeout/abort tests to satisfy `tsc --noEmit` (TS2322).
 

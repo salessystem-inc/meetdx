@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.7 (2026-12-25)
+- **`PeerLink.detachStream()` / `attachStream()` の即時無音・無映像化（P1-02 補強） (`src/rtc/peerLink.ts`)**: `detachStream()` で `pc.removeTrack()` の前に各 `RTCRtpSender` へ `replaceTrack(null)` を即座に実行し、`attachStream()` が `addTrack()` 途中で失敗した場合も部分追加トラックをロールバックするよう修正。これにより SDP 再ネゴシエーションや再アタッチ失敗時でも生カメラ映像の送出が確実に停止されることを保証。
+- **P2-03 中断テストの決定論化 (`src/media/videoEffects/videoEffects.test.ts`)**: `aborting model initialization` テストの `await Promise.resolve()` 2 回を、GPU `createFromOptions` 到達後に解決する明示的な `gpuStarted` Promise 待機へ置き換え。
+
 ## v0.5.6 (2026-12-25)
 - **P2-03 Vitest モックの TypeScript 厳格型修正 (`src/media/videoEffects/videoEffects.test.ts`)**: `P2-03` テスト 3 件で型引数なしの `new Promise(...)` が `Promise<unknown>` と推論され `tsc --noEmit` の TS2322 が発生していたため、明示的な `Promise<FakeMpSeg>` 型注釈および `_fileset: unknown` を付与して解消。
 
