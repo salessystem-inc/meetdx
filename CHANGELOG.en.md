@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.6.5 (2026-12-26)
+- **Fix `MeetClient` method name typo (TS2551) (`src/rtc/meetClient.ts`)**: Replaced `this.processPeersAwaitingLink()` with `this.ensureAwaitingPeerLinks()` in `applyAuthoritativeRoomState()`.
+- **Align `v0.6.0 move_to_waiting_room` PHP test with P2-04 acknowledged handoff (`server-php/tests/run_tests.php`)**: Confirmed waiting-room handoff via `waitingStatus()` before asserting that the old peer token returns `PEER_NOT_FOUND`.
+
 ## v0.6.4 (2026-12-26)
 Resolved all **1 P1 and 6 P2 findings** from the v0.6.3 thorough review, hardening Meeting Control authorization revocation, monotonic state snapshots, media enforcement, and fault-tolerant session transitions.
 

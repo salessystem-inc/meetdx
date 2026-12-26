@@ -1,6 +1,6 @@
-# MeetDX v0.6.4 Meeting Control Specification
+# MeetDX v0.6.5 Meeting Control Specification
 
-* **Version:** `v0.6.4`
+* **Version:** `v0.6.5`
 * **Last Updated:** 2026-12-26
 * **Distribution:** Free MIT-licensed OSS (self-hosted PHP 8.2+ / SQLite WAL / WebRTC P2P; zero external services required)
 
@@ -8,7 +8,7 @@
 
 ## 1. Overview & Design Principles
 
-MeetDX v0.6.4 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
+MeetDX v0.6.5 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
 
 1. **Server-Authoritative Security:** Roles, waiting-room admission, and moderation policies are validated exclusively on the PHP/SQLite server with a monotonically increasing `meeting_policy_revision`.
 2. **Consent-First Privacy:** Hosts and Co-hosts never forcibly turn on a participant's microphone or camera. Unmute and camera activation are sent as consent prompts requiring explicit user approval.
@@ -68,7 +68,7 @@ Because MeetDX uses WebRTC P2P media without mandatory server media decryption, 
 
 ---
 
-## 7. v0.6.4 Authorization Lease & State Hardening (P1-01 / P2-01..P2-06)
+## 7. v0.6.5 Authorization Lease & State Hardening (P1-01 / P2-01..P2-06)
 
 * **Authorization Lease & Fail-Closed P2P Suspension (P1-01):** Each session tracks an authenticated server authorization lease (`auth_lease_ttl_sec`, default 25s). If the control server remains unreachable past the lease TTL, `MeetClient` fails closed by closing active `PeerConnection`s / DataChannels and blocking chat/media until re-verified by the server, reconnecting strictly to currently authorized peers on recovery.
 * **Atomic Revision-Gated Snapshots (P2-01):** Join, leave, and stale peer cleanup all increment `rooms.meeting_policy_revision`. Server reads execute within a single SQLite `BEGIN DEFERRED` snapshot transaction, and clients validate revision monotonicity strictly *before* mutating `peerSnapshotsById`, `roomLocked`, or `reconcileRoomPeers()`.

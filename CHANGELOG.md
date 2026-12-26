@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.5 (2026-12-26)
+- **`MeetClient` メソッド名タイポ（TS2551）の修正 (`src/rtc/meetClient.ts`)**: `applyAuthoritativeRoomState()` 内の `this.processPeersAwaitingLink()` を正しい既存メソッド名 `this.ensureAwaitingPeerLinks()` へ修正。
+- **PHP 結合テストの P2-04 冪等ハンドオフ受領仕様への整合 (`server-php/tests/run_tests.php`)**: 既存の `v0.6.0 move_to_waiting_room` テストで、ハンドオフ受領後に `waitingStatus()` で受領確認してから旧トークンの `PEER_NOT_FOUND` 失効を検証するよう更新。
+
 ## v0.6.4 (2026-12-26)
 v0.6.3 徹底レビューで指摘された **P1 全 1 件・P2 全 6 件** をすべて根本修正し、会議管理機能の認可失効・世代管理・障害耐性を強化しました。
 

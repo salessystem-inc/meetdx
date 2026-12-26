@@ -1116,7 +1116,7 @@ export class MeetClient {
           this.peersAwaitingLink.add(snap.peer_id);
         }
       }
-      this.processPeersAwaitingLink();
+      this.ensureAwaitingPeerLinks();
     }
 
     this.enforceReceiverMediaPolicies();

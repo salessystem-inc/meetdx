@@ -2848,6 +2848,11 @@ run_test('v0.6.0 move_to_waiting_room revokes peer session, hands off new waitin
     }
     assert_true(is_array($handoff) && !empty($handoff['waiting_token']), 'fresh waiting_token handed off');
 
+    // Confirm receipt of waiting-room handoff via waitingStatus (P2-04 idempotent ack),
+    // after which the old peer token is permanently burned and returns PEER_NOT_FOUND.
+    $ws = $svc->waitingStatus($room['room_id'], $handoff['request_id'], $handoff['waiting_token'], 6004);
+    assert_same('waiting', $ws['admission_status'], 'guest confirmed in waiting room');
+
     $oldDead = false;
     try {
         $svc->pollSignals($room['room_id'], $p1['peer_id'], $p1['token'], 0, 0, 6005);
