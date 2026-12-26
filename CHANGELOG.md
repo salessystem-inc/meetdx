@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.4 (2026-12-27)
+- **通話中画面への `<RecordingControlModal>` マウント位置修正 (`src/App.tsx`)**: 誤ってロビー分岐（`if (!inCall)`）側に配置されていた `<RecordingControlModal>` を通話中画面の return 分岐へ移動し、通話ツールバーの録画設定ボタン（`record-options-btn`）クリック時に録画設定モーダルが正常に表示されるよう修正（E2E #16 で検出）。
+
 ## v0.7.3 (2026-12-27)
 - **プレゼンターモード＆ホワイトボード表示時のグリッド配置・操作干渉を修正 (`src/styles.css`)**:
   - `.stage-grid` の `align-content: center` と `.collab-surface--whiteboard` の `height: 100%` の組み合わせにより、プレゼンターモード＋ホワイトボード表示時に参加者タイルの「ピン留め」ボタンがクリッピング／ポインター干渉を起こしていた不具合（E2E #16 で検出）を修正。

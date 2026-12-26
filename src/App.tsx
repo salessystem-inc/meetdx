@@ -3185,26 +3185,7 @@ export const App: React.FC = () => {
           onClose={() => setNetworkModalOpen(false)}
           onSave={handleSaveNetworkPolicy}
         />
-        <RecordingControlModal
-        open={recModalOpen}
-        canRecord={meetingControl.self_permissions.can_record !== false}
-        isTauri={Boolean(runtime?.isTauri)}
-        dataDir={runtime?.dataDir ?? ""}
-        captureMode={recCaptureMode}
-        qualityPreset={recQualityPreset}
-        selectedMimeType={recSelectedMime}
-        onChangeCaptureMode={setRecCaptureMode}
-        onChangeQualityPreset={setRecQualityPreset}
-        onChangeMimeType={setRecSelectedMime}
-        onConfirmStart={() => {
-          setRecModalOpen(false);
-          void toggleRecording(recCaptureMode);
-        }}
-        onClose={() => setRecModalOpen(false)}
-        t={t}
-      />
-
-      <VideoEffectsModal
+        <VideoEffectsModal
           open={effectsModalOpen}
           inCall={false}
           rawCameraStream={localCameraStream}
@@ -4365,6 +4346,25 @@ export const App: React.FC = () => {
         onClose={() => setHostLeaveModalOpen(false)}
         onEndForAll={() => void executeEndMeetingForAll()}
         onTransferAndLeave={(targetId) => void executeLeaveNow(targetId)}
+      />
+
+      <RecordingControlModal
+        open={recModalOpen}
+        canRecord={meetingControl.self_permissions.can_record !== false}
+        isTauri={Boolean(runtime?.isTauri)}
+        dataDir={runtime?.dataDir ?? ""}
+        captureMode={recCaptureMode}
+        qualityPreset={recQualityPreset}
+        selectedMimeType={recSelectedMime}
+        onChangeCaptureMode={setRecCaptureMode}
+        onChangeQualityPreset={setRecQualityPreset}
+        onChangeMimeType={setRecSelectedMime}
+        onConfirmStart={() => {
+          setRecModalOpen(false);
+          void toggleRecording(recCaptureMode);
+        }}
+        onClose={() => setRecModalOpen(false)}
+        t={t}
       />
 
       <VideoEffectsModal

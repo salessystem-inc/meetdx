@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.4 (2026-12-27)
+- **Mount `<RecordingControlModal>` in the in-call render tree (`src/App.tsx`)**: Relocated `<RecordingControlModal>` from the lobby (`if (!inCall)`) branch to the active call screen return branch so clicking `record-options-btn` opens the Recording Settings modal as expected (caught by E2E #16).
+
 ## v0.7.3 (2026-12-27)
 - **Fix Presenter Mode & Whiteboard CSS grid layout overlap (`src/styles.css`)**: Replaced `height: 100%` on `.collab-surface--whiteboard` and centered grid overflow with `align-content: start` and explicit two-column Presenter placement (whiteboard/screen in column 1, participant tiles in column 2; single-column responsive fallback on narrow viewports), resolving pointer interception on tile Pin buttons caught by E2E #16.
 
