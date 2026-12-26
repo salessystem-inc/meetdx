@@ -928,6 +928,18 @@ export class CollabBoardEngine {
           this.shapesById.clear();
           this.shapeOrder = [];
         }
+      } else if (Array.isArray(snap.pages) && snap.pages.length > 0) {
+        for (const p of snap.pages) {
+          if (this.pages.length >= MAX_PAGES_PER_WHITEBOARD) break;
+          const pid = sanitizeLabel(p.id, 64);
+          if (pid && !this.pages.some((cur) => cur.id === pid)) {
+            this.pages.push({
+              id: pid,
+              title: sanitizeLabel(p.title, 40) || "Page",
+              createdAtMs: typeof p.createdAtMs === "number" ? p.createdAtMs : nowMs,
+            });
+          }
+        }
       }
       for (const rawSh of snap.shapes) {
         const author = sanitizeLabel((rawSh as BoardShapeItem)?.authorPeerId, 64) || fromPeerId;

@@ -211,11 +211,12 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
   });
 
   it("Item 04 & 21: late joiner snapshot_request restores multi-page whiteboard state and ignores duplicate ops", () => {
-    const { engA, engB, flush } = makePair();
+    const { engA, engB, wireFromA, flush } = makePair();
     engA.addLocalShape({ tool: "line", color: "#16a34a", width: 0.008, opacity: 1, points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] });
     const page2 = engA.addPage()!;
     engA.addLocalShape({ tool: "ellipse", color: "#9333ea", width: 0.008, opacity: 1, points: [{ x: 0.2, y: 0.2 }, { x: 0.8, y: 0.8 }], pageId: page2.id });
-    // Clear out-of-band wire to simulate Bob joining late
+    // Clear out-of-band wire to simulate Bob joining late after Alice already drew
+    wireFromA.length = 0;
     engB.requestSnapshotSync();
     flush();
 

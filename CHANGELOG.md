@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.2 (2026-12-27)
+- **ホワイトボード遅延参加スナップショット同期テスト修正＆ページマージ強化 (`src/collab/collaboration.test.ts`, `src/collab/collabBoardEngine.ts`)**:
+  - `collaboration.test.ts` の遅延参加テストで未送信キュー `wireFromA.length = 0` を明示クリアして正当な遅延参加シナリオを再現するよう修正。
+  - `CollabBoardEngine.applyRemotePayload()` の `snapshot_state` 処理で、ライブ操作が先行到着済みの場合でもスナップショット内の未取得ページを安全にマージするよう強化。
+
 ## v0.7.1 (2026-12-27)
 - **SQLite 型比較バグ（PHP 結合テスト 6 件失敗）の根本修正 (`server-php/api/SignalingService.php`)**: `revokeIncompatibleLegacyPeersIfRequiredLocked()` の `COALESCE(client_mc_version, 0) < :min_ver` が、PDO 配列バインド（`PDO::PARAM_STR`）により SQLite 上で `INTEGER < TEXT`（`2 < '2'` が真）と誤評価され v2 クライアントまで誤失効していた不具合を、`CAST(COALESCE(client_mc_version, 0) AS INTEGER) < CAST(:min_ver AS INTEGER)` および `PDO::PARAM_INT` 明示バインドで修正。
 - **TypeScript テスト型注釈（TS2345）の修正 (`src/media/recordingController.test.ts`)**: `sourceEvents` 配列の型を `Array<"camera" | "screen" | null>` から `Array<RecordingSourceKind | null>` へ更新し、`"composite"` 録画種別と整合。

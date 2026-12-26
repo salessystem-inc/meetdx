@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.2 (2026-12-27)
+- **Fix late-join whiteboard snapshot test & harden out-of-order page merge (`src/collab/collaboration.test.ts`, `src/collab/collabBoardEngine.ts`)**: Cleared `wireFromA` prior to `requestSnapshotSync()` in the late-join unit test and merged missing pages from `snapshot_state` even when live shapes arrived ahead of the snapshot.
+
 ## v0.7.1 (2026-12-27)
 - **Fix SQLite INTEGER vs TEXT comparison in legacy peer revocation (`server-php/api/SignalingService.php`)**: Fixed `COALESCE(client_mc_version, 0) < :min_ver` where PDO's default string binding evaluated `2 < '2'` as true in SQLite, revoking valid v2 peers; enforced explicit `CAST(... AS INTEGER)` and `PDO::PARAM_INT` binding.
 - **Fix TypeScript test annotation (TS2345) (`src/media/recordingController.test.ts`)**: Updated `sourceEvents` array type from `Array<"camera" | "screen" | null>` to `Array<RecordingSourceKind | null>` to accept `"composite"`.

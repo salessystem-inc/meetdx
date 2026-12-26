@@ -1,6 +1,6 @@
-# MeetDX v0.7.1 Collaboration & Local Composite Recording Specification
+# MeetDX v0.7.2 Collaboration & Local Composite Recording Specification
 
-**Target Version:** MeetDX v0.7.1
+**Target Version:** MeetDX v0.7.2
 **Architecture:** Preserves MeetDX's zero-cloud, self-hosted PHP/SQLite signaling + WebRTC P2P design across all 26 Collaboration requirements without adding any external sync service or Node.js daemon.
 
 ---
