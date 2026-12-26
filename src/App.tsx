@@ -127,7 +127,10 @@ import {
   type FileTransferItem,
 } from "./rtc/fileTransfer";
 import { loadCoreRuntime } from "./rtc/coreAdapter";
-import { createDefaultMeetingControlSnapshot } from "./rtc/meetingControlController";
+import {
+  classifyWaitingRoomError,
+  createDefaultMeetingControlSnapshot,
+} from "./rtc/meetingControlController";
 import { MeetClient } from "./rtc/meetClient";
 import {
   NetworkPolicySyncController,
@@ -343,12 +346,14 @@ export const App: React.FC = () => {
   const [hostLeaveModalOpen, setHostLeaveModalOpen] = useState(false);
   const [hostUnmutePrompt, setHostUnmutePrompt] = useState(false);
   const [hostCameraPrompt, setHostCameraPrompt] = useState(false);
+  const [authLeaseSuspended, setAuthLeaseSuspended] = useState(false);
   const [waitingToast, setWaitingToast] = useState<WaitingRoomRequest | null>(null);
   const [waitingSession, setWaitingSession] = useState<{
     roomId: string;
     title: string;
     requestId: string;
     waitingToken: string;
+    redeemKey: string;
     statusMessage?: string;
     terminalError?: string;
   } | null>(null);
@@ -737,6 +742,7 @@ export const App: React.FC = () => {
     setHostLeaveModalOpen(false);
     setHostUnmutePrompt(false);
     setHostCameraPrompt(false);
+    setAuthLeaseSuspended(false);
     setWaitingToast(null);
     setSidebarTab("chat");
     setAudioBlocked(false);
@@ -1603,7 +1609,9 @@ export const App: React.FC = () => {
             mediaCtrlRef.current?.applyModerationPolicy({
               selfUnmuteAllowed: snap.self_permissions.can_self_unmute,
               cameraAllowed: snap.self_permissions.can_camera,
-              forceMuteAudioNow: snap.self_permissions.audio_moderation_state === "muted_by_host",
+              forceMuteAudioNow:
+                snap.self_permissions.audio_moderation_state === "muted_by_host" &&
+                !snap.self_permissions.can_self_unmute,
             });
             screenShareCtrlRef.current?.enforceScreenSharePolicy(
               snap.self_permissions.can_screen_share,
@@ -1633,6 +1641,15 @@ export const App: React.FC = () => {
               setWaitingToast(req);
             }
           },
+          onHostRecoveryTokenReceived: (recoveryTok) => {
+            setHostSecret(recoveryTok);
+          },
+          onAuthLeaseChanged: (suspended) => {
+            setAuthLeaseSuspended(suspended);
+            if (suspended) {
+              setRemoteStreams({});
+            }
+          },
           onMovedToWaitingRoom: (handoff: MovedToWaitingRoomHandoff) => {
             clientRef.current = null;
             cleanupCallResources();
@@ -1641,6 +1658,7 @@ export const App: React.FC = () => {
               title: handoff.title,
               requestId: handoff.request_id,
               waitingToken: handoff.waiting_token,
+              redeemKey: `rk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
               statusMessage: translate(detectInitialLocale(), "waitingRoomMovedNotice"),
             });
           },
@@ -1749,6 +1767,9 @@ export const App: React.FC = () => {
       }
       setRoomLocked(joined.locked);
       setIsHost(joined.role === "host");
+      if (joined.host_recovery_token) {
+        setHostSecret(joined.host_recovery_token);
+      }
       if (joined.meeting_control) {
         setMeetingControl(joined.meeting_control);
         mediaCtrl.applyModerationPolicy({
@@ -1796,8 +1817,12 @@ export const App: React.FC = () => {
             roomId: waitingSession.roomId,
             requestId: waitingSession.requestId,
             waitingToken: waitingSession.waitingToken,
+            idempotencyKey: waitingSession.redeemKey,
           });
-          if (cancelled) return;
+          if (cancelled) {
+            void api.leaveRoom(redeemed.room_id, redeemed.peer_id, redeemed.token).catch(() => {});
+            return;
+          }
           await enterCallWithAdmittedSession(redeemed);
           return;
         }
@@ -1825,11 +1850,23 @@ export const App: React.FC = () => {
         }
       } catch (err) {
         if (cancelled || (err instanceof DOMException && err.name === "AbortError")) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("MEETING_ENDED") || msg.includes("ended")) {
-          setWaitingSession((prev) =>
-            prev ? { ...prev, terminalError: t("waitingRoomMeetingEnded") } : null
-          );
+        const termKind = classifyWaitingRoomError(err);
+        if (termKind) {
+          const errKey: MessageKey =
+            termKind === "ended"
+              ? "waitingRoomMeetingEnded"
+              : termKind === "denied"
+                ? "waitingRoomDenied"
+                : termKind === "locked"
+                  ? "waitingRoomLockedError"
+                  : termKind === "full"
+                    ? "waitingRoomFullError"
+                    : termKind === "upgrade_required"
+                      ? "waitingRoomUpgradeRequired"
+                      : termKind === "unauthorized"
+                        ? "waitingRoomUnauthorized"
+                        : "waitingRoomExpired";
+          setWaitingSession((prev) => (prev ? { ...prev, terminalError: t(errKey) } : null));
           return;
         }
       }
@@ -1922,6 +1959,7 @@ export const App: React.FC = () => {
           title: res.title,
           requestId: res.request_id,
           waitingToken: res.waiting_token,
+          redeemKey: `rk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
         });
         persistCurrentSettings();
         return;
@@ -2457,6 +2495,11 @@ export const App: React.FC = () => {
             {error && <div className="banner error" data-testid="error-banner">{error}</div>}
             {renderEffectsFailClosedBanner()}
             {renderRecordingActionBanners()}
+        {authLeaseSuspended && (
+          <div className="banner error" data-testid="auth-lease-suspended-banner">
+            {t("authLeaseSuspendedBanner")}
+          </div>
+        )}
 
             <label className="field">
               <span>{t("apiUrlLabel")}</span>
@@ -3051,10 +3094,21 @@ export const App: React.FC = () => {
                 />,
               ];
             }
+            const peerSnap = peerSnapshots.find((s) => s.peer_id === peer.peer_id);
+            const remoteCamAllowed = peerSnap?.can_camera ?? true;
+            const remoteScreenAllowed = peerSnap?.can_screen_share ?? true;
+            const remoteAudioBlocked =
+              peerSnap?.role === "participant" &&
+              peerSnap.audio_moderation_state === "muted_by_host" &&
+              peerSnap.can_self_unmute === false;
             return streams.map((st, idx) => {
-              const kind: StreamKind =
-                streamKinds[st.id] ?? (idx === 0 ? "camera" : "screen");
+              const declaredKind = streamKinds[st.id];
+              const kind: StreamKind = declaredKind ?? (idx === 0 ? "camera" : "screen");
               const isScreen = kind === "screen";
+              const videoRestricted =
+                (!remoteCamAllowed && !remoteScreenAllowed) ||
+                (!isScreen && !remoteCamAllowed) ||
+                (isScreen && !remoteScreenAllowed);
               return (
                 <VideoTile
                   key={`${peer.peer_id}_${st.id}`}
@@ -3069,7 +3123,8 @@ export const App: React.FC = () => {
                   peerGeneration={!isScreen ? (tm?.generation ?? 0) : undefined}
                   peerDcConnected={!isScreen ? peer.dc_connected : undefined}
                   isScreen={isScreen}
-                  forceVideoOff={!isScreen && peer.video_muted}
+                  muted={remoteAudioBlocked}
+                  forceVideoOff={videoRestricted || (!isScreen && peer.video_muted)}
                   speakerId={selectedSpeakerId}
                   badges={!isScreen ? badges : []}
                   actionLabel={!isScreen && isHost ? t("kickPeer") : undefined}

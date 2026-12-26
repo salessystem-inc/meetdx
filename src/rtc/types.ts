@@ -72,7 +72,11 @@ export interface RefreshIceResponse {
   server_time: number;
 }
 
+export const MEETING_CONTROL_PROTOCOL_VERSION = 2;
 export type PeerRole = "host" | "cohost" | "participant";
+export interface ClientCapabilities {
+  meeting_control_version: number;
+}
 export type TriPermissionScope = "all" | "host_cohost" | "host_only";
 export type ChatPermissionScope = "all" | "host_cohost" | "host_only" | "disabled";
 export type AudioModerationState = "normal" | "muted_by_host" | "unmute_requested";
@@ -95,6 +99,9 @@ export interface PeerEffectivePermissions {
   can_camera: boolean;
   can_self_unmute: boolean;
   audio_moderation_state: AudioModerationState;
+  audio_mute_epoch?: number;
+  unmute_request_epoch?: number;
+  camera_request_epoch?: number;
   camera_enable_requested: boolean;
   unmute_request_pending: boolean;
   screen_share_request_pending: boolean;
@@ -111,6 +118,7 @@ export interface MeetingControlPolicy {
   camera_permission: TriPermissionScope;
   self_unmute_allowed: boolean;
   mute_on_entry: boolean;
+  require_meeting_control_protocol?: boolean;
   meeting_status: MeetingStatus;
   meeting_policy_revision: number;
 }
@@ -129,6 +137,8 @@ export interface MeetingControlSnapshot {
   self_permissions: PeerEffectivePermissions;
   waiting_count: number;
   waiting_requests: WaitingRoomRequest[];
+  auth_lease_ttl_sec?: number;
+  host_recovery_token?: string;
 }
 
 export interface MovedToWaitingRoomHandoff {
@@ -150,6 +160,9 @@ export interface PeerSnapshot {
   can_camera?: boolean;
   can_self_unmute?: boolean;
   audio_moderation_state?: AudioModerationState;
+  audio_mute_epoch?: number;
+  unmute_request_epoch?: number;
+  camera_request_epoch?: number;
   camera_enable_requested?: boolean;
   unmute_request_pending?: boolean;
   screen_share_request_pending?: boolean;
@@ -296,6 +309,7 @@ export interface CreateRoomMeetingOptions {
   chat_permission?: ChatPermissionScope;
   camera_permission?: TriPermissionScope;
   self_unmute_allowed?: boolean;
+  require_meeting_control_protocol?: boolean;
 }
 
 export interface CreateRoomResponse {
@@ -343,6 +357,7 @@ export interface RoomControlResponse {
   meeting_status?: MeetingStatus;
   meeting_policy_revision?: number;
   meeting_control?: MeetingControlSnapshot;
+  auth_lease_ttl_sec?: number;
   peers?: PeerSnapshot[];
   waiting_requests?: WaitingRoomRequest[];
   kicked_peer_id?: string;
@@ -369,6 +384,8 @@ export interface JoinRoomResponse {
   policy_revision?: string;
   meeting_policy_revision?: number;
   meeting_control?: MeetingControlSnapshot;
+  auth_lease_ttl_sec?: number;
+  host_recovery_token?: string;
   turn_expires_at?: number | null;
   network_policy?: NetworkPolicyPublic;
   sfu: { enabled: boolean; endpoint?: string };
@@ -386,6 +403,7 @@ export interface PollSignalsResponse {
   policy_revision?: string;
   meeting_policy_revision?: number;
   meeting_control?: MeetingControlSnapshot;
+  auth_lease_ttl_sec?: number;
   server_time: number;
 }
 
@@ -397,6 +415,7 @@ export interface HeartbeatResponse {
   policy_revision?: string;
   meeting_policy_revision?: number;
   meeting_control?: MeetingControlSnapshot;
+  auth_lease_ttl_sec?: number;
   server_time: number;
 }
 

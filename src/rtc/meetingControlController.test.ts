@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { ScreenShareController } from "../media/screenShareController";
 import {
+  classifyWaitingRoomError,
   createDefaultMeetingControlSnapshot,
   MeetingControlController,
 } from "./meetingControlController";
+import { SignalingHttpError } from "./signalingClient";
 import type { MeetingControlSnapshot, PeerSnapshot } from "./types";
 
 function makeSnap(overrides: {
@@ -187,5 +189,81 @@ describe("MeetingControlController & ScreenShare Policy (v0.6.0)", () => {
     expect(client.attachLocalStream).not.toHaveBeenCalled();
     expect(lateTrackStop).toHaveBeenCalledTimes(1);
     expect(lateHandleStop).toHaveBeenCalledTimes(1);
+  });
+  it("P2-01 (v0.6.4): stale or missing-revision response NEVER overwrites peerSnapshotsById or weakens chat/camera restrictions", () => {
+    const mc = new MeetingControlController();
+    const peersRev5: PeerSnapshot[] = [
+      { peer_id: "p-host", display_name: "Host", role: "host", can_chat: true, can_camera: true },
+      { peer_id: "p-guest", display_name: "Guest", role: "participant", can_chat: false, can_camera: false },
+    ];
+    expect(mc.applyServerSnapshot(makeSnap({ rev: 5, chatPerm: "host_only", canChat: false }), peersRev5)).toBe(true);
+    expect(mc.isRemotePeerAllowedToSendChat("p-guest")).toBe(false);
+    expect(mc.isRemotePeerAllowedCamera("p-guest")).toBe(false);
+
+    // Late stale rev=4 response with permissive guest arrives -> MUST be rejected BEFORE mutating peerSnapshotsById!
+    const peersRev4: PeerSnapshot[] = [
+      { peer_id: "p-host", display_name: "Host", role: "host", can_chat: true, can_camera: true },
+      { peer_id: "p-guest", display_name: "Guest", role: "participant", can_chat: true, can_camera: true },
+    ];
+    expect(mc.applyServerSnapshot(makeSnap({ rev: 4, chatPerm: "all", canChat: true }), peersRev4)).toBe(false);
+    expect(mc.currentRevision).toBe(5);
+    expect(mc.isRemotePeerAllowedToSendChat("p-guest")).toBe(false);
+    expect(mc.isRemotePeerAllowedCamera("p-guest")).toBe(false);
+
+    // Revision 0 / missing policy also rejected once revision 5 is active!
+    expect(mc.applyServerSnapshot(makeSnap({ rev: 0, chatPerm: "all", canChat: true }), peersRev4)).toBe(false);
+    expect(mc.applyServerSnapshot(undefined, peersRev4)).toBe(false);
+    expect(mc.isRemotePeerAllowedToSendChat("p-guest")).toBe(false);
+  });
+
+  it("P2-02 (v0.6.4): audio_mute_epoch fires one-shot mute ONCE so self-unmuted participants are NEVER re-muted by repeated heartbeats, while newer epoch re-mutes cleanly", () => {
+    const onForceMute = vi.fn();
+    const mc = new MeetingControlController({ onForceMuteAudio: onForceMute });
+
+    const snapEpoch1 = makeSnap({ rev: 2, audioMod: "muted_by_host", canUnmute: true });
+    snapEpoch1.self_permissions.audio_mute_epoch = 1;
+    mc.applyServerSnapshot(snapEpoch1);
+    expect(onForceMute).toHaveBeenCalledTimes(1);
+
+    // Subsequent heartbeats carrying the SAME audio_mute_epoch=1 MUST NOT fire onForceMute again!
+    const snapEpoch1Again = makeSnap({ rev: 3, audioMod: "muted_by_host", canUnmute: true });
+    snapEpoch1Again.self_permissions.audio_mute_epoch = 1;
+    mc.applyServerSnapshot(snapEpoch1Again);
+    expect(onForceMute).toHaveBeenCalledTimes(1);
+
+    // New Mute All command bumps audio_mute_epoch to 2 -> fires onForceMute once more!
+    const snapEpoch2 = makeSnap({ rev: 4, audioMod: "muted_by_host", canUnmute: true });
+    snapEpoch2.self_permissions.audio_mute_epoch = 2;
+    mc.applyServerSnapshot(snapEpoch2);
+    expect(onForceMute).toHaveBeenCalledTimes(2);
+  });
+
+  it("P2-03 (v0.6.4): receiver-side media permission checks block restricted remote camera, screen share, and locked-muted audio", () => {
+    const mc = new MeetingControlController();
+    const peers: PeerSnapshot[] = [
+      { peer_id: "p-host", display_name: "Host", role: "host", can_camera: true, can_screen_share: true, can_self_unmute: true, audio_moderation_state: "normal" },
+      { peer_id: "p-part", display_name: "Part", role: "participant", can_camera: false, can_screen_share: false, can_self_unmute: false, audio_moderation_state: "muted_by_host" },
+    ];
+    mc.applyServerSnapshot(makeSnap({ rev: 2 }), peers);
+
+    expect(mc.isRemotePeerAllowedCamera("p-host")).toBe(true);
+    expect(mc.isRemotePeerAllowedScreenShare("p-host")).toBe(true);
+    expect(mc.isRemotePeerAllowedAudio("p-host")).toBe(true);
+
+    expect(mc.isRemotePeerAllowedCamera("p-part")).toBe(false);
+    expect(mc.isRemotePeerAllowedScreenShare("p-part")).toBe(false);
+    expect(mc.isRemotePeerAllowedAudio("p-part")).toBe(false);
+    expect(mc.isRemotePeerAllowedCamera("p-unknown")).toBe(false);
+  });
+
+  it("P2-05 (v0.6.4): classifyWaitingRoomError terminates polling on unrecoverable API errors while allowing transient retries", () => {
+    expect(classifyWaitingRoomError(new SignalingHttpError("ended", 410, "MEETING_ENDED"))).toBe("ended");
+    expect(classifyWaitingRoomError(new SignalingHttpError("denied", 403, "ADMISSION_REJECTED"))).toBe("denied");
+    expect(classifyWaitingRoomError(new SignalingHttpError("exp", 410, "ADMISSION_EXPIRED"))).toBe("expired");
+    expect(classifyWaitingRoomError(new SignalingHttpError("locked", 403, "ROOM_LOCKED"))).toBe("locked");
+    expect(classifyWaitingRoomError(new SignalingHttpError("full", 409, "ROOM_FULL"))).toBe("full");
+    expect(classifyWaitingRoomError(new SignalingHttpError("upgrade", 426, "CLIENT_UPGRADE_REQUIRED"))).toBe("upgrade_required");
+    expect(classifyWaitingRoomError(new SignalingHttpError("unauth", 401, "UNAUTHORIZED"))).toBe("unauthorized");
+    expect(classifyWaitingRoomError(new Error("Transient network timeout"))).toBeNull();
   });
 });

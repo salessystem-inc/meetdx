@@ -1,20 +1,22 @@
-import type {
-  CreateRoomMeetingOptions,
-  CreateRoomResponse,
-  HeartbeatResponse,
-  JoinRoomResponse,
-  MeetingControlSnapshot,
-  NetworkPolicyPublic,
-  PeerSnapshot,
-  PollSignalsResponse,
-  PreflightResponse,
-  RefreshIceResponse,
-  RoomControlResponse,
-  SaveNetworkConfigRequest,
-  SignalPayload,
-  SignalType,
-  WaitingRoomJoinResponse,
-  WaitingStatusResponse,
+import {
+  MEETING_CONTROL_PROTOCOL_VERSION,
+  type ClientCapabilities,
+  type CreateRoomMeetingOptions,
+  type CreateRoomResponse,
+  type HeartbeatResponse,
+  type JoinRoomResponse,
+  type MeetingControlSnapshot,
+  type NetworkPolicyPublic,
+  type PeerSnapshot,
+  type PollSignalsResponse,
+  type PreflightResponse,
+  type RefreshIceResponse,
+  type RoomControlResponse,
+  type SaveNetworkConfigRequest,
+  type SignalPayload,
+  type SignalType,
+  type WaitingRoomJoinResponse,
+  type WaitingStatusResponse,
 } from "./types";
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
@@ -157,6 +159,7 @@ export class SignalingClient {
     displayName: string;
     passcode?: string;
     hostSecret?: string;
+    clientCapabilities?: ClientCapabilities;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<JoinRoomResponse | WaitingRoomJoinResponse> {
@@ -169,6 +172,9 @@ export class SignalingClient {
         display_name: params.displayName,
         passcode: params.passcode,
         host_secret: params.hostSecret,
+        client_capabilities: params.clientCapabilities ?? {
+          meeting_control_version: MEETING_CONTROL_PROTOCOL_VERSION,
+        },
       },
     });
   }
@@ -232,14 +238,14 @@ export class SignalingClient {
     });
   }
 
-  public async redeemAdmission(params: {
+  public async ackWaitingHandoff(params: {
     roomId: string;
     requestId: string;
     waitingToken: string;
     signal?: AbortSignal;
     timeoutMs?: number;
-  }): Promise<JoinRoomResponse> {
-    return this.request<JoinRoomResponse>("index.php?action=redeem_admission", {
+  }): Promise<{ ok: true; acked: boolean; server_time: number }> {
+    return this.request("index.php?action=ack_waiting_handoff", {
       method: "POST",
       token: params.waitingToken,
       signal: params.signal,
@@ -251,13 +257,38 @@ export class SignalingClient {
     });
   }
 
+  public async redeemAdmission(params: {
+    roomId: string;
+    requestId: string;
+    waitingToken: string;
+    idempotencyKey?: string;
+    clientCapabilities?: ClientCapabilities;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<JoinRoomResponse> {
+    return this.request<JoinRoomResponse>("index.php?action=redeem_admission", {
+      method: "POST",
+      token: params.waitingToken,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+      body: {
+        room_id: params.roomId,
+        request_id: params.requestId,
+        ...(params.idempotencyKey ? { idempotency_key: params.idempotencyKey } : {}),
+        client_capabilities: params.clientCapabilities ?? {
+          meeting_control_version: MEETING_CONTROL_PROTOCOL_VERSION,
+        },
+      },
+    });
+  }
+
   public async getMeetingPolicy(params: {
     roomId: string;
     peerId: string;
     token: string;
     signal?: AbortSignal;
     timeoutMs?: number;
-  }): Promise<{ ok: true; meeting_control: MeetingControlSnapshot; peers: PeerSnapshot[]; server_time: number }> {
+  }): Promise<{ ok: true; meeting_policy_revision?: number; meeting_control: MeetingControlSnapshot; peers: PeerSnapshot[]; auth_lease_ttl_sec?: number; server_time: number }> {
     const q = new URLSearchParams({
       action: "get_meeting_policy",
       room_id: params.roomId,

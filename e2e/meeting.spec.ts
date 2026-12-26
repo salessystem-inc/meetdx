@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.4)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.6.3 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.6.4 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.6.3): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.6.4): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.6.3): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.6.4): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.6.3): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.6.4): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.6.3 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.6.4 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       });
     }
   });
-  test("v0.6.3 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.6.4 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       });
     }
   });
-  test("v0.6.3 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.6.4 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,7 +1202,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       });
     }
   });
-  test("v0.6.3 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
+  test("v0.6.4 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1385,7 +1385,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await ctx2.close();
     }
   });
-  test("v0.6.3 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
+  test("v0.6.4 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
     browser,
   }) => {
     test.setTimeout(90_000);
@@ -1462,7 +1462,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await ctx2.close();
     }
   });
-  test("v0.6.3 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
+  test("v0.6.4 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1590,7 +1590,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
         expect(s.avgB).toBeGreaterThan(95);
       }).toPass({ timeout: 15_000 });
 
-      // 4. P2-01 & P2-03 (v0.6.3): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
+      // 4. P2-01 & P2-03 (v0.6.4): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
       await expect(async () => {
@@ -1599,7 +1599,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
         expect(s.avgR).toBeLessThan(75);
       }).toPass({ timeout: 15_000 });
 
-      // 4b. P2-03 (v0.6.3): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
+      // 4b. P2-03 (v0.6.4): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
       await hostPage.getByTestId("call-camera-menu-btn").click();
       await hostPage.getByTestId("call-menu-effects-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toBeVisible();
@@ -1608,7 +1608,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
 
-      // 5. P2-03 (v0.6.3): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
+      // 5. P2-03 (v0.6.4): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
       //    with the NEW Blue Gradient background (dominant Blue channel over Red)!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
@@ -1660,7 +1660,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
       await ctx2.close();
     }
   });
-  test("v0.6.3 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
+  test("v0.6.4 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -1759,7 +1759,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
     }
   });
 
-  test("v0.6.3 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
+  test("v0.6.4 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1787,25 +1787,169 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.3)", () => {
 
       await expect(guestPage.getByTestId("call-video-toggle-btn")).not.toHaveClass(/is-muted/, { timeout: 15_000 });
 
+      // Verify Host ACTUALLY receives live, non-black video frames from Guest BEFORE restriction!
+      const inspectRemoteVideo = async () =>
+        hostPage.evaluate(() => {
+          const tile = document.querySelector('[data-testid="remote-video-tile"]');
+          const video = tile?.querySelector("video") as HTMLVideoElement | null;
+          if (!video) return { hasVideoEl: false, trackEnabled: false, width: 0, nonDarkPixels: 0 };
+          const stream = video.srcObject as MediaStream | null;
+          const vt = stream?.getVideoTracks()[0];
+          let nonDark = 0;
+          if (video.videoWidth > 0 && video.videoHeight > 0 && !video.classList.contains("is-hidden")) {
+            const c = document.createElement("canvas");
+            c.width = 32;
+            c.height = 18;
+            const ctx = c.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(video, 0, 0, 32, 18);
+              const d = ctx.getImageData(0, 0, 32, 18).data;
+              for (let i = 0; i < d.length; i += 4) {
+                if (d[i] + d[i + 1] + d[i + 2] > 30) nonDark += 1;
+              }
+            }
+          }
+          return {
+            hasVideoEl: true,
+            trackEnabled: Boolean(vt?.enabled),
+            width: video.videoWidth,
+            nonDarkPixels: nonDark,
+          };
+        });
+
+      await expect
+        .poll(async () => (await inspectRemoteVideo()).nonDarkPixels, { timeout: 20_000 })
+        .toBeGreaterThan(20);
+
+      // Host restricts camera -> BOTH Guest button AND Host's actual received remote video track MUST halt!
       await hostPage.getByTestId("security-btn").click();
       await hostPage.getByTestId("security-camera-select").selectOption("host_only");
       await hostPage.getByTestId("security-modal").getByRole("button", { name: /閉じる|Close/ }).first().click();
 
       await expect(guestPage.getByTestId("call-video-toggle-btn")).toHaveClass(/is-muted/, { timeout: 15_000 });
+      await expect
+        .poll(async () => (await inspectRemoteVideo()).trackEnabled, { timeout: 15_000 })
+        .toBe(false);
+
       await guestPage.getByTestId("call-video-toggle-btn").click();
       await expect(guestPage.getByTestId("call-video-toggle-btn")).toHaveClass(/is-muted/);
 
+      // Host lifts camera restriction -> Guest camera stays OFF until explicit Guest click!
       await hostPage.getByTestId("security-btn").click();
       await hostPage.getByTestId("security-camera-select").selectOption("all");
       await hostPage.getByTestId("security-modal").getByRole("button", { name: /閉じる|Close/ }).first().click();
       await guestPage.waitForTimeout(1000);
       await expect(guestPage.getByTestId("call-video-toggle-btn")).toHaveClass(/is-muted/);
 
+      // Guest explicitly enables camera -> real remote video frames resume on Host!
       await guestPage.getByTestId("call-video-toggle-btn").click();
       await expect(guestPage.getByTestId("call-video-toggle-btn")).not.toHaveClass(/is-muted/, { timeout: 10_000 });
+      await expect
+        .poll(async () => (await inspectRemoteVideo()).nonDarkPixels, { timeout: 20_000 })
+        .toBeGreaterThan(20);
     } finally {
       await ctxHost.close();
       await ctxGuest.close();
+    }
+  });
+  test("v0.6.4 Real coturn Forced-TURN + Meeting Control E2E: Waiting Room admission, P2-02 Mute All self-unmute persistence & Host Transfer over forced TURN relay", async ({
+    browser,
+    request,
+  }) => {
+    test.setTimeout(150_000);
+    const coturnEnabled = process.env.MEETDX_E2E_COTURN === "1";
+    const coturnSecret =
+      process.env.MEETDX_E2E_COTURN_SECRET ?? "meetdx-ci-coturn-secret-key-2026-test";
+    const setupToken =
+      process.env.MEETDX_E2E_SETUP_TOKEN ?? "meetdx-ci-e2e-setup-token-2026";
+    const adminPass = "E2eCoturnAdmin2026!";
+
+    test.skip(!coturnEnabled, "Local coturn not enabled in this environment");
+
+    const closedRelayBody = {
+      mode: "closed",
+      stun_urls: [],
+      turn_enabled: true,
+      turn_urls: [
+        "turn:127.0.0.1:3478?transport=udp",
+        "turn:127.0.0.1:3478?transport=tcp",
+      ],
+      turn_shared_secret: coturnSecret,
+      turn_ttl_sec: 600,
+      force_turn_relay: true,
+    };
+    let saveRes = await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+      headers: { "X-MeetDX-Setup-Token": setupToken },
+      data: { ...closedRelayBody, new_admin_secret: adminPass },
+    });
+    if (saveRes.status() === 401 || saveRes.status() === 403) {
+      saveRes = await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+        headers: { "X-MeetDX-Admin-Secret": adminPass },
+        data: closedRelayBody,
+      });
+    }
+    expect(saveRes.ok()).toBe(true);
+
+    const ctxHost = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctxGuest = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctxHost.newPage();
+    const guestPage = await ctxGuest.newPage();
+    hostPage.on("dialog", (d) => void d.accept());
+
+    try {
+      // 1. Host creates Waiting-Room room under Closed Forced-TURN mode
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("network-route-card")).toHaveAttribute("data-network-mode", "closed", { timeout: 10_000 });
+      await hostPage.getByTestId("display-name-input").fill("TurnHost");
+      await hostPage.getByTestId("lobby-meeting-options-toggle").click();
+      await hostPage.getByTestId("create-waiting-room-checkbox").check();
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("network-mode-chip")).toHaveAttribute("data-ice-policy", "relay");
+
+      // 2. Guest waits in Waiting Room -> Host admits -> connects via forced TURN relay
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await guestPage.getByTestId("display-name-input").fill("TurnGuest");
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("waiting-room-screen")).toBeVisible({ timeout: 15_000 });
+
+      await hostPage.getByTestId("participants-btn").click();
+      await expect(hostPage.getByTestId("waiting-row-TurnGuest")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("admit-waiting-TurnGuest").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 25_000 });
+      await expect(guestPage.getByTestId("network-mode-chip")).toHaveAttribute("data-ice-policy", "relay");
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 25_000 });
+
+      // 3. P2-02 verification: Host runs Mute All with allow_self_unmute=true -> Guest mutes, then self-unmutes & STAYS unmuted!
+      await hostPage.getByTestId("mute-all-open-btn").click();
+      await hostPage.getByTestId("mute-all-allow-self-checkbox").check();
+      await hostPage.getByTestId("mute-all-confirm-btn").click();
+
+      const guestMicBtn = guestPage.locator("footer.control-bar button.ctrl-btn").first();
+      await expect(guestMicBtn).toHaveClass(/is-muted/, { timeout: 15_000 });
+      await guestMicBtn.click();
+      await expect(guestMicBtn).not.toHaveClass(/is-muted/, { timeout: 10_000 });
+      // Wait across multiple poll/heartbeat cycles to prove Guest is NEVER re-muted!
+      await guestPage.waitForTimeout(2500);
+      await expect(guestMicBtn).not.toHaveClass(/is-muted/);
+
+      // 4. Host transfers Host role over Forced-TURN -> Guest becomes Host cleanly
+      await hostPage.getByTestId("peer-menu-btn-TurnGuest").click();
+      await hostPage.getByTestId("peer-make-host-TurnGuest").click();
+      await expect(guestPage.getByTestId("security-btn")).toBeVisible({ timeout: 15_000 });
+    } finally {
+      await ctxHost.close();
+      await ctxGuest.close();
+      // Restore standard mode for any subsequent tests
+      await request.post("http://127.0.0.1:4173/api/index.php?action=save_network_config", {
+        headers: { "X-MeetDX-Admin-Secret": adminPass },
+        data: { reset_to_config: true },
+      }).catch(() => {});
     }
   });
 });

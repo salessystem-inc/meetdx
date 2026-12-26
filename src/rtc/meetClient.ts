@@ -78,6 +78,8 @@ export interface MeetClientEvents {
   onCameraEnableRequestedByHost?: () => void;
   onScreenShareRestricted?: () => void;
   onWaitingRequestArrived?: (req: WaitingRoomRequest) => void;
+  onHostRecoveryTokenReceived?: (token: string) => void;
+  onAuthLeaseChanged?: (suspended: boolean) => void;
   onMovedToWaitingRoom?: (handoff: MovedToWaitingRoomHandoff) => void;
   onSessionTerminated?: (reason: SessionTerminationReason, message: string) => void;
   onError?: (err: Error) => void;
@@ -93,6 +95,8 @@ export interface MeetClientOptions {
   signalRequestTimeoutMs?: number;
   trackReplaceTimeoutMs?: number;
   privacyHaltTimeoutMs?: number;
+  /** P1-01 (v0.6.4): Max ms without authenticated server response before failing closed & closing P2P links */
+  authLeaseTimeoutMs?: number;
   turnRetryRandom?: () => number;
 }
 
@@ -171,6 +175,7 @@ export class MeetClient {
   private readonly signalRequestTimeoutMs: number;
   private readonly trackReplaceTimeoutMs: number;
   private readonly privacyHaltTimeoutMs: number;
+  private readonly configuredAuthLeaseTimeoutMs?: number;
   private readonly turnRetryRandom: () => number;
 
   private coreRuntime: CoreRuntime | null;
@@ -184,6 +189,12 @@ export class MeetClient {
   private cameraPolicyAllowed = true;
   private rawCameraVideoTrackIds = new Set<string>();
   private readonly meetingControl: MeetingControlController;
+  private authLeaseTimeoutMs = 25_000;
+  private lastAuthorizedAtMs = 0;
+  private authLeaseSuspended = false;
+  private authLeaseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private remoteStreamsByPeer = new Map<string, Map<string, MediaStream>>();
+  private remoteStreamKindById = new Map<string, StreamKind>();
   private allowedProcessedVideoTrackIds = new Set<string>();
   private rawTransmitClonesByCaptureId = new Map<string, MediaStreamTrack>();
   private activeRawTransmitClones = new Set<MediaStreamTrack>();
@@ -247,14 +258,20 @@ export class MeetClient {
     this.signalRequestTimeoutMs = Math.max(250, options.signalRequestTimeoutMs ?? 8000);
     this.trackReplaceTimeoutMs = Math.max(10, options.trackReplaceTimeoutMs ?? 4_000);
     this.privacyHaltTimeoutMs = Math.max(10, options.privacyHaltTimeoutMs ?? 1_500);
+    this.configuredAuthLeaseTimeoutMs =
+      typeof options.authLeaseTimeoutMs === "number"
+        ? Math.max(40, options.authLeaseTimeoutMs)
+        : undefined;
     this.turnRetryRandom = options.turnRetryRandom ?? Math.random;
     this.meetingControl = new MeetingControlController({
       onSnapshotChanged: (snap) => {
         this.localRole = snap.self_role;
         this.syncRoomLock(snap.policy.room_locked);
         this.setCameraPolicyAllowed(snap.self_permissions.can_camera);
+        this.enforceReceiverMediaPolicies();
         this.events.onMeetingControlChanged?.(snap);
       },
+      onHostRecoveryTokenReceived: (token) => this.events.onHostRecoveryTokenReceived?.(token),
       onForceMuteAudio: () => this.events.onForceMuteAudio?.(),
       onUnmuteRequestedByHost: () => this.events.onUnmuteRequestedByHost?.(),
       onCameraRestricted: () => {
@@ -276,7 +293,11 @@ export class MeetClient {
   }
 
   public get canSendChat(): boolean {
-    return this.meetingControl.canSendChat;
+    return !this.authLeaseSuspended && this.meetingControl.canSendChat;
+  }
+
+  public get isAuthLeaseSuspended(): boolean {
+    return this.authLeaseSuspended;
   }
 
   public getMeetingControlPeerSnapshots(): PeerSnapshot[] {
@@ -438,6 +459,19 @@ export class MeetClient {
     this.allowedProcessedVideoTrackIds.clear();
     this.cameraEffectsRequired = Boolean(params.cameraEffectsRequired);
     this.cameraPolicyAllowed = true;
+    this.remoteStreamsByPeer.clear();
+    this.remoteStreamKindById.clear();
+    const serverLeaseMs =
+      typeof joined.auth_lease_ttl_sec === "number" && joined.auth_lease_ttl_sec > 0
+        ? joined.auth_lease_ttl_sec * 1000
+        : typeof joined.meeting_control?.auth_lease_ttl_sec === "number" &&
+            joined.meeting_control.auth_lease_ttl_sec > 0
+          ? joined.meeting_control.auth_lease_ttl_sec * 1000
+          : 25_000;
+    this.authLeaseTimeoutMs = this.configuredAuthLeaseTimeoutMs ?? serverLeaseMs;
+    this.lastAuthorizedAtMs = Date.now();
+    this.authLeaseSuspended = false;
+    this.startAuthLeaseWatchdog();
     this.meetingControl.reset(joined.role);
     if (joined.meeting_control) {
       this.meetingControl.applyServerSnapshot(joined.meeting_control, joined.peers);
@@ -980,16 +1014,123 @@ export class MeetClient {
     return Promise.all(peerTasks).then(() => undefined);
   }
 
+  private recordServerAuthorization(authLeaseTtlSec?: number): void {
+    if (
+      !this.configuredAuthLeaseTimeoutMs &&
+      typeof authLeaseTtlSec === "number" &&
+      authLeaseTtlSec > 0
+    ) {
+      this.authLeaseTimeoutMs = authLeaseTtlSec * 1000;
+    }
+    this.lastAuthorizedAtMs = Date.now();
+    if (this.authLeaseSuspended) {
+      this.authLeaseSuspended = false;
+      this.events.onAuthLeaseChanged?.(false);
+    }
+  }
+
+  private startAuthLeaseWatchdog(): void {
+    if (this.authLeaseWatchdogTimer) {
+      clearInterval(this.authLeaseWatchdogTimer);
+      this.authLeaseWatchdogTimer = null;
+    }
+    const intervalMs = Math.max(20, Math.min(1000, Math.floor(this.authLeaseTimeoutMs / 4)));
+    this.authLeaseWatchdogTimer = setInterval(() => {
+      this.checkAuthLeaseExpiration();
+    }, intervalMs);
+  }
+
+  private checkAuthLeaseExpiration(): void {
+    if (!this.running || this.authLeaseSuspended || this.lastAuthorizedAtMs <= 0) {
+      return;
+    }
+    if (Date.now() - this.lastAuthorizedAtMs >= this.authLeaseTimeoutMs) {
+      this.suspendP2PForAuthLeaseExpiry();
+    }
+  }
+
+  private suspendP2PForAuthLeaseExpiry(): void {
+    if (this.authLeaseSuspended) return;
+    this.authLeaseSuspended = true;
+    this.peersAwaitingLink.clear();
+    this.pendingPeerCreations.clear();
+    this.bufferedSignalsByPeer.clear();
+    this.flushingPeers.clear();
+    this.flushingSignalIds.clear();
+    this.recoveryAckBarrierByPeer.clear();
+
+    for (const peerId of Array.from(this.peerLinks.keys())) {
+      this.dropPeerConnection(
+        peerId,
+        "Control server unreachable; P2P communication paused until authorization is re-verified"
+      );
+    }
+    this.remoteStreamsByPeer.clear();
+    this.events.onAuthLeaseChanged?.(true);
+  }
+
+  private handleTerminalSignalingError(err: unknown): boolean {
+    const terminal = classifyTerminalSignalingError(err);
+    if (!terminal) return false;
+    this.terminateSession(terminal.reason, terminal.message, terminal.waitingHandoff);
+    return true;
+  }
+
+  private applyAuthoritativeRoomState(params: {
+    locked?: boolean;
+    meetingControl?: MeetingControlSnapshot;
+    peers?: PeerSnapshot[];
+    authLeaseTtlSec?: number;
+  }): { accepted: boolean; addedPeers: string[] } {
+    this.recordServerAuthorization(
+      params.authLeaseTtlSec ?? params.meetingControl?.auth_lease_ttl_sec
+    );
+
+    const mustValidatePolicy =
+      params.meetingControl !== undefined || this.meetingControl.currentRevision > 0;
+    if (mustValidatePolicy) {
+      const accepted = this.meetingControl.applyServerSnapshot(
+        params.meetingControl,
+        params.peers
+      );
+      if (!accepted) {
+        return { accepted: false, addedPeers: [] };
+      }
+    } else if (params.peers) {
+      this.meetingControl.applyServerSnapshot(undefined, params.peers);
+    }
+
+    if (typeof params.locked === "boolean") {
+      this.syncRoomLock(params.locked);
+    }
+
+    let addedPeers: string[] = [];
+    if (params.peers) {
+      addedPeers = this.reconcileRoomPeers(params.peers);
+      for (const snap of params.peers) {
+        if (
+          snap.peer_id !== this.localPeerId &&
+          !this.peerLinks.has(snap.peer_id) &&
+          !this.pendingPeerCreations.has(snap.peer_id)
+        ) {
+          this.peersAwaitingLink.add(snap.peer_id);
+        }
+      }
+      this.processPeersAwaitingLink();
+    }
+
+    this.enforceReceiverMediaPolicies();
+    return { accepted: true, addedPeers };
+  }
+
   private applyMeetingControlResponse(res: RoomControlResponse): void {
-    if (typeof res.locked === "boolean") {
-      this.syncRoomLock(res.locked);
-    }
-    if (res.meeting_control || res.peers) {
-      this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
-    }
-    if (res.peers) {
-      this.reconcileRoomPeers(res.peers);
-    }
+    const { accepted } = this.applyAuthoritativeRoomState({
+      locked: res.locked,
+      meetingControl: res.meeting_control,
+      peers: res.peers,
+      authLeaseTtlSec: res.auth_lease_ttl_sec,
+    });
+    if (!accepted) return;
     const rev = res.meeting_policy_revision ?? res.meeting_control?.policy.meeting_policy_revision ?? 0;
     if (rev > 0) {
       this.broadcastDcMessage({
@@ -1006,26 +1147,33 @@ export class MeetClient {
     extra?: Record<string, unknown>
   ): Promise<RoomControlResponse | null> {
     if (!this.running) return null;
-    const res = await this.signaling.roomControl({
-      roomId: this.roomId,
-      peerId: this.localPeerId,
-      token: this.token,
-      command,
-      targetPeerId,
-      extra,
-    });
-    if (!this.running) return res;
-    if (command === "kick" || command === "move_to_waiting_room") {
-      if (targetPeerId) {
-        this.dropPeerConnection(
-          targetPeerId,
-          command === "move_to_waiting_room" ? "Moved to waiting room" : "Peer removed by host"
-        );
+    try {
+      const res = await this.signaling.roomControl({
+        roomId: this.roomId,
+        peerId: this.localPeerId,
+        token: this.token,
+        command,
+        targetPeerId,
+        extra,
+      });
+      if (!this.running) return res;
+      if (command === "kick" || command === "move_to_waiting_room") {
+        if (targetPeerId) {
+          this.dropPeerConnection(
+            targetPeerId,
+            command === "move_to_waiting_room" ? "Moved to waiting room" : "Peer removed by host"
+          );
+        }
+        this.wakeFastSignaling();
       }
-      this.wakeFastSignaling();
+      this.applyMeetingControlResponse(res);
+      return res;
+    } catch (err) {
+      if (this.handleTerminalSignalingError(err)) {
+        return null;
+      }
+      throw err;
     }
-    this.applyMeetingControlResponse(res);
-    return res;
   }
 
   public async refreshMeetingPolicy(): Promise<void> {
@@ -1038,15 +1186,14 @@ export class MeetClient {
         timeoutMs: this.signalRequestTimeoutMs,
       });
       if (!this.running) return;
-      this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
-      if (res.peers) {
-        this.reconcileRoomPeers(res.peers);
-      }
+      this.applyAuthoritativeRoomState({
+        locked: res.meeting_control?.policy.room_locked,
+        meetingControl: res.meeting_control,
+        peers: res.peers,
+        authLeaseTtlSec: res.auth_lease_ttl_sec,
+      });
     } catch (err) {
-      const terminal = classifyTerminalSignalingError(err);
-      if (terminal) {
-        this.terminateSession(terminal.reason, terminal.message, terminal.waitingHandoff);
-      }
+      this.handleTerminalSignalingError(err);
     }
   }
 
@@ -1055,13 +1202,20 @@ export class MeetClient {
     const roomId = this.roomId;
     const peerId = this.localPeerId;
     const token = this.token;
-    await this.signaling.roomControl({
-      roomId,
-      peerId,
-      token,
-      command: "end_meeting",
-    });
-    this.shutdownLocalState();
+    try {
+      await this.signaling.roomControl({
+        roomId,
+        peerId,
+        token,
+        command: "end_meeting",
+      });
+      this.shutdownLocalState();
+    } catch (err) {
+      if (this.handleTerminalSignalingError(err)) {
+        return;
+      }
+      throw err;
+    }
   }
 
   public async setRoomLocked(locked: boolean): Promise<void> {
@@ -1085,6 +1239,9 @@ export class MeetClient {
   }
 
   public sendChat(text: string): Extract<DataChannelMessage, { type: "chat" }> {
+    if (this.authLeaseSuspended) {
+      throw new Error("AUTH_LEASE_SUSPENDED: Control server unreachable; chat is paused until re-authorized.");
+    }
     if (!this.meetingControl.canSendChat) {
       throw new Error("CHAT_RESTRICTED: Chat sending is currently restricted by the host.");
     }
@@ -1174,6 +1331,7 @@ export class MeetClient {
       peerAbort.abort();
       this.peerAbortControllers.delete(peerId);
     }
+    this.remoteStreamsByPeer.delete(peerId);
     const link = this.peerLinks.get(peerId);
     if (link) {
       this.events.onTransferPeerDisconnected?.(peerId, reason);
@@ -1192,6 +1350,14 @@ export class MeetClient {
       clearTimeout(this.turnRefreshTimer);
       this.turnRefreshTimer = null;
     }
+    if (this.authLeaseWatchdogTimer) {
+      clearInterval(this.authLeaseWatchdogTimer);
+      this.authLeaseWatchdogTimer = null;
+    }
+    this.authLeaseSuspended = false;
+    this.lastAuthorizedAtMs = 0;
+    this.remoteStreamsByPeer.clear();
+    this.remoteStreamKindById.clear();
     this.sessionEpoch += 1;
     this.refreshIceSeq += 1;
     this.refreshIceInFlight = null;
@@ -1338,9 +1504,12 @@ export class MeetClient {
 
         this.lastAckedId = Math.max(this.lastAckedId, ackToSend);
         this.afterId = Math.max(this.afterId, res.last_id);
-        this.syncRoomLock(res.locked);
-        this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
-        this.reconcileRoomPeers(res.peers);
+        this.applyAuthoritativeRoomState({
+          locked: res.locked,
+          meetingControl: res.meeting_control,
+          peers: res.peers,
+          authLeaseTtlSec: res.auth_lease_ttl_sec,
+        });
 
         if (res.signals.length > 0) {
           this.signalingGraceUntil = Math.max(
@@ -1429,9 +1598,12 @@ export class MeetClient {
           return;
         }
 
-        this.syncRoomLock(res.locked);
-        this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
-        const added = this.reconcileRoomPeers(res.peers);
+        const { addedPeers: added } = this.applyAuthoritativeRoomState({
+          locked: res.locked,
+          meetingControl: res.meeting_control,
+          peers: res.peers,
+          authLeaseTtlSec: res.auth_lease_ttl_sec,
+        });
         if (added.length > 0 || (res.pending_signals ?? 0) > 0) {
           this.signalingGraceUntil = Math.max(
             this.signalingGraceUntil,
@@ -1447,12 +1619,10 @@ export class MeetClient {
         return;
       }
 
-      const terminal = classifyTerminalSignalingError(err);
-      if (terminal) {
-        this.terminateSession(terminal.reason, terminal.message, terminal.waitingHandoff);
+      if (this.handleTerminalSignalingError(err)) {
         return;
       }
-
+      this.checkAuthLeaseExpiration();
       this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
     } finally {
       if (this.inFlightAbort === abort) {
@@ -1809,7 +1979,7 @@ export class MeetClient {
   }
 
   private createAndRegisterPeerLink(addedId: string): void {
-    if (!this.running || !this.coreRuntime || this.peerLinks.has(addedId)) return;
+    if (!this.running || this.authLeaseSuspended || !this.coreRuntime || this.peerLinks.has(addedId)) return;
     const role = this.coreRuntime.negotiationRole(this.localPeerId, addedId);
     const peerAbort = new AbortController();
     this.peerAbortControllers.set(addedId, peerAbort);
@@ -1829,8 +1999,12 @@ export class MeetClient {
           sendSignal: async (toPeerId, type, payload) => {
             await this.sendSignalWithRetry(toPeerId, type, payload);
           },
-          onRemoteStream: (peerId, stream) =>
-            this.events.onRemoteStream?.(peerId, stream),
+          onRemoteStream: (peerId, stream) => {
+            if (this.authLeaseSuspended) return;
+            this.registerRemoteStream(peerId, stream);
+            this.enforceReceiverMediaForPeer(peerId);
+            this.events.onRemoteStream?.(peerId, stream);
+          },
           onRemoteTrackEnded: (peerId, track) =>
             this.events.onRemoteTrackEnded?.(peerId, track),
           onRecoveryDeferredForIce: () => {
@@ -2100,8 +2274,57 @@ export class MeetClient {
     }
   }
 
+  private registerRemoteStream(peerId: string, stream: MediaStream): void {
+    let map = this.remoteStreamsByPeer.get(peerId);
+    if (!map) {
+      map = new Map<string, MediaStream>();
+      this.remoteStreamsByPeer.set(peerId, map);
+    }
+    map.set(stream.id, stream);
+  }
+
+  private enforceReceiverMediaForPeer(peerId: string): void {
+    const map = this.remoteStreamsByPeer.get(peerId);
+    if (!map || map.size === 0) return;
+
+    const audioAllowed = !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedAudio(peerId);
+    const cameraAllowed = !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedCamera(peerId);
+    const screenAllowed = !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedScreenShare(peerId);
+
+    const orderedStreams = Array.from(map.values());
+    for (let idx = 0; idx < orderedStreams.length; idx += 1) {
+      const st = orderedStreams[idx];
+      const declaredKind = this.remoteStreamKindById.get(st.id);
+
+      for (const at of st.getAudioTracks()) {
+        at.enabled = audioAllowed;
+      }
+
+      let allowVideo: boolean;
+      if (!cameraAllowed && !screenAllowed) {
+        allowVideo = false;
+      } else if (!cameraAllowed) {
+        allowVideo = declaredKind === "screen" && screenAllowed && orderedStreams.length > 1;
+      } else if (!screenAllowed) {
+        allowVideo = declaredKind !== "screen" && idx === 0;
+      } else {
+        allowVideo = true;
+      }
+
+      for (const vt of st.getVideoTracks()) {
+        vt.enabled = allowVideo;
+      }
+    }
+  }
+
+  private enforceReceiverMediaPolicies(): void {
+    for (const peerId of this.remoteStreamsByPeer.keys()) {
+      this.enforceReceiverMediaForPeer(peerId);
+    }
+  }
+
   private handleIncomingDcRaw(fromPeerId: string, raw: string): void {
-    if (!this.sessionCore) return;
+    if (!this.sessionCore || this.authLeaseSuspended) return;
     try {
       const msg = this.sessionCore.applyDcMessageFrom(fromPeerId, raw);
       if (msg.type === "chat") {
@@ -2112,6 +2335,8 @@ export class MeetClient {
       } else if (msg.type === "reaction") {
         this.events.onReaction?.(msg);
       } else if (msg.type === "stream_meta") {
+        this.remoteStreamKindById.set(msg.stream_id, msg.kind);
+        this.enforceReceiverMediaForPeer(fromPeerId);
         this.events.onStreamMeta?.(msg);
         this.events.onPeersChanged?.(this.getPeersSnapshot());
       } else if (msg.type === "signal_wake") {

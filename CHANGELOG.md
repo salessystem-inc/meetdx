@@ -4,6 +4,31 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.4 (2026-12-26)
+v0.6.3 徹底レビューで指摘された **P1 全 1 件・P2 全 6 件** をすべて根本修正し、会議管理機能の認可失効・世代管理・障害耐性を強化しました。
+
+### P1（重大）修正
+- **P1-01 管理サーバー通信断絶時の認可リース失効＆P2P 一時停止 (`src/rtc/meetClient.ts`, `server-php/api/SignalingService.php`, `src/App.tsx`)**:
+  - サーバー発行の `auth_lease_ttl_sec`（既定 25 秒）に基づく認可リースと監視ウォッチドッグを実装。認証済みサーバー応答が上限時間以上途絶えた場合、既存 PeerConnection・DataChannel・チャット・ファイル転送を Fail-Closed で停止し、復旧後はサーバーから最新権限を再取得して有効な参加者のみへ再接続（失効済み参加者へは再接続しない）。
+
+### P2（重要）修正
+- **P2-01 会議ポリシーと参加者情報の厳格な原子世代管理 (`src/rtc/meetingControlController.ts`, `src/rtc/meetClient.ts`, `server-php/api/SignalingService.php`)**:
+  - `applyServerSnapshot()` で改訂番号検証を `peerSnapshotsById` 更新より前に実施し、古い応答・`0`/欠落応答を完全に拒否。`MeetClient.applyAuthoritativeRoomState()` でも拒否時はロック状態や `reconcileRoomPeers()` を一切更新しないよう修正。
+  - サーバー側でも入室・退室・タイムアウト整理のすべてで `meeting_policy_revision` を単調増加させ、`poll` / `heartbeat` / `get_meeting_policy` を単一 SQLite スナップショットトランザクションで取得。
+- **P2-02 全員ミュート（自己解除許可）後の再ミュート防止 (`server-php/api/SignalingService.php`, `src/rtc/meetingControlController.ts`, `src/App.tsx`)**:
+  - `peers.audio_mute_epoch` / `unmute_request_epoch` / `camera_request_epoch` を追加し、1 回限りのミュート命令と継続的な自己解除禁止を完全分離。自己解除が許可されている場合は解除状態を維持し、新しいミュート命令時のみ再度ミュート。
+- **P2-03 プロトコル能力確認と受信側メディア制御 (`server-php/api/SignalingService.php`, `src/rtc/signalingClient.ts`, `src/rtc/meetingControlController.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**:
+  - `meeting_control_version: 2` の申告を導入し、厳格会議では非対応旧版クライアントを `426 CLIENT_UPGRADE_REQUIRED` で拒否。正常クライアントの受信側でも、権限違反の音声・カメラ・画面共有トラックを（`stream_meta` 偽装を含め）無効化。
+- **P2-04 待機室移動ハンドオフの全 API 共通処理と冪等再取得 (`server-php/api/SignalingService.php`, `server-php/api/index.php`, `src/rtc/meetClient.ts`)**:
+  - `executeMeetingControl`・`endMeeting`・`refreshMeetingPolicy` を含む全 API で `handleTerminalSignalingError()` を共通適用し、`peer_revocations` のハンドオフをクライアントの `waiting_status` / `ack_waiting_handoff` 到達まで冪等に再取得可能へ改善。
+- **P2-05 入室承認交換の冪等化・キャンセル枠解放・終端エラー分類 (`server-php/api/SignalingService.php`, `src/rtc/signalingClient.ts`, `src/rtc/meetingControlController.ts`, `src/App.tsx`)**:
+  - `redeem_admission` へ `idempotency_key` を追加して HTTP 応答消失時の安全な同一セッション再取得を実現（初回 heartbeat で待機トークンを永久破棄）。交換中キャンセル時の未確認参加枠解放、および `classifyWaitingRoomError()` による 401/403/404/409/410/426 の即時ポーリング停止を実装。
+- **P2-06 ホスト権限移譲・自動昇格後の安全なホスト復帰トークン (`server-php/api/SignalingService.php`, `src/rtc/meetingControlController.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**:
+  - 旧 `host_secret_hash` の永久失効を維持しつつ、新ホスト本人限定で期限付き（1 時間）・利用時自動ローテーション式の `host_recovery_token` を配布。
+
+### CI・回帰テスト拡充（代表 OS 計 354 件 / +17 件）
+- **PHP/SQLite 結合テスト（65 件 / +7 件）**・**Vitest ユニットテスト（229 件 / +9 件）**・**Playwright WebRTC E2E（14 件 / +1 件＋カメラ制限 E2E の実受信画素・トラック検証強化、実 coturn 強制 TURN 中継×会議管理 E2E 追加）**。
+
 ## v0.6.3 (2026-12-26)
 - **待機室承認期限切れレスポンス＆待機室移動 1 回限りハンドオフの修正 (`server-php/api/SignalingService.php`)**:
   - `cleanup()` / `waitingStatus()` / `redeemAdmission()` / `end_meeting` で待機申請を期限切れ・終了済みに更新する際、`waiting_token_hash` を空文字で消去せず保持することで、正規待機クライアントが `401 UNAUTHORIZED` ではなく明示的な `410 ADMISSION_EXPIRED` / `ended` 状態を受け取れるよう修正（単回消費 `redeemed` と `cancelled` では従来どおりハッシュを即時破棄）。

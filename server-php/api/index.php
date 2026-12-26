@@ -37,7 +37,7 @@ try {
             $limiter->enforce('create_room', 20, 600);
             $body = meetdx_read_json_body();
             $meetingOpts = is_array($body['meeting_options'] ?? null) ? $body['meeting_options'] : [];
-            foreach (['waiting_room_enabled', 'mute_on_entry', 'screen_share_permission', 'chat_permission', 'camera_permission', 'self_unmute_allowed'] as $optKey) {
+            foreach (['waiting_room_enabled', 'mute_on_entry', 'screen_share_permission', 'chat_permission', 'camera_permission', 'self_unmute_allowed', 'require_meeting_control_protocol'] as $optKey) {
                 if (array_key_exists($optKey, $body) && !array_key_exists($optKey, $meetingOpts)) {
                     $meetingOpts[$optKey] = $body[$optKey];
                 }
@@ -63,7 +63,9 @@ try {
                 roomId: (string) ($body['room_id'] ?? ''),
                 displayName: (string) ($body['display_name'] ?? ''),
                 passcode: isset($body['passcode']) ? (string) $body['passcode'] : null,
-                hostSecret: isset($body['host_secret']) ? (string) $body['host_secret'] : null
+                hostSecret: isset($body['host_secret']) ? (string) $body['host_secret'] : null,
+                now: null,
+                clientCapabilities: is_array($body['client_capabilities'] ?? null) ? $body['client_capabilities'] : null
             );
             meetdx_json_response($res);
 
@@ -90,6 +92,18 @@ try {
             );
             meetdx_json_response($res);
 
+        case 'ack_waiting_handoff':
+            if ($method !== 'POST') {
+                throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
+            }
+            $body = meetdx_read_json_body();
+            $res = $service->ackWaitingHandoff(
+                roomId: (string) ($body['room_id'] ?? ''),
+                requestId: (string) ($body['request_id'] ?? ''),
+                waitingToken: meetdx_extract_bearer_token()
+            );
+            meetdx_json_response($res);
+
         case 'redeem_admission':
             if ($method !== 'POST') {
                 throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
@@ -99,7 +113,10 @@ try {
             $res = $service->redeemAdmission(
                 roomId: (string) ($body['room_id'] ?? ''),
                 requestId: (string) ($body['request_id'] ?? ''),
-                waitingToken: meetdx_extract_bearer_token()
+                waitingToken: meetdx_extract_bearer_token(),
+                now: null,
+                idempotencyKey: isset($body['idempotency_key']) ? (string) $body['idempotency_key'] : null,
+                clientCapabilities: is_array($body['client_capabilities'] ?? null) ? $body['client_capabilities'] : null
             );
             meetdx_json_response($res);
 

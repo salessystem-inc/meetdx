@@ -4,6 +4,23 @@
 
 # Changelog
 
+## v0.6.4 (2026-12-26)
+Resolved all **1 P1 and 6 P2 findings** from the v0.6.3 thorough review, hardening Meeting Control authorization revocation, monotonic state snapshots, media enforcement, and fault-tolerant session transitions.
+
+### P1 Fix
+- **P1-01 Authorization Lease & Fail-Closed P2P Suspension (`src/rtc/meetClient.ts`, `server-php/api/SignalingService.php`, `src/App.tsx`)**: Added server-configured authorization lease (`auth_lease_ttl_sec`, default 25s) and watchdog in `MeetClient`. When control-plane communication fails past the lease TTL, all PeerLinks/DataChannels close fail-closed and chat/media pause; upon recovery, only server-verified authorized peers reconnect (never revoked peers).
+
+### P2 Fixes
+- **P2-01 Atomic Revision-Gated Policy & Peer Snapshots (`src/rtc/meetingControlController.ts`, `src/rtc/meetClient.ts`, `server-php/api/SignalingService.php`)**: Validated revision monotonicity *before* mutating `peerSnapshotsById` or calling `reconcileRoomPeers()`, rejected missing/`0` revisions once positive, bumped `meeting_policy_revision` on join/leave/cleanup, and executed read snapshots inside a single SQLite `BEGIN DEFERRED` transaction.
+- **P2-02 Prevent Re-Mute After Allowed Self-Unmute (`SignalingService.php`, `meetingControlController.ts`, `App.tsx`)**: Introduced `audio_mute_epoch` / `unmute_request_epoch` / `camera_request_epoch` to separate one-shot mute commands from persistent `self_unmute_allowed = false`.
+- **P2-03 Protocol Capability Check & Receiver-Side Media Enforcement (`SignalingService.php`, `signalingClient.ts`, `meetingControlController.ts`, `meetClient.ts`, `App.tsx`)**: Added `meeting_control_version: 2` (`426 CLIENT_UPGRADE_REQUIRED` for legacy clients on strict rooms) and enforced remote audio/camera/screen-share restrictions directly on received tracks and UI tiles.
+- **P2-04 Universal `MOVED_TO_WAITING_ROOM` Handling & Idempotent Handoff (`SignalingService.php`, `index.php`, `meetClient.ts`)**: Unified terminal error handling across all authenticated APIs (`executeMeetingControl`, `endMeeting`, `refreshMeetingPolicy`, etc.) and kept handoff re-fetchable until confirmed via `waiting_status` / `ack_waiting_handoff`.
+- **P2-05 Idempotent `redeem_admission`, Cancel Slot Release & Terminal Polling Classification (`SignalingService.php`, `signalingClient.ts`, `meetingControlController.ts`, `App.tsx`)**: Added `idempotency_key` for safe dropped-response recovery without duplicate peers, slot cleanup on `cancel_join`, and `classifyWaitingRoomError()` to halt polling on 401/403/404/409/410/426 errors.
+- **P2-06 Private Rotating Host Recovery Token (`SignalingService.php`, `meetingControlController.ts`, `meetClient.ts`, `App.tsx`)**: Issued an expiring (1h) rotating `host_recovery_token` exclusively to newly transferred or auto-promoted hosts while keeping the old `host_secret_hash` permanently revoked.
+
+### CI & Regression Tests (354 Representative-OS Tests / +17)
+- **PHP/SQLite (65 / +7)**, **Vitest (229 / +9)**, and **Playwright WebRTC E2E (14 / +1 + real remote video pixel/track verification on camera restriction + real coturn Forced-TURN Meeting Control E2E)**.
+
 ## v0.6.3 (2026-12-26)
 - **Fix Waiting Room expiry error reporting & atomic one-time `MOVED_TO_WAITING_ROOM` handoff (`server-php/api/SignalingService.php`)**:
   - Preserved `waiting_token_hash` when marking waiting requests `expired` or `MEETING_ENDED` so legitimate waiting clients receive explicit `410 ADMISSION_EXPIRED` / `ended` responses instead of `401 UNAUTHORIZED` (while still burning the hash immediately on single-use `redeemed` and `cancelled`).
