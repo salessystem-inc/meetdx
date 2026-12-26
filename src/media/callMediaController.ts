@@ -633,7 +633,7 @@ export class CallMediaController {
     } catch (err) {
       this.clearTrackedPartialsForOp(myOpId, null);
       if (this.lobbyAbort === myAbort) this.lobbyAbort = null;
-      if (this.getLobbySeq() === mySeq && this.getPhase() === "lobby") {
+      if (this.getLobbySeq() === myLobbySeq && this.getPhase() === "lobby") {
         this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
       }
       return null;

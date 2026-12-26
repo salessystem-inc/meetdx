@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.24 (2026-12-26)
+- **Fix variable typo (TS2304) in `CallMediaController.requestLobbyPreview()` (`src/media/callMediaController.ts`)**: Replaced undefined `mySeq` with `myLobbySeq` in the lobby preview error handler.
+
 ## v0.5.23 (2026-12-26)
 Completed v0.5 async state management for recording and device recovery by resolving both remaining P2 issues from the v0.5.22 review (unified epoch-keyed stop tracking for cancelled starts & bounded `getUserMedia` timeout with immediate switch-queue recovery).
 
