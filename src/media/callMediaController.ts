@@ -1065,7 +1065,7 @@ export class CallMediaController {
     ) {
       this.cameraVideoRepublishNeeded = false;
       void this.republishCameraStreamAfterRestriction(
-        this.epoch,
+        this.callEpoch,
         this.activeClient,
         this.activeStream
       );
@@ -1074,7 +1074,7 @@ export class CallMediaController {
 
   private async republishCameraStreamAfterRestriction(
     myEpoch: number,
-    myClient: CallMediaClientAdapter,
+    myClient: MediaTrackClientAdapter,
     rawStream: MediaStream
   ): Promise<void> {
     try {

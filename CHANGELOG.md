@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.7 (2026-12-26)
+- **`CallMediaController` 型・プロパティ名タイポ（TS2339 / TS2304）の修正 (`src/media/callMediaController.ts`)**: `setVideoMuted()` 内の `this.epoch` を `this.callEpoch` へ、`republishCameraStreamAfterRestriction()` の引数型 `CallMediaClientAdapter` を正しい `MediaTrackClientAdapter` へ修正。
+
 ## v0.6.6 (2026-12-26)
 - **カメラ制限解除後の明示カメラ ON で WebRTC 映像送信トラックを再接続する修正 (`src/media/callMediaController.ts`, `src/media/callMediaController.test.ts`)**:
   - ホストによるカメラ制限適用時、`MeetClient.setCameraPolicyAllowed(false)` が送信用クローンを停止し `RTCRtpSender.replaceTrack(null)` で送信を遮断していたため、制限解除後に参加者が明示的にカメラ ON しても `tr.enabled = true` のみでは相手側へ映像フレームが復帰しない不具合（強化 E2E の実画素検証で検出）を修正。

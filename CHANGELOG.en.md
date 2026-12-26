@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.6.7 (2026-12-26)
+- **Fix `CallMediaController` property & type typos (TS2339 / TS2304) (`src/media/callMediaController.ts`)**: Replaced `this.epoch` with `this.callEpoch` and `CallMediaClientAdapter` with `MediaTrackClientAdapter` in `republishCameraStreamAfterRestriction()`.
+
 ## v0.6.6 (2026-12-26)
 - **Republish outbound WebRTC camera track on explicit Camera ON after restriction lift (`src/media/callMediaController.ts`, `src/media/callMediaController.test.ts`)**:
   - Fixed a real sender-side bug caught by the strengthened remote pixel E2E test: when a host restricted a participant's camera, `MeetClient.setCameraPolicyAllowed(false)` halted the `RTCRtpSender` via `replaceTrack(null)` and stopped raw transmit clones, so toggling `tr.enabled = true` later did not resume remote video frames.
