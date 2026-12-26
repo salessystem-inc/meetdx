@@ -17,15 +17,19 @@ import type {
   IceTransportPolicyMode,
   IncomingSignal,
   JoinRoomResponse,
-  NetworkPolicyPublic,
   LocalMediaFlags,
+  MeetingControlSnapshot,
+  MovedToWaitingRoomHandoff,
+  NetworkPolicyPublic,
   PeerRole,
   PeerSnapshot,
   PeerState,
   PeerTelemetry,
   PollCadence,
+  RoomControlResponse,
   SessionTerminationReason,
   StreamKind,
+  WaitingRoomRequest,
 } from "./types";
 
 const SIGNALING_GRACE_MS = 6000;

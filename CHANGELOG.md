@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.2 (2026-12-26)
+- **TypeScript 型チェックエラー（TS2448 / TS2454 / TS2345 / TS2304）の修正 (`src/App.tsx`, `src/rtc/meetClient.ts`, `src/rtc/meetingControlController.test.ts`)**:
+  - `src/App.tsx` の `sidebarOpenRef` / `sidebarTabRef` 同期代入を宣言直後へ移動し、誤って `useEffect` 内に入っていた `<WaitingRoomScreen>` 早期 return をレンダー本体 `if (!inCall)` 直前へ修正。
+  - `src/rtc/meetClient.ts` の `./types` インポートへ `MeetingControlSnapshot`, `MovedToWaitingRoomHandoff`, `RoomControlResponse`, `WaitingRoomRequest` を追加し、`src/rtc/meetingControlController.test.ts` の `ActiveScreenShare` モックへ必須プロパティ `isNative: false` を追加。
+- **PHP 結合テストのヘルパー参照修正 (`server-php/tests/run_tests.php`)**: v0.6.0 追加テスト 8 件で未定義の `make_test_db()` を呼んでいた箇所を、`run_test()` 注入の `SignalingService $svc` および独立一時 SQLite（レガシーマイグレーション検証用）へ修正。
+
 ## v0.6.1 (2026-12-26)
 - **Rust Core コンパイルエラー（E0004 / E0308 / E0599）の修正 (`crates/meetdx-core/src/state.rs`)**: `apply_dc_message()` の `match` 式へ `DataChannelMessage::ControlSync { .. }` アームを追加し、テスト `cohost_role_and_control_sync_roundtrip` の `RoomState::new()` 引数（`String`）および `peers_snapshot()` 呼び出しを修正。
 - **TypeScript 型整合の先行修正 (`src/rtc/signalingClient.ts`, `src/rtc/meetClient.test.ts`, `src/components/MeetingControlPanels.tsx`)**: `SignalingClient` の v0.6 Meeting Control API（`requestJoin`, `waitingStatus`, `cancelJoin`, `redeemAdmission`, `getMeetingPolicy`, `leaveRoom` 移譲対応, `roomControl` 拡張コマンド）を `signal` / `timeoutMs` 対応で反映し、`SignalingHttpError` の引数順序および参加者パネルの `youSuffix` キー参照を修正。

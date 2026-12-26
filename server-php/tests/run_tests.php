@@ -2640,9 +2640,7 @@ run_test('v0.4.12 P2-05 (2/2): valid authenticated static TURN entry succeeds in
 // v0.6.0 Meeting Control Security, Waiting Room, RBAC & Migration Tests (+8)
 // ============================================================================
 
-run_test('v0.6.0 Waiting Room isolates waiting_token from meeting APIs and enforces single-use redeemAdmission', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $svc = new SignalingService($pdo, $cfg);
+run_test('v0.6.0 Waiting Room isolates waiting_token from meeting APIs and enforces single-use redeemAdmission', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Waiting Room Test', null, 8, null, 1000, ['waiting_room_enabled' => true]);
     assert_true($room['waiting_room_enabled'] === true, 'waiting_room_enabled returned true');
@@ -2699,9 +2697,7 @@ run_test('v0.6.0 Waiting Room isolates waiting_token from meeting APIs and enfor
     assert_true($replayBlocked, 'single-use waiting token replay rejected');
 }, $passed, $failed);
 
-run_test('v0.6.0 Waiting Room enforces deny, max_peers cap on approve_all, lock override, and approval expiry', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $svc = new SignalingService($pdo, $cfg);
+run_test('v0.6.0 Waiting Room enforces deny, max_peers cap on approve_all, lock override, and approval expiry', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Cap Room', null, 2, null, 2000, ['waiting_room_enabled' => true]);
     $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 2001);
@@ -2733,9 +2729,7 @@ run_test('v0.6.0 Waiting Room enforces deny, max_peers cap on approve_all, lock 
     assert_true($expFailed, 'approval expired after 60 seconds');
 }, $passed, $failed);
 
-run_test('v0.6.0 Co-host RBAC allows moderating participants while blocking Host/Co-host moderation and host-only commands', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $svc = new SignalingService($pdo, $cfg);
+run_test('v0.6.0 Co-host RBAC allows moderating participants while blocking Host/Co-host moderation and host-only commands', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('RBAC Room', null, 8, null, 3000, ['waiting_room_enabled' => false]);
     $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 3001);
@@ -2775,9 +2769,7 @@ run_test('v0.6.0 Co-host RBAC allows moderating participants while blocking Host
     }
 }, $passed, $failed);
 
-run_test('v0.6.0 Host Transfer atomically updates roles, revokes old host_secret, and prevents duplicate hosts', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $svc = new SignalingService($pdo, $cfg);
+run_test('v0.6.0 Host Transfer atomically updates roles, revokes old host_secret, and prevents duplicate hosts', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Transfer Room', null, 8, null, 4000);
     $oldSecret = $room['host_secret'];
@@ -2808,9 +2800,7 @@ run_test('v0.6.0 Host Transfer atomically updates roles, revokes old host_secret
     assert_true($secretRevoked, 'old host_secret rejected after transfer');
 }, $passed, $failed);
 
-run_test('v0.6.0 Mute All, Ask Unmute, Camera/Screen/Chat permissions & monotonic meeting_policy_revision', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $svc = new SignalingService($pdo, $cfg);
+run_test('v0.6.0 Mute All, Ask Unmute, Camera/Screen/Chat permissions & monotonic meeting_policy_revision', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Policy Room', null, 8, null, 5000);
     $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 5001);
@@ -2840,9 +2830,7 @@ run_test('v0.6.0 Mute All, Ask Unmute, Camera/Screen/Chat permissions & monotoni
     assert_same(true, $pPol2['meeting_control']['self_permissions']['can_screen_share'], 'individual screen share granted');
 }, $passed, $failed);
 
-run_test('v0.6.0 move_to_waiting_room revokes peer session, hands off new waiting_token once, and allows re-admission', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $svc = new SignalingService($pdo, $cfg);
+run_test('v0.6.0 move_to_waiting_room revokes peer session, hands off new waiting_token once, and allows re-admission', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Move Wait Room', null, 8, null, 6000);
     $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 6001);
@@ -2874,9 +2862,7 @@ run_test('v0.6.0 move_to_waiting_room revokes peer session, hands off new waitin
     assert_true($re['peer_id'] !== $p1['peer_id'], 'brand new peer_id issued on re-admission');
 }, $passed, $failed);
 
-run_test('v0.6.0 end_meeting revokes all sessions and waiting approvals and blocks re-entry with MEETING_ENDED', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $svc = new SignalingService($pdo, $cfg);
+run_test('v0.6.0 end_meeting revokes all sessions and waiting approvals and blocks re-entry with MEETING_ENDED', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('End Room', null, 8, null, 7000, ['waiting_room_enabled' => true]);
     $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 7001);
@@ -2903,19 +2889,35 @@ run_test('v0.6.0 end_meeting revokes all sessions and waiting approvals and bloc
     assert_true($joinBlocked, 'new join blocked with MEETING_ENDED');
 }, $passed, $failed);
 
-run_test('v0.6.0 non-destructive SQLite schema migration preserves legacy v0.5.x rooms and runs idempotently', function (): void {
-    [$pdo, $cfg] = make_test_db();
-    $pdo->exec('CREATE TABLE rooms (room_id TEXT PRIMARY KEY, title TEXT NOT NULL, passcode_hash TEXT, host_secret_hash TEXT NOT NULL, max_peers INTEGER NOT NULL DEFAULT 8, mode TEXT NOT NULL DEFAULT \'p2p\', locked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL)');
-    $pdo->exec('CREATE TABLE peers (peer_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, display_name TEXT NOT NULL, role TEXT NOT NULL DEFAULT \'participant\', token_hash TEXT NOT NULL, joined_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)');
-    $pdo->exec("INSERT INTO rooms VALUES ('leg-1234', 'Legacy Room', NULL, 'abc', 8, 'p2p', 0, 1000, 1000)");
+run_test('v0.6.0 non-destructive SQLite schema migration preserves legacy v0.5.x rooms and runs idempotently', function (SignalingService $_unused): void {
+    $legacyDb = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'meetdx_legacy_v05_' . bin2hex(random_bytes(6)) . '.sqlite';
+    $cfg = meetdx_load_config(dirname(__DIR__));
+    $cfg['db_path'] = $legacyDb;
+    $legacyPdo = null;
+    try {
+        $legacyPdo = new PDO('sqlite:' . $legacyDb);
+        $legacyPdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $legacyPdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+        $legacyPdo->exec('PRAGMA foreign_keys = ON;');
+        $legacyPdo->exec('CREATE TABLE rooms (room_id TEXT PRIMARY KEY, title TEXT NOT NULL, passcode_hash TEXT, host_secret_hash TEXT NOT NULL, max_peers INTEGER NOT NULL DEFAULT 8, mode TEXT NOT NULL DEFAULT \'p2p\', locked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL)');
+        $legacyPdo->exec('CREATE TABLE peers (peer_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, display_name TEXT NOT NULL, role TEXT NOT NULL DEFAULT \'participant\', token_hash TEXT NOT NULL, joined_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)');
+        $legacyPdo->exec("INSERT INTO rooms VALUES ('leg-1234', 'Legacy Room', NULL, 'abc', 8, 'p2p', 0, 1000, 1000)");
 
-    $svc1 = new SignalingService($pdo, $cfg);
-    $svc2 = new SignalingService($pdo, $cfg);
-    $info = $svc2->getRoomInfo('leg-1234', 1005);
-    assert_same('Legacy Room', $info['title'], 'legacy room preserved intact');
-    assert_same(false, $info['waiting_room_enabled'], 'legacy room waiting_room_enabled defaults safely to false');
-    assert_same('active', $info['meeting_status'], 'legacy room meeting_status defaults to active');
-    unset($svc1);
+        $svc1 = new SignalingService($legacyPdo, $cfg);
+        $svc2 = new SignalingService($legacyPdo, $cfg);
+        $info = $svc2->getRoomInfo('leg-1234', 1005);
+        assert_same('Legacy Room', $info['title'], 'legacy room preserved intact');
+        assert_same(false, $info['waiting_room_enabled'], 'legacy room waiting_room_enabled defaults safely to false');
+        assert_same('active', $info['meeting_status'], 'legacy room meeting_status defaults to active');
+        unset($svc1, $svc2);
+    } finally {
+        $legacyPdo = null;
+        foreach ([$legacyDb, $legacyDb . '-wal', $legacyDb . '-shm'] as $f) {
+            if (is_file($f)) {
+                @unlink($f);
+            }
+        }
+    }
 }, $passed, $failed);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);

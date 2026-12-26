@@ -294,8 +294,6 @@ export const App: React.FC = () => {
   const [langRevision, setLangRevision] = useState(0);
   const [theme, setTheme] = useState<ThemeMode>(() => detectInitialTheme());
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  sidebarOpenRef.current = sidebarOpen;
-  sidebarTabRef.current = sidebarTab;
   const [inviteCopied, setInviteCopied] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const t = useCallback(
@@ -364,6 +362,8 @@ export const App: React.FC = () => {
   meetingControlRef.current = meetingControl;
   const sidebarOpenRef = useRef(false);
   const sidebarTabRef = useRef<"chat" | "participants">("chat");
+  sidebarOpenRef.current = sidebarOpen;
+  sidebarTabRef.current = sidebarTab;
   const [cadence, setCadence] = useState<PollCadence>("fast_signaling");
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream[]>>({});
   const [streamKinds, setStreamKinds] = useState<Record<string, StreamKind>>({});
@@ -875,22 +875,7 @@ export const App: React.FC = () => {
   }, [theme]);
 
   useEffect(() => {
-    if (!inCall && waitingSession) {
-    return (
-      <WaitingRoomScreen
-        roomId={waitingSession.roomId}
-        roomTitle={waitingSession.title}
-        displayName={displayName}
-        localPreviewStream={effectiveLocalCameraStream}
-        statusMessage={waitingSession.statusMessage}
-        terminalError={waitingSession.terminalError}
-        t={t}
-        onCancel={() => void handleCancelWaitingRoom()}
-      />
-    );
-  }
-
-  if (!inCall) {
+    if (!inCall) {
       setCallSeconds(0);
       return;
     }
@@ -2259,6 +2244,21 @@ export const App: React.FC = () => {
       )}
     </>
   );
+
+  if (!inCall && waitingSession) {
+    return (
+      <WaitingRoomScreen
+        roomId={waitingSession.roomId}
+        roomTitle={waitingSession.title}
+        displayName={displayName}
+        localPreviewStream={effectiveLocalCameraStream}
+        statusMessage={waitingSession.statusMessage}
+        terminalError={waitingSession.terminalError}
+        t={t}
+        onCancel={() => void handleCancelWaitingRoom()}
+      />
+    );
+  }
 
   if (!inCall) {
     return (

@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.6.2 (2026-12-26)
+- **Fix TypeScript typecheck errors (`src/App.tsx`, `src/rtc/meetClient.ts`, `src/rtc/meetingControlController.test.ts`)**: Moved `sidebarOpenRef`/`sidebarTabRef` assignments below their declarations, relocated `<WaitingRoomScreen>` early return from `useEffect` to the component render path before `if (!inCall)`, added missing v0.6 type imports in `meetClient.ts`, and added `isNative: false` to the `ActiveScreenShare` mock in `meetingControlController.test.ts`.
+- **Fix PHP integration test helper calls (`server-php/tests/run_tests.php`)**: Replaced undefined `make_test_db()` calls across the 8 v0.6.0 tests with the `SignalingService $svc` parameter injected by `run_test()` (and an isolated temporary SQLite DB with cleanup for the legacy v0.5 migration test).
+
 ## v0.6.1 (2026-12-26)
 - **Fix Rust Core compile errors (E0004 / E0308 / E0599) (`crates/meetdx-core/src/state.rs`)**: Covered `DataChannelMessage::ControlSync { .. }` in `apply_dc_message()` and fixed `RoomState::new()` `String` arguments and `peers_snapshot()` call in `cohost_role_and_control_sync_roundtrip`.
 - **Proactive TypeScript typecheck fixes (`src/rtc/signalingClient.ts`, `src/rtc/meetClient.test.ts`, `src/components/MeetingControlPanels.tsx`)**: Completed v0.6 Meeting Control methods in `SignalingClient` (`requestJoin`, `waitingStatus`, `cancelJoin`, `redeemAdmission`, `getMeetingPolicy`, `leaveRoom` transfer support, extended `roomControl`), fixed `SignalingHttpError` constructor argument order in tests, and aligned `youSuffix` i18n key in `MeetingControlPanels`.

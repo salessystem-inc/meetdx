@@ -149,6 +149,7 @@ describe("MeetingControlController & ScreenShare Policy (v0.6.0)", () => {
     const lateHandleStop = vi.fn(async () => {});
     const lateShare = {
       id: "sh-late",
+      isNative: false,
       stream: {
         id: "st-late",
         getTracks: () => [{ kind: "video", id: "sv-1", stop: lateTrackStop }],
