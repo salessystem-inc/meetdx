@@ -1175,4 +1175,76 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
 
     ctrl.dispose();
   });
+  it("P2-01 (v0.5.20): doesHoldReferenceStream & findActiveHoldForStream match actual recorded tracks and ignore unrelated intermediate streams", async () => {
+    const tA = { kind: "audio", id: "rec-track-a" } as unknown as MediaStreamTrack;
+    const tB = { kind: "audio", id: "inter-track-b" } as unknown as MediaStreamTrack;
+    const streamA = { id: "stream-a", getTracks: () => [tA] } as unknown as MediaStream;
+    const streamAWrapper = { id: "stream-a-snap", getTracks: () => [tA] } as unknown as MediaStream;
+    const streamB = { id: "stream-b", getTracks: () => [tB] } as unknown as MediaStream;
+
+    const ctrl = new RecordingController(
+      {},
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-ref-test",
+          stop: async () => ({ outcome: "saved", recordingId: "rec-ref-test", location: "/tmp/ref.webm", totalBytes: 512 }),
+        }),
+      }
+    );
+
+    await ctrl.toggle({ roomId: "r-ref", targetStream: streamA, sourceKind: "camera", getCallEpoch: () => 1 });
+    const holdKey = ctrl.findActiveHoldForStream(streamA);
+    expect(holdKey).toBeTruthy();
+    expect(ctrl.doesHoldReferenceStream(holdKey!, streamA)).toBe(true);
+    expect(ctrl.doesHoldReferenceStream(holdKey!, streamAWrapper)).toBe(true);
+    expect(ctrl.doesHoldReferenceStream(holdKey!, streamB)).toBe(false);
+    expect(ctrl.findActiveHoldForStream(streamB)).toBeNull();
+
+    // After stopping, hold is released and no stream is referenced
+    await ctrl.toggle({ roomId: "r-ref", targetStream: null, getCallEpoch: () => 1 });
+    expect(ctrl.doesHoldReferenceStream(holdKey!, streamA)).toBe(false);
+    expect(ctrl.findActiveHoldForStream(streamA)).toBeNull();
+    ctrl.dispose();
+  });
+
+  it("P2-02 (v0.5.20): canStartCameraRecording blocks new camera start while switching devices, allows screen start, and ALWAYS allows stopping an active recording", async () => {
+    let devicesSwitching = true;
+    const ctrl = new RecordingController(
+      {},
+      {
+        isNativeRuntime: () => true,
+        canStartCameraRecording: () =>
+          devicesSwitching ? { allowed: false, reason: "Devices switching" } : { allowed: true },
+        startRecording: async () => ({
+          id: "rec-mutex",
+          stop: async () => ({ outcome: "saved", recordingId: "rec-mutex", location: "/tmp/m.webm", totalBytes: 256 }),
+        }),
+      }
+    );
+
+    const dummyStream = { id: "cam-s", getTracks: () => [] } as unknown as MediaStream;
+
+    // 1. Camera start blocked while switching devices
+    await expect(
+      ctrl.toggle({ roomId: "r-mx", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 })
+    ).rejects.toThrow("Devices switching");
+    expect(ctrl.currentPhase).toBe("idle");
+
+    // 2. Screen recording start is unaffected
+    const scrStart = await ctrl.toggle({ roomId: "r-mx", targetStream: dummyStream, sourceKind: "screen", getCallEpoch: () => 1 });
+    expect(scrStart.kind).toBe("started");
+    await ctrl.toggle({ roomId: "r-mx", targetStream: null, getCallEpoch: () => 1 });
+
+    // 3. Once switching ends, camera recording starts; if switching begins again, STOP is STILL allowed!
+    devicesSwitching = false;
+    const camStart = await ctrl.toggle({ roomId: "r-mx", targetStream: dummyStream, sourceKind: "camera", getCallEpoch: () => 1 });
+    expect(camStart.kind).toBe("started");
+
+    devicesSwitching = true;
+    const camStop = await ctrl.toggle({ roomId: "r-mx", targetStream: null, getCallEpoch: () => 1 });
+    expect(camStop.kind).toBe("stopped");
+    expect(ctrl.currentPhase).toBe("idle");
+    ctrl.dispose();
+  });
 });

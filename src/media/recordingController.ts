@@ -77,6 +77,8 @@ export interface RecordingControllerDeps {
   maxRetainedWebRecordingBytes?: number;
   /** Override for runtime detection in unit tests */
   isNativeRuntime?: () => boolean;
+  /** P2-02 (v0.5.20): Mutual-exclusion guard preventing new camera recording start while devices are switching */
+  canStartCameraRecording?: () => boolean | { allowed: boolean; reason?: string };
 }
 
 export type ToggleRecordingResult =
@@ -197,6 +199,7 @@ export class RecordingController {
   private readonly maxRetainedWebRecordings: number;
   private readonly maxTotalWebRecordingBytes: number;
   private readonly isNativeRuntimeFn: () => boolean;
+  private readonly canStartCameraRecordingFn?: () => boolean | { allowed: boolean; reason?: string };
 
   private phase: RecordingPhase = "idle";
   private activeSourceKind: RecordingSourceKind | null = null;
@@ -207,6 +210,8 @@ export class RecordingController {
   private lastCancelledStartOutput: RecordingStopOutput | null = null;
   private resolvedHoldKeys = new Set<string>();
   private resolvedHoldKeyOrder: string[] = [];
+  /** P2-01 (v0.5.20): Actual stream & track references owned by each unresolved recording holdKey */
+  private heldResourcesByKey = new Map<string, { streams: Set<MediaStream>; tracks: Set<MediaStreamTrack>; trackIds: Set<string> }>();
   private activeRec: ActiveLocalRecording | null = null;
   private activeReservationKey: string | null = null;
   private recordingEpoch = 0;
@@ -247,6 +252,7 @@ export class RecordingController {
       deps.maxRetainedWebRecordingBytes ?? DEFAULT_MAX_WEB_RECORDING_BYTES
     );
     this.isNativeRuntimeFn = deps.isNativeRuntime ?? isTauriRuntime;
+    this.canStartCameraRecordingFn = deps.canStartCameraRecording;
 
     this.restorePersistedPendingSalvages();
   }
@@ -319,6 +325,7 @@ export class RecordingController {
     roomId: string;
     targetStream: MediaStream | null;
     sourceKind?: RecordingSourceKind;
+    associatedRawStream?: MediaStream | null;
     getCallEpoch: () => number;
     options?: StartRecordingOptions;
   }): Promise<ToggleRecordingResult> {
@@ -423,6 +430,19 @@ export class RecordingController {
       }
     }
 
+    const requestedSourceKind: RecordingSourceKind = params.sourceKind ?? "camera";
+    if (requestedSourceKind === "camera" && this.canStartCameraRecordingFn) {
+      const verdict = this.canStartCameraRecordingFn();
+      const allowed = typeof verdict === "boolean" ? verdict : verdict.allowed;
+      if (!allowed) {
+        const msg =
+          typeof verdict === "object" && verdict.reason
+            ? verdict.reason
+            : "Cannot start camera recording while camera or microphone devices are switching. Please try again in a moment.";
+        throw new Error(msg);
+      }
+    }
+
     if (!params.targetStream) {
       throw new Error("No active video or screen stream to record.");
     }
@@ -460,7 +480,11 @@ export class RecordingController {
     this.cancelledStartEpoch = null;
     this.detachedStopEpoch = null;
     this.lastCancelledStartOutput = null;
-    this.setSourceKind(params.sourceKind ?? "camera");
+    this.registerHoldStreamResources(this.holdKeyForEpoch(myRecEpoch), [
+      params.targetStream,
+      params.associatedRawStream,
+    ]);
+    this.setSourceKind(requestedSourceKind);
     this.setPhase("starting");
 
     let resolveStartDone!: () => void;
@@ -1176,6 +1200,7 @@ export class RecordingController {
       }
     }
     this.pendingSalvages.clear();
+    this.heldResourcesByKey.clear();
     this.releaseAllRetainedRecordings();
   }
 
@@ -1354,7 +1379,60 @@ export class RecordingController {
     return this.resolvedHoldKeys.has(holdKey);
   }
 
+  private registerHoldStreamResources(holdKey: string, streams: Array<MediaStream | null | undefined>): void {
+    let rec = this.heldResourcesByKey.get(holdKey);
+    if (!rec) {
+      rec = { streams: new Set(), tracks: new Set(), trackIds: new Set() };
+      this.heldResourcesByKey.set(holdKey, rec);
+    }
+    for (const st of streams) {
+      if (!st) continue;
+      rec.streams.add(st);
+      if (typeof st.getTracks === "function") {
+        for (const tr of st.getTracks()) {
+          rec.tracks.add(tr);
+          if (tr.id) rec.trackIds.add(tr.id);
+        }
+      }
+    }
+  }
+
+  /**
+   * P2-01 (v0.5.20): Returns true iff the unresolved recording identified by `holdKey`
+   * actually references `stream` or any of its tracks. Intermediate streams acquired during
+   * subsequent device recoveries return `false` so they can be disposed immediately without
+   * disturbing the original recording stream!
+   */
+  public doesHoldReferenceStream(holdKey: string, stream: MediaStream | null): boolean {
+    if (!stream || this.resolvedHoldKeys.has(holdKey)) return false;
+    const rec = this.heldResourcesByKey.get(holdKey);
+    if (!rec) return false;
+    if (rec.streams.has(stream)) return true;
+    if (typeof stream.getTracks === "function") {
+      for (const tr of stream.getTracks()) {
+        if (rec.tracks.has(tr)) return true;
+        if (tr.id && rec.trackIds.has(tr.id)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * P2-01 & P2-02 (v0.5.20): Searches all unresolved recording holds (including a recording that
+   * may have started mid-device-switch) to determine whether `stream` is still needed by any recording.
+   */
+  public findActiveHoldForStream(stream: MediaStream | null): string | null {
+    if (!stream) return null;
+    for (const holdKey of this.heldResourcesByKey.keys()) {
+      if (this.doesHoldReferenceStream(holdKey, stream)) {
+        return holdKey;
+      }
+    }
+    return null;
+  }
+
   private markHoldReleased(holdKey: string): void {
+    this.heldResourcesByKey.delete(holdKey);
     if (this.resolvedHoldKeys.has(holdKey)) return;
     while (this.resolvedHoldKeyOrder.length >= MAX_NOTIFIED_TERMINAL_IDS) {
       const oldest = this.resolvedHoldKeyOrder.shift();

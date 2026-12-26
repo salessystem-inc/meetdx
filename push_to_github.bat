@@ -299,6 +299,7 @@ echo  Commit       : %HEAD_SHA%
 echo  CI Actions   : https://github.com/%REPO_SLUG%/actions/workflows/ci.yml
 echo  Release Job  : https://github.com/%REPO_SLUG%/actions/workflows/release.yml
 echo  Release Page : https://github.com/%REPO_SLUG%/releases/tag/%TAG%
+echo  Official ZIP : https://github.com/%REPO_SLUG%/releases/download/%TAG%/MeetDX_%TAG%_Source.zip
 echo --------------------------------------------------------------------
 echo  P2-01 Safe Flow: GitHub Actions runs ALL 10 CI jobs first.
 echo  ONLY after CI passes 10/10, release.yml automatically creates tag
@@ -319,6 +320,7 @@ echo.
 echo ====================================================================
 echo  [SUCCESS] MeetDX %TAG% CI and Release completed!
 echo  Release Page : https://github.com/%REPO_SLUG%/releases/tag/%TAG%
+echo  Official ZIP : https://github.com/%REPO_SLUG%/releases/download/%TAG%/MeetDX_%TAG%_Source.zip
 echo ====================================================================
 goto :finish_ok
 

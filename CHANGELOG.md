@@ -4,6 +4,22 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.20 (2026-12-26)
+v0.5.19 徹底レビューで指摘された残存 **P2 実装 2 件（同一録画中の複数回デバイス復旧における保持ストリーム保護・録画開始とデバイス切替の相互排他制御）** を根本修正し、v0.5 系の映像加工・録画・デバイス復旧の状態管理を完成させたリリースです。
+
+### P2：録画保持ストリームの複数リース所有権管理＆録画・デバイス切替の相互排他制御
+- **P2-01 同一録画の停止待ち中に複数回デバイス復旧しても最初の録画用ストリームを保護 (`src/media/recordingController.ts`, `src/media/callMediaController.ts`, `src/App.tsx`)**:
+  - `RecordingController` に録画世代ごとの実参照ストリーム・トラック管理（`heldResourcesByKey`、`doesHoldReferenceStream()`、`findActiveHoldForStream()`）を導入。録画が実際に参照していない中間デバイスストリームは即座に解放しつつ、録画参照中の元ストリームは回収完了まで確実に保持。
+  - `CallMediaController.deferredCleanupByKey` を単一リースから複数リース（`Map<string, Set<DeferredStreamLease>>`）＋他リース参照確認へ拡張し、同一 `holdKey` への再登録で既存の録画用ストリームを上書き破棄する経路を完全に排除（安全上限タイマー満了時の通知コールバック `onDeferredLeaseExpired` も追加）。
+- **P2-02 録画開始とデバイス切替の相互排他制御＆確定前再確認 (`src/media/callMediaController.ts`, `src/media/recordingController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - `CallMediaController` に明示的な切替状態（`isSwitchingDevices` / `onDeviceSwitchStateChange`）を導入し、取得失敗・ロールバック・例外・退室・破棄の全経路で確実に解除（ロック残留ゼロ）。
+  - `RecordingController` へコントローラーレベルの `canStartCameraRecording` ガードを追加し、デバイス切替中の新規カメラ録画開始を抑止（録画停止操作および画面共有録画は常に許可）。UI の録画開始ボタンも連動制御。
+  - さらに `CallMediaController.switchDevices()` の `oldStream` 破棄直前に `onBeforeDeviceSwitchCommit` を追加し、`openStream` 待機中に開始された録画が `oldStream` を参照している場合も `findActiveHoldForStream()` で検知して安全に保持する多層防御を実装。
+- **P2-03 公式完全ソース ZIP 案内強化 (`push_to_github.bat`)**: プッシュ完了メッセージに GitHub Actions が生成・検証する公式 `MeetDX_v0.5.20_Source.zip`（`package-lock.json` 同梱）の直接ダウンロード URL を表示。
+
+### CI・回帰テスト拡充（代表 OS 計 304 件 / +8 件）
+- **Vitest ユニットテスト（198 件 / +8 件）:** 同一録画中の 2 回連続デバイス復旧（A 維持・中間 B 解放・回収後 A 解放）、同一 `holdKey` 複数リース非上書き、デバイス切替中の録画開始ブロック＆完了後自動復帰、`openStream` 中の競合録画開始に対する確定前保護、取得失敗／`replaceTrack` 例外後のロック解除、切替中退室・再入室時のロック解除＆遅延トラック破棄（`callMediaController.test.ts` +6）、`doesHoldReferenceStream` / `findActiveHoldForStream` 検証、`canStartCameraRecording` の開始ブロック＆停止許可（`recordingController.test.ts` +2）を追加。
+
 ## v0.5.19 (2026-12-26)
 v0.5.18 徹底レビューで指摘された **P2 全 3 件（録画回収とデバイス切替の順序非依存な所有権解放・解放待ち旧ストリームのミュート制御＆再有効化禁止・GitHub Actions による検証済み完全ソース ZIP の自動生成と公式配布）** を根本修正した v0.5 系完成版リリースです。
 

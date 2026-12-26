@@ -4,6 +4,17 @@
 
 # Changelog
 
+## v0.5.20 (2026-12-26)
+Completed v0.5 recording and device-recovery state management by resolving both remaining code-level P2 issues from the v0.5.19 review (multi-recovery recording stream ownership & mutual exclusion between recording start and device switching).
+
+### P2 Multi-Recovery Recording Hold Protection & Recording/Device-Switch Mutual Exclusion
+- **P2-01 Preserve original recording stream across repeated recoveries under the same hold (`src/media/recordingController.ts`, `src/media/callMediaController.ts`, `src/App.tsx`)**: Added track/stream ownership tracking per recording hold (`heldResourcesByKey`, `doesHoldReferenceStream()`, `findActiveHoldForStream()`) in `RecordingController` so unreferenced intermediate streams are disposed immediately while the actual recording stream remains protected. Upgraded `CallMediaController.deferredCleanupByKey` to multi-lease (`Map<string, Set<DeferredStreamLease>>`) with cross-lease checks and `onDeferredLeaseExpired` notification so repeated deferrals under the same `holdKey` never overwrite an earlier lease.
+- **P2-02 Mutual exclusion & commit-time re-verification between recording start and device switching (`src/media/callMediaController.ts`, `src/media/recordingController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**: Added explicit `isSwitchingDevices` / `onDeviceSwitchStateChange` tracking (always cleared on rollback, error, leave, or dispose), controller-level `canStartCameraRecording` guard in `RecordingController` (blocking new camera recording starts while keeping recording stop and screen recording available), and `onBeforeDeviceSwitchCommit` right before `oldStream` disposal to protect any recording started mid-acquisition.
+- **P2-03 Official source archive guidance (`push_to_github.bat`)**: Printed the direct GitHub Releases URL for the CI/Release-verified `MeetDX_v0.5.20_Source.zip` (with `package-lock.json`) on push completion.
+
+### CI & Regression Tests (304 Representative-OS Tests / +8)
+- **Vitest unit tests (198 / +8)**: Added 6 tests in `callMediaController.test.ts` (2 consecutive recoveries keeping original Stream A while disposing intermediate Stream B, multi-lease same-`holdKey` preservation, `isSwitchingDevices` blocking/re-allowing camera recording, commit-time protection for mid-switch recording start, lock reset on `openStream`/replace errors, leave/rejoin lock reset & late-track cleanup) and 2 tests in `recordingController.test.ts` (`doesHoldReferenceStream`/`findActiveHoldForStream`, `canStartCameraRecording` start block + stop allowance).
+
 ## v0.5.19 (2026-12-26)
 Final v0.5 Video Effects completion release resolving all **3 remaining P2 issues** from the v0.5.18 review (ownership-keyed order-independent deferred stream release, retired-track mute enforcement with permanent non-reenable guard, and CI/Release-built official verified Full Source ZIP with `package-lock.json` and `npm ci` verification).
 

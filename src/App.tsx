@@ -374,6 +374,7 @@ export const App: React.FC = () => {
   const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
   const [recordingPhase, setRecordingPhase] = useState<RecordingPhase>("idle");
   const [recordingSourceKind, setRecordingSourceKind] = useState<RecordingSourceKind | null>(null);
+  const [switchingDevices, setSwitchingDevices] = useState(false);
   const [pendingSalvageItems, setPendingSalvageItems] = useState<PendingSalvageInfo[]>([]);
   const [retainedRecordings, setRetainedRecordings] = useState<RetainedWebRecording[]>([]);
 
@@ -471,6 +472,11 @@ export const App: React.FC = () => {
       onPendingSalvageDetailsChange: setPendingSalvageItems,
       onRetainedRecordingsChange: setRetainedRecordings,
       onError: (err) => setError(err.message),
+    }, {
+      canStartCameraRecording: () =>
+        mediaCtrlRef.current?.isSwitchingDevices
+          ? { allowed: false, reason: translate(detectInitialLocale(), "recordingBlockedDuringDeviceSwitch") }
+          : true,
     });
   }
   const peerNameRef = useRef<Record<string, string>>({});
@@ -500,9 +506,14 @@ export const App: React.FC = () => {
         setSelectedCameraId(prevCam);
         setSelectedMicId(prevMic);
       },
-      onBeforeDeviceSwitch: async (reason) => {
-        // P2-03 & P2-04 (v0.5.16): Protect ALL non-idle camera recording phases and return an
-        // explicit guard decision so timed-out/detached recording tracks are NEVER destroyed prematurely!
+      onDeviceSwitchStateChange: setSwitchingDevices,
+      onDeferredLeaseExpired: () => {
+        setNotice(translate(detectInitialLocale(), "recordingDeferredTimeoutNotice"));
+      },
+      onBeforeDeviceSwitch: async (reason, oldStream) => {
+        // P2-01 & P2-02 (v0.5.20): Protect ALL non-idle camera recording phases AND hold `oldStream`
+        // ONLY when the active recording actually references `oldStream` (intermediate streams from
+        // repeated recoveries are disposed cleanly while the original recording stream remains protected).
         const recCtrl = recCtrlRef.current;
         if (reason !== "manual" && recCtrl && recCtrl.isCameraRecordingLocked) {
           const guard = await recCtrl.abortOrStopForDeviceSwitch({
@@ -519,14 +530,29 @@ export const App: React.FC = () => {
             }
           }
           setNotice(recoveryLabel);
+          const mustHoldOld = Boolean(
+            !guard.allowImmediateTrackDisposal &&
+              guard.holdKey &&
+              (!oldStream || recCtrl.doesHoldReferenceStream(guard.holdKey, oldStream))
+          );
           return {
             proceed: guard.allowDeviceRecovery,
-            deferOldStreamStop: !guard.allowImmediateTrackDisposal,
-            ...(guard.holdKey ? { deferHoldKey: guard.holdKey } : {}),
+            deferOldStreamStop: mustHoldOld,
+            ...(mustHoldOld && guard.holdKey ? { deferHoldKey: guard.holdKey } : {}),
             ...(guard.error ? { error: guard.error } : {}),
           };
         }
         return { proceed: true, deferOldStreamStop: false };
+      },
+      onBeforeDeviceSwitchCommit: async ({ oldStream }) => {
+        // P2-01 & P2-02 (v0.5.20): Re-check actual recording track references right BEFORE disposing oldStream!
+        const recCtrl = recCtrlRef.current;
+        if (!recCtrl) return { deferOldStreamStop: false };
+        const activeHoldKey = recCtrl.findActiveHoldForStream(oldStream);
+        if (activeHoldKey) {
+          return { deferOldStreamStop: true, deferHoldKey: activeHoldKey };
+        }
+        return { deferOldStreamStop: false };
       },
       transformOutboundStream: async (rawStream) => {
         clientRef.current?.registerRawCameraStream(rawStream);
@@ -1740,8 +1766,14 @@ export const App: React.FC = () => {
     const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
     const shareStream = screenShareCtrlRef.current?.currentShare?.stream ?? null;
     const sourceKind: RecordingSourceKind = shareStream ? "screen" : "camera";
-    // P2-03 (v0.5.8): Use an isolated recording MediaStream snapshot when effects are active so
-    // MediaRecorder never sees track add/remove mutations from outbound WebRTC stream changes!
+    if (
+      recCtrl.currentPhase === "idle" &&
+      sourceKind === "camera" &&
+      mediaCtrlRef.current?.isSwitchingDevices
+    ) {
+      setNotice(t("recordingBlockedDuringDeviceSwitch"));
+      return;
+    }
     const cameraRecStream =
       isEffectActive(videoEffectsSettingsRef.current)
         ? (effectsEngineRef.current?.createRecordingStreamSnapshot(localCameraStream) ??
@@ -1753,6 +1785,7 @@ export const App: React.FC = () => {
         roomId: roomId || "room",
         targetStream,
         sourceKind,
+        associatedRawStream: sourceKind === "camera" ? localCameraStream : null,
         getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
       });
       if (res.kind === "stopped" && !res.detachedNotified) {
@@ -2776,7 +2809,7 @@ export const App: React.FC = () => {
             type="button"
             className={`ctrl-btn${recordingPhase === "recording" ? " is-recording" : ""}`}
             data-testid="record-btn"
-            disabled={recordingPhase === "starting" || recordingPhase === "stopping"}
+            disabled={recordingPhase === "starting" || recordingPhase === "stopping" || (recordingPhase === "idle" && !activeShare && switchingDevices)}
             onClick={toggleRecording}
           >
             <RecordIcon size={17} />

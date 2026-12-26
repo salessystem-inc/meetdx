@@ -41,7 +41,17 @@ export interface CallMediaControllerCallbacks {
   onPhaseChange?: (phase: MediaLifecyclePhase) => void;
   onDeviceResolved?: (info: ResolvedDeviceInfo) => void;
   onDeviceRollback?: (prevCameraId: string, prevMicId: string) => void;
-  onBeforeDeviceSwitch?: (reason: DeviceSwitchReason) => Promise<DeviceSwitchGuardDecision | void> | DeviceSwitchGuardDecision | void;
+  onDeviceSwitchStateChange?: (switching: boolean) => void;
+  onBeforeDeviceSwitch?: (
+    reason: DeviceSwitchReason,
+    oldStream: MediaStream | null
+  ) => Promise<DeviceSwitchGuardDecision | void> | DeviceSwitchGuardDecision | void;
+  onBeforeDeviceSwitchCommit?: (info: {
+    reason: DeviceSwitchReason;
+    oldStream: MediaStream;
+    newStream: MediaStream;
+  }) => Promise<DeviceSwitchGuardDecision | void> | DeviceSwitchGuardDecision | void;
+  onDeferredLeaseExpired?: (holdKey: string) => void;
   transformOutboundStream?: (rawStream: MediaStream) => Promise<MediaStream>;
   onError?: (err: Error) => void;
 }
@@ -103,7 +113,7 @@ export class CallMediaController {
   private activeStreamMicFallback = false;
 
   private pendingStreams = new Set<MediaStream>();
-  private deferredCleanupByKey = new Map<string, DeferredStreamLease>();
+  private deferredCleanupByKey = new Map<string, Set<DeferredStreamLease>>();
   private resolvedDeferredHoldKeys = new Set<string>();
   private resolvedDeferredHoldKeyOrder: string[] = [];
   private retiredTracks = new WeakSet<MediaStreamTrack>();
@@ -123,6 +133,7 @@ export class CallMediaController {
 
   private epochSwitchChain: Promise<void> = Promise.resolve();
   private epochSwitchSeq = 0;
+  private activeDeviceSwitchCount = 0;
 
   constructor(
     callbacks: CallMediaControllerCallbacks = {},
@@ -155,6 +166,11 @@ export class CallMediaController {
 
   public get pendingStreamCount(): number {
     return this.pendingStreams.size;
+  }
+
+  /** P2-02 (v0.5.20): True while any in-call device acquisition or track switch is executing */
+  public get isSwitchingDevices(): boolean {
+    return this.activeDeviceSwitchCount > 0;
   }
 
   public get actualCameraId(): string {
@@ -218,12 +234,41 @@ export class CallMediaController {
     }
   }
 
+  private setSwitchingDevicesDelta(delta: number): void {
+    const wasSwitching = this.activeDeviceSwitchCount > 0;
+    this.activeDeviceSwitchCount = Math.max(0, this.activeDeviceSwitchCount + delta);
+    const nowSwitching = this.activeDeviceSwitchCount > 0;
+    if (wasSwitching !== nowSwitching) {
+      this.callbacks.onDeviceSwitchStateChange?.(nowSwitching);
+    }
+  }
+
+  private resetSwitchingDevicesState(): void {
+    if (this.activeDeviceSwitchCount !== 0) {
+      this.activeDeviceSwitchCount = 0;
+      this.callbacks.onDeviceSwitchStateChange?.(false);
+    }
+  }
+
   private forEachDeferredStream(fn: (stream: MediaStream) => void): void {
-    for (const lease of this.deferredCleanupByKey.values()) {
-      if (lease.stream !== this.activeStream) {
-        fn(lease.stream);
+    for (const leaseSet of this.deferredCleanupByKey.values()) {
+      for (const lease of leaseSet) {
+        if (lease.stream !== this.activeStream) {
+          fn(lease.stream);
+        }
       }
     }
+  }
+
+  private isStreamHeldByAnyOtherLease(stream: MediaStream, excludeLease: DeferredStreamLease): boolean {
+    for (const leaseSet of this.deferredCleanupByKey.values()) {
+      for (const lease of leaseSet) {
+        if (lease !== excludeLease && lease.stream === stream) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private rememberResolvedHoldKey(holdKey: string): void {
@@ -241,20 +286,28 @@ export class CallMediaController {
       clearTimeout(lease.safetyTimer);
       lease.safetyTimer = null;
     }
-    if (lease.stream !== this.activeStream) {
+    if (
+      lease.stream !== this.activeStream &&
+      !this.isStreamHeldByAnyOtherLease(lease.stream, lease)
+    ) {
       (lease.client ?? this.activeClient)?.releaseRawCameraStream?.(lease.stream);
       stopAllTracks(lease.stream);
     }
   }
 
+  /**
+   * P2-01 (v0.5.20): Multi-lease per `holdKey` stream retention.
+   * - Never overwrites or prematurely disposes an existing lease under the same `holdKey`!
+   * - Order-independent: if `holdKey` was already marked resolved before registration,
+   *   disposes `oldStream` immediately (unless still referenced by another active lease).
+   * - Deduplicates identical stream registrations under the same `holdKey`.
+   */
   private deferStreamForRecordingHold(
     oldStream: MediaStream,
     holdKey: string,
     callEpoch: number,
     client: MediaTrackClientAdapter | null
   ): void {
-    // Immediately detach any WebRTC raw transmit clone and mark tracks as retired
-    // so they can NEVER be re-enabled on a future unmute!
     client?.releaseRawCameraStream?.(oldStream);
     for (const tr of oldStream.getTracks()) {
       this.retiredTracks.add(tr);
@@ -266,32 +319,50 @@ export class CallMediaController {
       }
     }
 
-    // P2-01 (v0.5.19): Order-independent check — if salvage ALREADY arrived before
-    // this stream was registered, dispose immediately without leaking!
     if (this.resolvedDeferredHoldKeys.has(holdKey)) {
-      this.resolvedDeferredHoldKeys.delete(holdKey);
-      stopAllTracks(oldStream);
+      const dummyLease: DeferredStreamLease = {
+        holdKey,
+        stream: oldStream,
+        callEpoch,
+        client,
+        safetyTimer: null,
+      };
+      if (oldStream !== this.activeStream && !this.isStreamHeldByAnyOtherLease(oldStream, dummyLease)) {
+        stopAllTracks(oldStream);
+      }
       return;
     }
 
-    // Replace any existing lease for the same holdKey cleanly
-    const existing = this.deferredCleanupByKey.get(holdKey);
-    if (existing) {
-      this.deferredCleanupByKey.delete(holdKey);
-      this.disposeDeferredLease(existing);
+    let leaseSet = this.deferredCleanupByKey.get(holdKey);
+    if (!leaseSet) {
+      leaseSet = new Set<DeferredStreamLease>();
+      this.deferredCleanupByKey.set(holdKey, leaseSet);
+    }
+    for (const existing of leaseSet) {
+      if (existing.stream === oldStream) {
+        return;
+      }
     }
 
-    const safetyTimer = setTimeout(() => {
-      this.releaseDeferredStreams(holdKey);
-    }, this.maxDeferredRetentionMs);
-
-    this.deferredCleanupByKey.set(holdKey, {
+    const lease: DeferredStreamLease = {
       holdKey,
       stream: oldStream,
       callEpoch,
       client,
-      safetyTimer,
-    });
+      safetyTimer: null,
+    };
+    lease.safetyTimer = setTimeout(() => {
+      const currentSet = this.deferredCleanupByKey.get(holdKey);
+      if (!currentSet || !currentSet.has(lease)) return;
+      currentSet.delete(lease);
+      if (currentSet.size === 0) {
+        this.deferredCleanupByKey.delete(holdKey);
+      }
+      this.disposeDeferredLease(lease);
+      this.callbacks.onDeferredLeaseExpired?.(holdKey);
+    }, this.maxDeferredRetentionMs);
+
+    leaseSet.add(lease);
   }
 
   private clearTrackEndedListeners(): void {
@@ -509,6 +580,7 @@ export class CallMediaController {
     const joinEpoch = ++this.callEpoch;
     this.epochSwitchChain = Promise.resolve();
     this.epochSwitchSeq = 0;
+    this.resetSwitchingDevicesState();
 
     const reqCamId = opts.cameraId ?? "";
     const reqMicId = opts.microphoneId ?? "";
@@ -615,30 +687,34 @@ export class CallMediaController {
   }
 
   public get deferredStreamCount(): number {
-    return this.deferredCleanupByKey.size;
+    let total = 0;
+    for (const set of this.deferredCleanupByKey.values()) {
+      total += set.size;
+    }
+    return total;
   }
 
   /**
-   * P2-01 (v0.5.19): Ownership-keyed, order-independent release of deferred recording streams.
-   * - With `holdKey`: releases ONLY the lease matching `holdKey`; if not registered yet
-   *   (early salvage arrival), remembers `holdKey` so immediate disposal occurs upon registration.
-   * - Without `holdKey`: releases ALL deferred leases (used on leaveCall / dispose / legacy calls).
+   * P2-01 (v0.5.20): Ownership-keyed, multi-lease, order-independent release of deferred streams.
    */
   public releaseDeferredStreams(holdKey?: string): void {
     if (holdKey) {
-      const lease = this.deferredCleanupByKey.get(holdKey);
-      if (lease) {
+      this.rememberResolvedHoldKey(holdKey);
+      const leaseSet = this.deferredCleanupByKey.get(holdKey);
+      if (leaseSet) {
         this.deferredCleanupByKey.delete(holdKey);
-        this.disposeDeferredLease(lease);
-      } else {
-        this.rememberResolvedHoldKey(holdKey);
+        for (const lease of Array.from(leaseSet)) {
+          this.disposeDeferredLease(lease);
+        }
       }
       return;
     }
 
-    for (const lease of Array.from(this.deferredCleanupByKey.values())) {
-      this.deferredCleanupByKey.delete(lease.holdKey);
-      this.disposeDeferredLease(lease);
+    for (const [key, leaseSet] of Array.from(this.deferredCleanupByKey.entries())) {
+      this.deferredCleanupByKey.delete(key);
+      for (const lease of Array.from(leaseSet)) {
+        this.disposeDeferredLease(lease);
+      }
     }
     this.resolvedDeferredHoldKeys.clear();
     this.resolvedDeferredHoldKeyOrder = [];
@@ -783,121 +859,165 @@ export class CallMediaController {
           return;
         }
 
-        let deferOldStreamStop = false;
-        let deferHoldKey: string | undefined;
+        this.setSwitchingDevicesDelta(1);
         try {
-          const decision = await this.callbacks.onBeforeDeviceSwitch?.(reason);
-          if (decision && decision.proceed === false) {
-            if (decision.error) {
-              this.callbacks.onError?.(new Error(decision.error));
+          let deferOldStreamStop = false;
+          let deferHoldKey: string | undefined;
+          try {
+            const decision = await this.callbacks.onBeforeDeviceSwitch?.(reason, this.activeStream);
+            if (decision && decision.proceed === false) {
+              if (decision.error) {
+                this.callbacks.onError?.(new Error(decision.error));
+              }
+              return;
             }
+            if (decision?.deferOldStreamStop) {
+              deferOldStreamStop = true;
+              deferHoldKey = decision.deferHoldKey;
+            }
+          } catch (guardErr) {
+            deferOldStreamStop = true;
+            this.callbacks.onError?.(
+              guardErr instanceof Error ? guardErr : new Error(String(guardErr))
+            );
+          }
+          if (
+            this.getEpoch() !== myEpoch ||
+            this.getPhase() !== "in_call" ||
+            this.getClient() !== myClient ||
+            this.getSwitchSeq() !== mySeq
+          ) {
             return;
           }
-          if (decision?.deferOldStreamStop) {
-            deferOldStreamStop = true;
-            deferHoldKey = decision.deferHoldKey;
-          }
-        } catch (guardErr) {
-          deferOldStreamStop = true;
-          this.callbacks.onError?.(
-            guardErr instanceof Error ? guardErr : new Error(String(guardErr))
+
+          this.epochMediaAbort?.abort();
+          const switchAbort = new AbortController();
+          this.epochMediaAbort = switchAbort;
+
+          const myOpId = ++this.acquireOpSeq;
+          const newStream = await this.openStreamFn(
+            {
+              cameraId: nextCameraId || undefined,
+              microphoneId: nextMicId || undefined,
+              audioEnabled: !this.audioMuted,
+              videoEnabled: !this.videoMuted,
+            },
+            {
+              signal: switchAbort.signal,
+              onPartialStream: (partial) => this.trackPartialStream(myOpId, partial),
+            }
           );
-        }
-        if (
-          this.getEpoch() !== myEpoch ||
-          this.getPhase() !== "in_call" ||
-          this.getClient() !== myClient ||
-          this.getSwitchSeq() !== mySeq
-        ) {
-          return;
-        }
 
-        this.epochMediaAbort?.abort();
-        const switchAbort = new AbortController();
-        this.epochMediaAbort = switchAbort;
-
-        const myOpId = ++this.acquireOpSeq;
-        const newStream = await this.openStreamFn(
-          {
-            cameraId: nextCameraId || undefined,
-            microphoneId: nextMicId || undefined,
-            audioEnabled: !this.audioMuted,
-            videoEnabled: !this.videoMuted,
-          },
-          {
-            signal: switchAbort.signal,
-            onPartialStream: (partial) => this.trackPartialStream(myOpId, partial),
+          if (this.epochMediaAbort === switchAbort) {
+            this.epochMediaAbort = null;
           }
-        );
-
-        if (this.epochMediaAbort === switchAbort) {
-          this.epochMediaAbort = null;
-        }
-
-        if (
-          this.getEpoch() !== myEpoch ||
-          this.getPhase() !== "in_call" ||
-          this.getClient() !== myClient ||
-          this.getSwitchSeq() !== mySeq
-        ) {
-          this.clearTrackedPartialsForOp(myOpId, null);
-          stopAllTracks(newStream);
-          return;
-        }
-        this.clearTrackedPartialsForOp(myOpId, newStream);
-
-        if (!newStream) {
-          this.selectedCameraId = prevCamId;
-          this.selectedMicId = prevMicId;
-          this.callbacks.onDeviceRollback?.(prevCamId, prevMicId);
-          return;
-        }
-
-        this.applyAuthoritativeMuteFlags(newStream);
-        this.pendingStreams.add(newStream);
-
-        try {
-          const outboundStream = this.callbacks.transformOutboundStream
-            ? await this.callbacks.transformOutboundStream(newStream)
-            : newStream;
-          await myClient.replaceLocalStreamTracks("camera", outboundStream);
 
           if (
             this.getEpoch() !== myEpoch ||
             this.getPhase() !== "in_call" ||
-            this.getClient() !== myClient
+            this.getClient() !== myClient ||
+            this.getSwitchSeq() !== mySeq
           ) {
-            myClient.releaseRawCameraStream?.(newStream);
+            this.clearTrackedPartialsForOp(myOpId, null);
             stopAllTracks(newStream);
+            return;
+          }
+          this.clearTrackedPartialsForOp(myOpId, newStream);
+
+          if (!newStream) {
+            this.selectedCameraId = prevCamId;
+            this.selectedMicId = prevMicId;
+            this.callbacks.onDeviceRollback?.(prevCamId, prevMicId);
             return;
           }
 
           this.applyAuthoritativeMuteFlags(newStream);
+          this.pendingStreams.add(newStream);
 
-          const oldStream = this.activeStream;
-          this.setActiveStream(newStream, nextCameraId, nextMicId);
-          if (oldStream && oldStream !== newStream) {
-            if (deferOldStreamStop) {
-              const key = deferHoldKey ?? `anon_hold_${++this.deferredHoldSeq}`;
-              this.deferStreamForRecordingHold(oldStream, key, myEpoch, myClient);
-            } else {
-              myClient.releaseRawCameraStream?.(oldStream);
-              stopAllTracks(oldStream);
+          try {
+            const outboundStream = this.callbacks.transformOutboundStream
+              ? await this.callbacks.transformOutboundStream(newStream)
+              : newStream;
+            await myClient.replaceLocalStreamTracks("camera", outboundStream);
+
+            if (
+              this.getEpoch() !== myEpoch ||
+              this.getPhase() !== "in_call" ||
+              this.getClient() !== myClient
+            ) {
+              myClient.releaseRawCameraStream?.(newStream);
+              stopAllTracks(newStream);
+              return;
             }
-          }
-        } catch (err) {
-          myClient.releaseRawCameraStream?.(newStream);
-          stopAllTracks(newStream);
-          if (this.getEpoch() === myEpoch) {
-            this.selectedCameraId = prevCamId;
-            this.selectedMicId = prevMicId;
-            this.callbacks.onDeviceRollback?.(prevCamId, prevMicId);
-            this.callbacks.onError?.(
-              err instanceof Error ? err : new Error(String(err))
-            );
+
+            this.applyAuthoritativeMuteFlags(newStream);
+
+            const oldStream = this.activeStream;
+            // P2-01 & P2-02 (v0.5.20): Re-verify recording state right BEFORE disposing oldStream!
+            // Catches both recordings started during `openStreamFn` AND skips holding intermediate
+            // streams not referenced by the active recording!
+            if (oldStream && oldStream !== newStream && this.callbacks.onBeforeDeviceSwitchCommit) {
+              try {
+                const commitDecision = await this.callbacks.onBeforeDeviceSwitchCommit({
+                  reason,
+                  oldStream,
+                  newStream,
+                });
+                if (commitDecision) {
+                  if (commitDecision.deferOldStreamStop) {
+                    deferOldStreamStop = true;
+                    deferHoldKey = commitDecision.deferHoldKey ?? deferHoldKey;
+                  } else if (commitDecision.deferOldStreamStop === false) {
+                    deferOldStreamStop = false;
+                    deferHoldKey = undefined;
+                  }
+                }
+              } catch (commitErr) {
+                deferOldStreamStop = true;
+                this.callbacks.onError?.(
+                  commitErr instanceof Error ? commitErr : new Error(String(commitErr))
+                );
+              }
+            }
+
+            if (
+              this.getEpoch() !== myEpoch ||
+              this.getPhase() !== "in_call" ||
+              this.getClient() !== myClient
+            ) {
+              myClient.releaseRawCameraStream?.(newStream);
+              stopAllTracks(newStream);
+              return;
+            }
+
+            this.setActiveStream(newStream, nextCameraId, nextMicId);
+            if (oldStream && oldStream !== newStream) {
+              if (deferOldStreamStop) {
+                const key = deferHoldKey ?? `anon_hold_${++this.deferredHoldSeq}`;
+                this.deferStreamForRecordingHold(oldStream, key, myEpoch, myClient);
+              } else {
+                myClient.releaseRawCameraStream?.(oldStream);
+                stopAllTracks(oldStream);
+              }
+            }
+          } catch (err) {
+            myClient.releaseRawCameraStream?.(newStream);
+            stopAllTracks(newStream);
+            if (this.getEpoch() === myEpoch) {
+              this.selectedCameraId = prevCamId;
+              this.selectedMicId = prevMicId;
+              this.callbacks.onDeviceRollback?.(prevCamId, prevMicId);
+              this.callbacks.onError?.(
+                err instanceof Error ? err : new Error(String(err))
+              );
+            }
+          } finally {
+            this.pendingStreams.delete(newStream);
           }
         } finally {
-          this.pendingStreams.delete(newStream);
+          if (this.getEpoch() === myEpoch) {
+            this.setSwitchingDevicesDelta(-1);
+          }
         }
       });
 
@@ -912,6 +1032,7 @@ export class CallMediaController {
     this.callEpoch += 1;
     this.activeClient = null;
     this.epochSwitchChain = Promise.resolve();
+    this.resetSwitchingDevicesState();
     this.clearTrackEndedListeners();
     this.lobbyAbort?.abort();
     this.lobbyAbort = null;
