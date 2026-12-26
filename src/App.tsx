@@ -32,6 +32,12 @@ import {
 } from "./components/Icons";
 import { LanguageThemeBar } from "./components/LanguageThemeBar";
 import { NetworkPolicyModal } from "./components/NetworkPolicyModal";
+import {
+  HostLeaveModal,
+  ParticipantsPanel,
+  SecurityMenuModal,
+  WaitingRoomScreen,
+} from "./components/MeetingControlPanels";
 import { VideoEffectsModal } from "./components/VideoEffectsModal";
 import {
   exportLanguageTemplate,
@@ -121,6 +127,7 @@ import {
   type FileTransferItem,
 } from "./rtc/fileTransfer";
 import { loadCoreRuntime } from "./rtc/coreAdapter";
+import { createDefaultMeetingControlSnapshot } from "./rtc/meetingControlController";
 import { MeetClient } from "./rtc/meetClient";
 import {
   NetworkPolicySyncController,
@@ -128,14 +135,22 @@ import {
 } from "./rtc/networkPolicySync";
 import { SignalingClient } from "./rtc/signalingClient";
 import type {
+  ChatPermissionScope,
   DataChannelMessage,
+  JoinRoomResponse,
+  MeetingControlPolicy,
+  MeetingControlSnapshot,
+  MovedToWaitingRoomHandoff,
   NetworkRoutingMode,
+  PeerSnapshot,
   PeerState,
   PeerTelemetry,
   PollCadence,
   SaveNetworkConfigRequest,
   SessionTerminationReason,
   StreamKind,
+  TriPermissionScope,
+  WaitingRoomRequest,
 } from "./rtc/types";
 
 type ChatItem = Extract<DataChannelMessage, { type: "chat" }>;
@@ -279,6 +294,8 @@ export const App: React.FC = () => {
   const [langRevision, setLangRevision] = useState(0);
   const [theme, setTheme] = useState<ThemeMode>(() => detectInitialTheme());
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  sidebarOpenRef.current = sidebarOpen;
+  sidebarTabRef.current = sidebarTab;
   const [inviteCopied, setInviteCopied] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const t = useCallback(
@@ -318,6 +335,35 @@ export const App: React.FC = () => {
   const [peers, setPeers] = useState<PeerState[]>([]);
   const [roomLocked, setRoomLocked] = useState(false);
   const [isHost, setIsHost] = useState(false);
+  const [meetingControl, setMeetingControl] = useState<MeetingControlSnapshot>(() =>
+    createDefaultMeetingControlSnapshot()
+  );
+  const [peerSnapshots, setPeerSnapshots] = useState<PeerSnapshot[]>([]);
+  const [sidebarTab, setSidebarTab] = useState<"chat" | "participants">("chat");
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [securitySaving, setSecuritySaving] = useState(false);
+  const [hostLeaveModalOpen, setHostLeaveModalOpen] = useState(false);
+  const [hostUnmutePrompt, setHostUnmutePrompt] = useState(false);
+  const [hostCameraPrompt, setHostCameraPrompt] = useState(false);
+  const [waitingToast, setWaitingToast] = useState<WaitingRoomRequest | null>(null);
+  const [waitingSession, setWaitingSession] = useState<{
+    roomId: string;
+    title: string;
+    requestId: string;
+    waitingToken: string;
+    statusMessage?: string;
+    terminalError?: string;
+  } | null>(null);
+  const [createAdvancedOpen, setCreateAdvancedOpen] = useState(false);
+  const [createWaitingRoom, setCreateWaitingRoom] = useState(false);
+  const [createMuteOnEntry, setCreateMuteOnEntry] = useState(false);
+  const [createScreenSharePerm, setCreateScreenSharePerm] = useState<TriPermissionScope>("all");
+  const [createChatPerm, setCreateChatPerm] = useState<ChatPermissionScope>("all");
+  const [createCameraPerm, setCreateCameraPerm] = useState<TriPermissionScope>("all");
+  const meetingControlRef = useRef<MeetingControlSnapshot>(meetingControl);
+  meetingControlRef.current = meetingControl;
+  const sidebarOpenRef = useRef(false);
+  const sidebarTabRef = useRef<"chat" | "participants">("chat");
   const [cadence, setCadence] = useState<PollCadence>("fast_signaling");
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream[]>>({});
   const [streamKinds, setStreamKinds] = useState<Record<string, StreamKind>>({});
@@ -383,10 +429,21 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const screenShareCtrlRef = useRef<ScreenShareController | null>(null);
   if (!screenShareCtrlRef.current) {
-    screenShareCtrlRef.current = new ScreenShareController({
-      onPhaseChange: setScreenSharePhase,
-      onShareChange: setActiveShare,
-    });
+    screenShareCtrlRef.current = new ScreenShareController(
+      {
+        onPhaseChange: setScreenSharePhase,
+        onShareChange: setActiveShare,
+      },
+      {
+        canShareScreen: () =>
+          meetingControlRef.current.self_permissions.can_screen_share
+            ? true
+            : {
+                allowed: false,
+                reason: translate(detectInitialLocale(), "screenShareRestrictedNotice"),
+              },
+      }
+    );
   }
   const presentRecordingOutcome = useCallback(
     (
@@ -674,6 +731,14 @@ export const App: React.FC = () => {
     setInCall(false);
     setIsHost(false);
     setRoomLocked(false);
+    setMeetingControl(createDefaultMeetingControlSnapshot());
+    setPeerSnapshots([]);
+    setSecurityModalOpen(false);
+    setHostLeaveModalOpen(false);
+    setHostUnmutePrompt(false);
+    setHostCameraPrompt(false);
+    setWaitingToast(null);
+    setSidebarTab("chat");
     setAudioBlocked(false);
     setSharePickerOpen(false);
     setDevicesModalOpen(false);
@@ -810,7 +875,22 @@ export const App: React.FC = () => {
   }, [theme]);
 
   useEffect(() => {
-    if (!inCall) {
+    if (!inCall && waitingSession) {
+    return (
+      <WaitingRoomScreen
+        roomId={waitingSession.roomId}
+        roomTitle={waitingSession.title}
+        displayName={displayName}
+        localPreviewStream={effectiveLocalCameraStream}
+        statusMessage={waitingSession.statusMessage}
+        terminalError={waitingSession.terminalError}
+        t={t}
+        onCancel={() => void handleCancelWaitingRoom()}
+      />
+    );
+  }
+
+  if (!inCall) {
       setCallSeconds(0);
       return;
     }
@@ -1082,6 +1162,13 @@ export const App: React.FC = () => {
       const created = await api.createRoom({
         title: `${displayName || "Host"} Meeting`,
         passcode: passcode.trim() || undefined,
+        meetingOptions: {
+          waiting_room_enabled: createWaitingRoom,
+          mute_on_entry: createMuteOnEntry,
+          screen_share_permission: createScreenSharePerm,
+          chat_permission: createChatPerm,
+          camera_permission: createCameraPerm,
+        },
       });
       setRoomId(created.room_id);
       setHostSecret(created.host_secret);
@@ -1122,11 +1209,15 @@ export const App: React.FC = () => {
       const msgKey: MessageKey =
         reason === "kicked"
           ? "terminatedKicked"
-          : reason === "room_closed"
-            ? "terminatedRoomClosed"
-            : reason === "policy_changed"
-              ? "terminatedPolicyChanged"
-              : "terminatedUnauthorized";
+          : reason === "meeting_ended"
+            ? "terminatedMeetingEnded"
+            : reason === "moved_to_waiting_room"
+              ? "terminatedMovedToWaiting"
+              : reason === "room_closed"
+                ? "terminatedRoomClosed"
+                : reason === "policy_changed"
+                  ? "terminatedPolicyChanged"
+                  : "terminatedUnauthorized";
       const displayMsg = `${t(msgKey)}${serverMsg ? ` (${serverMsg})` : ""}`;
       cleanupCallResources();
       setTerminationNotice(displayMsg);
@@ -1453,42 +1544,46 @@ export const App: React.FC = () => {
     );
   };
 
-  const handleJoin = async () => {
-    if (!apiBaseUrl.trim() || !roomId.trim() || !displayName.trim()) {
-      setError(t("missingFieldsError"));
-      return;
-    }
-    setError("");
-    setTerminationNotice("");
-    setBusy(true);
-
+  const enterCallWithAdmittedSession = async (
+    joined: JoinRoomResponse,
+    existingMedia?: { epoch: number; stream: MediaStream | null; acquiredInJoin: boolean }
+  ) => {
     const mediaCtrl = mediaCtrlRef.current;
-    if (!mediaCtrl) {
-      setBusy(false);
-      return;
-    }
+    if (!mediaCtrl) return;
 
-    let joinEpoch = 0;
-    let camStream: MediaStream | null = null;
-    let acquiredInJoin = false;
+    let joinEpoch = existingMedia?.epoch ?? 0;
+    let camStream = existingMedia?.stream ?? null;
+    let acquiredInJoin = existingMedia?.acquiredInJoin ?? false;
 
     try {
-      const joinMedia = await mediaCtrl.beginJoin({
-        cameraId: selectedCameraId || undefined,
-        microphoneId: selectedMicId || undefined,
-        audioMuted: joinMutedAudio,
-        videoMuted: joinMutedVideo,
-      });
-      joinEpoch = joinMedia.epoch;
-      camStream = joinMedia.stream;
-      acquiredInJoin = joinMedia.acquiredInJoin;
+      const initialMuteAudio =
+        joinMutedAudio ||
+        joined.meeting_control?.self_permissions.audio_moderation_state === "muted_by_host";
+      const initialMuteVideo =
+        joinMutedVideo ||
+        joined.meeting_control?.self_permissions.can_camera === false;
+
+      if (!existingMedia) {
+        const joinMedia = await mediaCtrl.beginJoin({
+          cameraId: selectedCameraId || undefined,
+          microphoneId: selectedMicId || undefined,
+          audioMuted: initialMuteAudio,
+          videoMuted: initialMuteVideo,
+        });
+        joinEpoch = joinMedia.epoch;
+        camStream = joinMedia.stream;
+        acquiredInJoin = joinMedia.acquiredInJoin;
+      } else {
+        if (initialMuteAudio && !mediaCtrl.isAudioMuted) mediaCtrl.setAudioMuted(true);
+        if (initialMuteVideo && !mediaCtrl.isVideoMuted) mediaCtrl.setVideoMuted(true);
+      }
 
       if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
         return;
       }
 
       let outboundJoinStream: MediaStream | null = camStream;
-      if (camStream && !joinMutedVideo && isEffectActive(videoEffectsSettingsRef.current)) {
+      if (camStream && !initialMuteVideo && isEffectActive(videoEffectsSettingsRef.current)) {
         const myJoinEffectsSeq = ++effectsApplySeqRef.current;
         const eng = ensureProductionEffectsEngine();
         const processed = await eng.configure(
@@ -1499,7 +1594,6 @@ export const App: React.FC = () => {
         if (effectsApplySeqRef.current === myJoinEffectsSeq) {
           setProcessedCameraStream(processed);
         }
-        // P1-01 (v0.5.4): NEVER fall back to raw camStream when effects are enabled!
         outboundJoinStream = resolveSafeOutboundCameraStream({
           rawStream: camStream,
           processedStream: processed,
@@ -1515,6 +1609,56 @@ export const App: React.FC = () => {
           onPeersChanged: setPeers,
           onCadenceChanged: setCadence,
           onRoomLockedChanged: setRoomLocked,
+          onMeetingControlChanged: (snap) => {
+            setMeetingControl(snap);
+            setIsHost(snap.self_role === "host");
+            setRoomLocked(snap.policy.room_locked);
+            const snaps = client.getMeetingControlPeerSnapshots();
+            if (snaps.length > 0) setPeerSnapshots(snaps);
+            mediaCtrlRef.current?.applyModerationPolicy({
+              selfUnmuteAllowed: snap.self_permissions.can_self_unmute,
+              cameraAllowed: snap.self_permissions.can_camera,
+              forceMuteAudioNow: snap.self_permissions.audio_moderation_state === "muted_by_host",
+            });
+            screenShareCtrlRef.current?.enforceScreenSharePolicy(
+              snap.self_permissions.can_screen_share,
+              clientRef.current
+            );
+          },
+          onForceMuteAudio: () => {
+            mediaCtrlRef.current?.setAudioMuted(true);
+            setNotice(translate(detectInitialLocale(), "selfUnmuteRestrictedNotice"));
+          },
+          onUnmuteRequestedByHost: () => {
+            setHostUnmutePrompt(true);
+          },
+          onCameraRestricted: () => {
+            mediaCtrlRef.current?.setVideoMuted(true);
+            setNotice(translate(detectInitialLocale(), "cameraRestrictedNotice"));
+          },
+          onCameraEnableRequestedByHost: () => {
+            setHostCameraPrompt(true);
+          },
+          onScreenShareRestricted: () => {
+            screenShareCtrlRef.current?.enforceScreenSharePolicy(false, clientRef.current);
+            setNotice(translate(detectInitialLocale(), "screenShareRestrictedNotice"));
+          },
+          onWaitingRequestArrived: (req) => {
+            if (!sidebarOpenRef.current || sidebarTabRef.current !== "participants") {
+              setWaitingToast(req);
+            }
+          },
+          onMovedToWaitingRoom: (handoff: MovedToWaitingRoomHandoff) => {
+            clientRef.current = null;
+            cleanupCallResources();
+            setWaitingSession({
+              roomId: handoff.room_id,
+              title: handoff.title,
+              requestId: handoff.request_id,
+              waitingToken: handoff.waiting_token,
+              statusMessage: translate(detectInitialLocale(), "waitingRoomMovedNotice"),
+            });
+          },
           onSessionTerminated: handleSessionTerminated,
           onRemoteStream: (peerId, stream) => {
             setRemoteStreams((prev) => {
@@ -1594,17 +1738,13 @@ export const App: React.FC = () => {
         },
       });
 
-      const joined = await client.join({
-        roomId: roomId.trim(),
-        displayName: displayName.trim(),
-        passcode: passcode.trim() || undefined,
-        hostSecret: hostSecret.trim() || undefined,
+      await client.joinWithSession(joined, {
         initialStreams: outboundJoinStream ? { camera: outboundJoinStream } : undefined,
         cameraEffectsRequired: isEffectActive(videoEffectsSettingsRef.current),
         rawCameraStream: camStream,
         initialMediaFlags: {
-          audioMuted: joinMutedAudio,
-          videoMuted: joinMutedVideo,
+          audioMuted: initialMuteAudio,
+          videoMuted: initialMuteVideo,
           screenSharing: false,
         },
       });
@@ -1624,6 +1764,21 @@ export const App: React.FC = () => {
       }
       setRoomLocked(joined.locked);
       setIsHost(joined.role === "host");
+      if (joined.meeting_control) {
+        setMeetingControl(joined.meeting_control);
+        mediaCtrl.applyModerationPolicy({
+          selfUnmuteAllowed: joined.meeting_control.self_permissions.can_self_unmute,
+          cameraAllowed: joined.meeting_control.self_permissions.can_camera,
+          forceMuteAudioNow:
+            joined.meeting_control.self_permissions.audio_moderation_state === "muted_by_host",
+        });
+        screenShareCtrlRef.current?.enforceScreenSharePolicy(
+          joined.meeting_control.self_permissions.can_screen_share,
+          client
+        );
+      }
+      setPeerSnapshots(joined.peers);
+      setWaitingSession(null);
       setInCall(true);
       setNotice("");
       persistCurrentSettings();
@@ -1632,17 +1787,194 @@ export const App: React.FC = () => {
       fileTransferRef.current?.dispose();
       fileTransferRef.current = null;
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  useEffect(() => {
+    if (!waitingSession || waitingSession.terminalError) return;
+    let cancelled = false;
+    const abortCtrl = new AbortController();
+    const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
+
+    const tick = async () => {
+      if (cancelled) return;
+      try {
+        const st = await api.waitingStatus({
+          roomId: waitingSession.roomId,
+          requestId: waitingSession.requestId,
+          waitingToken: waitingSession.waitingToken,
+          signal: abortCtrl.signal,
+        });
+        if (cancelled) return;
+        if (st.admission_status === "approved") {
+          const redeemed = await api.redeemAdmission({
+            roomId: waitingSession.roomId,
+            requestId: waitingSession.requestId,
+            waitingToken: waitingSession.waitingToken,
+          });
+          if (cancelled) return;
+          await enterCallWithAdmittedSession(redeemed);
+          return;
+        }
+        if (st.admission_status === "rejected") {
+          setWaitingSession((prev) =>
+            prev ? { ...prev, terminalError: t("waitingRoomDenied") } : null
+          );
+          return;
+        }
+        if (st.admission_status === "expired") {
+          setWaitingSession((prev) =>
+            prev ? { ...prev, terminalError: t("waitingRoomExpired") } : null
+          );
+          return;
+        }
+        if (st.admission_status === "ended") {
+          setWaitingSession((prev) =>
+            prev ? { ...prev, terminalError: t("waitingRoomMeetingEnded") } : null
+          );
+          return;
+        }
+        if (st.admission_status === "cancelled") {
+          setWaitingSession(null);
+          return;
+        }
+      } catch (err) {
+        if (cancelled || (err instanceof DOMException && err.name === "AbortError")) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("MEETING_ENDED") || msg.includes("ended")) {
+          setWaitingSession((prev) =>
+            prev ? { ...prev, terminalError: t("waitingRoomMeetingEnded") } : null
+          );
+          return;
+        }
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(() => void tick(), 1500);
+      }
+    };
+
+    let timer = window.setTimeout(() => void tick(), 1000);
+    return () => {
+      cancelled = true;
+      abortCtrl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [waitingSession?.requestId, waitingSession?.terminalError, apiBaseUrl]);
+
+  const handleCancelWaitingRoom = async () => {
+    const cur = waitingSession;
+    setWaitingSession(null);
+    if (cur && !cur.terminalError) {
+      const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
+      await api
+        .cancelJoin({
+          roomId: cur.roomId,
+          requestId: cur.requestId,
+          waitingToken: cur.waitingToken,
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleUpdateMeetingPolicy = async (patch: Partial<MeetingControlPolicy>) => {
+    if (!clientRef.current) return;
+    setSecuritySaving(true);
+    try {
+      await clientRef.current.executeMeetingControl(
+        "update_meeting_policy",
+        undefined,
+        patch as Record<string, unknown>
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSecuritySaving(false);
+    }
+  };
+
+  const handleMeetingControlCommand = async (
+    command: string,
+    targetPeerId?: string,
+    extra?: Record<string, unknown>
+  ) => {
+    if (!clientRef.current) return;
+    setSecuritySaving(true);
+    try {
+      await clientRef.current.executeMeetingControl(command, targetPeerId, extra);
+      if (command === "approve_join" || command === "reject_join") {
+        setWaitingToast((cur) =>
+          cur && cur.request_id === (extra?.request_id ?? targetPeerId) ? null : cur
+        );
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSecuritySaving(false);
+    }
+  };
+
+  const handleJoin = async () => {
+    if (!apiBaseUrl.trim() || !roomId.trim() || !displayName.trim()) {
+      setError(t("missingFieldsError"));
+      return;
+    }
+    setError("");
+    setTerminationNotice("");
+    setBusy(true);
+
+    try {
+      const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
+      const res = await api.requestJoin({
+        roomId: roomId.trim(),
+        displayName: displayName.trim(),
+        passcode: passcode.trim() || undefined,
+        hostSecret: hostSecret.trim() || undefined,
+      });
+
+      if ("admission_status" in res && res.admission_status === "waiting") {
+        setWaitingSession({
+          roomId: res.room_id,
+          title: res.title,
+          requestId: res.request_id,
+          waitingToken: res.waiting_token,
+        });
+        persistCurrentSettings();
+        return;
+      }
+
+      await enterCallWithAdmittedSession(res as JoinRoomResponse);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const handleLeave = async () => {
+  const executeLeaveNow = async (transferToPeerId?: string) => {
+    setHostLeaveModalOpen(false);
     const client = clientRef.current;
     clientRef.current = null;
-    // Immediately stop camera/mic/screen/transfers & return to lobby without waiting for recording flush
     cleanupCallResources();
-    await client?.leave();
+    await client?.leave(transferToPeerId);
+  };
+
+  const executeEndMeetingForAll = async () => {
+    setHostLeaveModalOpen(false);
+    const client = clientRef.current;
+    clientRef.current = null;
+    try {
+      await client?.endMeeting();
+    } finally {
+      cleanupCallResources();
+    }
+  };
+
+  const handleLeave = async () => {
+    if (isHost && peers.length > 1) {
+      setHostLeaveModalOpen(true);
+      return;
+    }
+    await executeLeaveNow();
   };
 
   /**
@@ -1663,12 +1995,20 @@ export const App: React.FC = () => {
   const toggleAudio = () => {
     const ctrl = mediaCtrlRef.current;
     if (!ctrl) return;
+    if (ctrl.isAudioMuted && !meetingControl.self_permissions.can_self_unmute) {
+      setNotice(t("selfUnmuteRestrictedNotice"));
+      return;
+    }
     ctrl.setAudioMuted(!ctrl.isAudioMuted);
   };
 
   const toggleVideo = () => {
     const ctrl = mediaCtrlRef.current;
     if (!ctrl) return;
+    if (ctrl.isVideoMuted && !meetingControl.self_permissions.can_camera) {
+      setNotice(t("cameraRestrictedNotice"));
+      return;
+    }
     ctrl.setVideoMuted(!ctrl.isVideoMuted);
   };
 
@@ -1808,8 +2148,16 @@ export const App: React.FC = () => {
     ev.preventDefault();
     const text = chatInput.trim();
     if (!text || !clientRef.current) return;
-    clientRef.current.sendChat(text);
-    setChatInput("");
+    if (!meetingControl.self_permissions.can_chat) {
+      setError(t("chatRestrictedNotice"));
+      return;
+    }
+    try {
+      clientRef.current.sendChat(text);
+      setChatInput("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleFileSelected = async (ev: React.ChangeEvent<HTMLInputElement>) => {
@@ -2269,6 +2617,78 @@ export const App: React.FC = () => {
               />
             </label>
 
+            <div className="lobby-mc-options">
+              <button
+                type="button"
+                className="lobby-mc-toggle-btn"
+                data-testid="lobby-meeting-options-toggle"
+                onClick={() => setCreateAdvancedOpen((v) => !v)}
+              >
+                <ShieldCheckIcon size={15} />
+                <span>{t("lobbyAdvancedMeetingOptions")}</span>
+                <span>{createAdvancedOpen ? "▾" : "▸"}</span>
+              </button>
+              {createAdvancedOpen && (
+                <div className="lobby-mc-body" data-testid="lobby-meeting-options-body">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      data-testid="create-waiting-room-checkbox"
+                      checked={createWaitingRoom}
+                      onChange={(e) => setCreateWaitingRoom(e.target.checked)}
+                    />
+                    <span>{t("waitingRoomToggle")}</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      data-testid="create-mute-on-entry-checkbox"
+                      checked={createMuteOnEntry}
+                      onChange={(e) => setCreateMuteOnEntry(e.target.checked)}
+                    />
+                    <span>{t("muteOnEntryLabel")}</span>
+                  </label>
+                  <label className="field">
+                    <span>{t("allowScreenShareLabel")}</span>
+                    <select
+                      data-testid="create-screen-share-perm-select"
+                      value={createScreenSharePerm}
+                      onChange={(e) => setCreateScreenSharePerm(e.target.value as TriPermissionScope)}
+                    >
+                      <option value="all">{t("permScopeAll")}</option>
+                      <option value="host_cohost">{t("permScopeHostCohost")}</option>
+                      <option value="host_only">{t("permScopeHostOnly")}</option>
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>{t("allowChatLabel")}</span>
+                    <select
+                      data-testid="create-chat-perm-select"
+                      value={createChatPerm}
+                      onChange={(e) => setCreateChatPerm(e.target.value as ChatPermissionScope)}
+                    >
+                      <option value="all">{t("permScopeAll")}</option>
+                      <option value="host_cohost">{t("permScopeHostCohost")}</option>
+                      <option value="host_only">{t("permScopeHostOnly")}</option>
+                      <option value="disabled">{t("permScopeDisabled")}</option>
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>{t("allowCameraLabel")}</span>
+                    <select
+                      data-testid="create-camera-perm-select"
+                      value={createCameraPerm}
+                      onChange={(e) => setCreateCameraPerm(e.target.value as TriPermissionScope)}
+                    >
+                      <option value="all">{t("permScopeAll")}</option>
+                      <option value="host_cohost">{t("permScopeHostCohost")}</option>
+                      <option value="host_only">{t("permScopeHostOnly")}</option>
+                    </select>
+                  </label>
+                </div>
+              )}
+            </div>
+
             <div className="lobby-actions">
               <button
                 type="button"
@@ -2456,6 +2876,118 @@ export const App: React.FC = () => {
         {error && <div className="banner error" data-testid="error-banner">{error}</div>}
         {renderEffectsFailClosedBanner()}
         {renderRecordingActionBanners()}
+        {hostUnmutePrompt && (
+          <div className="banner info banner-actions" data-testid="host-unmute-prompt-banner">
+            <span>{t("hostAskedUnmuteBanner")}</span>
+            <span className="banner-retained-actions">
+              <button
+                type="button"
+                className="small-btn primary"
+                data-testid="accept-host-unmute-btn"
+                onClick={() => {
+                  setHostUnmutePrompt(false);
+                  mediaCtrlRef.current?.setAudioMuted(false);
+                  void handleMeetingControlCommand("clear_host_prompts", undefined, {
+                    clear_unmute_prompt: true,
+                  });
+                }}
+              >
+                {t("acceptUnmuteBtn")}
+              </button>
+              <button
+                type="button"
+                className="small-btn"
+                data-testid="decline-host-unmute-btn"
+                onClick={() => {
+                  setHostUnmutePrompt(false);
+                  void handleMeetingControlCommand("clear_host_prompts", undefined, {
+                    clear_unmute_prompt: true,
+                  });
+                }}
+              >
+                {t("keepMutedBtn")}
+              </button>
+            </span>
+          </div>
+        )}
+        {hostCameraPrompt && (
+          <div className="banner info banner-actions" data-testid="host-camera-prompt-banner">
+            <span>{t("hostAskedCameraBanner")}</span>
+            <span className="banner-retained-actions">
+              <button
+                type="button"
+                className="small-btn primary"
+                data-testid="accept-host-camera-btn"
+                onClick={() => {
+                  setHostCameraPrompt(false);
+                  mediaCtrlRef.current?.setVideoMuted(false);
+                  void handleMeetingControlCommand("clear_host_prompts", undefined, {
+                    clear_camera_prompt: true,
+                  });
+                }}
+              >
+                {t("acceptCameraBtn")}
+              </button>
+              <button
+                type="button"
+                className="small-btn"
+                data-testid="decline-host-camera-btn"
+                onClick={() => {
+                  setHostCameraPrompt(false);
+                  void handleMeetingControlCommand("clear_host_prompts", undefined, {
+                    clear_camera_prompt: true,
+                  });
+                }}
+              >
+                {t("keepCameraOffBtn")}
+              </button>
+            </span>
+          </div>
+        )}
+        {waitingToast && (meetingControl.self_role === "host" || meetingControl.self_role === "cohost") && (
+          <div className="banner info banner-actions" data-testid="waiting-room-toast">
+            <span>{t("waitingRoomToastMsg", { name: waitingToast.display_name })}</span>
+            <span className="banner-retained-actions">
+              <button
+                type="button"
+                className="small-btn primary"
+                data-testid="toast-admit-btn"
+                onClick={() =>
+                  void handleMeetingControlCommand("approve_join", undefined, {
+                    request_id: waitingToast.request_id,
+                    allow_locked_override: roomLocked,
+                  })
+                }
+              >
+                {t("admitBtn")}
+              </button>
+              <button
+                type="button"
+                className="small-btn"
+                data-testid="toast-deny-btn"
+                onClick={() =>
+                  void handleMeetingControlCommand("reject_join", undefined, {
+                    request_id: waitingToast.request_id,
+                  })
+                }
+              >
+                {t("denyBtn")}
+              </button>
+              <button
+                type="button"
+                className="small-btn"
+                data-testid="toast-open-waiting-btn"
+                onClick={() => {
+                  setWaitingToast(null);
+                  setSidebarTab("participants");
+                  setSidebarOpen(true);
+                }}
+              >
+                {t("waitingRoomOpenBtn")}
+              </button>
+            </span>
+          </div>
+        )}
       </div>
 
       <div className={`call-body${sidebarOpen ? "" : " sidebar-closed"}`}>
@@ -2567,15 +3099,72 @@ export const App: React.FC = () => {
 
         {sidebarOpen && (
           <aside className="chat-panel">
-            <div className="chat-header">
-              <span className="chat-header-title">
-                <MessageSquareIcon size={15} />
-                {t("chatHeader")}
-              </span>
-              {sidebarBadgeCount > 0 && (
-                <span className="chat-count-pill">{sidebarBadgeCount}</span>
-              )}
+            <div className="chat-header sidebar-tabs">
+              <button
+                type="button"
+                className={`sidebar-tab-btn${sidebarTab === "chat" ? " is-active" : ""}`}
+                data-testid="sidebar-tab-chat"
+                onClick={() => setSidebarTab("chat")}
+              >
+                <MessageSquareIcon size={14} />
+                <span>{t("chatHeader")}</span>
+                {sidebarBadgeCount > 0 && (
+                  <span className="chat-count-pill">{sidebarBadgeCount}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                className={`sidebar-tab-btn${sidebarTab === "participants" ? " is-active" : ""}`}
+                data-testid="sidebar-tab-participants"
+                onClick={() => {
+                  setSidebarTab("participants");
+                  setWaitingToast(null);
+                }}
+              >
+                <UsersIcon size={14} />
+                <span>{t("participantsBtn")}</span>
+                <span className="chat-count-pill">{peers.length}</span>
+                {meetingControl.waiting_count > 0 && (
+                  <span className="waiting-pill" data-testid="waiting-count-badge">
+                    +{meetingControl.waiting_count}
+                  </span>
+                )}
+              </button>
             </div>
+            {sidebarTab === "participants" ? (
+              <ParticipantsPanel
+                localPeerId={clientRef.current?.peerId ?? ""}
+                peers={peers}
+                peerSnapshots={peerSnapshots}
+                meetingControl={meetingControl}
+                busy={securitySaving}
+                t={t}
+                onApproveWaiting={(rid, ov) =>
+                  handleMeetingControlCommand("approve_join", undefined, {
+                    request_id: rid,
+                    allow_locked_override: ov,
+                  })
+                }
+                onRejectWaiting={(rid) =>
+                  handleMeetingControlCommand("reject_join", undefined, { request_id: rid })
+                }
+                onApproveAllWaiting={(ov) =>
+                  handleMeetingControlCommand("approve_all_waiting", undefined, {
+                    allow_locked_override: ov,
+                  })
+                }
+                onRejectAllWaiting={() => handleMeetingControlCommand("reject_all_waiting")}
+                onMuteAll={(allowSelf) =>
+                  handleMeetingControlCommand("mute_all", undefined, {
+                    allow_self_unmute: allowSelf,
+                  })
+                }
+                onPeerCommand={(cmd, pid, extra) =>
+                  handleMeetingControlCommand(cmd, pid, extra)
+                }
+              />
+            ) : (
+            <>
             <div className="chat-messages" data-testid="chat-messages">
               {chatLog.length === 0 && transfers.length === 0 && (
                 <div className="chat-empty">
@@ -2688,18 +3277,35 @@ export const App: React.FC = () => {
                 );
               })}
             </div>
+            {!meetingControl.self_permissions.can_chat && (
+              <div className="mc-chat-restricted" data-testid="chat-restricted-banner">
+                {t("chatRestrictedNotice")}
+              </div>
+            )}
             <form className="chat-form" onSubmit={handleSendChat}>
               <input
                 data-testid="chat-input"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                placeholder={t("chatPlaceholder")}
+                placeholder={
+                  meetingControl.self_permissions.can_chat
+                    ? t("chatPlaceholder")
+                    : t("chatRestrictedNotice")
+                }
+                disabled={!meetingControl.self_permissions.can_chat}
               />
-              <button type="submit" className="primary" data-testid="chat-send-btn">
+              <button
+                type="submit"
+                className="primary"
+                data-testid="chat-send-btn"
+                disabled={!meetingControl.self_permissions.can_chat}
+              >
                 <SendIcon size={15} />
                 {t("send")}
               </button>
             </form>
+            </>
+            )}
           </aside>
         )}
       </div>
@@ -2861,6 +3467,65 @@ export const App: React.FC = () => {
         <span className="control-divider" aria-hidden="true" />
 
         <div className="control-group">
+          {(meetingControl.self_role === "host" || meetingControl.self_role === "cohost") && (
+            <button
+              type="button"
+              className="ctrl-btn"
+              data-testid="security-btn"
+              onClick={() => setSecurityModalOpen(true)}
+            >
+              <ShieldCheckIcon size={17} />
+              {t("securityBtn")}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`ctrl-btn${sidebarOpen && sidebarTab === "participants" ? " is-active" : ""}`}
+            data-testid="participants-btn"
+            onClick={() => {
+              if (sidebarOpen && sidebarTab === "participants") {
+                setSidebarOpen(false);
+              } else {
+                setSidebarTab("participants");
+                setSidebarOpen(true);
+                setWaitingToast(null);
+              }
+            }}
+          >
+            <UsersIcon size={17} />
+            {t("participantsBtn")}
+            {meetingControl.waiting_count > 0 && (
+              <span className="waiting-pill" data-testid="ctrl-waiting-badge">
+                {meetingControl.waiting_count}
+              </span>
+            )}
+          </button>
+          {audioMuted && !meetingControl.self_permissions.can_self_unmute && (
+            <button
+              type="button"
+              className="ctrl-btn"
+              data-testid="request-unmute-btn"
+              onClick={() => {
+                void handleMeetingControlCommand("request_self_unmute");
+                setNotice(t("unmuteRequestSentNotice"));
+              }}
+            >
+              {t("requestUnmuteBtn")}
+            </button>
+          )}
+          {!meetingControl.self_permissions.can_screen_share && screenSharePhase === "idle" && (
+            <button
+              type="button"
+              className="ctrl-btn"
+              data-testid="request-screen-share-btn"
+              onClick={() => {
+                void handleMeetingControlCommand("request_self_screen_share");
+                setNotice(t("screenShareRequestSentNotice"));
+              }}
+            >
+              {t("requestScreenShareBtn")}
+            </button>
+          )}
           <button
             type="button"
             className="danger ctrl-leave"
@@ -3008,6 +3673,25 @@ export const App: React.FC = () => {
           </div>
         </div>
       )}
+
+      <SecurityMenuModal
+        open={securityModalOpen}
+        policy={meetingControl.policy}
+        waitingCount={meetingControl.waiting_count}
+        saving={securitySaving}
+        t={t}
+        onClose={() => setSecurityModalOpen(false)}
+        onUpdatePolicy={handleUpdateMeetingPolicy}
+      />
+
+      <HostLeaveModal
+        open={hostLeaveModalOpen}
+        otherPeers={peers.filter((p) => p.peer_id !== clientRef.current?.peerId)}
+        t={t}
+        onClose={() => setHostLeaveModalOpen(false)}
+        onEndForAll={() => void executeEndMeetingForAll()}
+        onTransferAndLeave={(targetId) => void executeLeaveNow(targetId)}
+      />
 
       <VideoEffectsModal
         open={effectsModalOpen}

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.0)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.5.25 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.6.0 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.5.25): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.6.0): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.5.25): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.6.0): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.5.25): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.6.0): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.5.25 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.6.0 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       });
     }
   });
-  test("v0.5.25 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.6.0 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       });
     }
   });
-  test("v0.5.25 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.6.0 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,7 +1202,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       });
     }
   });
-  test("v0.5.25 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
+  test("v0.6.0 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1385,7 +1385,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       await ctx2.close();
     }
   });
-  test("v0.5.25 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
+  test("v0.6.0 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
     browser,
   }) => {
     test.setTimeout(90_000);
@@ -1462,7 +1462,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       await ctx2.close();
     }
   });
-  test("v0.5.25 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
+  test("v0.6.0 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1590,7 +1590,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
         expect(s.avgB).toBeGreaterThan(95);
       }).toPass({ timeout: 15_000 });
 
-      // 4. P2-01 & P2-03 (v0.5.25): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
+      // 4. P2-01 & P2-03 (v0.6.0): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
       await expect(async () => {
@@ -1599,7 +1599,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
         expect(s.avgR).toBeLessThan(75);
       }).toPass({ timeout: 15_000 });
 
-      // 4b. P2-03 (v0.5.25): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
+      // 4b. P2-03 (v0.6.0): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
       await hostPage.getByTestId("call-camera-menu-btn").click();
       await hostPage.getByTestId("call-menu-effects-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toBeVisible();
@@ -1608,7 +1608,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
       await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
 
-      // 5. P2-03 (v0.5.25): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
+      // 5. P2-03 (v0.6.0): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
       //    with the NEW Blue Gradient background (dominant Blue channel over Red)!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
@@ -1658,6 +1658,154 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.5.25)", () => {
     } finally {
       await ctx1.close();
       await ctx2.close();
+    }
+  });
+  test("v0.6.0 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
+    browser,
+  }) => {
+    test.setTimeout(150_000);
+    const ctxHost = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctxA = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctxB = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctxHost.newPage();
+    const pageA = await ctxA.newPage();
+    const pageB = await ctxB.newPage();
+
+    hostPage.on("dialog", (d) => void d.accept());
+    pageA.on("dialog", (d) => void d.accept());
+
+    try {
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("display-name-input").fill("HostOwner");
+      await hostPage.getByTestId("lobby-meeting-options-toggle").click();
+      await hostPage.getByTestId("create-waiting-room-checkbox").check();
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await pageA.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await pageA.getByTestId("display-name-input").fill("GuestA");
+      await pageA.getByTestId("join-room-btn").click();
+      await expect(pageA.getByTestId("waiting-room-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(pageA.getByTestId("call-screen")).toHaveCount(0);
+      await expect(pageA.getByTestId("remote-video-tile")).toHaveCount(0);
+
+      await pageB.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await pageB.getByTestId("display-name-input").fill("GuestB");
+      await pageB.getByTestId("join-room-btn").click();
+      await expect(pageB.getByTestId("waiting-room-screen")).toBeVisible({ timeout: 15_000 });
+
+      await hostPage.getByTestId("participants-btn").click();
+      await expect(hostPage.getByTestId("waiting-row-GuestA")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("waiting-row-GuestB")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("admit-waiting-GuestA").click();
+
+      await expect(pageA.getByTestId("call-screen")).toBeVisible({ timeout: 20_000 });
+      await expect(hostPage.getByTestId("participant-row-GuestA")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("peer-menu-btn-GuestA").click();
+      await hostPage.getByTestId("peer-make-cohost-GuestA").click();
+      await expect(hostPage.getByTestId("participant-role-GuestA")).toContainText(/Co-host|共同ホスト/, { timeout: 15_000 });
+
+      await pageA.getByTestId("participants-btn").click();
+      await expect(pageA.getByTestId("waiting-row-GuestB")).toBeVisible({ timeout: 15_000 });
+      await pageA.getByTestId("admit-waiting-GuestB").click();
+      await expect(pageB.getByTestId("call-screen")).toBeVisible({ timeout: 20_000 });
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("3", { timeout: 20_000 });
+
+      await hostPage.getByTestId("security-btn").click();
+      await expect(hostPage.getByTestId("security-modal")).toBeVisible();
+      await hostPage.getByTestId("security-chat-select").selectOption("host_only");
+      await hostPage.getByTestId("security-modal").getByRole("button", { name: /閉じる|Close/ }).first().click();
+      await expect(pageB.getByTestId("chat-input")).toBeDisabled({ timeout: 15_000 });
+
+      await hostPage.getByTestId("mute-all-open-btn").click();
+      await hostPage.getByTestId("mute-all-allow-self-checkbox").uncheck();
+      await hostPage.getByTestId("mute-all-confirm-btn").click();
+      await expect(pageB.getByTestId("request-unmute-btn")).toBeVisible({ timeout: 15_000 });
+
+      await hostPage.getByTestId("peer-menu-btn-GuestB").click();
+      await hostPage.getByTestId("peer-ask-unmute-GuestB").click();
+      await expect(pageB.getByTestId("host-unmute-prompt-banner")).toBeVisible({ timeout: 15_000 });
+      await pageB.getByTestId("accept-host-unmute-btn").click();
+      await expect(pageB.getByTestId("host-unmute-prompt-banner")).toHaveCount(0);
+
+      await hostPage.getByTestId("peer-menu-btn-GuestB").click();
+      await hostPage.getByTestId("peer-move-waiting-GuestB").click();
+      await expect(pageB.getByTestId("waiting-room-screen")).toBeVisible({ timeout: 20_000 });
+      await expect(hostPage.getByTestId("waiting-row-GuestB")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("admit-waiting-GuestB").click();
+      await expect(pageB.getByTestId("call-screen")).toBeVisible({ timeout: 20_000 });
+
+      await hostPage.getByTestId("peer-menu-btn-GuestA").click();
+      await hostPage.getByTestId("peer-make-host-GuestA").click();
+      await expect(hostPage.getByTestId("participant-role-GuestA")).toContainText(/Host|ホスト/, { timeout: 15_000 });
+
+      await pageA.getByTestId("leave-btn").click();
+      await expect(pageA.getByTestId("host-leave-modal")).toBeVisible({ timeout: 10_000 });
+      await pageA.getByTestId("end-meeting-for-all-btn").click();
+
+      await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 20_000 });
+      await expect(pageB.getByTestId("lobby-screen")).toBeVisible({ timeout: 20_000 });
+      await expect(pageB.getByTestId("termination-banner")).toBeVisible({ timeout: 10_000 });
+    } finally {
+      await ctxHost.close();
+      await ctxA.close();
+      await ctxB.close();
+    }
+  });
+
+  test("v0.6.0 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
+    browser,
+  }) => {
+    test.setTimeout(120_000);
+    const ctxHost = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctxGuest = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctxHost.newPage();
+    const guestPage = await ctxGuest.newPage();
+
+    try {
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("display-name-input").fill("CamHost");
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await guestPage.getByTestId("display-name-input").fill("CamGuest");
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 20_000 });
+
+      await expect(guestPage.getByTestId("call-video-toggle-btn")).not.toHaveClass(/is-muted/, { timeout: 15_000 });
+
+      await hostPage.getByTestId("security-btn").click();
+      await hostPage.getByTestId("security-camera-select").selectOption("host_only");
+      await hostPage.getByTestId("security-modal").getByRole("button", { name: /閉じる|Close/ }).first().click();
+
+      await expect(guestPage.getByTestId("call-video-toggle-btn")).toHaveClass(/is-muted/, { timeout: 15_000 });
+      await guestPage.getByTestId("call-video-toggle-btn").click();
+      await expect(guestPage.getByTestId("call-video-toggle-btn")).toHaveClass(/is-muted/);
+
+      await hostPage.getByTestId("security-btn").click();
+      await hostPage.getByTestId("security-camera-select").selectOption("all");
+      await hostPage.getByTestId("security-modal").getByRole("button", { name: /閉じる|Close/ }).first().click();
+      await guestPage.waitForTimeout(1000);
+      await expect(guestPage.getByTestId("call-video-toggle-btn")).toHaveClass(/is-muted/);
+
+      await guestPage.getByTestId("call-video-toggle-btn").click();
+      await expect(guestPage.getByTestId("call-video-toggle-btn")).not.toHaveClass(/is-muted/, { timeout: 10_000 });
+    } finally {
+      await ctxHost.close();
+      await ctxGuest.close();
     }
   });
 });

@@ -5,6 +5,7 @@ import {
   computeTurnRetryBackoffMs,
   filterIceServersForPolicy,
 } from "./iceConfig";
+import { MeetingControlController } from "./meetingControlController";
 import { PeerLink } from "./peerLink";
 import {
   SignalingClient,
@@ -66,6 +67,14 @@ export interface MeetClientEvents {
   onPeerRecovery?: (peerId: string, generation: number, reason: string) => void;
   onPeerUnrecoverable?: (peerId: string, reason: string) => void;
   onRoomLockedChanged?: (locked: boolean) => void;
+  onMeetingControlChanged?: (snapshot: MeetingControlSnapshot) => void;
+  onForceMuteAudio?: () => void;
+  onUnmuteRequestedByHost?: () => void;
+  onCameraRestricted?: () => void;
+  onCameraEnableRequestedByHost?: () => void;
+  onScreenShareRestricted?: () => void;
+  onWaitingRequestArrived?: (req: WaitingRoomRequest) => void;
+  onMovedToWaitingRoom?: (handoff: MovedToWaitingRoomHandoff) => void;
   onSessionTerminated?: (reason: SessionTerminationReason, message: string) => void;
   onError?: (err: Error) => void;
 }
@@ -89,13 +98,39 @@ export interface MeetClientOptions {
  */
 function classifyTerminalSignalingError(
   err: unknown
-): { reason: SessionTerminationReason; message: string } | null {
+): {
+  reason: SessionTerminationReason;
+  message: string;
+  waitingHandoff?: MovedToWaitingRoomHandoff;
+} | null {
   if (!(err instanceof SignalingHttpError)) {
     return null;
   }
   switch (err.errorCode) {
     case "PEER_NOT_FOUND":
       return { reason: "kicked", message: err.message };
+    case "MEETING_ENDED":
+      return { reason: "meeting_ended", message: err.message };
+    case "MOVED_TO_WAITING_ROOM": {
+      const p = err.payload;
+      const handoff =
+        p &&
+        typeof p.room_id === "string" &&
+        typeof p.request_id === "string" &&
+        typeof p.waiting_token === "string"
+          ? {
+              room_id: p.room_id,
+              title: typeof p.title === "string" ? p.title : "",
+              request_id: p.request_id,
+              waiting_token: p.waiting_token,
+            }
+          : undefined;
+      return {
+        reason: "moved_to_waiting_room",
+        message: err.message,
+        waitingHandoff: handoff,
+      };
+    }
     case "ROOM_NOT_FOUND":
       return { reason: "room_closed", message: err.message };
     case "UNAUTHORIZED":
@@ -142,7 +177,9 @@ export class MeetClient {
   private trackReplaceGenByTag = new Map<string, number>();
   private peerTrackReplaceChain = new Map<string, Promise<void>>();
   private cameraEffectsRequired = false;
+  private cameraPolicyAllowed = true;
   private rawCameraVideoTrackIds = new Set<string>();
+  private readonly meetingControl: MeetingControlController;
   private allowedProcessedVideoTrackIds = new Set<string>();
   private rawTransmitClonesByCaptureId = new Map<string, MediaStreamTrack>();
   private activeRawTransmitClones = new Set<MediaStreamTrack>();
@@ -207,6 +244,39 @@ export class MeetClient {
     this.trackReplaceTimeoutMs = Math.max(10, options.trackReplaceTimeoutMs ?? 4_000);
     this.privacyHaltTimeoutMs = Math.max(10, options.privacyHaltTimeoutMs ?? 1_500);
     this.turnRetryRandom = options.turnRetryRandom ?? Math.random;
+    this.meetingControl = new MeetingControlController({
+      onSnapshotChanged: (snap) => {
+        this.localRole = snap.self_role;
+        this.syncRoomLock(snap.policy.room_locked);
+        this.setCameraPolicyAllowed(snap.self_permissions.can_camera);
+        this.events.onMeetingControlChanged?.(snap);
+      },
+      onForceMuteAudio: () => this.events.onForceMuteAudio?.(),
+      onUnmuteRequestedByHost: () => this.events.onUnmuteRequestedByHost?.(),
+      onCameraRestricted: () => {
+        this.setCameraPolicyAllowed(false);
+        this.events.onCameraRestricted?.();
+      },
+      onCameraEnableRequestedByHost: () => this.events.onCameraEnableRequestedByHost?.(),
+      onScreenShareRestricted: () => this.events.onScreenShareRestricted?.(),
+      onWaitingRequestArrived: (req) => this.events.onWaitingRequestArrived?.(req),
+    });
+  }
+
+  public get currentMeetingControl(): MeetingControlSnapshot {
+    return this.meetingControl.currentSnapshot;
+  }
+
+  public get currentRole(): PeerRole {
+    return this.localRole;
+  }
+
+  public get canSendChat(): boolean {
+    return this.meetingControl.canSendChat;
+  }
+
+  public getMeetingControlPeerSnapshots(): PeerSnapshot[] {
+    return this.meetingControl.getAllPeerSnapshots();
   }
 
   public get peerId(): string {
@@ -287,6 +357,29 @@ export class MeetClient {
       hostSecret: params.hostSecret,
     });
 
+    return this.joinWithSession(joined, {
+      initialStreams: params.initialStreams,
+      initialMediaFlags: params.initialMediaFlags,
+      cameraEffectsRequired: params.cameraEffectsRequired,
+      rawCameraStream: params.rawCameraStream,
+    });
+  }
+
+  public async joinWithSession(
+    joined: JoinRoomResponse,
+    params: {
+      initialStreams?: Record<string, MediaStream | null | undefined>;
+      initialMediaFlags?: Partial<LocalMediaFlags>;
+      cameraEffectsRequired?: boolean;
+      rawCameraStream?: MediaStream | null;
+    } = {}
+  ): Promise<JoinRoomResponse> {
+    if (this.running) {
+      await this.leave();
+    }
+    const core = this.coreRuntime ?? (await loadCoreRuntime());
+    this.coreRuntime = core;
+
     this.roomId = joined.room_id;
     this.localPeerId = joined.peer_id;
     this.localRole = joined.role;
@@ -340,6 +433,14 @@ export class MeetClient {
     this.rawCameraVideoTrackIds.clear();
     this.allowedProcessedVideoTrackIds.clear();
     this.cameraEffectsRequired = Boolean(params.cameraEffectsRequired);
+    this.cameraPolicyAllowed = true;
+    this.meetingControl.reset(joined.role);
+    if (joined.meeting_control) {
+      this.meetingControl.applyServerSnapshot(joined.meeting_control, joined.peers);
+      this.cameraPolicyAllowed = joined.meeting_control.self_permissions.can_camera;
+    } else {
+      this.meetingControl.applyServerSnapshot(undefined, joined.peers);
+    }
     if (params.rawCameraStream) {
       this.registerRawCameraStream(params.rawCameraStream);
     }
@@ -637,7 +738,29 @@ export class MeetClient {
     return Boolean(track.id && this.allowedProcessedVideoTrackIds.has(track.id));
   }
 
+  public setCameraPolicyAllowed(allowed: boolean): void {
+    const prev = this.cameraPolicyAllowed;
+    this.cameraPolicyAllowed = allowed;
+    if (!allowed) {
+      this.killAllRawTransmitClonesSynchronously();
+      this.trackReplaceGenByTag.set("camera", (this.trackReplaceGenByTag.get("camera") ?? 0) + 1);
+      const existingCam = this.localStreams.get("camera");
+      if (existingCam) {
+        const sanitized = this.sanitizeOutboundStreamForTag("camera", existingCam);
+        if (sanitized) this.localStreams.set("camera", sanitized);
+        else this.localStreams.delete("camera");
+      }
+      if (prev) {
+        const links = Array.from(this.peerLinks.values());
+        for (const link of links) {
+          void link.haltVideoSendersForTag("camera", () => false, this.privacyHaltTimeoutMs);
+        }
+      }
+    }
+  }
+
   private isCameraVideoTrackAllowed(track: MediaStreamTrack | null): boolean {
+    if (!this.cameraPolicyAllowed) return track === null;
     if (!this.cameraEffectsRequired) return true;
     return this.isStrictlyCertifiedProcessedVideoTrack(track);
   }
@@ -647,12 +770,14 @@ export class MeetClient {
     stream: MediaStream,
     forceStrictCameraAllowlist = false
   ): MediaStream | null {
+    if (tag !== "camera") return stream;
+    const blockAllCameraVideo = !this.cameraPolicyAllowed;
     const enforceStrict = forceStrictCameraAllowlist || this.cameraEffectsRequired;
-    if (tag !== "camera" || !enforceStrict) return stream;
+    if (!blockAllCameraVideo && !enforceStrict) return stream;
     const videoTracks = stream.getVideoTracks();
-    const hasUnauthorizedVideo = videoTracks.some(
-      (tr) => !this.isStrictlyCertifiedProcessedVideoTrack(tr)
-    );
+    const hasUnauthorizedVideo = blockAllCameraVideo
+      ? videoTracks.length > 0
+      : videoTracks.some((tr) => !this.isStrictlyCertifiedProcessedVideoTrack(tr));
     if (!hasUnauthorizedVideo) return stream;
     const safeAudio = stream.getAudioTracks();
     if (typeof MediaStream !== "undefined") return new MediaStream(safeAudio);
@@ -665,7 +790,7 @@ export class MeetClient {
   }
 
   private getSanitizedLocalStreamsMap(): Map<string, MediaStream> {
-    if (!this.cameraEffectsRequired) return this.localStreams;
+    if (!this.cameraEffectsRequired && this.cameraPolicyAllowed) return this.localStreams;
     const out = new Map<string, MediaStream>();
     for (const [tag, stream] of this.localStreams.entries()) {
       const safe = this.sanitizeOutboundStreamForTag(tag, stream);
@@ -851,30 +976,96 @@ export class MeetClient {
     return Promise.all(peerTasks).then(() => undefined);
   }
 
-  public async setRoomLocked(locked: boolean): Promise<void> {
-    if (!this.running) return;
+  private applyMeetingControlResponse(res: RoomControlResponse): void {
+    if (typeof res.locked === "boolean") {
+      this.syncRoomLock(res.locked);
+    }
+    if (res.meeting_control || res.peers) {
+      this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
+    }
+    if (res.peers) {
+      this.reconcileRoomPeers(res.peers);
+    }
+    const rev = res.meeting_policy_revision ?? res.meeting_control?.policy.meeting_policy_revision ?? 0;
+    if (rev > 0) {
+      this.broadcastDcMessage({
+        type: "control_sync",
+        peer_id: this.localPeerId,
+        meeting_policy_revision: rev,
+      });
+    }
+  }
+
+  public async executeMeetingControl(
+    command: string,
+    targetPeerId?: string,
+    extra?: Record<string, unknown>
+  ): Promise<RoomControlResponse | null> {
+    if (!this.running) return null;
     const res = await this.signaling.roomControl({
       roomId: this.roomId,
       peerId: this.localPeerId,
       token: this.token,
-      command: locked ? "lock" : "unlock",
+      command,
+      targetPeerId,
+      extra,
     });
-    if (typeof res.locked === "boolean") {
-      this.syncRoomLock(res.locked);
+    if (!this.running) return res;
+    if (command === "kick" || command === "move_to_waiting_room") {
+      if (targetPeerId) {
+        this.dropPeerConnection(
+          targetPeerId,
+          command === "move_to_waiting_room" ? "Moved to waiting room" : "Peer removed by host"
+        );
+      }
+      this.wakeFastSignaling();
+    }
+    this.applyMeetingControlResponse(res);
+    return res;
+  }
+
+  public async refreshMeetingPolicy(): Promise<void> {
+    if (!this.running) return;
+    try {
+      const res = await this.signaling.getMeetingPolicy({
+        roomId: this.roomId,
+        peerId: this.localPeerId,
+        token: this.token,
+        timeoutMs: this.signalRequestTimeoutMs,
+      });
+      if (!this.running) return;
+      this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
+      if (res.peers) {
+        this.reconcileRoomPeers(res.peers);
+      }
+    } catch (err) {
+      const terminal = classifyTerminalSignalingError(err);
+      if (terminal) {
+        this.terminateSession(terminal.reason, terminal.message, terminal.waitingHandoff);
+      }
     }
   }
 
-  public async kickPeer(targetPeerId: string): Promise<void> {
+  public async endMeeting(): Promise<void> {
     if (!this.running) return;
+    const roomId = this.roomId;
+    const peerId = this.localPeerId;
+    const token = this.token;
     await this.signaling.roomControl({
-      roomId: this.roomId,
-      peerId: this.localPeerId,
-      token: this.token,
-      command: "kick",
-      targetPeerId,
+      roomId,
+      peerId,
+      token,
+      command: "end_meeting",
     });
-    this.dropPeerConnection(targetPeerId, "Peer removed by host");
-    this.wakeFastSignaling();
+    this.shutdownLocalState();
+  }
+
+  public async setRoomLocked(locked: boolean): Promise<void> {
+    await this.executeMeetingControl(locked ? "lock" : "unlock");
+  }
+
+  public async kickPeer(targetPeerId: string): Promise<void> {
+    await this.executeMeetingControl("kick", targetPeerId);
   }
 
   public updateLocalMediaState(partial: Partial<LocalMediaFlags>): void {
@@ -890,6 +1081,9 @@ export class MeetClient {
   }
 
   public sendChat(text: string): Extract<DataChannelMessage, { type: "chat" }> {
+    if (!this.meetingControl.canSendChat) {
+      throw new Error("CHAT_RESTRICTED: Chat sending is currently restricted by the host.");
+    }
     const msg: Extract<DataChannelMessage, { type: "chat" }> = {
       type: "chat",
       id: `${this.localPeerId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -925,7 +1119,7 @@ export class MeetClient {
     return this.sessionCore?.peersSnapshot() ?? [];
   }
 
-  public async leave(): Promise<void> {
+  public async leave(transferToPeerId?: string): Promise<void> {
     if (!this.running) return;
     const roomId = this.roomId;
     const peerId = this.localPeerId;
@@ -934,7 +1128,7 @@ export class MeetClient {
     this.shutdownLocalState();
 
     try {
-      await this.signaling.leaveRoom(roomId, peerId, token, false);
+      await this.signaling.leaveRoom(roomId, peerId, token, false, transferToPeerId);
     } catch {
       // server timeout cleanup handles unreachable server
     }
@@ -950,9 +1144,17 @@ export class MeetClient {
     void this.signaling.leaveRoom(roomId, peerId, token, true).catch(() => {});
   }
 
-  private terminateSession(reason: SessionTerminationReason, message: string): void {
+  private terminateSession(
+    reason: SessionTerminationReason,
+    message: string,
+    waitingHandoff?: MovedToWaitingRoomHandoff
+  ): void {
     if (!this.running) return;
     this.shutdownLocalState();
+    if (reason === "moved_to_waiting_room" && waitingHandoff && this.events.onMovedToWaitingRoom) {
+      this.events.onMovedToWaitingRoom(waitingHandoff);
+      return;
+    }
     this.events.onSessionTerminated?.(reason, message);
   }
 
@@ -1019,6 +1221,7 @@ export class MeetClient {
     this.trackReplaceGenByTag.clear();
     this.peerTrackReplaceChain.clear();
     this.cameraEffectsRequired = false;
+    this.cameraPolicyAllowed = true;
     this.rawCameraVideoTrackIds.clear();
     this.allowedProcessedVideoTrackIds.clear();
     this.sdpSendSeqByKey.clear();
@@ -1132,6 +1335,7 @@ export class MeetClient {
         this.lastAckedId = Math.max(this.lastAckedId, ackToSend);
         this.afterId = Math.max(this.afterId, res.last_id);
         this.syncRoomLock(res.locked);
+        this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
         this.reconcileRoomPeers(res.peers);
 
         if (res.signals.length > 0) {
@@ -1222,6 +1426,7 @@ export class MeetClient {
         }
 
         this.syncRoomLock(res.locked);
+        this.meetingControl.applyServerSnapshot(res.meeting_control, res.peers);
         const added = this.reconcileRoomPeers(res.peers);
         if (added.length > 0 || (res.pending_signals ?? 0) > 0) {
           this.signalingGraceUntil = Math.max(
@@ -1240,7 +1445,7 @@ export class MeetClient {
 
       const terminal = classifyTerminalSignalingError(err);
       if (terminal) {
-        this.terminateSession(terminal.reason, terminal.message);
+        this.terminateSession(terminal.reason, terminal.message, terminal.waitingHandoff);
         return;
       }
 
@@ -1852,7 +2057,7 @@ export class MeetClient {
         if (!this.running) return false;
         const terminal = classifyTerminalSignalingError(err);
         if (terminal) {
-          this.terminateSession(terminal.reason, terminal.message);
+          this.terminateSession(terminal.reason, terminal.message, terminal.waitingHandoff);
           return false;
         }
         this.turnRefreshFailures += 1;
@@ -1896,6 +2101,9 @@ export class MeetClient {
     try {
       const msg = this.sessionCore.applyDcMessageFrom(fromPeerId, raw);
       if (msg.type === "chat") {
+        if (!this.meetingControl.isRemotePeerAllowedToSendChat(fromPeerId)) {
+          return;
+        }
         this.events.onChatMessage?.(msg);
       } else if (msg.type === "reaction") {
         this.events.onReaction?.(msg);
@@ -1904,6 +2112,10 @@ export class MeetClient {
         this.events.onPeersChanged?.(this.getPeersSnapshot());
       } else if (msg.type === "signal_wake") {
         this.wakeFastSignaling();
+      } else if (msg.type === "control_sync") {
+        if (msg.meeting_policy_revision > this.meetingControl.currentRevision) {
+          void this.refreshMeetingPolicy();
+        }
       } else if (msg.type === "sync_request") {
         this.syncLocalMetadataToPeer(fromPeerId);
       } else {
@@ -2025,7 +2237,7 @@ export class MeetClient {
 
         const terminal = classifyTerminalSignalingError(err);
         if (terminal) {
-          this.terminateSession(terminal.reason, terminal.message);
+          this.terminateSession(terminal.reason, terminal.message, terminal.waitingHandoff);
           return;
         }
 

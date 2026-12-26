@@ -67,6 +67,8 @@ export interface CallMediaControllerDeps {
   maxDeferredStreamRetentionMs?: number;
   /** P2-02 (v0.5.23): Hard timeout (ms) for device acquisition (getUserMedia) so switch/recording never deadlock */
   deviceAcquireTimeoutMs?: number;
+  /** P2-03 (v0.6.0): Hard timeout (ms) for post-acquire background transform + WebRTC track replacement */
+  deviceSwitchCommitTimeoutMs?: number;
 }
 
 interface DeferredStreamLease {
@@ -100,6 +102,7 @@ export class CallMediaController {
   private readonly callbacks: CallMediaControllerCallbacks;
   private readonly maxDeferredRetentionMs: number;
   private readonly deviceAcquireTimeoutMs: number;
+  private readonly deviceSwitchCommitTimeoutMs: number;
   private readonly openStreamFn: (
     sel: Partial<CameraMicSelection>,
     options?: OpenMediaOptions
@@ -125,6 +128,7 @@ export class CallMediaController {
   private deferredHoldSeq = 0;
   /** P2-01 (v0.2.27): Per-acquisition-op partial stream registry so old ops NEVER stop new ops' tracks */
   private partialAcquireByOp = new Map<number, Set<MediaStream>>();
+  private activeAcquireOps = new Set<number>();
   private acquireOpSeq = 0;
   private lobbyAbort: AbortController | null = null;
   private epochMediaAbort: AbortController | null = null;
@@ -135,6 +139,10 @@ export class CallMediaController {
   private videoMuted = false;
   private selectedCameraId = "";
   private selectedMicId = "";
+  private committedCameraId = "";
+  private committedMicId = "";
+  private moderationSelfUnmuteAllowed = true;
+  private moderationCameraAllowed = true;
 
   private epochSwitchChain: Promise<void> = Promise.resolve();
   private epochSwitchSeq = 0;
@@ -147,6 +155,7 @@ export class CallMediaController {
     this.callbacks = callbacks;
     this.maxDeferredRetentionMs = Math.max(50, deps.maxDeferredStreamRetentionMs ?? 30_000);
     this.deviceAcquireTimeoutMs = Math.max(20, deps.deviceAcquireTimeoutMs ?? DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS);
+    this.deviceSwitchCommitTimeoutMs = Math.max(20, deps.deviceSwitchCommitTimeoutMs ?? 12_000);
     this.openStreamFn = deps.openStream ?? openCameraMicStream;
   }
 
@@ -172,6 +181,27 @@ export class CallMediaController {
 
   public get pendingStreamCount(): number {
     return this.pendingStreams.size;
+  }
+
+  public get trackedPartialStreamCount(): number {
+    let count = 0;
+    for (const s of this.partialAcquireByOp.values()) count += s.size;
+    return count;
+  }
+
+  public applyModerationPolicy(policy: {
+    selfUnmuteAllowed: boolean;
+    cameraAllowed: boolean;
+    forceMuteAudioNow?: boolean;
+  }): void {
+    this.moderationSelfUnmuteAllowed = policy.selfUnmuteAllowed;
+    this.moderationCameraAllowed = policy.cameraAllowed;
+    if (policy.forceMuteAudioNow && !this.audioMuted) {
+      this.setAudioMuted(true);
+    }
+    if (!policy.cameraAllowed && !this.videoMuted) {
+      this.setVideoMuted(true);
+    }
   }
 
   /** P2-02 (v0.5.20): True while any in-call device acquisition or track switch is executing */
@@ -456,6 +486,8 @@ export class CallMediaController {
       ? (hasAudio ? actual.microphoneId : "")
       : (reqMic || actual.microphoneId);
 
+    this.committedCameraId = resolvedCameraId;
+    this.committedMicId = resolvedMicId;
     if (cameraFallback) {
       this.selectedCameraId = resolvedCameraId;
     }
@@ -475,7 +507,17 @@ export class CallMediaController {
     });
   }
 
+  private beginAcquireOp(): number {
+    const id = ++this.acquireOpSeq;
+    this.activeAcquireOps.add(id);
+    return id;
+  }
+
   private trackPartialStream(opId: number, stream: MediaStream): void {
+    if (!this.activeAcquireOps.has(opId)) {
+      stopAllTracks(stream);
+      return;
+    }
     this.applyAuthoritativeMuteFlags(stream);
     let set = this.partialAcquireByOp.get(opId);
     if (!set) {
@@ -489,6 +531,7 @@ export class CallMediaController {
     opId: number,
     exceptStream?: MediaStream | null
   ): void {
+    this.activeAcquireOps.delete(opId);
     const opSet = this.partialAcquireByOp.get(opId);
     if (!opSet) return;
     this.partialAcquireByOp.delete(opId);
@@ -509,22 +552,22 @@ export class CallMediaController {
   }
 
   private clearAllTrackedPartials(): void {
+    this.activeAcquireOps.clear();
     for (const opId of Array.from(this.partialAcquireByOp.keys())) {
       this.clearTrackedPartialsForOp(opId, null);
     }
   }
 
-  private invokeOpenStreamBounded(
-    sel: Partial<CameraMicSelection>,
-    options: OpenMediaOptions
-  ): Promise<MediaStream | null> {
-    const signal = options.signal;
+  private raceWithAbortAndTimeout<T>(
+    workPromise: Promise<T>,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    timeoutLabel: string
+  ): Promise<{ aborted: true } | { aborted: false; value: T }> {
     if (signal?.aborted) {
-      return Promise.resolve(null);
+      return Promise.resolve({ aborted: true });
     }
-    const timeoutMs = options.timeoutMs ?? this.deviceAcquireTimeoutMs;
-
-    return new Promise<MediaStream | null>((resolve, reject) => {
+    return new Promise<{ aborted: true } | { aborted: false; value: T }>((resolve, reject) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -542,7 +585,7 @@ export class CallMediaController {
         if (settled) return;
         settled = true;
         cleanup();
-        resolve(null);
+        resolve({ aborted: true });
       };
 
       if (signal) {
@@ -553,16 +596,85 @@ export class CallMediaController {
         if (settled) return;
         settled = true;
         cleanup();
+        const err = new Error(`${timeoutLabel} timed out after ${timeoutMs}ms.`);
+        err.name = "TimeoutError";
+        reject(err);
+      }, Math.max(20, timeoutMs));
+
+      workPromise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ aborted: false, value });
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  }
+
+  private invokeOpenStreamBounded(
+    sel: Partial<CameraMicSelection>,
+    options: OpenMediaOptions
+  ): Promise<MediaStream | null> {
+    const outerSignal = options.signal;
+    if (outerSignal?.aborted) {
+      return Promise.resolve(null);
+    }
+    const timeoutMs = options.timeoutMs ?? this.deviceAcquireTimeoutMs;
+    const opAbort = new AbortController();
+
+    return new Promise<MediaStream | null>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (outerSignal) {
+          outerSignal.removeEventListener("abort", onOuterAbort);
+        }
+      };
+
+      const onOuterAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        opAbort.abort();
+        resolve(null);
+      };
+
+      if (outerSignal) {
+        outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+      }
+
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        opAbort.abort();
         reject(new MediaAcquireTimeoutError(timeoutMs));
       }, timeoutMs);
 
       let rawPromise: Promise<MediaStream | null>;
       try {
-        rawPromise = this.openStreamFn(sel, { ...options, timeoutMs });
+        rawPromise = this.openStreamFn(sel, {
+          ...options,
+          signal: opAbort.signal,
+          timeoutMs,
+        });
       } catch (syncErr) {
         if (!settled) {
           settled = true;
           cleanup();
+          opAbort.abort();
           reject(syncErr);
         }
         return;
@@ -570,7 +682,7 @@ export class CallMediaController {
 
       rawPromise.then(
         (stream) => {
-          if (settled || signal?.aborted) {
+          if (settled || opAbort.signal.aborted || outerSignal?.aborted) {
             stopAllTracks(stream);
             if (!settled) {
               settled = true;
@@ -606,7 +718,7 @@ export class CallMediaController {
     const myAbort = new AbortController();
     this.lobbyAbort = myAbort;
 
-    const myOpId = ++this.acquireOpSeq;
+    const myOpId = this.beginAcquireOp();
     const myLobbySeq = ++this.lobbySeq;
     const reqCamId = sel.cameraId ?? "";
     const reqMicId = sel.microphoneId ?? "";
@@ -676,6 +788,8 @@ export class CallMediaController {
     const joinEpoch = ++this.callEpoch;
     this.epochSwitchChain = Promise.resolve();
     this.epochSwitchSeq = 0;
+    this.moderationSelfUnmuteAllowed = true;
+    this.moderationCameraAllowed = true;
     this.resetSwitchingDevicesState();
 
     const reqCamId = opts.cameraId ?? "";
@@ -718,7 +832,7 @@ export class CallMediaController {
       this.setActiveStream(null, null, null);
       stopAllTracks(stalePreview);
 
-      const myOpId = ++this.acquireOpSeq;
+      const myOpId = this.beginAcquireOp();
       let fresh: MediaStream | null = null;
       try {
         fresh = await this.invokeOpenStreamBounded(
@@ -835,6 +949,8 @@ export class CallMediaController {
 
     this.epochSwitchChain = Promise.resolve();
     this.epochSwitchSeq = 0;
+    this.moderationSelfUnmuteAllowed = true;
+    this.moderationCameraAllowed = true;
     this.resetSwitchingDevicesState();
 
     this.lobbyAbort?.abort();
@@ -859,6 +975,9 @@ export class CallMediaController {
   }
 
   public setAudioMuted(muted: boolean): void {
+    if (!muted && this.getPhase() === "in_call" && !this.moderationSelfUnmuteAllowed) {
+      return;
+    }
     this.audioMuted = muted;
     this.callbacks.onMuteChange?.({
       audioMuted: this.audioMuted,
@@ -892,6 +1011,9 @@ export class CallMediaController {
   }
 
   public setVideoMuted(muted: boolean): void {
+    if (!muted && this.getPhase() === "in_call" && !this.moderationCameraAllowed) {
+      return;
+    }
     this.videoMuted = muted;
     this.callbacks.onMuteChange?.({
       audioMuted: this.audioMuted,
@@ -942,8 +1064,8 @@ export class CallMediaController {
     nextMicId: string,
     reason: DeviceSwitchReason = "manual"
   ): Promise<void> {
-    const prevCamId = this.selectedCameraId;
-    const prevMicId = this.selectedMicId;
+    const fallbackCamId = this.committedCameraId || this.activeStreamActualCameraId || "";
+    const fallbackMicId = this.committedMicId || this.activeStreamActualMicId || "";
     this.selectedCameraId = nextCameraId;
     this.selectedMicId = nextMicId;
 
@@ -1006,7 +1128,7 @@ export class CallMediaController {
           const switchAbort = new AbortController();
           this.epochMediaAbort = switchAbort;
 
-          const myOpId = ++this.acquireOpSeq;
+          const myOpId = this.beginAcquireOp();
           let newStream: MediaStream | null = null;
           try {
             newStream = await this.invokeOpenStreamBounded(
@@ -1032,18 +1154,16 @@ export class CallMediaController {
               this.getPhase() === "in_call" &&
               this.getSwitchSeq() === mySeq
             ) {
-              this.selectedCameraId = prevCamId;
-              this.selectedMicId = prevMicId;
-              this.callbacks.onDeviceRollback?.(prevCamId, prevMicId);
+              const rbCam = this.committedCameraId || fallbackCamId;
+              const rbMic = this.committedMicId || fallbackMicId;
+              this.selectedCameraId = rbCam;
+              this.selectedMicId = rbMic;
+              this.callbacks.onDeviceRollback?.(rbCam, rbMic);
               this.callbacks.onError?.(
                 acquireErr instanceof Error ? acquireErr : new Error(String(acquireErr))
               );
             }
             return;
-          }
-
-          if (this.epochMediaAbort === switchAbort) {
-            this.epochMediaAbort = null;
           }
 
           if (
@@ -1052,6 +1172,7 @@ export class CallMediaController {
             this.getClient() !== myClient ||
             this.getSwitchSeq() !== mySeq
           ) {
+            if (this.epochMediaAbort === switchAbort) this.epochMediaAbort = null;
             this.clearTrackedPartialsForOp(myOpId, null);
             stopAllTracks(newStream);
             return;
@@ -1059,9 +1180,12 @@ export class CallMediaController {
           this.clearTrackedPartialsForOp(myOpId, newStream);
 
           if (!newStream) {
-            this.selectedCameraId = prevCamId;
-            this.selectedMicId = prevMicId;
-            this.callbacks.onDeviceRollback?.(prevCamId, prevMicId);
+            if (this.epochMediaAbort === switchAbort) this.epochMediaAbort = null;
+            const rbCam = this.committedCameraId || fallbackCamId;
+            const rbMic = this.committedMicId || fallbackMicId;
+            this.selectedCameraId = rbCam;
+            this.selectedMicId = rbMic;
+            this.callbacks.onDeviceRollback?.(rbCam, rbMic);
             return;
           }
 
@@ -1069,15 +1193,51 @@ export class CallMediaController {
           this.pendingStreams.add(newStream);
 
           try {
-            const outboundStream = this.callbacks.transformOutboundStream
-              ? await this.callbacks.transformOutboundStream(newStream)
-              : newStream;
-            await myClient.replaceLocalStreamTracks("camera", outboundStream);
+            let outboundStream: MediaStream = newStream;
+            if (this.callbacks.transformOutboundStream) {
+              const trRes = await this.raceWithAbortAndTimeout(
+                this.callbacks.transformOutboundStream(newStream),
+                switchAbort.signal,
+                this.deviceSwitchCommitTimeoutMs,
+                "Video effects processing during device switch"
+              );
+              if (trRes.aborted) {
+                myClient.releaseRawCameraStream?.(newStream);
+                stopAllTracks(newStream);
+                return;
+              }
+              outboundStream = trRes.value;
+            }
 
             if (
               this.getEpoch() !== myEpoch ||
               this.getPhase() !== "in_call" ||
-              this.getClient() !== myClient
+              this.getClient() !== myClient ||
+              this.getSwitchSeq() !== mySeq ||
+              switchAbort.signal.aborted
+            ) {
+              myClient.releaseRawCameraStream?.(newStream);
+              stopAllTracks(newStream);
+              return;
+            }
+
+            const repRes = await this.raceWithAbortAndTimeout(
+              myClient.replaceLocalStreamTracks("camera", outboundStream),
+              switchAbort.signal,
+              this.deviceSwitchCommitTimeoutMs,
+              "WebRTC track replacement during device switch"
+            );
+            if (repRes.aborted) {
+              myClient.releaseRawCameraStream?.(newStream);
+              stopAllTracks(newStream);
+              return;
+            }
+
+            if (
+              this.getEpoch() !== myEpoch ||
+              this.getPhase() !== "in_call" ||
+              this.getClient() !== myClient ||
+              this.getSwitchSeq() !== mySeq
             ) {
               myClient.releaseRawCameraStream?.(newStream);
               stopAllTracks(newStream);
@@ -1087,9 +1247,6 @@ export class CallMediaController {
             this.applyAuthoritativeMuteFlags(newStream);
 
             const oldStream = this.activeStream;
-            // P2-01 & P2-02 (v0.5.20): Re-verify recording state right BEFORE disposing oldStream!
-            // Catches both recordings started during `openStreamFn` AND skips holding intermediate
-            // streams not referenced by the active recording!
             if (oldStream && oldStream !== newStream && this.callbacks.onBeforeDeviceSwitchCommit) {
               try {
                 const commitDecision = await this.callbacks.onBeforeDeviceSwitchCommit({
@@ -1117,7 +1274,8 @@ export class CallMediaController {
             if (
               this.getEpoch() !== myEpoch ||
               this.getPhase() !== "in_call" ||
-              this.getClient() !== myClient
+              this.getClient() !== myClient ||
+              this.getSwitchSeq() !== mySeq
             ) {
               myClient.releaseRawCameraStream?.(newStream);
               stopAllTracks(newStream);
@@ -1137,15 +1295,20 @@ export class CallMediaController {
           } catch (err) {
             myClient.releaseRawCameraStream?.(newStream);
             stopAllTracks(newStream);
-            if (this.getEpoch() === myEpoch) {
-              this.selectedCameraId = prevCamId;
-              this.selectedMicId = prevMicId;
-              this.callbacks.onDeviceRollback?.(prevCamId, prevMicId);
+            if (this.getEpoch() === myEpoch && this.getSwitchSeq() === mySeq) {
+              const rbCam = this.committedCameraId || fallbackCamId;
+              const rbMic = this.committedMicId || fallbackMicId;
+              this.selectedCameraId = rbCam;
+              this.selectedMicId = rbMic;
+              this.callbacks.onDeviceRollback?.(rbCam, rbMic);
               this.callbacks.onError?.(
                 err instanceof Error ? err : new Error(String(err))
               );
             }
           } finally {
+            if (this.epochMediaAbort === switchAbort) {
+              this.epochMediaAbort = null;
+            }
             this.pendingStreams.delete(newStream);
           }
         } finally {

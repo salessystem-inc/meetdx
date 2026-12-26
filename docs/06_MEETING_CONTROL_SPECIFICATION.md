@@ -1,0 +1,79 @@
+# MeetDX v0.6.0 会議管理（Meeting Control）仕様書
+
+* **対象バージョン:** `v0.6.0`
+* **最終更新日:** 2026-12-26
+* **提供方針:** 無料・MIT ライセンス OSS（外部サービス不要・PHP 8.2+ / SQLite WAL / WebRTC P2P 完結）
+
+---
+
+## 1. 概要と設計原則
+
+MeetDX v0.6.0 では、自社管理型・機密会議向けの運営およびセキュリティ制御として **Meeting Control（会議管理機能）** を追加しました。
+
+1. **安全性（サーバー権威）:** 認証・役割・待機室承認・管理ポリシーはすべて自社 PHP/SQLite サーバーで検証し、`meeting_policy_revision` による単調増加バージョン管理で古いポリシーの上書きを防止します。
+2. **プライバシー（同意ベース）:** ホスト・共同ホストが参加者のマイクやカメラを本人の意思に反して自動的に有効化することは一切ありません。解除操作は「要求（Ask to Unmute / Ask to Start Video）」として通知され、本人が明示的に許可した場合にのみ有効化されます。
+3. **軽量性（既存構成維持）:** Node.js 常駐サーバーや Redis を追加せず、既存の短周期シグナリング・`heartbeat`・軽量な DataChannel 再同期ヒント（`control_sync`）で同期します。
+
+---
+
+## 2. 待機室（Waiting Room）仕様
+
+* **有効化:** 会議作成時の折りたたみ詳細設定、または会議中の「セキュリティ」メニューから ON/OFF 可能です（既存会議の設定はアップデート時に無断変更しません）。
+* **通信隔離:** 待機室入室申請者には専用の `waiting_token`（`wt_...`）のみが発行され、承認前は参加者一覧・ICE/TURN 認証情報・シグナリング・WebRTC 接続・チャット・ファイル転送・管理 API へのアクセスを拒否します。
+* **単回承認交換（`redeem_admission`）:** ホストまたは共同ホストの承認後、60 秒以内に 1 回限り正式セッション（`peer_id` + `token`）へ交換されます。再利用・他会議利用・会議終了後の交換は拒否されます。
+* **有効期限と上限:** 待機申請の有効期限は 30 分、未応答整理 90 秒、待機人数上限 50 人（`max_waiting_room_requests`）、全員入室許可（`approve_all_waiting`）は `max_peers` を超えない範囲で承認します。
+* **会議ロックとの整合:** 会議ロック中の承認には明示的な例外フラグ（`allow_locked_override: true`）が必要です。待機室を OFF にしても待機中の申請者は自動入室されません。
+
+---
+
+## 3. 役割（Host / Co-host / Participant）と権限一覧
+
+| 操作 | ホスト (`host`) | 共同ホスト (`cohost`) | 参加者 (`participant`) |
+| :--- | :---: | :---: | :---: |
+| 会議参加 | ○ | ○ | ○ |
+| 待機室閲覧・個別/一括承認・拒否 | ○ | ○ | × |
+| 全員ミュート | ○（自分除く） | ○（通常参加者のみ） | × |
+| 個別ミュート / 解除要求 / カメラ制限・要求 | ○ | ○（通常参加者のみ） | × |
+| 個別画面共有・チャット許可/制限 | ○ | ○（通常参加者のみ） | × |
+| 参加者の待機室移動 / 強制退室 (`kick`) | ○ | ○（通常参加者のみ） | × |
+| 会議ロック・セキュリティポリシー変更 | ○ | ○ | × |
+| 共同ホストの指定・解除 | ○ | × (`HOST_REQUIRED`) | × |
+| ホスト権限の移譲 | ○ | × (`HOST_REQUIRED`) | × |
+| 全員の会議終了 (`end_meeting`) | ○ | × (`HOST_REQUIRED`) | × |
+
+### ホスト権限移譲と認証保護
+* `transfer_host` 実行時、トランザクション内で対象者を `host` へ昇格し、旧ホストを既定で `cohost`（または `participant`）へ降格すると同時に、`rooms.host_secret_hash` を新しいランダム値へ原子的にローテーションして旧シークレットを永久失効させます。
+* ホストが退室またはタイムアウト切断した際は、共同ホストが存在する場合に限り最古の共同ホストを安全に自動昇格します（通常参加者への無条件昇格は行いません）。
+
+---
+
+## 4. 会議中の権限制御
+
+* **全員ミュート・個別ミュート・解除制限:** `CallMediaController.applyModerationPolicy()` が音声トラックを即時無効化し、`self_unmute_allowed === false` の間はミュート解除操作および自動デバイス復旧後もミュート状態を維持します。
+* **カメラ利用制限:** `MeetClient.setCameraPolicyAllowed(false)` が送信用クローン同期遮断と加工済み映像許可リストと連携し、生映像・加工済み映像の双方を即座に遮断します。制限解除時にカメラが自動 ON になることはありません。
+* **画面共有制限:** `ScreenShareController` が `getDisplayMedia()` 呼び出し前および完了後の双方で権限を検証し、共有中またはピッカー表示中に禁止された場合は即座にトラックを停止・デタッチします。
+* **チャット制限:** 送信側（`MeetClient.sendChat()`）だけでなく受信側（`handleIncomingDcRaw()`）でもサーバー認証済みポリシーと送信者権限を検証し、権限違反や偽装メッセージを破棄します（既存のファイル転送機能は無断で無効化しません）。
+
+---
+
+## 5. SQLite スキーマ拡張と非破壊マイグレーション
+
+`SignalingService::initSchema()` 起動時に既存の `rooms` / `peers` データを保持したまま不足カラムのみ `ALTER TABLE` で追加します（冪等実行対応）。
+
+* **`rooms` 追加カラム:** `waiting_room_enabled`, `meeting_status`, `meeting_policy_revision`, `screen_share_permission`, `chat_permission`, `camera_permission`, `self_unmute_allowed`, `mute_on_entry`, `ended_at`
+* **`peers` 追加カラム:** `audio_moderation_state`, `camera_allowed`, `camera_enable_requested`, `screen_share_allowed`, `chat_allowed`, `unmute_request_pending`, `screen_share_request_pending`, `peer_policy_revision`
+* **追加テーブル:** `waiting_room_requests`, `peer_revocations`（5 分 TTL の 1 回限りハンドオフ）, `meeting_control_events`（最小限の監査ログ。音声・映像・チャット本文・トークン・シークレットは一切記録せず 7 日間 / 最大 5,000 件で自動整理）
+
+---
+
+## 6. API エンドポイント・エラーコード
+
+* **エンドポイント (`server-php/api/index.php`):** `create_room`（`meeting_options` 対応）, `request_join` / `join_room`, `waiting_status`, `cancel_join`, `redeem_admission`, `get_meeting_policy`, `room_control`（`lock`, `unlock`, `kick`, `update_meeting_policy`, `list_waiting`, `approve_join`, `approve_all_waiting`, `reject_join`, `reject_all_waiting`, `mute_all`, `mute_peer`, `ask_unmute`, `ask_enable_camera`, `update_peer_permissions`, `assign_cohost`, `revoke_cohost`, `transfer_host`, `move_to_waiting_room`, `end_meeting`, `request_self_unmute`, `request_self_screen_share`, `clear_host_prompts`）, `leave_room`（`transfer_to_peer_id` 対応）
+* **主なエラーコード:** `WAITING_FOR_ADMISSION` (403), `ADMISSION_REJECTED` (403), `ADMISSION_EXPIRED` (404/409/410), `ROOM_LOCKED` (403), `ROOM_FULL` (409/429), `MEETING_ENDED` (410), `MOVED_TO_WAITING_ROOM` (401), `HOST_REQUIRED` (403), `FORBIDDEN` (403), `POLICY_CONFLICT` (400/409)
+
+---
+
+## 7. P2P 方式における制約と推奨運用
+
+* MeetDX は軽量な WebRTC P2P 構成を採用しているため、正規クライアント間ではサーバー認証済みポリシーを送受信双方で強制し未承認者・失効済み参加者の接続を遮断しますが、**改造クライアント同士の直接通信や OS・外部機器による画面録画をアプリケーション単体で完全に防止することはできません。**
+* 高度な機密会議では、既存の **完全閉域モード（Closed Intranet）＋専用 TURN 強制中継＋社内ファイアウォール制御** と組み合わせて運用してください。

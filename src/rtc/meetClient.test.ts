@@ -2157,4 +2157,200 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
 
     await client.leave();
   });
+  it("v0.6.0 Meeting Control: enforces sender & receiver chat restrictions (rejects unauthorized remote DC chat)", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const receivedChats: string[] = [];
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-chat-pol", title: "Chat Pol", peer_id: "peer-a", token: "tok-a",
+        role: "participant" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "participant" as const, can_chat: false },
+          { peer_id: "peer-b", display_name: "B", role: "participant" as const, can_chat: false },
+        ],
+        meeting_control: {
+          policy: {
+            waiting_room_enabled: false, room_locked: false,
+            screen_share_permission: "all" as const, chat_permission: "host_only" as const,
+            camera_permission: "all" as const, self_unmute_allowed: true,
+            mute_on_entry: false, meeting_status: "active" as const, meeting_policy_revision: 2,
+          },
+          self_role: "participant" as const,
+          self_permissions: {
+            can_chat: false, can_screen_share: true, can_camera: true, can_self_unmute: true,
+            audio_moderation_state: "normal" as const, camera_enable_requested: false,
+            unmute_request_pending: false, screen_share_request_pending: false,
+            camera_allowed: null, screen_share_allowed: null, chat_allowed: null,
+          },
+          waiting_count: 0,
+          waiting_requests: [],
+        },
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({ ok: true, signals: [], last_id: 0, peers: [], locked: false, server_time: 1001 })),
+      heartbeat: vi.fn(async () => ({ ok: true, peers: [], locked: false, pending_signals: 0, server_time: 1002 })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      events: { onChatMessage: (m) => receivedChats.push(m.text) },
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-chat-pol", displayName: "A" });
+    expect(client.canSendChat).toBe(false);
+    expect(() => client.sendChat("forbidden")).toThrow(/CHAT_RESTRICTED/);
+
+    pcs[0].controlChannel.open();
+    pcs[0].controlChannel.receive(
+      JSON.stringify({ type: "chat", id: "c1", sender_id: "peer-b", text: "bypass attempt", sent_at_ms: 1000 })
+    );
+    expect(receivedChats).toEqual([]);
+    await client.leave();
+  });
+
+  it("v0.6.0 Meeting Control: setCameraPolicyAllowed(false) halts outbound camera video and control_sync triggers server policy refresh", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const getPolicySpy = vi.fn(async () => ({
+      ok: true as const,
+      meeting_control: {
+        policy: {
+          waiting_room_enabled: false, room_locked: false,
+          screen_share_permission: "all" as const, chat_permission: "all" as const,
+          camera_permission: "host_only" as const, self_unmute_allowed: true,
+          mute_on_entry: false, meeting_status: "active" as const, meeting_policy_revision: 5,
+        },
+        self_role: "participant" as const,
+        self_permissions: {
+          can_chat: true, can_screen_share: true, can_camera: false, can_self_unmute: true,
+          audio_moderation_state: "normal" as const, camera_enable_requested: false,
+          unmute_request_pending: false, screen_share_request_pending: false,
+          camera_allowed: null, screen_share_allowed: null, chat_allowed: null,
+        },
+        waiting_count: 0,
+        waiting_requests: [],
+      },
+      peers: [
+        { peer_id: "peer-a", display_name: "A", role: "participant" as const, can_camera: false },
+        { peer_id: "peer-b", display_name: "B", role: "host" as const, can_camera: true },
+      ],
+      server_time: 1005,
+    }));
+
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-cam-pol", title: "Cam Pol", peer_id: "peer-a", token: "tok-a",
+        role: "participant" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "participant" as const },
+          { peer_id: "peer-b", display_name: "B", role: "host" as const },
+        ],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      getMeetingPolicy: getPolicySpy,
+      pollSignals: vi.fn(async () => ({
+        ok: true, signals: [], last_id: 0,
+        peers: [
+          { peer_id: "peer-a", display_name: "A", role: "participant" as const },
+          { peer_id: "peer-b", display_name: "B", role: "host" as const },
+        ],
+        locked: false, server_time: 1001,
+      })),
+      heartbeat: vi.fn(async () => ({ ok: true, peers: [], locked: false, pending_signals: 0, server_time: 1002 })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const camTrack = { kind: "video", id: "cam-v", enabled: true } as unknown as MediaStreamTrack;
+    const camStream = { id: "s-cam", getTracks: () => [camTrack], getAudioTracks: () => [], getVideoTracks: () => [camTrack] } as unknown as MediaStream;
+
+    let cameraRestrictedCalled = 0;
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      events: { onCameraRestricted: () => { cameraRestrictedCalled += 1; } },
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-cam-pol", displayName: "A", initialStreams: { camera: camStream }, rawCameraStream: camStream });
+    expect(pcs[0].senders[0].track).toBe(camTrack);
+
+    pcs[0].controlChannel.open();
+    pcs[0].controlChannel.receive(
+      JSON.stringify({ type: "control_sync", peer_id: "peer-b", meeting_policy_revision: 5 })
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(getPolicySpy).toHaveBeenCalledTimes(1);
+    expect(cameraRestrictedCalled).toBe(1);
+    expect(pcs[0].senders[0].track).toBeNull();
+    expect(camTrack.enabled).toBe(false);
+
+    await client.leave();
+  });
+
+  it("v0.6.0 Meeting Control: MOVED_TO_WAITING_ROOM invokes onMovedToWaitingRoom handoff and MEETING_ENDED terminates cleanly", async () => {
+    const handoffs: Array<{ request_id: string; waiting_token: string }> = [];
+    const terminations: string[] = [];
+
+    const mockSignaling1 = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-handoff", title: "Handoff", peer_id: "peer-a", token: "tok-a",
+        role: "participant" as const, mode: "p2p" as const, locked: false,
+        peers: [{ peer_id: "peer-a", display_name: "A", role: "participant" as const }],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 20, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => {
+        throw new SignalingHttpError(401, "MOVED_TO_WAITING_ROOM", "Moved to waiting room", {
+          room_id: "room-handoff", title: "Handoff", request_id: "wr_99", waiting_token: "wt_secret",
+        });
+      }),
+      heartbeat: vi.fn(async () => ({ ok: true, peers: [], locked: false, pending_signals: 0, server_time: 1002 })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const c1 = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling1,
+      events: {
+        onMovedToWaitingRoom: (h) => handoffs.push({ request_id: h.request_id, waiting_token: h.waiting_token }),
+        onSessionTerminated: (r) => terminations.push(r),
+      },
+    });
+    await c1.join({ roomId: "room-handoff", displayName: "A" });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(handoffs).toEqual([{ request_id: "wr_99", waiting_token: "wt_secret" }]);
+
+    const mockSignaling2 = {
+      ...mockSignaling1,
+      pollSignals: vi.fn(async () => {
+        throw new SignalingHttpError(410, "MEETING_ENDED", "Meeting ended by host");
+      }),
+    } as unknown as SignalingClient;
+
+    const c2 = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling2,
+      events: { onSessionTerminated: (r) => terminations.push(r) },
+    });
+    await c2.join({ roomId: "room-handoff", displayName: "A" });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(terminations).toEqual(["meeting_ended"]);
+  });
 });

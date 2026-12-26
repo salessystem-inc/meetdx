@@ -372,13 +372,13 @@ export class VideoEffectsEngine {
         return this.outputStream;
       }
       try {
-        const decoded = await this.bgCache.loadRgba(bgUrl, outW, outH);
+        const decoded = await this.bgCache.loadRgba(bgUrl, outW, outH, { signal: myInitAbort.signal });
         if (this.runEpoch !== myEpoch || this.disposed) {
           return null;
         }
         nextBgRgba = decoded;
       } catch (err) {
-        if (this.runEpoch !== myEpoch || this.disposed) return null;
+        if (this.runEpoch !== myEpoch || this.disposed || myInitAbort.signal.aborted) return null;
         this.enterFailedClosed(
           "BACKGROUND_IMAGE_FAILED",
           `Failed to load background image: ${err instanceof Error ? err.message : String(err)}`

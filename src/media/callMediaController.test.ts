@@ -1754,4 +1754,151 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     recCtrl.dispose();
     mediaCtrl.dispose();
   });
+  it("P2-01 (v0.6.0): outer timeout immediately aborts inner openStream signal and rejects late onPartialStream without tracking or leaking live tracks", async () => {
+    const initA = { kind: "audio", id: "init-a", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "m1" }) };
+    const latePartialA = { kind: "audio", id: "late-part-a", readyState: "live", enabled: true, stop: vi.fn(() => { latePartialA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const sInit = { id: "s-init", getTracks: () => [initA], getAudioTracks: () => [initA], getVideoTracks: () => [] } as unknown as MediaStream;
+    const sPartial = { id: "s-part", getTracks: () => [latePartialA], getAudioTracks: () => [latePartialA], getVideoTracks: () => [] } as unknown as MediaStream;
+
+    let capturedInnerSignal: AbortSignal | undefined;
+    let capturedOnPartial: ((st: MediaStream) => void) | undefined;
+    let callIdx = 0;
+
+    const ctrl = new CallMediaController(
+      {},
+      {
+        deviceAcquireTimeoutMs: 30,
+        openStream: vi.fn((_sel, opts) => {
+          callIdx += 1;
+          if (callIdx === 1) return Promise.resolve(sInit);
+          capturedInnerSignal = opts?.signal;
+          capturedOnPartial = opts?.onPartialStream;
+          return new Promise<MediaStream>(() => {});
+        }),
+      }
+    );
+
+    const j = await ctrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(j.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    await ctrl.switchDevices("", "m2", "manual");
+
+    expect(capturedInnerSignal?.aborted).toBe(true);
+    expect(ctrl.isSwitchingDevices).toBe(false);
+    expect(ctrl.trackedPartialStreamCount).toBe(0);
+
+    capturedOnPartial?.(sPartial);
+    expect(latePartialA.stop).toHaveBeenCalledTimes(1);
+    expect(latePartialA.readyState).toBe("ended");
+    expect(ctrl.trackedPartialStreamCount).toBe(0);
+    expect(ctrl.stream).toBe(sInit);
+
+    ctrl.dispose();
+  });
+
+  it("P2-02 (v0.6.0): cancelling switch B with switch C which fails rolls back to actually committed device A (NEVER uncommitted B)", async () => {
+    const aTrack = { kind: "audio", id: "devA", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "A" }) };
+    const sA = { id: "sA", getTracks: () => [aTrack], getAudioTracks: () => [aTrack], getVideoTracks: () => [] } as unknown as MediaStream;
+
+    let markBStarted!: () => void;
+    const bStarted = new Promise<void>((resolve) => { markBStarted = resolve; });
+    const rollbacks: Array<[string, string]> = [];
+
+    const ctrl = new CallMediaController(
+      { onDeviceRollback: (cam, mic) => rollbacks.push([cam, mic]) },
+      {
+        deviceAcquireTimeoutMs: 35,
+        openStream: vi.fn((sel) => {
+          if (sel.microphoneId === "A") return Promise.resolve(sA);
+          if (sel.microphoneId === "B") {
+            markBStarted();
+            return new Promise<MediaStream>(() => {});
+          }
+          return new Promise<MediaStream>(() => {});
+        }),
+      }
+    );
+
+    const j = await ctrl.beginJoin({ cameraId: "", microphoneId: "A", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(j.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    const pB = ctrl.switchDevices("", "B", "manual");
+    await bStarted;
+    const pC = ctrl.switchDevices("", "C", "manual");
+    await Promise.all([pB, pC]);
+
+    expect(ctrl.isSwitchingDevices).toBe(false);
+    expect(ctrl.stream).toBe(sA);
+    expect(ctrl.actualMicrophoneId).toBe("A");
+    expect(rollbacks).toEqual([["", "A"]]);
+    ctrl.dispose();
+  });
+
+  it("P2-03 (v0.6.0): hung transformOutboundStream during device switch times out, unlocks isSwitchingDevices, rolls back, and lets next switch succeed", async () => {
+    const a1 = { kind: "audio", id: "a1", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "m1" }) };
+    const a2 = { kind: "audio", id: "a2", readyState: "live", enabled: true, stop: vi.fn(() => { a2.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const a3 = { kind: "audio", id: "a3", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "m3" }) };
+    const s1 = { id: "s1", getTracks: () => [a1], getAudioTracks: () => [a1], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s2 = { id: "s2", getTracks: () => [a2], getAudioTracks: () => [a2], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s3 = { id: "s3", getTracks: () => [a3], getAudioTracks: () => [a3], getVideoTracks: () => [] } as unknown as MediaStream;
+
+    let hangTransform = true;
+    const errors: Error[] = [];
+    const ctrl = new CallMediaController(
+      {
+        onError: (e) => errors.push(e),
+        transformOutboundStream: (st) => (hangTransform ? new Promise<MediaStream>(() => {}) : Promise.resolve(st)),
+      },
+      {
+        deviceSwitchCommitTimeoutMs: 35,
+        openStream: vi.fn(async (sel) => (sel.microphoneId === "m1" ? s1 : sel.microphoneId === "m2" ? s2 : s3)),
+      }
+    );
+
+    const j = await ctrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    ctrl.completeJoin(j.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    await ctrl.switchDevices("", "m2", "manual");
+    expect(ctrl.isSwitchingDevices).toBe(false);
+    expect(ctrl.stream).toBe(s1);
+    expect(a2.readyState).toBe("ended");
+    expect(errors.length).toBe(1);
+
+    hangTransform = false;
+    await ctrl.switchDevices("", "m3", "manual");
+    expect(ctrl.stream).toBe(s3);
+    expect(ctrl.isSwitchingDevices).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("v0.6.0 moderation: applyModerationPolicy enforces mic/camera restrictions and lifting restrictions NEVER auto-enables hardware", async () => {
+    const a = { kind: "audio", id: "mod-a", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "m1" }) };
+    const v = { kind: "video", id: "mod-v", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "c1" }) };
+    const s = { id: "s-mod", getTracks: () => [a, v], getAudioTracks: () => [a], getVideoTracks: () => [v] } as unknown as MediaStream;
+
+    const ctrl = new CallMediaController({}, { openStream: vi.fn(async () => s) });
+    const j = await ctrl.beginJoin({ cameraId: "c1", microphoneId: "m1", audioMuted: false, videoMuted: false });
+    ctrl.completeJoin(j.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    ctrl.applyModerationPolicy({ selfUnmuteAllowed: false, cameraAllowed: false, forceMuteAudioNow: true });
+    expect(ctrl.isAudioMuted).toBe(true);
+    expect(ctrl.isVideoMuted).toBe(true);
+    expect(a.enabled).toBe(false);
+    expect(v.enabled).toBe(false);
+
+    ctrl.setAudioMuted(false);
+    ctrl.setVideoMuted(false);
+    expect(ctrl.isAudioMuted).toBe(true);
+    expect(ctrl.isVideoMuted).toBe(true);
+
+    ctrl.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: true });
+    expect(ctrl.isAudioMuted).toBe(true);
+    expect(ctrl.isVideoMuted).toBe(true);
+
+    ctrl.setAudioMuted(false);
+    ctrl.setVideoMuted(false);
+    expect(ctrl.isAudioMuted).toBe(false);
+    expect(ctrl.isVideoMuted).toBe(false);
+    ctrl.dispose();
+  });
 });

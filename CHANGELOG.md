@@ -4,6 +4,38 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.0 (2026-12-26)
+v0.5.25 徹底レビューで指摘された残存 **P2 全 3 件の先行修正** に加え、v0.5.26 の全 OS 公式アイコン統一をベースとして、無料 OSS 版の **Meeting Control（会議管理機能全 8 機能＋関連管理機能）** を実装したメジャーマイルストーンリリースです。
+
+### 先行修正：v0.5.25 残存 P2 全 3 件の根本修正
+- **P2-01 タイムアウト後の部分取得ストリーム残留解消 (`src/media/callMediaController.ts`)**: `invokeOpenStreamBounded()` に専用の子 `AbortController` を導入し、外側タイムアウト時に内側の `DeviceManager` フォールバック取得を即座に中断。さらに `activeAcquireOps` により終了済み取得操作からの遅延 `onPartialStream` を即座に `stop()`・拒否するよう修正。
+- **P2-02 デバイス切替キャンセル後の選択ロールバック先修正 (`src/media/callMediaController.ts`)**: 要求中デバイス（`selectedCameraId` / `selectedMicId`）と正常確定済みデバイス（`committedCameraId` / `committedMicId`）を分離し、B キャンセル→C タイムアウト時も最後に確定したデバイス A へ正しく復元。
+- **P2-03 デバイス取得後の背景加工・トラック切替タイムアウト導入 (`src/media/videoEffects/VirtualBackground.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/callMediaController.ts`)**: 背景画像読み込み `loadRgba()` へ `timeoutMs` / `AbortSignal` を追加し、`switchDevices()` の `transformOutboundStream` および `replaceLocalStreamTracks` にも `switchAbort.signal`＋`deviceSwitchCommitTimeoutMs` を適用。
+
+### 新機能：Meeting Control（会議管理機能 — 無料 OSS 標準搭載）
+- **待機室・入室承認 (`server-php/api/SignalingService.php`, `server-php/api/index.php`, `src/components/MeetingControlPanels.tsx`, `src/App.tsx`)**:
+  - 待機室専用トークン（`waiting_token`）を正式セッションと完全分離し、承認前の参加者一覧・ICE/TURN 認証情報・シグナリング・WebRTC 接続を遮断。
+  - 個別・一括承認（`max_peers` 上限順守・ロック時の明示例外確認）、個別・一括拒否、単回交換 `redeem_admission`（60 秒有効期限・再利用拒否）、および入室済み参加者の「待機室へ移動」（1 回限りハンドオフ＋旧セッション失効）を実装。
+- **ホスト権限移譲・共同ホスト・全員終了 (`SignalingService.php`, `crates/meetdx-core/src/protocol.rs`, `src/rtc/meetingControlController.ts`, `src/rtc/meetClient.ts`)**:
+  - `host` / `cohost` / `participant` の 3 階層 RBAC をサーバー側で厳格検証（共同ホストは通常参加者のみ管理可、ホスト／他共同ホスト操作およびホスト専用コマンドは拒否）。
+  - `transfer_host` 時に `rooms.host_secret_hash` を原子的にローテーションして旧ホストシークレットを永久失効。ホスト退室時の「移譲して退室／全員の会議を終了（`end_meeting`）／キャンセル」モーダルを実装。
+- **全員ミュート・ミュート解除要求・カメラ／画面共有／チャット権限制御 (`src/rtc/meetingControlController.ts`, `src/rtc/meetClient.ts`, `src/media/callMediaController.ts`, `src/media/screenShareController.ts`, `src/App.tsx`)**:
+  - 全員ミュート（自己解除の許可/禁止選択）、個別ミュート、同意ベースの「ミュート解除要求」「カメラ有効化要求」（本人の明示承認なしに自動 ON しない）、参加者からの解除・画面共有申請を実装。
+  - カメラ制限は `MeetClient.setCameraPolicyAllowed(false)` で送信用クローンおよび加工済み映像を即座に遮断、画面共有制限は `getDisplayMedia()` ピッカー表示中の禁止にも対応、チャット制限は送受信双方（改ざんクライアント対策）でサーバー認証済みポリシーを強制。
+  - 既存 SQLite 設置環境への非破壊・冪等マイグレーション、最小限の管理操作監査ログ（`meeting_control_events`）、および日英仕様書（`docs/06_MEETING_CONTROL_SPECIFICATION.md` / `docs/en/06_MEETING_CONTROL_SPECIFICATION.md`）を整備。
+
+### CI・回帰テスト拡充（代表 OS 計 337 件 / +23 件）
+- **PHP/SQLite 結合テスト（58 件 / +8 件）:** 待機室トークン隔離＆単回交換、拒否・上限・ロック・有効期限、共同ホスト RBAC、ホスト移譲＆旧シークレット失効、全員ミュート・各種権限・単調改訂番号、待機室移動ハンドオフ、会議終了、レガシー v0.5 DB の非破壊マイグレーション。
+- **Rust Core 単体テスト（6 件 / +1 件）:** `PeerRole::Cohost` および `DataChannelMessage::ControlSync` のシリアライズ・送信者検証。
+- **Vitest ユニットテスト（220 件 / +12 件）:** v0.5.25 P2 全 3 件回帰＋モデレーション（`callMediaController.test.ts` +4）、`MeetingControlController`＋`ScreenShareController` ポリシー（`meetingControlController.test.ts` +5）、`MeetClient` チャット送受信制限・カメラ制限・`control_sync`・待機室ハンドオフ／会議終了（`meetClient.test.ts` +3）。
+- **Playwright WebRTC E2E（13 件 / +2 件）:** 3 ブラウザ待機室隔離・共同ホスト承認・全員ミュート・同意解除・チャット制限・待機室移動・ホスト移譲・全員終了 E2E、および 2 ブラウザカメラ制限・非自動復帰 E2E。
+
+## v0.5.26 (2026-12-26)
+- **全 OS・インストール版・ポータブル版・Web 版の実行ファイル＆インストーラーアイコンを公式 `icon.png` へ完全統一 (`src-tauri/icons/`, `src-tauri/tauri.conf.json`, `src-tauri/build.rs`, `public/favicon.ico`, `scripts/verify-release-metadata.mjs`)**:
+  - Windows 用 `src-tauri/icons/icon.ico` および `public/favicon.ico` を、従来の全サイズ PNG 圧縮形式から Windows / NSIS / WiX MSI / エクスプローラー標準の **32-bit 非圧縮 BGRA BMP/DIB（16・24・32・48・64・128px）＋ 256px PNG** 形式へ再生成。インストール版・ポータブル版双方の `meetdx.exe` およびタスクバー・ウィンドウアイコンが全解像度で鮮明に表示されるよう改善。
+  - `src-tauri/tauri.conf.json` に `bundle.windows.nsis.installerIcon: "icons/icon.ico"` を明示追加し、Windows インストーラー（`MeetDX_0.5.26_x64-setup.exe`）にも既定 NSIS アイコンではなく公式アイコンを適用。あわせて Linux（DEB / AppImage）向けに `bundle.icon` へ `icons/icon.png`（512×512）を追加。
+  - macOS 用 `src-tauri/icons/icon.icns` を Retina `@2x`（`ic10` 1024×1024・`ic11`〜`ic14`）まで含む全 11 チャンク構成へ再生成し、`src-tauri/build.rs` へ `cargo:rerun-if-changed` を追加してキャッシュ利用時でも PE アイコンが確実に再埋め込みされるよう強化。`verify-release-metadata.mjs` にも自動検証を追加。
+
 ## v0.5.25 (2026-12-26)
 - **デバイス取得タイムアウト×退室・再入室テストの非同期同期を決定論化 (`src/media/callMediaController.test.ts`)**: `await Promise.resolve()` 1 回では `m-hung` の `openStream` 到達前に `leaveCall()` が走って再入室側の `m2` がタイムアウト用ブランチを踏んでいたため、`sel.microphoneId` 分岐と明示的な `await hungStarted` 待機へ修正。
 

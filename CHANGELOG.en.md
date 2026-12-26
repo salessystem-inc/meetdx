@@ -4,6 +4,31 @@
 
 # Changelog
 
+## v0.6.0 (2026-12-26)
+Major milestone release delivering **Meeting Control** (free MIT OSS) built on top of v0.5.26 unified multi-OS icons and resolving all **3 remaining v0.5.25 P2 issues**.
+
+### Pre-v0.6.0 Fixes (v0.5.25 P2-01 / P2-02 / P2-03)
+- **P2-01 Eliminate lingering partial streams after timeout (`src/media/callMediaController.ts`)**: Linked a dedicated child `AbortController` inside `invokeOpenStreamBounded()` to immediately abort inner `DeviceManager` fallbacks on outer timeout, and gated `trackPartialStream()` with `activeAcquireOps` so late partials are immediately stopped and rejected.
+- **P2-02 Roll back to last committed device (`src/media/callMediaController.ts`)**: Separated `committedCameraId`/`committedMicId` from pending `selectedCameraId`/`selectedMicId` so cancelling switch B with failing switch C rolls back to committed device A.
+- **P2-03 Bound post-acquire background processing & track swap (`src/media/videoEffects/VirtualBackground.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/callMediaController.ts`)**: Added `timeoutMs` & `AbortSignal` to `VirtualBackgroundCache.loadRgba()` and bounded `transformOutboundStream` + `replaceLocalStreamTracks` against `switchAbort.signal` and `deviceSwitchCommitTimeoutMs`.
+
+### New Feature: Meeting Control (Free OSS)
+- **Waiting Room & Admission (`SignalingService.php`, `index.php`, `MeetingControlPanels.tsx`, `App.tsx`)**: Isolated `waiting_token` blocking peers/ICE/TURN/signaling prior to admission; individual & bulk admit/deny (enforcing `max_peers` & lock override); atomic single-use `redeem_admission` (60s TTL); Move to Waiting Room with one-time handoff and old session revocation.
+- **Host Transfer, Co-host RBAC & End Meeting for All (`SignalingService.php`, `crates/meetdx-core`, `meetingControlController.ts`, `meetClient.ts`)**: Server-enforced 3-tier RBAC (`host` / `cohost` / `participant`), atomic `host_secret_hash` rotation on `transfer_host`, safe earliest-cohost auto-promotion, and `HostLeaveModal` (transfer & leave / end meeting for all).
+- **Mute All, Consent Prompts & Camera / Screen Share / Chat Controls**: Consent-only `Ask to Unmute` & `Ask to Start Video` (never auto-enabling hardware when restrictions lift), `MeetClient.setCameraPolicyAllowed(false)` halting raw clones and processed video, `ScreenShareController` pre/post-picker enforcement, dual sender+receiver chat policy verification, non-destructive SQLite migration, minimal audit logging (`meeting_control_events`), and bilingual specs (`docs/06_MEETING_CONTROL_SPECIFICATION.md`, `docs/en/06_MEETING_CONTROL_SPECIFICATION.md`).
+
+### CI & Regression Tests (337 Representative-OS Tests / +23)
+- **PHP/SQLite (58 / +8)**: Waiting room isolation & single-use redeem, deny/cap/lock/expiry, Co-host RBAC, Host Transfer + secret revocation, Mute All & permissions, Move to Waiting Room handoff, End Meeting, legacy v0.5 non-destructive migration.
+- **Rust Core (6 / +1)**: `PeerRole::Cohost` & `DataChannelMessage::ControlSync` roundtrip & sender validation.
+- **Vitest (220 / +12)**: v0.5.25 P2-01/02/03 + moderation (`callMediaController.test.ts` +4), `MeetingControlController` + `ScreenShareController` (`meetingControlController.test.ts` +5), `MeetClient` chat/camera/control_sync/handoff (`meetClient.test.ts` +3).
+- **Playwright WebRTC E2E (13 / +2)**: 3-browser Waiting Room + Co-host + Mute All + Ask Unmute + Chat restriction + Move to Waiting Room + Host Transfer + End Meeting E2E, plus 2-browser Camera Restriction & non-auto-enable E2E.
+
+## v0.5.26 (2026-12-26)
+- **Unify executable, installer, portable & multi-OS application icons from official `icon.png` (`src-tauri/icons/`, `src-tauri/tauri.conf.json`, `src-tauri/build.rs`, `public/favicon.ico`, `scripts/verify-release-metadata.mjs`)**:
+  - Rebuilt `src-tauri/icons/icon.ico` and `public/favicon.ico` using standard uncompressed 32-bit BGRA BMP/DIB + AND mask for 16, 24, 32, 48, 64, and 128px plus 256px PNG (replacing PNG-only small entries) for full compatibility with Windows Explorer, `tauri-winres` (`meetdx.exe` in both installed & portable editions), NSIS, and WiX MSI.
+  - Set `bundle.windows.nsis.installerIcon` to `"icons/icon.ico"` so `MeetDX_0.5.26_x64-setup.exe` uses the official app icon instead of the default NSIS icon, and added `"icons/icon.png"` (512x512) to `bundle.icon` for Linux DEB & AppImage.
+  - Rebuilt `src-tauri/icons/icon.icns` with all 11 standard + Retina (`ic10` 1024x1024, `ic11`–`ic14`) chunks, added `cargo:rerun-if-changed` directives in `src-tauri/build.rs`, and added automated icon integrity checks in `scripts/verify-release-metadata.mjs`.
+
 ## v0.5.25 (2026-12-26)
 - **Make leave/rejoin timeout race test deterministic (`src/media/callMediaController.test.ts`)**: Routed mock `openStream` by `sel.microphoneId` and awaited an explicit `hungStarted` promise before calling `leaveCall()`, preventing `leaveCall()` from firing before `"m-hung"` entered `openStream`.
 

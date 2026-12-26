@@ -72,11 +72,71 @@ export interface RefreshIceResponse {
   server_time: number;
 }
 
-export type PeerRole = "host" | "participant";
+export type PeerRole = "host" | "cohost" | "participant";
+export type TriPermissionScope = "all" | "host_cohost" | "host_only";
+export type ChatPermissionScope = "all" | "host_cohost" | "host_only" | "disabled";
+export type AudioModerationState = "normal" | "muted_by_host" | "unmute_requested";
+export type MeetingStatus = "active" | "ended";
+export type WaitingAdmissionStatus = "waiting" | "approved" | "rejected" | "expired" | "cancelled" | "ended" | "admitted";
 export type NegotiationRole = "polite" | "impolite";
 export type PollCadence = "fast_signaling" | "idle_heartbeat";
 export type StreamKind = "camera" | "screen";
-export type SessionTerminationReason = "kicked" | "room_closed" | "unauthorized" | "policy_changed";
+export type SessionTerminationReason =
+  | "kicked"
+  | "room_closed"
+  | "meeting_ended"
+  | "moved_to_waiting_room"
+  | "unauthorized"
+  | "policy_changed";
+
+export interface PeerEffectivePermissions {
+  can_chat: boolean;
+  can_screen_share: boolean;
+  can_camera: boolean;
+  can_self_unmute: boolean;
+  audio_moderation_state: AudioModerationState;
+  camera_enable_requested: boolean;
+  unmute_request_pending: boolean;
+  screen_share_request_pending: boolean;
+  camera_allowed: boolean | null;
+  screen_share_allowed: boolean | null;
+  chat_allowed: boolean | null;
+}
+
+export interface MeetingControlPolicy {
+  waiting_room_enabled: boolean;
+  room_locked: boolean;
+  screen_share_permission: TriPermissionScope;
+  chat_permission: ChatPermissionScope;
+  camera_permission: TriPermissionScope;
+  self_unmute_allowed: boolean;
+  mute_on_entry: boolean;
+  meeting_status: MeetingStatus;
+  meeting_policy_revision: number;
+}
+
+export interface WaitingRoomRequest {
+  request_id: string;
+  display_name: string;
+  status: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface MeetingControlSnapshot {
+  policy: MeetingControlPolicy;
+  self_role: PeerRole;
+  self_permissions: PeerEffectivePermissions;
+  waiting_count: number;
+  waiting_requests: WaitingRoomRequest[];
+}
+
+export interface MovedToWaitingRoomHandoff {
+  room_id: string;
+  title: string;
+  request_id: string;
+  waiting_token: string;
+}
 
 export interface PeerSnapshot {
   peer_id: string;
@@ -84,6 +144,18 @@ export interface PeerSnapshot {
   role: PeerRole;
   joined_at?: number;
   last_seen_at?: number;
+  peer_policy_revision?: number;
+  can_chat?: boolean;
+  can_screen_share?: boolean;
+  can_camera?: boolean;
+  can_self_unmute?: boolean;
+  audio_moderation_state?: AudioModerationState;
+  camera_enable_requested?: boolean;
+  unmute_request_pending?: boolean;
+  screen_share_request_pending?: boolean;
+  camera_allowed?: boolean | null;
+  screen_share_allowed?: boolean | null;
+  chat_allowed?: boolean | null;
 }
 
 export interface PeerState {
@@ -190,6 +262,11 @@ export type DataChannelMessage =
       type: "signal_wake";
       peer_id: string;
       generation: number;
+    }
+  | {
+      type: "control_sync";
+      peer_id: string;
+      meeting_policy_revision: number;
     };
 
 export interface PreflightResponse {
@@ -212,19 +289,73 @@ export interface PreflightResponse {
   server_time: number;
 }
 
+export interface CreateRoomMeetingOptions {
+  waiting_room_enabled?: boolean;
+  mute_on_entry?: boolean;
+  screen_share_permission?: TriPermissionScope;
+  chat_permission?: ChatPermissionScope;
+  camera_permission?: TriPermissionScope;
+  self_unmute_allowed?: boolean;
+}
+
 export interface CreateRoomResponse {
   ok: true;
   room_id: string;
   title: string;
   host_secret: string;
   requires_passcode: boolean;
+  waiting_room_enabled?: boolean;
   max_peers: number;
   mode: "p2p" | "sfu";
+  meeting_policy?: MeetingControlPolicy;
+  server_time: number;
+}
+
+export interface WaitingRoomJoinResponse {
+  ok: true;
+  admission_status: "waiting";
+  request_id: string;
+  waiting_token: string;
+  room_id: string;
+  title: string;
+  display_name: string;
+  expires_at: number;
+  poll_interval_ms: number;
+  server_time: number;
+}
+
+export interface WaitingStatusResponse {
+  ok: true;
+  room_id: string;
+  title: string;
+  request_id: string;
+  display_name?: string;
+  admission_status: WaitingAdmissionStatus;
+  reason?: string | null;
+  admission_expires_at?: number | null;
+  poll_interval_ms?: number;
+  server_time: number;
+}
+
+export interface RoomControlResponse {
+  ok: true;
+  locked?: boolean;
+  meeting_status?: MeetingStatus;
+  meeting_policy_revision?: number;
+  meeting_control?: MeetingControlSnapshot;
+  peers?: PeerSnapshot[];
+  waiting_requests?: WaitingRoomRequest[];
+  kicked_peer_id?: string;
+  moved_peer_id?: string;
+  approved_request_id?: string;
+  approved_request_ids?: string[];
+  rejected_request_id?: string;
   server_time: number;
 }
 
 export interface JoinRoomResponse {
   ok: true;
+  admission_status?: "admitted";
   room_id: string;
   title: string;
   peer_id: string;
@@ -236,6 +367,8 @@ export interface JoinRoomResponse {
   ice_servers: RTCIceServer[];
   ice_transport_policy?: IceTransportPolicyMode;
   policy_revision?: string;
+  meeting_policy_revision?: number;
+  meeting_control?: MeetingControlSnapshot;
   turn_expires_at?: number | null;
   network_policy?: NetworkPolicyPublic;
   sfu: { enabled: boolean; endpoint?: string };
@@ -251,6 +384,8 @@ export interface PollSignalsResponse {
   peers: PeerSnapshot[];
   locked: boolean;
   policy_revision?: string;
+  meeting_policy_revision?: number;
+  meeting_control?: MeetingControlSnapshot;
   server_time: number;
 }
 
@@ -260,6 +395,8 @@ export interface HeartbeatResponse {
   locked: boolean;
   pending_signals?: number;
   policy_revision?: string;
+  meeting_policy_revision?: number;
+  meeting_control?: MeetingControlSnapshot;
   server_time: number;
 }
 

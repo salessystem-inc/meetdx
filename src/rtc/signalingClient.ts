@@ -1,14 +1,20 @@
 import type {
+  CreateRoomMeetingOptions,
   CreateRoomResponse,
   HeartbeatResponse,
   JoinRoomResponse,
+  MeetingControlSnapshot,
   NetworkPolicyPublic,
+  PeerSnapshot,
   PollSignalsResponse,
   PreflightResponse,
   RefreshIceResponse,
+  RoomControlResponse,
   SaveNetworkConfigRequest,
   SignalPayload,
   SignalType,
+  WaitingRoomJoinResponse,
+  WaitingStatusResponse,
 } from "./types";
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 10_000;

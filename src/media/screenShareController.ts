@@ -24,6 +24,7 @@ export interface ScreenShareControllerDeps {
     maxWidth?: number;
     signal?: AbortSignal;
   }) => Promise<ActiveScreenShare>;
+  canShareScreen?: () => boolean | { allowed: boolean; reason?: string };
 }
 
 export type ScreenShareActionResult =
@@ -52,6 +53,8 @@ function stopShareTracksAndHandle(share: ActiveScreenShare): Promise<void> {
 export class ScreenShareController {
   private readonly callbacks: ScreenShareControllerCallbacks;
   private readonly startFn: NonNullable<ScreenShareControllerDeps["startShare"]>;
+  private readonly canShareScreenFn?: ScreenShareControllerDeps["canShareScreen"];
+  private policyAllowed = true;
 
   private phase: ScreenSharePhase = "idle";
   private activeShare: ActiveScreenShare | null = null;
@@ -66,6 +69,7 @@ export class ScreenShareController {
   ) {
     this.callbacks = callbacks;
     this.startFn = deps.startShare ?? startPlatformScreenShare;
+    this.canShareScreenFn = deps.canShareScreen;
   }
 
   public get currentPhase(): ScreenSharePhase {
@@ -78,6 +82,41 @@ export class ScreenShareController {
 
   public get isBusy(): boolean {
     return this.phase === "starting" || this.phase === "stopping";
+  }
+
+  private assertShareAllowed(): void {
+    if (!this.policyAllowed) {
+      throw new Error("Screen sharing is restricted by the host.");
+    }
+    if (this.canShareScreenFn) {
+      const v = this.canShareScreenFn();
+      const ok = typeof v === "boolean" ? v : v.allowed;
+      if (!ok) {
+        throw new Error(
+          typeof v === "object" && v.reason
+            ? v.reason
+            : "Screen sharing is restricted by the host."
+        );
+      }
+    }
+  }
+
+  public enforceScreenSharePolicy(
+    allowed: boolean,
+    client?: ScreenShareClientAdapter | null
+  ): void {
+    this.policyAllowed = allowed;
+    if (!allowed) {
+      const wasActive = this.phase === "starting" || this.phase === "sharing";
+      if (wasActive) {
+        this.forceStop();
+        try {
+          client?.detachLocalStream("screen");
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   public async start(params: {
@@ -95,6 +134,7 @@ export class ScreenShareController {
     if (this.getPhase() !== "idle") {
       return { kind: "ignored" };
     }
+    this.assertShareAllowed();
 
     const myCallEpoch = params.getCallEpoch();
     const myShareEpoch = ++this.shareEpoch;
@@ -114,7 +154,13 @@ export class ScreenShareController {
       });
       acquiredShare = share;
 
+      let allowedAfterPicker = this.policyAllowed;
+      if (allowedAfterPicker && this.canShareScreenFn) {
+        const v = this.canShareScreenFn();
+        allowedAfterPicker = typeof v === "boolean" ? v : v.allowed;
+      }
       if (
+        !allowedAfterPicker ||
         params.getCallEpoch() !== myCallEpoch ||
         params.getClient() !== params.client ||
         this.getShareEpoch() !== myShareEpoch ||

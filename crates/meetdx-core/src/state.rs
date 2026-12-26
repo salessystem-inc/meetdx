@@ -409,4 +409,34 @@ mod tests {
                 .screen_sharing
         );
     }
+
+    #[test]
+    fn cohost_role_and_control_sync_roundtrip() {
+        let mut room = RoomState::new("room_v06", "peer_host");
+        let diff = room.reconcile_peers(&[
+            PeerSnapshot {
+                peer_id: "peer_host".into(),
+                display_name: "Host".into(),
+                role: PeerRole::Host,
+            },
+            PeerSnapshot {
+                peer_id: "peer_co".into(),
+                display_name: "CoHost".into(),
+                role: PeerRole::Cohost,
+            },
+        ]);
+        assert_eq!(diff.added_peer_ids, vec!["peer_co".to_string()]);
+        let co = room.peers().into_iter().find(|p| p.peer_id == "peer_co").unwrap();
+        assert_eq!(co.role, PeerRole::Cohost);
+
+        let sync_msg = DataChannelMessage::ControlSync {
+            peer_id: "peer_co".into(),
+            meeting_policy_revision: 7,
+        };
+        let encoded = serialize_dc_message(&sync_msg).unwrap();
+        let decoded = parse_dc_message(&encoded).unwrap();
+        assert_eq!(decoded, sync_msg);
+        assert!(room.apply_dc_message_from("peer_co", &decoded).is_ok());
+        assert!(room.apply_dc_message_from("peer_other", &decoded).is_err());
+    }
 }

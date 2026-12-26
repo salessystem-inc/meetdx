@@ -2519,11 +2519,12 @@ function meetdx_json_response(array $payload, int $status = 200): never
 function meetdx_handle_exception(Throwable $e): never
 {
     if ($e instanceof ApiException) {
-        meetdx_json_response([
+        $payload = array_merge($e->extra, [
             'ok'      => false,
             'error'   => $e->errorCode,
             'message' => $e->getMessage(),
-        ], $e->statusCode);
+        ]);
+        meetdx_json_response($payload, $e->statusCode);
     }
 
     error_log('[MeetDX API Error] ' . $e->getMessage());

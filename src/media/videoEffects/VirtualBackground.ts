@@ -32,14 +32,31 @@ export interface DecodedBackgroundRgba {
   height: number;
 }
 
+export interface LoadBackgroundOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 const MAX_CACHED_BACKGROUNDS = 12;
+export const DEFAULT_BG_IMAGE_LOAD_TIMEOUT_MS = 10_000;
 
 export class VirtualBackgroundCache {
   private readonly cache = new Map<string, DecodedBackgroundRgba>();
 
-  public async loadRgba(url: string, targetWidth: number, targetHeight: number): Promise<DecodedBackgroundRgba> {
+  public async loadRgba(
+    url: string,
+    targetWidth: number,
+    targetHeight: number,
+    options?: LoadBackgroundOptions
+  ): Promise<DecodedBackgroundRgba> {
     if (!isLocalOnlyAssetUrl(url)) {
       throw new Error(`External background image URL is forbidden: ${url}`);
+    }
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      const abortErr = new Error("Background image load aborted.");
+      abortErr.name = "AbortError";
+      throw abortErr;
     }
     const cacheKey = `${url}|${targetWidth}x${targetHeight}`;
     const hit = this.cache.get(cacheKey);
@@ -51,12 +68,67 @@ export class VirtualBackgroundCache {
     if (typeof document === "undefined" || typeof Image === "undefined") {
       throw new Error("DOM Image/Canvas API unavailable for loading background image.");
     }
+    const timeoutMs = Math.max(50, options?.timeoutMs ?? DEFAULT_BG_IMAGE_LOAD_TIMEOUT_MS);
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      let settled = false;
       const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error(`Failed to load background image: ${url}`));
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        el.onload = null;
+        el.onerror = null;
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = new Error("Background image load aborted.");
+        err.name = "AbortError";
+        reject(err);
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = new Error(`Background image load timed out after ${timeoutMs}ms: ${url}`);
+        err.name = "TimeoutError";
+        reject(err);
+      }, timeoutMs);
+
+      el.onload = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(el);
+      };
+      el.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Failed to load background image: ${url}`));
+      };
       el.src = url;
     });
+
+    if (signal?.aborted) {
+      const abortErr = new Error("Background image load aborted.");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
     const natW = img.naturalWidth;
     const natH = img.naturalHeight;
     if (!natW || !natH) {

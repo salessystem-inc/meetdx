@@ -24,6 +24,7 @@ pub enum CoreError {
 #[serde(rename_all = "snake_case")]
 pub enum PeerRole {
     Host,
+    Cohost,
     Participant,
 }
 
@@ -107,6 +108,10 @@ pub enum DataChannelMessage {
         peer_id: String,
         generation: u32,
     },
+    ControlSync {
+        peer_id: String,
+        meeting_policy_revision: u64,
+    },
 }
 
 impl DataChannelMessage {
@@ -118,7 +123,8 @@ impl DataChannelMessage {
             | DataChannelMessage::StreamMeta { peer_id, .. }
             | DataChannelMessage::HandRaise { peer_id, .. }
             | DataChannelMessage::Reaction { peer_id, .. }
-            | DataChannelMessage::SignalWake { peer_id, .. } => peer_id,
+            | DataChannelMessage::SignalWake { peer_id, .. }
+            | DataChannelMessage::ControlSync { peer_id, .. } => peer_id,
             DataChannelMessage::SyncRequest { requester_id } => requester_id,
         }
     }

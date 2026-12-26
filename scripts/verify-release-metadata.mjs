@@ -142,6 +142,104 @@ if (!skipDocChecks || printVersionOnly) {
       errors.push(`${chgRel} is missing heading "## v${pkgVer}"`);
     }
   }
+
+  // Verify unified multi-OS application & installer icons (Windows EXE/NSIS/MSI/Portable, macOS ICNS, Linux PNG, Web ICO)
+  const tauriCfg = JSON.parse(readText("src-tauri/tauri.conf.json"));
+  const bundleIcons = Array.isArray(tauriCfg?.bundle?.icon) ? tauriCfg.bundle.icon : [];
+  for (const reqIcon of [
+    "icons/32x32.png",
+    "icons/128x128.png",
+    "icons/128x128@2x.png",
+    "icons/icon.png",
+    "icons/icon.icns",
+    "icons/icon.ico",
+  ]) {
+    if (!bundleIcons.includes(reqIcon)) {
+      errors.push(`src-tauri/tauri.conf.json bundle.icon is missing required entry: ${reqIcon}`);
+    }
+  }
+  if (tauriCfg?.bundle?.windows?.nsis?.installerIcon !== "icons/icon.ico") {
+    errors.push(
+      `src-tauri/tauri.conf.json bundle.windows.nsis.installerIcon must be "icons/icon.ico" (got ${JSON.stringify(tauriCfg?.bundle?.windows?.nsis?.installerIcon)})`
+    );
+  }
+
+  const verifyMultiSizeWindowsIco = (relIco) => {
+    const full = path.join(rootDir, relIco);
+    if (!fs.existsSync(full)) {
+      errors.push(`Missing required ICO file: ${relIco}`);
+      return;
+    }
+    const buf = fs.readFileSync(full);
+    if (buf.length < 22 || buf.readUInt16LE(0) !== 0 || buf.readUInt16LE(2) !== 1) {
+      errors.push(`Invalid ICO header in ${relIco}`);
+      return;
+    }
+    const count = buf.readUInt16LE(4);
+    const dibSizes = new Set();
+    let has256 = false;
+    for (let i = 0; i < count; i += 1) {
+      const offEntry = 6 + i * 16;
+      const bw = buf.readUInt8(offEntry);
+      const bh = buf.readUInt8(offEntry + 1);
+      const w = bw === 0 ? 256 : bw;
+      const h = bh === 0 ? 256 : bh;
+      const dataSize = buf.readUInt32LE(offEntry + 8);
+      const dataOff = buf.readUInt32LE(offEntry + 12);
+      if (w !== h || dataOff + dataSize > buf.length) {
+        errors.push(`Corrupted ICO entry #${i} in ${relIco}`);
+        continue;
+      }
+      if (w === 256) {
+        has256 = true;
+      } else {
+        const biSize = buf.readUInt32LE(dataOff);
+        if (biSize !== 40) {
+          errors.push(
+            `${relIco} entry ${w}x${h} must be uncompressed 32-bit BMP/DIB (biSize=40) for Windows/NSIS compatibility`
+          );
+        } else {
+          dibSizes.add(w);
+        }
+      }
+    }
+    for (const reqS of [16, 24, 32, 48, 64, 128]) {
+      if (!dibSizes.has(reqS)) {
+        errors.push(`${relIco} is missing uncompressed DIB icon size ${reqS}x${reqS}`);
+      }
+    }
+    if (!has256) {
+      errors.push(`${relIco} is missing 256x256 hi-DPI icon entry`);
+    }
+  };
+
+  verifyMultiSizeWindowsIco("src-tauri/icons/icon.ico");
+  verifyMultiSizeWindowsIco("public/favicon.ico");
+
+  const icnsFull = path.join(rootDir, "src-tauri/icons/icon.icns");
+  if (!fs.existsSync(icnsFull)) {
+    errors.push("Missing required macOS icon: src-tauri/icons/icon.icns");
+  } else {
+    const icnsBuf = fs.readFileSync(icnsFull);
+    if (icnsBuf.length < 16 || icnsBuf.subarray(0, 4).toString("ascii") !== "icns") {
+      errors.push("Invalid ICNS header in src-tauri/icons/icon.icns");
+    } else {
+      const foundTags = new Set();
+      let off = 8;
+      while (off + 8 <= icnsBuf.length) {
+        const tag = icnsBuf.subarray(off, off + 4).toString("ascii");
+        const len = icnsBuf.readUInt32BE(off + 4);
+        if (len < 8 || off + len > icnsBuf.length) break;
+        foundTags.add(tag);
+        off += len;
+      }
+      for (const reqTag of ["icp4", "icp5", "ic07", "ic08", "ic09", "ic10"]) {
+        if (!foundTags.has(reqTag)) {
+          errors.push(`src-tauri/icons/icon.icns is missing required chunk "${reqTag}"`);
+        }
+      }
+    }
+  }
 }
 
 // ============================================================================

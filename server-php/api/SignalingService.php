@@ -3,10 +3,14 @@ declare(strict_types=1);
 
 final class ApiException extends RuntimeException
 {
+    /**
+     * @param array<string, mixed> $extra
+     */
     public function __construct(
         string $message,
         public readonly int $statusCode = 400,
-        public readonly string $errorCode = 'BAD_REQUEST'
+        public readonly string $errorCode = 'BAD_REQUEST',
+        public readonly array $extra = []
     ) {
         parent::__construct($message, $statusCode);
     }
@@ -92,7 +96,117 @@ final class SignalingService
                 ON rooms(last_activity_at);
             CREATE INDEX IF NOT EXISTS idx_signal_dedupe_created
                 ON signal_dedupe(created_at);
+
+            CREATE TABLE IF NOT EXISTS waiting_room_requests (
+                request_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                waiting_token_hash TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'waiting',
+                allow_locked_override INTEGER NOT NULL DEFAULT 0,
+                admission_expires_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                decided_by_peer_id TEXT,
+                reason TEXT,
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_waiting_room_status
+                ON waiting_room_requests(room_id, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_waiting_room_expires
+                ON waiting_room_requests(expires_at);
+
+            CREATE TABLE IF NOT EXISTS peer_revocations (
+                token_hash TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                waiting_request_id TEXT,
+                waiting_token_plain TEXT,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_peer_revocations_expires
+                ON peer_revocations(expires_at);
+
+            CREATE TABLE IF NOT EXISTS meeting_control_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                actor_peer_id TEXT,
+                target_id TEXT,
+                event_type TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mc_events_room_time
+                ON meeting_control_events(room_id, created_at);
         SQL);
+
+        $this->migrateMeetingControlColumns();
+    }
+
+    private function migrateMeetingControlColumns(): void
+    {
+        $roomCols = $this->getTableColumns('rooms');
+        $roomAdditions = [
+            'waiting_room_enabled'    => 'INTEGER NOT NULL DEFAULT 0',
+            'meeting_status'          => "TEXT NOT NULL DEFAULT 'active'",
+            'meeting_policy_revision' => 'INTEGER NOT NULL DEFAULT 1',
+            'screen_share_permission' => "TEXT NOT NULL DEFAULT 'all'",
+            'chat_permission'         => "TEXT NOT NULL DEFAULT 'all'",
+            'camera_permission'       => "TEXT NOT NULL DEFAULT 'all'",
+            'self_unmute_allowed'     => 'INTEGER NOT NULL DEFAULT 1',
+            'mute_on_entry'           => 'INTEGER NOT NULL DEFAULT 0',
+            'ended_at'                => 'INTEGER',
+        ];
+        foreach ($roomAdditions as $col => $def) {
+            if (!isset($roomCols[$col])) {
+                $this->pdo->exec("ALTER TABLE rooms ADD COLUMN {$col} {$def}");
+            }
+        }
+
+        $peerCols = $this->getTableColumns('peers');
+        $peerAdditions = [
+            'audio_moderation_state'       => "TEXT NOT NULL DEFAULT 'normal'",
+            'camera_allowed'               => 'INTEGER',
+            'camera_enable_requested'      => 'INTEGER NOT NULL DEFAULT 0',
+            'screen_share_allowed'         => 'INTEGER',
+            'chat_allowed'                 => 'INTEGER',
+            'unmute_request_pending'       => 'INTEGER NOT NULL DEFAULT 0',
+            'screen_share_request_pending' => 'INTEGER NOT NULL DEFAULT 0',
+            'peer_policy_revision'         => 'INTEGER NOT NULL DEFAULT 1',
+        ];
+        foreach ($peerAdditions as $col => $def) {
+            if (!isset($peerCols[$col])) {
+                $this->pdo->exec("ALTER TABLE peers ADD COLUMN {$col} {$def}");
+            }
+        }
+    }
+
+    /**
+     * @return array<string, bool>
+     */
+    private function getTableColumns(string $table): array
+    {
+        $stmt = $this->pdo->query("PRAGMA table_info({$table})");
+        if ($stmt === false) {
+            return [];
+        }
+        $cols = [];
+        foreach ($stmt->fetchAll() as $row) {
+            if (isset($row['name'])) {
+                $cols[(string) $row['name']] = true;
+            }
+        }
+        $stmt->closeCursor();
+        return $cols;
     }
 
     /**
@@ -130,12 +244,17 @@ final class SignalingService
     /**
      * @return array<string, mixed>
      */
+    /**
+     * @param array<string, mixed>|null $meetingOptions
+     * @return array<string, mixed>
+     */
     public function createRoom(
         string $title = '',
         ?string $passcode = null,
         ?int $maxPeers = null,
         ?string $customRoomId = null,
-        ?int $now = null
+        ?int $now = null,
+        ?array $meetingOptions = null
     ): array {
         $now ??= time();
         $this->cleanup($now, false);
@@ -157,14 +276,17 @@ final class SignalingService
         $hostSecretHash = hash('sha256', $hostSecret);
         $mode = !empty($this->config['sfu']['enabled']) ? 'sfu' : 'p2p';
 
+        $opts = $meetingOptions ?? [];
+        $waitingRoomEnabled = !empty($opts['waiting_room_enabled']) ? 1 : 0;
+        $muteOnEntry = !empty($opts['mute_on_entry']) ? 1 : 0;
+        $screenSharePerm = $this->normalizeTriPermission((string) ($opts['screen_share_permission'] ?? 'all'), 'screen_share_permission');
+        $chatPerm = $this->normalizeChatPermission((string) ($opts['chat_permission'] ?? 'all'));
+        $cameraPerm = $this->normalizeTriPermission((string) ($opts['camera_permission'] ?? 'all'), 'camera_permission');
+        $selfUnmuteAllowed = array_key_exists('self_unmute_allowed', $opts) ? (!empty($opts['self_unmute_allowed']) ? 1 : 0) : 1;
+
         $this->runImmediateTransaction(function () use (
-            $roomId,
-            $title,
-            $passcodeHash,
-            $hostSecretHash,
-            $maxPeers,
-            $mode,
-            $now
+            $roomId, $title, $passcodeHash, $hostSecretHash, $maxPeers, $mode,
+            $waitingRoomEnabled, $muteOnEntry, $screenSharePerm, $chatPerm, $cameraPerm, $selfUnmuteAllowed, $now
         ): void {
             $exists = $this->pdo->prepare('SELECT 1 FROM rooms WHERE room_id = :room_id');
             $exists->execute([':room_id' => $roomId]);
@@ -177,33 +299,60 @@ final class SignalingService
             $stmt = $this->pdo->prepare(<<<'SQL'
                 INSERT INTO rooms (
                     room_id, title, passcode_hash, host_secret_hash,
-                    max_peers, mode, locked, created_at, last_activity_at
+                    max_peers, mode, locked,
+                    waiting_room_enabled, meeting_status, meeting_policy_revision,
+                    screen_share_permission, chat_permission, camera_permission,
+                    self_unmute_allowed, mute_on_entry,
+                    created_at, last_activity_at
                 ) VALUES (
                     :room_id, :title, :passcode_hash, :host_secret_hash,
-                    :max_peers, :mode, 0, :created_at, :last_activity_at
+                    :max_peers, :mode, 0,
+                    :waiting_room_enabled, 'active', 1,
+                    :screen_share_permission, :chat_permission, :camera_permission,
+                    :self_unmute_allowed, :mute_on_entry,
+                    :created_at, :last_activity_at
                 )
             SQL);
             $stmt->execute([
-                ':room_id'          => $roomId,
-                ':title'            => $title,
-                ':passcode_hash'    => $passcodeHash,
-                ':host_secret_hash' => $hostSecretHash,
-                ':max_peers'        => $maxPeers,
-                ':mode'             => $mode,
-                ':created_at'       => $now,
-                ':last_activity_at' => $now,
+                ':room_id'                 => $roomId,
+                ':title'                   => $title,
+                ':passcode_hash'           => $passcodeHash,
+                ':host_secret_hash'        => $hostSecretHash,
+                ':max_peers'               => $maxPeers,
+                ':mode'                    => $mode,
+                ':waiting_room_enabled'    => $waitingRoomEnabled,
+                ':screen_share_permission' => $screenSharePerm,
+                ':chat_permission'         => $chatPerm,
+                ':camera_permission'       => $cameraPerm,
+                ':self_unmute_allowed'     => $selfUnmuteAllowed,
+                ':mute_on_entry'           => $muteOnEntry,
+                ':created_at'              => $now,
+                ':last_activity_at'        => $now,
             ]);
+            $this->recordControlEvent($roomId, null, null, 'room_created', 'ok', $now);
         });
 
         return [
-            'ok'                => true,
-            'room_id'           => $roomId,
-            'title'             => $title,
-            'host_secret'       => $hostSecret,
-            'requires_passcode' => $passcodeHash !== null,
-            'max_peers'         => $maxPeers,
-            'mode'              => $mode,
-            'server_time'       => $now,
+            'ok'                   => true,
+            'room_id'              => $roomId,
+            'title'                => $title,
+            'host_secret'          => $hostSecret,
+            'requires_passcode'    => $passcodeHash !== null,
+            'waiting_room_enabled' => $waitingRoomEnabled === 1,
+            'max_peers'            => $maxPeers,
+            'mode'                 => $mode,
+            'meeting_policy'       => [
+                'waiting_room_enabled'    => $waitingRoomEnabled === 1,
+                'room_locked'             => false,
+                'screen_share_permission' => $screenSharePerm,
+                'chat_permission'         => $chatPerm,
+                'camera_permission'       => $cameraPerm,
+                'self_unmute_allowed'     => $selfUnmuteAllowed === 1,
+                'mute_on_entry'           => $muteOnEntry === 1,
+                'meeting_status'          => 'active',
+                'meeting_policy_revision' => 1,
+            ],
+            'server_time'          => $now,
         ];
     }
 
@@ -223,15 +372,17 @@ final class SignalingService
         $countStmt->closeCursor();
 
         return [
-            'ok'                => true,
-            'room_id'           => $room['room_id'],
-            'title'             => $room['title'],
-            'requires_passcode' => $room['passcode_hash'] !== null,
-            'locked'            => ((int) $room['locked']) === 1,
-            'peer_count'        => $peerCount,
-            'max_peers'         => (int) $room['max_peers'],
-            'mode'              => $room['mode'],
-            'server_time'       => $now,
+            'ok'                   => true,
+            'room_id'              => $room['room_id'],
+            'title'                => $room['title'],
+            'requires_passcode'    => $room['passcode_hash'] !== null,
+            'locked'               => ((int) $room['locked']) === 1,
+            'waiting_room_enabled' => ((int) ($room['waiting_room_enabled'] ?? 0)) === 1,
+            'meeting_status'       => (string) ($room['meeting_status'] ?? 'active'),
+            'peer_count'           => $peerCount,
+            'max_peers'            => (int) $room['max_peers'],
+            'mode'                 => $room['mode'],
+            'server_time'          => $now,
         ];
     }
 
@@ -255,13 +406,12 @@ final class SignalingService
         $this->cleanup($now, false);
 
         return $this->runImmediateTransaction(function () use (
-            $roomId,
-            $displayName,
-            $passcode,
-            $hostSecret,
-            $now
+            $roomId, $displayName, $passcode, $hostSecret, $now
         ): array {
             $room = $this->fetchRoomOrFail($roomId);
+            if (((string) ($room['meeting_status'] ?? 'active')) === 'ended') {
+                throw new ApiException('Meeting has ended', 410, 'MEETING_ENDED');
+            }
 
             $isHost = false;
             if ($hostSecret !== null && $hostSecret !== '') {
@@ -271,6 +421,13 @@ final class SignalingService
                 );
                 if (!$isHost) {
                     throw new ApiException('Invalid host secret', 401, 'INVALID_HOST_SECRET');
+                }
+                $hostCountStmt = $this->pdo->prepare("SELECT COUNT(*) FROM peers WHERE room_id = :room_id AND role = 'host'");
+                $hostCountStmt->execute([':room_id' => $roomId]);
+                $existingHostCount = (int) $hostCountStmt->fetchColumn();
+                $hostCountStmt->closeCursor();
+                if ($existingHostCount > 0) {
+                    throw new ApiException('An active host is already in this room', 409, 'POLICY_CONFLICT');
                 }
             }
 
@@ -283,60 +440,82 @@ final class SignalingService
                         throw new ApiException('Invalid room passcode', 401, 'INVALID_PASSCODE');
                     }
                 }
+                if (((int) ($room['waiting_room_enabled'] ?? 0)) === 1) {
+                    return $this->enqueueWaitingRoomRequestLocked($room, $displayName, $now);
+                }
             }
 
-            $countStmt = $this->pdo->prepare('SELECT COUNT(*) FROM peers WHERE room_id = :room_id');
-            $countStmt->execute([':room_id' => $roomId]);
-            $currentPeers = (int) $countStmt->fetchColumn();
-            $countStmt->closeCursor();
-            if ($currentPeers >= (int) $room['max_peers']) {
-                throw new ApiException('Room is full', 409, 'ROOM_FULL');
+            return $this->admitPeerLocked($room, $displayName, $isHost ? 'host' : 'participant', $now);
+        });
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function requestJoin(
+        string $roomId,
+        string $displayName,
+        ?string $passcode = null,
+        ?string $hostSecret = null,
+        ?int $now = null
+    ): array {
+        return $this->joinRoom($roomId, $displayName, $passcode, $hostSecret, $now);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function waitingStatus(
+        string $roomId,
+        string $requestId,
+        string $waitingToken,
+        ?int $now = null
+    ): array {
+        $now ??= time();
+        $roomId = $this->validateRoomId($roomId);
+        $this->cleanup($now, false);
+
+        return $this->runImmediateTransaction(function () use ($roomId, $requestId, $waitingToken, $now): array {
+            $room = $this->fetchRoomOrFail($roomId);
+            $req = $this->authenticateWaitingRequest($roomId, $requestId, $waitingToken);
+
+            if (((string) ($room['meeting_status'] ?? 'active')) === 'ended') {
+                return [
+                    'ok'               => true,
+                    'room_id'          => $roomId,
+                    'title'            => $room['title'],
+                    'request_id'       => $requestId,
+                    'admission_status' => 'ended',
+                    'reason'           => 'MEETING_ENDED',
+                    'server_time'      => $now,
+                ];
             }
 
-            $peerId = bin2hex(random_bytes(8));
-            $token  = bin2hex(random_bytes(32));
-            $role   = $isHost ? 'host' : 'participant';
-
-            $insert = $this->pdo->prepare(<<<'SQL'
-                INSERT INTO peers (
-                    peer_id, room_id, display_name, role, token_hash, joined_at, last_seen_at
-                ) VALUES (
-                    :peer_id, :room_id, :display_name, :role, :token_hash, :joined_at, :last_seen_at
-                )
-            SQL);
-            $insert->execute([
-                ':peer_id'      => $peerId,
-                ':room_id'      => $roomId,
-                ':display_name' => $displayName,
-                ':role'         => $role,
-                ':token_hash'   => hash('sha256', $token),
-                ':joined_at'    => $now,
-                ':last_seen_at' => $now,
-            ]);
-
-            $this->touchRoom($roomId, $now);
-
-            $iceBundle = $this->buildIceConfig($peerId, $now);
+            $status = (string) $req['status'];
+            if ($status === 'waiting' && (int) $req['expires_at'] < $now) {
+                $this->pdo->prepare("UPDATE waiting_room_requests SET status = 'expired', updated_at = :now WHERE request_id = :rid")
+                    ->execute([':now' => $now, ':rid' => $requestId]);
+                $status = 'expired';
+            } elseif ($status === 'approved' && $req['admission_expires_at'] !== null && (int) $req['admission_expires_at'] < $now) {
+                $this->pdo->prepare("UPDATE waiting_room_requests SET status = 'expired', updated_at = :now, waiting_token_hash = '' WHERE request_id = :rid")
+                    ->execute([':now' => $now, ':rid' => $requestId]);
+                $status = 'expired';
+            } else {
+                $this->pdo->prepare('UPDATE waiting_room_requests SET last_seen_at = :now WHERE request_id = :rid')
+                    ->execute([':now' => $now, ':rid' => $requestId]);
+            }
 
             return [
-                'ok'                    => true,
-                'room_id'               => $roomId,
-                'title'                 => $room['title'],
-                'peer_id'               => $peerId,
-                'token'                 => $token,
-                'role'                  => $role,
-                'mode'                  => $room['mode'],
-                'locked'                => ((int) $room['locked']) === 1,
-                'peers'                 => $this->listPeers($roomId),
-                'ice_servers'           => $iceBundle['ice_servers'],
-                'ice_transport_policy'  => $iceBundle['ice_transport_policy'],
-                'policy_revision'       => $iceBundle['policy_revision'],
-                'turn_expires_at'       => $iceBundle['turn_expires_at'],
-                'network_policy'        => $iceBundle['network_policy'],
-                'sfu'                   => $this->config['sfu'] ?? ['enabled' => false],
-                'poll_interval_ms'      => (int) ($this->config['poll_interval_ms'] ?? 400),
-                'heartbeat_interval_ms' => (int) ($this->config['heartbeat_interval_ms'] ?? 5000),
-                'server_time'           => $now,
+                'ok'                   => true,
+                'room_id'              => $roomId,
+                'title'                => $room['title'],
+                'request_id'           => $requestId,
+                'display_name'         => $req['display_name'],
+                'admission_status'     => $status,
+                'reason'               => $req['reason'],
+                'admission_expires_at' => $req['admission_expires_at'] !== null ? (int) $req['admission_expires_at'] : null,
+                'poll_interval_ms'     => 2000,
+                'server_time'          => $now,
             ];
         });
     }
@@ -344,14 +523,107 @@ final class SignalingService
     /**
      * @return array<string, mixed>
      */
-    public function leaveRoom(string $roomId, string $peerId, string $token, ?int $now = null): array
-    {
+    public function cancelJoin(
+        string $roomId,
+        string $requestId,
+        string $waitingToken,
+        ?int $now = null
+    ): array {
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
 
-        $this->runImmediateTransaction(function () use ($roomId, $peerId, $token, $now): void {
-            $this->authenticatePeer($roomId, $peerId, $token);
+        $this->runImmediateTransaction(function () use ($roomId, $requestId, $waitingToken, $now): void {
+            $this->authenticateWaitingRequest($roomId, $requestId, $waitingToken);
+            $this->pdo->prepare(
+                "UPDATE waiting_room_requests SET status = 'cancelled', waiting_token_hash = '', updated_at = :now WHERE room_id = :room_id AND request_id = :rid"
+            )->execute([':now' => $now, ':room_id' => $roomId, ':rid' => $requestId]);
+            $this->bumpMeetingPolicyRevision($roomId, $now);
+        });
+
+        return ['ok' => true, 'admission_status' => 'cancelled', 'server_time' => $now];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function redeemAdmission(
+        string $roomId,
+        string $requestId,
+        string $waitingToken,
+        ?int $now = null
+    ): array {
+        $now ??= time();
+        $roomId = $this->validateRoomId($roomId);
+        $this->cleanup($now, false);
+
+        return $this->runImmediateTransaction(function () use ($roomId, $requestId, $waitingToken, $now): array {
+            $room = $this->fetchRoomOrFail($roomId);
+            if (((string) ($room['meeting_status'] ?? 'active')) === 'ended') {
+                throw new ApiException('Meeting has ended', 410, 'MEETING_ENDED');
+            }
+
+            $req = $this->authenticateWaitingRequest($roomId, $requestId, $waitingToken);
+            $status = (string) $req['status'];
+            if ($status === 'waiting') {
+                throw new ApiException('Still waiting for host admission', 403, 'WAITING_FOR_ADMISSION');
+            }
+            if ($status === 'rejected') {
+                throw new ApiException('Admission was denied by host', 403, 'ADMISSION_REJECTED');
+            }
+            if ($status === 'redeemed') {
+                throw new ApiException('Admission token already redeemed', 409, 'ADMISSION_EXPIRED');
+            }
+            if ($status !== 'approved') {
+                throw new ApiException('Admission request expired or cancelled', 410, 'ADMISSION_EXPIRED');
+            }
+            if ($req['admission_expires_at'] !== null && (int) $req['admission_expires_at'] < $now) {
+                $this->pdo->prepare(
+                    "UPDATE waiting_room_requests SET status = 'expired', waiting_token_hash = '', updated_at = :now WHERE request_id = :rid"
+                )->execute([':now' => $now, ':rid' => $requestId]);
+                throw new ApiException('Admission approval expired', 410, 'ADMISSION_EXPIRED');
+            }
+            if (((int) $room['locked']) === 1 && ((int) ($req['allow_locked_override'] ?? 0)) !== 1) {
+                throw new ApiException('Room is locked by host', 403, 'ROOM_LOCKED');
+            }
+
+            $burn = $this->pdo->prepare(<<<'SQL'
+                UPDATE waiting_room_requests
+                SET status = 'redeemed', waiting_token_hash = '', updated_at = :now
+                WHERE room_id = :room_id AND request_id = :rid AND status = 'approved'
+            SQL);
+            $burn->execute([':now' => $now, ':room_id' => $roomId, ':rid' => $requestId]);
+            if ($burn->rowCount() !== 1) {
+                throw new ApiException('Admission token already redeemed', 409, 'ADMISSION_EXPIRED');
+            }
+
+            $joined = $this->admitPeerLocked($room, (string) $req['display_name'], 'participant', $now);
+            $this->recordControlEvent($roomId, (string) $joined['peer_id'], $requestId, 'admission_redeemed', 'ok', $now);
+            return $joined;
+        });
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function leaveRoom(
+        string $roomId,
+        string $peerId,
+        string $token,
+        ?int $now = null,
+        ?string $transferToPeerId = null
+    ): array {
+        $now ??= time();
+        $roomId = $this->validateRoomId($roomId);
+
+        $this->runImmediateTransaction(function () use ($roomId, $peerId, $token, $now, $transferToPeerId): void {
+            $peer = $this->authenticatePeer($roomId, $peerId, $token);
+            if ($peer['role'] === 'host' && $transferToPeerId !== null && trim($transferToPeerId) !== '') {
+                $this->performHostTransferLocked($roomId, $peerId, trim($transferToPeerId), 'participant', $now);
+            }
             $this->deletePeerAndSignals($roomId, $peerId);
+            if ($peer['role'] === 'host' && ($transferToPeerId === null || trim($transferToPeerId) === '')) {
+                $this->promoteEarliestCohostIfNoHostLocked($roomId, $now);
+            }
             $this->touchRoom($roomId, $now);
         });
 
@@ -361,47 +633,534 @@ final class SignalingService
     /**
      * @return array<string, mixed>
      */
+    public function getMeetingPolicy(string $roomId, string $peerId, string $token, ?int $now = null): array
+    {
+        $now ??= time();
+        $roomId = $this->validateRoomId($roomId);
+        $peer = $this->authenticatePeer($roomId, $peerId, $token);
+        $room = $this->fetchRoomOrFail($roomId);
+
+        return [
+            'ok'              => true,
+            'meeting_control' => $this->buildMeetingControlSnapshot($room, $peer, $now),
+            'peers'           => $this->listPeersWithPermissions($roomId, $room),
+            'server_time'     => $now,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
     public function roomControl(
         string $roomId,
         string $peerId,
         string $token,
         string $command,
         ?string $targetPeerId = null,
-        ?int $now = null
+        ?int $now = null,
+        array $params = []
     ): array {
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
 
         return $this->runImmediateTransaction(function () use (
-            $roomId,
-            $peerId,
-            $token,
-            $command,
-            $targetPeerId,
-            $now
+            $roomId, $peerId, $token, $command, $targetPeerId, $now, $params
         ): array {
-            $peer = $this->authenticatePeer($roomId, $peerId, $token);
-            if ($peer['role'] !== 'host') {
-                throw new ApiException('Host privilege required', 403, 'FORBIDDEN');
+            $actor = $this->authenticatePeer($roomId, $peerId, $token);
+            $room  = $this->fetchRoomOrFail($roomId);
+            $role  = (string) $actor['role'];
+            $isHost = $role === 'host';
+            $isHostOrCohost = $isHost || $role === 'cohost';
+
+            if ($command === 'request_self_unmute') {
+                $this->pdo->prepare(
+                    'UPDATE peers SET unmute_request_pending = 1, peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :peer_id'
+                )->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
+                $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                $this->recordControlEvent($roomId, $peerId, $peerId, 'request_self_unmute', 'ok', $now);
+                return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+            }
+
+            if ($command === 'request_self_screen_share') {
+                $this->pdo->prepare(
+                    'UPDATE peers SET screen_share_request_pending = 1, peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :peer_id'
+                )->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
+                $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                $this->recordControlEvent($roomId, $peerId, $peerId, 'request_self_screen_share', 'ok', $now);
+                return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+            }
+
+            if ($command === 'clear_host_prompts') {
+                $clearAudio = !empty($params['clear_unmute_prompt']);
+                $clearCamera = !empty($params['clear_camera_prompt']);
+                if ($clearAudio && ((string) ($actor['audio_moderation_state'] ?? 'normal')) === 'unmute_requested') {
+                    $this->pdo->prepare(
+                        "UPDATE peers SET audio_moderation_state = 'normal', peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :peer_id"
+                    )->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
+                }
+                if ($clearCamera) {
+                    $this->pdo->prepare(
+                        'UPDATE peers SET camera_enable_requested = 0, peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :peer_id'
+                    )->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
+                }
+                $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+            }
+
+            $hostOnlyCommands = ['assign_cohost', 'revoke_cohost', 'transfer_host', 'end_meeting'];
+            if (in_array($command, $hostOnlyCommands, true) && !$isHost) {
+                $this->recordControlEvent($roomId, $peerId, $targetPeerId, $command, 'denied_host_required', $now);
+                throw new ApiException('Host privilege required', 403, 'HOST_REQUIRED');
+            }
+
+            if (!$isHostOrCohost) {
+                $this->recordControlEvent($roomId, $peerId, $targetPeerId, $command, 'denied_forbidden', $now);
+                throw new ApiException('Host or Co-host privilege required', 403, 'FORBIDDEN');
             }
 
             switch ($command) {
                 case 'lock':
-                case 'unlock':
+                case 'unlock': {
                     $locked = $command === 'lock' ? 1 : 0;
-                    $stmt = $this->pdo->prepare(
-                        'UPDATE rooms SET locked = :locked, last_activity_at = :now WHERE room_id = :room_id'
+                    $this->pdo->prepare(
+                        'UPDATE rooms SET locked = :locked, meeting_policy_revision = meeting_policy_revision + 1, last_activity_at = :now WHERE room_id = :room_id'
+                    )->execute([':locked' => $locked, ':now' => $now, ':room_id' => $roomId]);
+                    $this->recordControlEvent($roomId, $peerId, null, $command, 'ok', $now);
+                    $freshRoom = $this->fetchRoomOrFail($roomId);
+                    return array_merge(
+                        $this->buildControlResponse($roomId, $peerId, (int) $freshRoom['meeting_policy_revision'], $now),
+                        ['locked' => $locked === 1]
                     );
-                    $stmt->execute([':locked' => $locked, ':now' => $now, ':room_id' => $roomId]);
-                    return ['ok' => true, 'locked' => $locked === 1, 'server_time' => $now];
+                }
 
-                case 'kick':
-                    if ($targetPeerId === null || $targetPeerId === '' || $targetPeerId === $peerId) {
+                case 'update_meeting_policy': {
+                    $updates = [];
+                    $bind = [':room_id' => $roomId, ':now' => $now];
+
+                    if (array_key_exists('waiting_room_enabled', $params)) {
+                        $updates[] = 'waiting_room_enabled = :wre';
+                        $bind[':wre'] = !empty($params['waiting_room_enabled']) ? 1 : 0;
+                    }
+                    if (array_key_exists('room_locked', $params) || array_key_exists('locked', $params)) {
+                        $val = array_key_exists('room_locked', $params) ? $params['room_locked'] : $params['locked'];
+                        $updates[] = 'locked = :locked';
+                        $bind[':locked'] = !empty($val) ? 1 : 0;
+                    }
+                    if (array_key_exists('screen_share_permission', $params)) {
+                        $updates[] = 'screen_share_permission = :ssp';
+                        $bind[':ssp'] = $this->normalizeTriPermission((string) $params['screen_share_permission'], 'screen_share_permission');
+                    }
+                    if (array_key_exists('chat_permission', $params)) {
+                        $updates[] = 'chat_permission = :cp';
+                        $bind[':cp'] = $this->normalizeChatPermission((string) $params['chat_permission']);
+                    }
+                    if (array_key_exists('camera_permission', $params)) {
+                        $updates[] = 'camera_permission = :camp';
+                        $bind[':camp'] = $this->normalizeTriPermission((string) $params['camera_permission'], 'camera_permission');
+                    }
+                    if (array_key_exists('self_unmute_allowed', $params)) {
+                        $updates[] = 'self_unmute_allowed = :sua';
+                        $bind[':sua'] = !empty($params['self_unmute_allowed']) ? 1 : 0;
+                    }
+                    if (array_key_exists('mute_on_entry', $params)) {
+                        $updates[] = 'mute_on_entry = :moe';
+                        $bind[':moe'] = !empty($params['mute_on_entry']) ? 1 : 0;
+                    }
+
+                    if ($updates === []) {
+                        throw new ApiException('No policy fields provided', 400, 'INVALID_PAYLOAD');
+                    }
+                    $updates[] = 'meeting_policy_revision = meeting_policy_revision + 1';
+                    $updates[] = 'last_activity_at = :now';
+                    $sql = 'UPDATE rooms SET ' . implode(', ', $updates) . ' WHERE room_id = :room_id';
+                    $this->pdo->prepare($sql)->execute($bind);
+                    $this->recordControlEvent($roomId, $peerId, null, 'update_meeting_policy', 'ok', $now);
+                    $freshRoom = $this->fetchRoomOrFail($roomId);
+                    return array_merge(
+                        $this->buildControlResponse($roomId, $peerId, (int) $freshRoom['meeting_policy_revision'], $now),
+                        ['locked' => ((int) $freshRoom['locked']) === 1]
+                    );
+                }
+
+                case 'list_waiting': {
+                    return [
+                        'ok'               => true,
+                        'waiting_requests' => $this->listWaitingRequests($roomId, $now),
+                        'server_time'      => $now,
+                    ];
+                }
+
+                case 'approve_join': {
+                    $requestId = trim((string) ($params['request_id'] ?? $targetPeerId ?? ''));
+                    if ($requestId === '') {
+                        throw new ApiException('request_id is required', 400, 'INVALID_TARGET');
+                    }
+                    $allowLockedOverride = !empty($params['allow_locked_override']) ? 1 : 0;
+                    if (((int) $room['locked']) === 1 && $allowLockedOverride !== 1) {
+                        throw new ApiException('Room is locked; explicit override required to admit', 403, 'ROOM_LOCKED');
+                    }
+                    $this->assertRoomCapacityForApprovalsLocked($room, 1);
+                    $up = $this->pdo->prepare(<<<'SQL'
+                        UPDATE waiting_room_requests
+                        SET status = 'approved',
+                            allow_locked_override = :override,
+                            admission_expires_at = :exp,
+                            decided_by_peer_id = :actor,
+                            updated_at = :now
+                        WHERE room_id = :room_id
+                          AND request_id = :rid
+                          AND status = 'waiting'
+                          AND expires_at >= :now2
+                    SQL);
+                    $up->execute([
+                        ':override' => $allowLockedOverride,
+                        ':exp'      => $now + 60,
+                        ':actor'    => $peerId,
+                        ':now'      => $now,
+                        ':room_id'  => $roomId,
+                        ':rid'      => $requestId,
+                        ':now2'     => $now,
+                    ]);
+                    if ($up->rowCount() !== 1) {
+                        throw new ApiException('Waiting request not found or expired', 404, 'ADMISSION_EXPIRED');
+                    }
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, $requestId, 'approve_join', 'ok', $now);
+                    return array_merge(
+                        $this->buildControlResponse($roomId, $peerId, $rev, $now),
+                        ['approved_request_id' => $requestId]
+                    );
+                }
+
+                case 'approve_all_waiting': {
+                    $allowLockedOverride = !empty($params['allow_locked_override']) ? 1 : 0;
+                    if (((int) $room['locked']) === 1 && $allowLockedOverride !== 1) {
+                        throw new ApiException('Room is locked; explicit override required to admit', 403, 'ROOM_LOCKED');
+                    }
+                    $waiting = $this->listWaitingRequests($roomId, $now);
+                    $slots = $this->getAvailableApprovalSlotsLocked($room);
+                    $toApprove = array_slice($waiting, 0, max(0, $slots));
+                    if (count($waiting) > 0 && count($toApprove) === 0) {
+                        throw new ApiException('Room is full', 409, 'ROOM_FULL');
+                    }
+                    $approvedIds = [];
+                    $up = $this->pdo->prepare(<<<'SQL'
+                        UPDATE waiting_room_requests
+                        SET status = 'approved',
+                            allow_locked_override = :override,
+                            admission_expires_at = :exp,
+                            decided_by_peer_id = :actor,
+                            updated_at = :now
+                        WHERE room_id = :room_id AND request_id = :rid AND status = 'waiting'
+                    SQL);
+                    foreach ($toApprove as $w) {
+                        $up->execute([
+                            ':override' => $allowLockedOverride,
+                            ':exp'      => $now + 60,
+                            ':actor'    => $peerId,
+                            ':now'      => $now,
+                            ':room_id'  => $roomId,
+                            ':rid'      => $w['request_id'],
+                        ]);
+                        if ($up->rowCount() === 1) {
+                            $approvedIds[] = $w['request_id'];
+                        }
+                    }
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, null, 'approve_all_waiting', 'ok:' . count($approvedIds), $now);
+                    return array_merge(
+                        $this->buildControlResponse($roomId, $peerId, $rev, $now),
+                        ['approved_request_ids' => $approvedIds]
+                    );
+                }
+
+                case 'reject_join': {
+                    $requestId = trim((string) ($params['request_id'] ?? $targetPeerId ?? ''));
+                    if ($requestId === '') {
+                        throw new ApiException('request_id is required', 400, 'INVALID_TARGET');
+                    }
+                    $reason = $this->sanitizeDisplayText((string) ($params['reason'] ?? 'ADMISSION_REJECTED'), 80);
+                    $up = $this->pdo->prepare(<<<'SQL'
+                        UPDATE waiting_room_requests
+                        SET status = 'rejected',
+                            reason = :reason,
+                            decided_by_peer_id = :actor,
+                            updated_at = :now
+                        WHERE room_id = :room_id AND request_id = :rid AND status IN ('waiting', 'approved')
+                    SQL);
+                    $up->execute([
+                        ':reason'  => $reason !== '' ? $reason : 'ADMISSION_REJECTED',
+                        ':actor'   => $peerId,
+                        ':now'     => $now,
+                        ':room_id' => $roomId,
+                        ':rid'     => $requestId,
+                    ]);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, $requestId, 'reject_join', 'ok', $now);
+                    return array_merge(
+                        $this->buildControlResponse($roomId, $peerId, $rev, $now),
+                        ['rejected_request_id' => $requestId]
+                    );
+                }
+
+                case 'reject_all_waiting': {
+                    $up = $this->pdo->prepare(<<<'SQL'
+                        UPDATE waiting_room_requests
+                        SET status = 'rejected',
+                            reason = 'ADMISSION_REJECTED',
+                            decided_by_peer_id = :actor,
+                            updated_at = :now
+                        WHERE room_id = :room_id AND status = 'waiting'
+                    SQL);
+                    $up->execute([':actor' => $peerId, ':now' => $now, ':room_id' => $roomId]);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, null, 'reject_all_waiting', 'ok:' . $up->rowCount(), $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'mute_all': {
+                    if (array_key_exists('allow_self_unmute', $params)) {
+                        $allowSelf = !empty($params['allow_self_unmute']) ? 1 : 0;
+                        $this->pdo->prepare(
+                            'UPDATE rooms SET self_unmute_allowed = :sua WHERE room_id = :room_id'
+                        )->execute([':sua' => $allowSelf, ':room_id' => $roomId]);
+                    }
+                    if ($isHost) {
+                        $this->pdo->prepare(<<<'SQL'
+                            UPDATE peers
+                            SET audio_moderation_state = 'muted_by_host',
+                                unmute_request_pending = 0,
+                                peer_policy_revision = peer_policy_revision + 1
+                            WHERE room_id = :room_id AND peer_id != :actor
+                        SQL)->execute([':room_id' => $roomId, ':actor' => $peerId]);
+                    } else {
+                        $this->pdo->prepare(<<<'SQL'
+                            UPDATE peers
+                            SET audio_moderation_state = 'muted_by_host',
+                                unmute_request_pending = 0,
+                                peer_policy_revision = peer_policy_revision + 1
+                            WHERE room_id = :room_id AND role = 'participant'
+                        SQL)->execute([':room_id' => $roomId]);
+                    }
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, null, 'mute_all', 'ok', $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'mute_peer': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, false);
+                    $this->pdo->prepare(<<<'SQL'
+                        UPDATE peers
+                        SET audio_moderation_state = 'muted_by_host',
+                            unmute_request_pending = 0,
+                            peer_policy_revision = peer_policy_revision + 1
+                        WHERE room_id = :room_id AND peer_id = :target
+                    SQL)->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'mute_peer', 'ok', $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'ask_unmute': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, false);
+                    $this->pdo->prepare(<<<'SQL'
+                        UPDATE peers
+                        SET audio_moderation_state = 'unmute_requested',
+                            unmute_request_pending = 0,
+                            peer_policy_revision = peer_policy_revision + 1
+                        WHERE room_id = :room_id AND peer_id = :target
+                    SQL)->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'ask_unmute', 'ok', $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'ask_enable_camera': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, false);
+                    $this->pdo->prepare(<<<'SQL'
+                        UPDATE peers
+                        SET camera_allowed = 1,
+                            camera_enable_requested = 1,
+                            peer_policy_revision = peer_policy_revision + 1
+                        WHERE room_id = :room_id AND peer_id = :target
+                    SQL)->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'ask_enable_camera', 'ok', $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'update_peer_permissions': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, false);
+                    $sets = [];
+                    $bind = [':room_id' => $roomId, ':target' => $target['peer_id']];
+                    if (array_key_exists('camera_allowed', $params)) {
+                        $sets[] = 'camera_allowed = :cam';
+                        $bind[':cam'] = $params['camera_allowed'] === null ? null : (!empty($params['camera_allowed']) ? 1 : 0);
+                        if ($bind[':cam'] === 0) {
+                            $sets[] = 'camera_enable_requested = 0';
+                        }
+                    }
+                    if (array_key_exists('screen_share_allowed', $params)) {
+                        $sets[] = 'screen_share_allowed = :scr';
+                        $sets[] = 'screen_share_request_pending = 0';
+                        $bind[':scr'] = $params['screen_share_allowed'] === null ? null : (!empty($params['screen_share_allowed']) ? 1 : 0);
+                    }
+                    if (array_key_exists('chat_allowed', $params)) {
+                        $sets[] = 'chat_allowed = :chat';
+                        $bind[':chat'] = $params['chat_allowed'] === null ? null : (!empty($params['chat_allowed']) ? 1 : 0);
+                    }
+                    if (array_key_exists('audio_moderation_state', $params)) {
+                        $st = (string) $params['audio_moderation_state'];
+                        if (!in_array($st, ['normal', 'muted_by_host', 'unmute_requested'], true)) {
+                            throw new ApiException('Invalid audio_moderation_state', 400, 'INVALID_PAYLOAD');
+                        }
+                        $sets[] = 'audio_moderation_state = :ams';
+                        $sets[] = 'unmute_request_pending = 0';
+                        $bind[':ams'] = $st;
+                    }
+                    if ($sets === []) {
+                        throw new ApiException('No permission updates provided', 400, 'INVALID_PAYLOAD');
+                    }
+                    $sets[] = 'peer_policy_revision = peer_policy_revision + 1';
+                    $sql = 'UPDATE peers SET ' . implode(', ', $sets) . ' WHERE room_id = :room_id AND peer_id = :target';
+                    $this->pdo->prepare($sql)->execute($bind);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'update_peer_permissions', 'ok', $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'assign_cohost': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, true);
+                    if ($target['role'] === 'host') {
+                        throw new ApiException('Cannot change host to co-host directly', 400, 'POLICY_CONFLICT');
+                    }
+                    $this->pdo->prepare(
+                        "UPDATE peers SET role = 'cohost', peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :target"
+                    )->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'assign_cohost', 'ok', $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'revoke_cohost': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, true);
+                    if ($target['role'] === 'host') {
+                        throw new ApiException('Cannot revoke co-host on host', 400, 'POLICY_CONFLICT');
+                    }
+                    $this->pdo->prepare(
+                        "UPDATE peers SET role = 'participant', peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :target"
+                    )->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'revoke_cohost', 'ok', $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'transfer_host': {
+                    if ($targetPeerId === null || trim($targetPeerId) === '' || $targetPeerId === $peerId) {
                         throw new ApiException('Valid target_peer_id required', 400, 'INVALID_TARGET');
                     }
-                    $this->deletePeerAndSignals($roomId, $targetPeerId);
-                    $this->touchRoom($roomId, $now);
-                    return ['ok' => true, 'kicked_peer_id' => $targetPeerId, 'server_time' => $now];
+                    $oldHostNextRole = ((string) ($params['old_host_role'] ?? 'cohost')) === 'participant'
+                        ? 'participant'
+                        : 'cohost';
+                    $rev = $this->performHostTransferLocked($roomId, $peerId, trim($targetPeerId), $oldHostNextRole, $now);
+                    return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+                }
+
+                case 'move_to_waiting_room': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, false);
+                    $newReqId = 'wr_' . bin2hex(random_bytes(8));
+                    $newWaitToken = 'wt_' . bin2hex(random_bytes(32));
+                    $waitExpiry = $now + 1800;
+
+                    $this->deletePeerAndSignals($roomId, (string) $target['peer_id']);
+
+                    $this->pdo->prepare(<<<'SQL'
+                        INSERT INTO waiting_room_requests (
+                            request_id, room_id, display_name, waiting_token_hash, status,
+                            allow_locked_override, admission_expires_at,
+                            created_at, updated_at, expires_at, last_seen_at, decided_by_peer_id, reason
+                        ) VALUES (
+                            :rid, :room_id, :dname, :wth, 'waiting',
+                            0, NULL,
+                            :now, :now, :exp, :now, :actor, 'MOVED_TO_WAITING_ROOM'
+                        )
+                    SQL)->execute([
+                        ':rid'     => $newReqId,
+                        ':room_id' => $roomId,
+                        ':dname'   => (string) $target['display_name'],
+                        ':wth'     => hash('sha256', $newWaitToken),
+                        ':now'     => $now,
+                        ':exp'     => $waitExpiry,
+                        ':actor'   => $peerId,
+                    ]);
+
+                    $this->pdo->prepare(<<<'SQL'
+                        INSERT OR REPLACE INTO peer_revocations (
+                            token_hash, room_id, peer_id, reason,
+                            waiting_request_id, waiting_token_plain, created_at, expires_at
+                        ) VALUES (
+                            :th, :room_id, :pid, 'MOVED_TO_WAITING_ROOM',
+                            :wrid, :wtp, :now, :exp
+                        )
+                    SQL)->execute([
+                        ':th'      => (string) $target['token_hash'],
+                        ':room_id' => $roomId,
+                        ':pid'     => (string) $target['peer_id'],
+                        ':wrid'    => $newReqId,
+                        ':wtp'     => $newWaitToken,
+                        ':now'     => $now,
+                        ':exp'     => $now + 300,
+                    ]);
+
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'move_to_waiting_room', 'ok', $now);
+                    return array_merge(
+                        $this->buildControlResponse($roomId, $peerId, $rev, $now),
+                        ['moved_peer_id' => (string) $target['peer_id'], 'waiting_request_id' => $newReqId]
+                    );
+                }
+
+                case 'kick': {
+                    $target = $this->fetchAndAuthorizeTargetPeerLocked($roomId, $actor, $targetPeerId, false);
+                    $this->deletePeerAndSignals($roomId, (string) $target['peer_id']);
+                    $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                    $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'kick', 'ok', $now);
+                    return array_merge(
+                        $this->buildControlResponse($roomId, $peerId, $rev, $now),
+                        ['kicked_peer_id' => (string) $target['peer_id']]
+                    );
+                }
+
+                case 'end_meeting': {
+                    $this->pdo->prepare(<<<'SQL'
+                        UPDATE rooms
+                        SET meeting_status = 'ended',
+                            locked = 1,
+                            ended_at = :now,
+                            host_secret_hash = :rotated,
+                            meeting_policy_revision = meeting_policy_revision + 1,
+                            last_activity_at = :now2
+                        WHERE room_id = :room_id
+                    SQL)->execute([
+                        ':now'     => $now,
+                        ':rotated' => hash('sha256', bin2hex(random_bytes(24))),
+                        ':now2'    => $now,
+                        ':room_id' => $roomId,
+                    ]);
+                    $this->pdo->prepare('DELETE FROM signals WHERE room_id = :room_id')->execute([':room_id' => $roomId]);
+                    $this->pdo->prepare('DELETE FROM peers WHERE room_id = :room_id')->execute([':room_id' => $roomId]);
+                    $this->pdo->prepare(
+                        "UPDATE waiting_room_requests SET status = 'rejected', reason = 'MEETING_ENDED', waiting_token_hash = '', updated_at = :now WHERE room_id = :room_id AND status IN ('waiting', 'approved')"
+                    )->execute([':now' => $now, ':room_id' => $roomId]);
+                    $this->pdo->prepare('DELETE FROM peer_revocations WHERE room_id = :room_id')->execute([':room_id' => $roomId]);
+                    $this->recordControlEvent($roomId, $peerId, null, 'end_meeting', 'ok', $now);
+                    return [
+                        'ok'             => true,
+                        'meeting_status' => 'ended',
+                        'server_time'    => $now,
+                    ];
+                }
 
                 default:
                     throw new ApiException('Unknown host command', 400, 'INVALID_COMMAND');
@@ -674,17 +1433,19 @@ final class SignalingService
         }
 
         $room = $this->fetchRoomOrFail($roomId);
-
+        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token);
         $policyRevision = $this->getActivePolicyRevision();
 
         return [
-            'ok'              => true,
-            'signals'         => $signals,
-            'last_id'         => $lastId,
-            'peers'           => $this->listPeers($roomId),
-            'locked'          => ((int) $room['locked']) === 1,
-            'policy_revision' => $policyRevision,
-            'server_time'     => $now,
+            'ok'                      => true,
+            'signals'                 => $signals,
+            'last_id'                 => $lastId,
+            'peers'                   => $this->listPeersWithPermissions($roomId, $room),
+            'locked'                  => ((int) $room['locked']) === 1,
+            'policy_revision'         => $policyRevision,
+            'meeting_policy_revision' => (int) ($room['meeting_policy_revision'] ?? 1),
+            'meeting_control'         => $this->buildMeetingControlSnapshot($room, $selfPeer, $now),
+            'server_time'             => $now,
         ];
     }
 
@@ -720,15 +1481,18 @@ final class SignalingService
         $pendingSignals = (int) $pendingStmt->fetchColumn();
         $pendingStmt->closeCursor();
 
+        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token);
         $policyRevision = $this->getActivePolicyRevision();
 
         return [
-            'ok'              => true,
-            'peers'           => $this->listPeers($roomId),
-            'locked'          => ((int) $room['locked']) === 1,
-            'pending_signals' => $pendingSignals,
-            'policy_revision' => $policyRevision,
-            'server_time'     => $now,
+            'ok'                      => true,
+            'peers'                   => $this->listPeersWithPermissions($roomId, $room),
+            'locked'                  => ((int) $room['locked']) === 1,
+            'pending_signals'         => $pendingSignals,
+            'policy_revision'         => $policyRevision,
+            'meeting_policy_revision' => (int) ($room['meeting_policy_revision'] ?? 1),
+            'meeting_control'         => $this->buildMeetingControlSnapshot($room, $selfPeer, $now),
+            'server_time'             => $now,
         ];
     }
 
@@ -780,9 +1544,40 @@ final class SignalingService
             SQL);
             $up->execute([':val' => (string) $now]);
 
+            $staleHostRoomsStmt = $this->pdo->prepare(
+                "SELECT DISTINCT room_id FROM peers WHERE role = 'host' AND last_seen_at < :cutoff"
+            );
+            $staleHostRoomsStmt->execute([':cutoff' => $peerCutoff]);
+            $staleHostRooms = $staleHostRoomsStmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
+            $staleHostRoomsStmt->closeCursor();
+
             $delPeers = $this->pdo->prepare('DELETE FROM peers WHERE last_seen_at < :cutoff');
             $delPeers->execute([':cutoff' => $peerCutoff]);
             $deletedPeers = $delPeers->rowCount();
+
+            foreach ($staleHostRooms as $hr) {
+                $this->promoteEarliestCohostIfNoHostLocked((string) $hr, $now);
+            }
+
+            $this->pdo->prepare(
+                "UPDATE waiting_room_requests SET status = 'expired', waiting_token_hash = '', updated_at = :now WHERE status = 'waiting' AND (expires_at < :now2 OR last_seen_at < :wait_cut)"
+            )->execute([':now' => $now, ':now2' => $now, ':wait_cut' => $now - 90]);
+            $this->pdo->prepare(
+                "UPDATE waiting_room_requests SET status = 'expired', waiting_token_hash = '', updated_at = :now WHERE status = 'approved' AND admission_expires_at IS NOT NULL AND admission_expires_at < :now2"
+            )->execute([':now' => $now, ':now2' => $now]);
+            $this->pdo->prepare(
+                'DELETE FROM waiting_room_requests WHERE updated_at < :old'
+            )->execute([':old' => $now - 3600]);
+            $this->pdo->prepare(
+                'DELETE FROM peer_revocations WHERE expires_at < :now'
+            )->execute([':now' => $now]);
+            $this->pdo->prepare(
+                'DELETE FROM meeting_control_events WHERE created_at < :ev_cut'
+            )->execute([':ev_cut' => $now - (7 * 86400)]);
+            $this->pdo->exec(<<<'SQL'
+                DELETE FROM meeting_control_events
+                WHERE id NOT IN (SELECT id FROM meeting_control_events ORDER BY id DESC LIMIT 5000)
+            SQL);
 
             $delSignals = $this->pdo->prepare(<<<'SQL'
                 DELETE FROM signals
@@ -2006,21 +2801,57 @@ final class SignalingService
             throw new ApiException('Authentication required', 401, 'UNAUTHORIZED');
         }
 
-        $stmt = $this->pdo->prepare(
-            'SELECT peer_id, room_id, display_name, role, token_hash FROM peers WHERE room_id = :room_id AND peer_id = :peer_id'
-        );
+        $stmt = $this->pdo->prepare(<<<'SQL'
+            SELECT peer_id, room_id, display_name, role, token_hash,
+                   audio_moderation_state, camera_allowed, camera_enable_requested,
+                   screen_share_allowed, chat_allowed,
+                   unmute_request_pending, screen_share_request_pending,
+                   peer_policy_revision, joined_at, last_seen_at
+            FROM peers
+            WHERE room_id = :room_id AND peer_id = :peer_id
+        SQL);
         $stmt->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
         $peer = $stmt->fetch();
         $stmt->closeCursor();
 
         if ($peer === false) {
-            $roomCheck = $this->pdo->prepare('SELECT 1 FROM rooms WHERE room_id = :room_id');
-            $roomCheck->execute([':room_id' => $roomId]);
-            $roomExists = $roomCheck->fetchColumn() !== false;
-            $roomCheck->closeCursor();
-            if (!$roomExists) {
+            $roomStmt = $this->pdo->prepare('SELECT room_id, title, meeting_status FROM rooms WHERE room_id = :room_id');
+            $roomStmt->execute([':room_id' => $roomId]);
+            $roomRow = $roomStmt->fetch();
+            $roomStmt->closeCursor();
+            if ($roomRow === false) {
                 throw new ApiException('Room no longer exists', 404, 'ROOM_NOT_FOUND');
             }
+            if (((string) ($roomRow['meeting_status'] ?? 'active')) === 'ended') {
+                throw new ApiException('Meeting has been ended by host', 410, 'MEETING_ENDED');
+            }
+
+            $tokenHash = hash('sha256', $token);
+            $revStmt = $this->pdo->prepare(<<<'SQL'
+                SELECT reason, waiting_request_id, waiting_token_plain, expires_at
+                FROM peer_revocations
+                WHERE token_hash = :th AND room_id = :room_id AND peer_id = :pid
+            SQL);
+            $revStmt->execute([':th' => $tokenHash, ':room_id' => $roomId, ':pid' => $peerId]);
+            $revRow = $revStmt->fetch();
+            $revStmt->closeCursor();
+            if ($revRow !== false && (int) $revRow['expires_at'] >= time()) {
+                $this->pdo->prepare('DELETE FROM peer_revocations WHERE token_hash = :th')->execute([':th' => $tokenHash]);
+                if (((string) $revRow['reason']) === 'MOVED_TO_WAITING_ROOM') {
+                    throw new ApiException(
+                        'Host moved you to the waiting room',
+                        401,
+                        'MOVED_TO_WAITING_ROOM',
+                        [
+                            'room_id'       => $roomId,
+                            'title'         => (string) $roomRow['title'],
+                            'request_id'    => (string) $revRow['waiting_request_id'],
+                            'waiting_token' => (string) $revRow['waiting_token_plain'],
+                        ]
+                    );
+                }
+            }
+
             throw new ApiException(
                 'You were removed from the room or your session expired',
                 401,
@@ -2124,6 +2955,538 @@ final class SignalingService
      * @param callable(): T $fn
      * @return T
      */
+    private function normalizeTriPermission(string $val, string $field): string
+    {
+        $clean = strtolower(trim($val));
+        if (!in_array($clean, ['all', 'host_cohost', 'host_only'], true)) {
+            throw new ApiException("Invalid {$field} value", 400, 'INVALID_PAYLOAD');
+        }
+        return $clean;
+    }
+
+    private function normalizeChatPermission(string $val): string
+    {
+        $clean = strtolower(trim($val));
+        if (!in_array($clean, ['all', 'host_cohost', 'host_only', 'disabled'], true)) {
+            throw new ApiException('Invalid chat_permission value', 400, 'INVALID_PAYLOAD');
+        }
+        return $clean;
+    }
+
+    /**
+     * @param array<string, mixed> $room
+     * @return array<string, mixed>
+     */
+    private function enqueueWaitingRoomRequestLocked(array $room, string $displayName, int $now): array
+    {
+        $roomId = (string) $room['room_id'];
+        $maxWaiting = (int) ($this->config['max_waiting_room_requests'] ?? 50);
+        $cntStmt = $this->pdo->prepare(
+            "SELECT COUNT(*) FROM waiting_room_requests WHERE room_id = :room_id AND status = 'waiting' AND expires_at >= :now"
+        );
+        $cntStmt->execute([':room_id' => $roomId, ':now' => $now]);
+        $waitingCount = (int) $cntStmt->fetchColumn();
+        $cntStmt->closeCursor();
+        if ($waitingCount >= $maxWaiting) {
+            throw new ApiException('Waiting room is full', 429, 'ROOM_FULL');
+        }
+
+        $requestId = 'wr_' . bin2hex(random_bytes(8));
+        $waitingToken = 'wt_' . bin2hex(random_bytes(32));
+        $expiresAt = $now + 1800;
+
+        $this->pdo->prepare(<<<'SQL'
+            INSERT INTO waiting_room_requests (
+                request_id, room_id, display_name, waiting_token_hash, status,
+                allow_locked_override, admission_expires_at,
+                created_at, updated_at, expires_at, last_seen_at
+            ) VALUES (
+                :rid, :room_id, :dname, :wth, 'waiting',
+                0, NULL,
+                :now, :now, :exp, :now
+            )
+        SQL)->execute([
+            ':rid'     => $requestId,
+            ':room_id' => $roomId,
+            ':dname'   => $displayName,
+            ':wth'     => hash('sha256', $waitingToken),
+            ':now'     => $now,
+            ':exp'     => $expiresAt,
+        ]);
+
+        $this->bumpMeetingPolicyRevision($roomId, $now);
+        $this->recordControlEvent($roomId, null, $requestId, 'waiting_request_created', 'ok', $now);
+
+        return [
+            'ok'               => true,
+            'admission_status' => 'waiting',
+            'request_id'       => $requestId,
+            'waiting_token'    => $waitingToken,
+            'room_id'          => $roomId,
+            'title'            => (string) $room['title'],
+            'display_name'     => $displayName,
+            'expires_at'       => $expiresAt,
+            'poll_interval_ms' => 2000,
+            'server_time'      => $now,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $room
+     * @return array<string, mixed>
+     */
+    private function admitPeerLocked(array $room, string $displayName, string $role, int $now): array
+    {
+        $roomId = (string) $room['room_id'];
+        $countStmt = $this->pdo->prepare('SELECT COUNT(*) FROM peers WHERE room_id = :room_id');
+        $countStmt->execute([':room_id' => $roomId]);
+        $currentPeers = (int) $countStmt->fetchColumn();
+        $countStmt->closeCursor();
+        if ($currentPeers >= (int) $room['max_peers']) {
+            throw new ApiException('Room is full', 409, 'ROOM_FULL');
+        }
+
+        $peerId = bin2hex(random_bytes(8));
+        $token  = bin2hex(random_bytes(32));
+        $initialAudioMod = ($role === 'participant' && ((int) ($room['mute_on_entry'] ?? 0)) === 1)
+            ? 'muted_by_host'
+            : 'normal';
+
+        $this->pdo->prepare(<<<'SQL'
+            INSERT INTO peers (
+                peer_id, room_id, display_name, role, token_hash,
+                audio_moderation_state, peer_policy_revision,
+                joined_at, last_seen_at
+            ) VALUES (
+                :peer_id, :room_id, :display_name, :role, :token_hash,
+                :audio_mod, 1,
+                :joined_at, :last_seen_at
+            )
+        SQL)->execute([
+            ':peer_id'      => $peerId,
+            ':room_id'      => $roomId,
+            ':display_name' => $displayName,
+            ':role'         => $role,
+            ':token_hash'   => hash('sha256', $token),
+            ':audio_mod'    => $initialAudioMod,
+            ':joined_at'    => $now,
+            ':last_seen_at' => $now,
+        ]);
+
+        $this->touchRoom($roomId, $now);
+        $iceBundle = $this->buildIceConfig($peerId, $now);
+        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token);
+
+        return [
+            'ok'                      => true,
+            'admission_status'        => 'admitted',
+            'room_id'                 => $roomId,
+            'title'                   => $room['title'],
+            'peer_id'                 => $peerId,
+            'token'                   => $token,
+            'role'                    => $role,
+            'mode'                    => $room['mode'],
+            'locked'                  => ((int) $room['locked']) === 1,
+            'peers'                   => $this->listPeersWithPermissions($roomId, $room),
+            'ice_servers'             => $iceBundle['ice_servers'],
+            'ice_transport_policy'    => $iceBundle['ice_transport_policy'],
+            'policy_revision'         => $iceBundle['policy_revision'],
+            'meeting_policy_revision' => (int) ($room['meeting_policy_revision'] ?? 1),
+            'meeting_control'         => $this->buildMeetingControlSnapshot($room, $selfPeer, $now),
+            'turn_expires_at'         => $iceBundle['turn_expires_at'],
+            'network_policy'          => $iceBundle['network_policy'],
+            'sfu'                     => $this->config['sfu'] ?? ['enabled' => false],
+            'poll_interval_ms'        => (int) ($this->config['poll_interval_ms'] ?? 400),
+            'heartbeat_interval_ms'   => (int) ($this->config['heartbeat_interval_ms'] ?? 5000),
+            'server_time'             => $now,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function authenticateWaitingRequest(string $roomId, string $requestId, string $waitingToken): array
+    {
+        if ($requestId === '' || $waitingToken === '') {
+            throw new ApiException('Waiting room authentication required', 401, 'UNAUTHORIZED');
+        }
+        $stmt = $this->pdo->prepare(
+            'SELECT * FROM waiting_room_requests WHERE room_id = :room_id AND request_id = :rid'
+        );
+        $stmt->execute([':room_id' => $roomId, ':rid' => $requestId]);
+        $req = $stmt->fetch();
+        $stmt->closeCursor();
+        if ($req === false) {
+            throw new ApiException('Waiting request not found', 404, 'ADMISSION_EXPIRED');
+        }
+        $storedHash = (string) $req['waiting_token_hash'];
+        if ($storedHash === '' || !hash_equals($storedHash, hash('sha256', $waitingToken))) {
+            throw new ApiException('Invalid or already-redeemed waiting room token', 401, 'UNAUTHORIZED');
+        }
+        return $req;
+    }
+
+    /**
+     * @param array<string, mixed> $room
+     */
+    private function getAvailableApprovalSlotsLocked(array $room): int
+    {
+        $roomId = (string) $room['room_id'];
+        $maxPeers = (int) $room['max_peers'];
+        $peerStmt = $this->pdo->prepare('SELECT COUNT(*) FROM peers WHERE room_id = :room_id');
+        $peerStmt->execute([':room_id' => $roomId]);
+        $peerCount = (int) $peerStmt->fetchColumn();
+        $peerStmt->closeCursor();
+
+        $appStmt = $this->pdo->prepare(
+            "SELECT COUNT(*) FROM waiting_room_requests WHERE room_id = :room_id AND status = 'approved'"
+        );
+        $appStmt->execute([':room_id' => $roomId]);
+        $approvedPendingCount = (int) $appStmt->fetchColumn();
+        $appStmt->closeCursor();
+
+        return max(0, $maxPeers - $peerCount - $approvedPendingCount);
+    }
+
+    /**
+     * @param array<string, mixed> $room
+     */
+    private function assertRoomCapacityForApprovalsLocked(array $room, int $needed): void
+    {
+        if ($this->getAvailableApprovalSlotsLocked($room) < $needed) {
+            throw new ApiException('Room is full', 409, 'ROOM_FULL');
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $actor
+     * @return array<string, mixed>
+     */
+    private function fetchAndAuthorizeTargetPeerLocked(
+        string $roomId,
+        array $actor,
+        ?string $targetPeerId,
+        bool $hostOnly
+    ): array {
+        if ($targetPeerId === null || trim($targetPeerId) === '' || $targetPeerId === $actor['peer_id']) {
+            throw new ApiException('Valid target_peer_id required', 400, 'INVALID_TARGET');
+        }
+        $stmt = $this->pdo->prepare(
+            'SELECT peer_id, room_id, display_name, role, token_hash FROM peers WHERE room_id = :room_id AND peer_id = :pid'
+        );
+        $stmt->execute([':room_id' => $roomId, ':pid' => trim($targetPeerId)]);
+        $target = $stmt->fetch();
+        $stmt->closeCursor();
+        if ($target === false) {
+            throw new ApiException('Target peer not found in this room', 404, 'TARGET_NOT_FOUND');
+        }
+        if ($hostOnly && $actor['role'] !== 'host') {
+            throw new ApiException('Host privilege required', 403, 'HOST_REQUIRED');
+        }
+        if ($actor['role'] === 'cohost' && $target['role'] !== 'participant') {
+            throw new ApiException('Co-host cannot moderate Host or another Co-host', 403, 'FORBIDDEN');
+        }
+        return $target;
+    }
+
+    private function performHostTransferLocked(
+        string $roomId,
+        string $oldHostPeerId,
+        string $newHostPeerId,
+        string $oldHostNextRole,
+        int $now
+    ): int {
+        $stmt = $this->pdo->prepare(
+            'SELECT peer_id, role FROM peers WHERE room_id = :room_id AND peer_id = :pid'
+        );
+        $stmt->execute([':room_id' => $roomId, ':pid' => $newHostPeerId]);
+        $target = $stmt->fetch();
+        $stmt->closeCursor();
+        if ($target === false) {
+            throw new ApiException('Target peer not found in this room', 404, 'TARGET_NOT_FOUND');
+        }
+
+        $rotatedSecretHash = hash('sha256', bin2hex(random_bytes(24)));
+        $this->pdo->prepare(
+            'UPDATE rooms SET host_secret_hash = :hsh, meeting_policy_revision = meeting_policy_revision + 1, last_activity_at = :now WHERE room_id = :room_id'
+        )->execute([':hsh' => $rotatedSecretHash, ':now' => $now, ':room_id' => $roomId]);
+
+        $this->pdo->prepare(
+            'UPDATE peers SET role = :next_role, peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :old_pid'
+        )->execute([':next_role' => $oldHostNextRole, ':room_id' => $roomId, ':old_pid' => $oldHostPeerId]);
+
+        $this->pdo->prepare(
+            "UPDATE peers SET role = 'host', audio_moderation_state = 'normal', camera_allowed = NULL, screen_share_allowed = NULL, chat_allowed = NULL, peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :new_pid"
+        )->execute([':room_id' => $roomId, ':new_pid' => $newHostPeerId]);
+
+        $this->recordControlEvent($roomId, $oldHostPeerId, $newHostPeerId, 'transfer_host', 'ok', $now);
+        $freshRoom = $this->fetchRoomOrFail($roomId);
+        return (int) ($freshRoom['meeting_policy_revision'] ?? 1);
+    }
+
+    private function promoteEarliestCohostIfNoHostLocked(string $roomId, int $now): void
+    {
+        $hostCheck = $this->pdo->prepare("SELECT COUNT(*) FROM peers WHERE room_id = :room_id AND role = 'host'");
+        $hostCheck->execute([':room_id' => $roomId]);
+        $hasHost = ((int) $hostCheck->fetchColumn()) > 0;
+        $hostCheck->closeCursor();
+        if ($hasHost) {
+            return;
+        }
+        $coStmt = $this->pdo->prepare(
+            "SELECT peer_id FROM peers WHERE room_id = :room_id AND role = 'cohost' ORDER BY joined_at ASC LIMIT 1"
+        );
+        $coStmt->execute([':room_id' => $roomId]);
+        $cohostId = $coStmt->fetchColumn();
+        $coStmt->closeCursor();
+        if (!is_string($cohostId) || $cohostId === '') {
+            return;
+        }
+
+        $this->pdo->prepare(
+            'UPDATE rooms SET host_secret_hash = :hsh, meeting_policy_revision = meeting_policy_revision + 1, last_activity_at = :now WHERE room_id = :room_id'
+        )->execute([
+            ':hsh'     => hash('sha256', bin2hex(random_bytes(24))),
+            ':now'     => $now,
+            ':room_id' => $roomId,
+        ]);
+        $this->pdo->prepare(
+            "UPDATE peers SET role = 'host', peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :pid"
+        )->execute([':room_id' => $roomId, ':pid' => $cohostId]);
+        $this->recordControlEvent($roomId, null, $cohostId, 'cohost_auto_promoted_host', 'ok', $now);
+    }
+
+    private function bumpMeetingPolicyRevision(string $roomId, int $now): int
+    {
+        $this->pdo->prepare(
+            'UPDATE rooms SET meeting_policy_revision = meeting_policy_revision + 1, last_activity_at = :now WHERE room_id = :room_id'
+        )->execute([':now' => $now, ':room_id' => $roomId]);
+        $stmt = $this->pdo->prepare('SELECT meeting_policy_revision FROM rooms WHERE room_id = :room_id');
+        $stmt->execute([':room_id' => $roomId]);
+        $rev = (int) $stmt->fetchColumn();
+        $stmt->closeCursor();
+        return max(1, $rev);
+    }
+
+    private function recordControlEvent(
+        string $roomId,
+        ?string $actorPeerId,
+        ?string $targetId,
+        string $eventType,
+        string $outcome,
+        int $now
+    ): void {
+        try {
+            $this->pdo->prepare(<<<'SQL'
+                INSERT INTO meeting_control_events (room_id, actor_peer_id, target_id, event_type, outcome, created_at)
+                VALUES (:room_id, :actor, :target, :etype, :outcome, :now)
+            SQL)->execute([
+                ':room_id' => $roomId,
+                ':actor'   => $actorPeerId,
+                ':target'  => $targetId,
+                ':etype'   => $eventType,
+                ':outcome' => $outcome,
+                ':now'     => $now,
+            ]);
+        } catch (Throwable) {
+            // ignore
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $room
+     * @param array<string, mixed> $peer
+     * @return array<string, mixed>
+     */
+    private function computeEffectivePeerPermissions(array $room, array $peer): array
+    {
+        $role = (string) ($peer['role'] ?? 'participant');
+        $ended = ((string) ($room['meeting_status'] ?? 'active')) === 'ended';
+        if ($ended) {
+            return [
+                'can_chat'                     => false,
+                'can_screen_share'             => false,
+                'can_camera'                   => false,
+                'can_self_unmute'              => false,
+                'audio_moderation_state'       => 'muted_by_host',
+                'camera_enable_requested'      => false,
+                'unmute_request_pending'       => false,
+                'screen_share_request_pending' => false,
+                'camera_allowed'               => false,
+                'screen_share_allowed'         => false,
+                'chat_allowed'                 => false,
+            ];
+        }
+
+        $ssPolicy = (string) ($room['screen_share_permission'] ?? 'all');
+        $chatPolicy = (string) ($room['chat_permission'] ?? 'all');
+        $camPolicy = (string) ($room['camera_permission'] ?? 'all');
+        $selfUnmuteRoom = ((int) ($room['self_unmute_allowed'] ?? 1)) === 1;
+        $audioMod = (string) ($peer['audio_moderation_state'] ?? 'normal');
+
+        if ($role === 'host') {
+            $canChat = $chatPolicy !== 'disabled';
+            $canShare = true;
+            $canCam = true;
+            $canUnmute = true;
+        } elseif ($role === 'cohost') {
+            $canChat = $chatPolicy === 'disabled'
+                ? false
+                : ($peer['chat_allowed'] !== null ? ((int) $peer['chat_allowed']) === 1 : ($chatPolicy === 'all' || $chatPolicy === 'host_cohost'));
+            $canShare = $peer['screen_share_allowed'] !== null
+                ? ((int) $peer['screen_share_allowed']) === 1
+                : ($ssPolicy === 'all' || $ssPolicy === 'host_cohost');
+            $canCam = $peer['camera_allowed'] !== null
+                ? ((int) $peer['camera_allowed']) === 1
+                : ($camPolicy === 'all' || $camPolicy === 'host_cohost');
+            $canUnmute = true;
+        } else {
+            $canChat = $chatPolicy === 'disabled'
+                ? false
+                : ($peer['chat_allowed'] !== null ? ((int) $peer['chat_allowed']) === 1 : ($chatPolicy === 'all'));
+            $canShare = $peer['screen_share_allowed'] !== null
+                ? ((int) $peer['screen_share_allowed']) === 1
+                : ($ssPolicy === 'all');
+            $canCam = $peer['camera_allowed'] !== null
+                ? ((int) $peer['camera_allowed']) === 1
+                : ($camPolicy === 'all');
+            $canUnmute = $selfUnmuteRoom || $audioMod === 'unmute_requested';
+        }
+
+        return [
+            'can_chat'                     => $canChat,
+            'can_screen_share'             => $canShare,
+            'can_camera'                   => $canCam,
+            'can_self_unmute'              => $canUnmute,
+            'audio_moderation_state'       => $audioMod,
+            'camera_enable_requested'      => ((int) ($peer['camera_enable_requested'] ?? 0)) === 1,
+            'unmute_request_pending'       => ((int) ($peer['unmute_request_pending'] ?? 0)) === 1,
+            'screen_share_request_pending' => ((int) ($peer['screen_share_request_pending'] ?? 0)) === 1,
+            'camera_allowed'               => $peer['camera_allowed'] === null ? null : (((int) $peer['camera_allowed']) === 1),
+            'screen_share_allowed'         => $peer['screen_share_allowed'] === null ? null : (((int) $peer['screen_share_allowed']) === 1),
+            'chat_allowed'                 => $peer['chat_allowed'] === null ? null : (((int) $peer['chat_allowed']) === 1),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $room
+     * @return array<int, array<string, mixed>>
+     */
+    private function listPeersWithPermissions(string $roomId, array $room): array
+    {
+        $stmt = $this->pdo->prepare(<<<'SQL'
+            SELECT peer_id, display_name, role, joined_at, last_seen_at,
+                   audio_moderation_state, camera_allowed, camera_enable_requested,
+                   screen_share_allowed, chat_allowed,
+                   unmute_request_pending, screen_share_request_pending,
+                   peer_policy_revision
+            FROM peers
+            WHERE room_id = :room_id
+            ORDER BY joined_at ASC
+        SQL);
+        $stmt->execute([':room_id' => $roomId]);
+        $out = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $eff = $this->computeEffectivePeerPermissions($room, $row);
+            $out[] = array_merge([
+                'peer_id'              => (string) $row['peer_id'],
+                'display_name'         => (string) $row['display_name'],
+                'role'                 => (string) $row['role'],
+                'joined_at'            => (int) $row['joined_at'],
+                'last_seen_at'         => (int) $row['last_seen_at'],
+                'peer_policy_revision' => (int) ($row['peer_policy_revision'] ?? 1),
+            ], $eff);
+        }
+        return $out;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private function listWaitingRequests(string $roomId, ?int $now = null): array
+    {
+        $now ??= time();
+        $stmt = $this->pdo->prepare(<<<'SQL'
+            SELECT request_id, display_name, status, created_at, updated_at, expires_at
+            FROM waiting_room_requests
+            WHERE room_id = :room_id AND status = 'waiting' AND expires_at >= :now
+            ORDER BY created_at ASC
+        SQL);
+        $stmt->execute([':room_id' => $roomId, ':now' => $now]);
+        $out = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $out[] = [
+                'request_id'   => (string) $row['request_id'],
+                'display_name' => (string) $row['display_name'],
+                'status'       => (string) $row['status'],
+                'created_at'   => (int) $row['created_at'],
+                'expires_at'   => (int) $row['expires_at'],
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * @param array<string, mixed> $room
+     * @param array<string, mixed> $selfPeer
+     * @return array<string, mixed>
+     */
+    private function buildMeetingControlSnapshot(array $room, array $selfPeer, ?int $now = null): array
+    {
+        $now ??= time();
+        $roomId = (string) $room['room_id'];
+        $role = (string) ($selfPeer['role'] ?? 'participant');
+        $isHostOrCohost = $role === 'host' || $role === 'cohost';
+
+        $waitingRequests = $isHostOrCohost ? $this->listWaitingRequests($roomId, $now) : [];
+        $waitingCount = $isHostOrCohost ? count($waitingRequests) : 0;
+
+        return [
+            'policy' => [
+                'waiting_room_enabled'    => ((int) ($room['waiting_room_enabled'] ?? 0)) === 1,
+                'room_locked'             => ((int) ($room['locked'] ?? 0)) === 1,
+                'screen_share_permission' => (string) ($room['screen_share_permission'] ?? 'all'),
+                'chat_permission'         => (string) ($room['chat_permission'] ?? 'all'),
+                'camera_permission'       => (string) ($room['camera_permission'] ?? 'all'),
+                'self_unmute_allowed'     => ((int) ($room['self_unmute_allowed'] ?? 1)) === 1,
+                'mute_on_entry'           => ((int) ($room['mute_on_entry'] ?? 0)) === 1,
+                'meeting_status'          => (string) ($room['meeting_status'] ?? 'active'),
+                'meeting_policy_revision' => (int) ($room['meeting_policy_revision'] ?? 1),
+            ],
+            'self_role'        => $role,
+            'self_permissions' => $this->computeEffectivePeerPermissions($room, $selfPeer),
+            'waiting_count'    => $waitingCount,
+            'waiting_requests' => $waitingRequests,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function buildControlResponse(string $roomId, string $peerId, int $rev, int $now): array
+    {
+        $room = $this->fetchRoomOrFail($roomId);
+        $stmt = $this->pdo->prepare(<<<'SQL'
+            SELECT peer_id, room_id, display_name, role, token_hash,
+                   audio_moderation_state, camera_allowed, camera_enable_requested,
+                   screen_share_allowed, chat_allowed,
+                   unmute_request_pending, screen_share_request_pending,
+                   peer_policy_revision, joined_at, last_seen_at
+            FROM peers WHERE room_id = :room_id AND peer_id = :pid
+        SQL);
+        $stmt->execute([':room_id' => $roomId, ':pid' => $peerId]);
+        $selfPeer = $stmt->fetch() ?: ['peer_id' => $peerId, 'role' => 'participant'];
+        $stmt->closeCursor();
+
+        return [
+            'ok'                      => true,
+            'meeting_policy_revision' => $rev,
+            'meeting_control'         => $this->buildMeetingControlSnapshot($room, $selfPeer, $now),
+            'peers'                   => $this->listPeersWithPermissions($roomId, $room),
+            'server_time'             => $now,
+        ];
+    }
+
     private function runImmediateTransaction(callable $fn): mixed
     {
         $this->pdo->exec('BEGIN IMMEDIATE');
