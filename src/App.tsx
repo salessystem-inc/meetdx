@@ -2863,19 +2863,6 @@ export const App: React.FC = () => {
             {error && <div className="banner error" data-testid="error-banner">{error}</div>}
             {renderEffectsFailClosedBanner()}
             {renderRecordingActionBanners()}
-        {authLeaseSuspended && (
-          <div className="banner error" data-testid="auth-lease-suspended-banner">
-            {t("authLeaseSuspendedBanner")}
-          </div>
-        )}
-        {(meetingControl.active_recorders?.length ?? 0) > 0 && (
-          <div className="banner info" data-testid="active-recorders-banner">
-            <RecordIcon size={14} />{" "}
-            {t("recordingActiveBanner", {
-              names: (meetingControl.active_recorders ?? []).map((r) => r.display_name).join(", "),
-            })}
-          </div>
-        )}
 
             <label className="field">
               <span>{t("apiUrlLabel")}</span>
@@ -3339,6 +3326,19 @@ export const App: React.FC = () => {
         {error && <div className="banner error" data-testid="error-banner">{error}</div>}
         {renderEffectsFailClosedBanner()}
         {renderRecordingActionBanners()}
+        {authLeaseSuspended && (
+          <div className="banner error" data-testid="auth-lease-suspended-banner">
+            {t("authLeaseSuspendedBanner")}
+          </div>
+        )}
+        {(meetingControl.active_recorders?.length ?? 0) > 0 && (
+          <div className="banner info" data-testid="active-recorders-banner">
+            <RecordIcon size={14} />{" "}
+            {t("recordingActiveBanner", {
+              names: (meetingControl.active_recorders ?? []).map((r) => r.display_name).join(", "),
+            })}
+          </div>
+        )}
         {hostUnmutePrompt && (
           <div className="banner info banner-actions" data-testid="host-unmute-prompt-banner">
             <span>{t("hostAskedUnmuteBanner")}</span>

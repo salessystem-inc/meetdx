@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.5 (2026-12-27)
+- **通話中画面のバナー領域（`<div className="banner-stack">`）への録画中告知＆認可リース停止バナー移設 (`src/App.tsx`)**:
+  - 誤ってロビー分岐（`if (!inCall)`）側の `{renderRecordingActionBanners()}` 直下に配置されていた `active-recorders-banner`（録画中・録画者告知）および `auth-lease-suspended-banner`（管理サーバー断絶時の一時停止警告）を通話中画面の `banner-stack` へ移設し、全通話中参加者へ正しく表示されるよう修正（E2E #16 で検出）。
+
 ## v0.7.4 (2026-12-27)
 - **通話中画面への `<RecordingControlModal>` マウント位置修正 (`src/App.tsx`)**: 誤ってロビー分岐（`if (!inCall)`）側に配置されていた `<RecordingControlModal>` を通話中画面の return 分岐へ移動し、通話ツールバーの録画設定ボタン（`record-options-btn`）クリック時に録画設定モーダルが正常に表示されるよう修正（E2E #16 で検出）。
 

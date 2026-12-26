@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.5 (2026-12-27)
+- **Relocate `active-recorders-banner` & `auth-lease-suspended-banner` into the in-call `banner-stack` (`src/App.tsx`)**: Moved both banners from the lobby (`if (!inCall)`) branch to the active call screen's `<div className="banner-stack">` so all in-call participants see recording disclosures and authorization-lease suspension alerts (caught by E2E #16).
+
 ## v0.7.4 (2026-12-27)
 - **Mount `<RecordingControlModal>` in the in-call render tree (`src/App.tsx`)**: Relocated `<RecordingControlModal>` from the lobby (`if (!inCall)`) branch to the active call screen return branch so clicking `record-options-btn` opens the Recording Settings modal as expected (caught by E2E #16).
 

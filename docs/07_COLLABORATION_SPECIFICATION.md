@@ -1,6 +1,6 @@
-# MeetDX v0.7.4 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.7.5 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.7.4
+**対象バージョン:** MeetDX v0.7.5
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
