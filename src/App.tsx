@@ -48,6 +48,7 @@ import {
   MeetingCompositeSource,
   type CompositeQualityPresetId,
 } from "./media/meetingCompositeRecorder";
+import { RemoteAudioLevelMonitor } from "./media/remoteAudioLevelMonitor";
 import { NetworkPolicyModal } from "./components/NetworkPolicyModal";
 import {
   HostLeaveModal,
@@ -215,6 +216,7 @@ const VideoTile: React.FC<{
   isPinned?: boolean;
   onTogglePin?: () => void;
   overlay?: React.ReactNode;
+  renderOverlay?: (dims: { width: number; height: number }) => React.ReactNode;
   actionLabel?: string;
   actionTestId?: string;
   onAction?: () => void;
@@ -238,22 +240,43 @@ const VideoTile: React.FC<{
   isPinned = false,
   onTogglePin,
   overlay,
+  renderOverlay,
   actionLabel,
   actionTestId,
   onAction,
   onAutoplayBlocked,
 }) => {
   const ref = useRef<HTMLVideoElement | null>(null);
+  const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({
+    width: 16,
+    height: 9,
+  });
 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.srcObject = stream;
+    const syncDims = () => {
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        setVideoDims((prev) =>
+          prev.width === el.videoWidth && prev.height === el.videoHeight
+            ? prev
+            : { width: el.videoWidth, height: el.videoHeight }
+        );
+      }
+    };
+    el.addEventListener("loadedmetadata", syncDims);
+    el.addEventListener("resize", syncDims);
+    syncDims();
     if (stream) {
       void el.play().catch(() => {
         if (!muted) onAutoplayBlocked?.();
       });
     }
+    return () => {
+      el.removeEventListener("loadedmetadata", syncDims);
+      el.removeEventListener("resize", syncDims);
+    };
   }, [stream, muted, onAutoplayBlocked]);
 
   useEffect(() => {
@@ -293,7 +316,7 @@ const VideoTile: React.FC<{
           <span>{placeholderText}</span>
         </div>
       )}
-      {overlay}
+      {renderOverlay ? renderOverlay(videoDims) : overlay}
       <div className="tile-footer">
         <span className="tile-label">{label}</span>
         <div className="tile-badges">
@@ -378,9 +401,12 @@ export const App: React.FC = () => {
   const [recElapsedSec, setRecElapsedSec] = useState(0);
 
   const whiteboardEngineRef = useRef<CollabBoardEngine | null>(null);
-  const screenAnnotEngineRef = useRef<CollabBoardEngine | null>(null);
-  const screenAnnotTargetIdRef = useRef<string>("");
+  const screenAnnotEnginesByTargetRef = useRef<Map<string, CollabBoardEngine>>(new Map());
   const compositeSourceRef = useRef<MeetingCompositeSource | null>(null);
+  const remoteAudioMonitorRef = useRef<RemoteAudioLevelMonitor | null>(null);
+  const collabSyncRetryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const remoteStreamsRef = useRef<Record<string, MediaStream[]>>({});
+  const streamKindsRef = useRef<Record<string, StreamKind>>({});
 
   const [devices, setDevices] = useState<MediaDeviceList>({
     cameras: [],
@@ -597,7 +623,13 @@ export const App: React.FC = () => {
     recCtrlRef.current = new RecordingController({
       onPhaseChange: setRecordingPhase,
       onSourceKindChange: setRecordingSourceKind,
-      onAutoStop: (reason, res) => presentRecordingOutcome(res, reason),
+      onAutoStop: (reason, res) => {
+        compositeSourceRef.current?.dispose();
+        compositeSourceRef.current = null;
+        setRecPaused(false);
+        void clientRef.current?.setRecordingStatus(false).catch(() => {});
+        presentRecordingOutcome(res, reason);
+      },
       onSalvageResolved: (res) => presentRecordingOutcome(res),
       onRecordingHoldReleased: (holdKey) => {
         mediaCtrlRef.current?.releaseDeferredStreams(holdKey);
@@ -778,6 +810,14 @@ export const App: React.FC = () => {
     peerNameRef.current = peerNameMap;
   }, [peerNameMap]);
 
+  useEffect(() => {
+    remoteStreamsRef.current = remoteStreams;
+  }, [remoteStreams]);
+
+  useEffect(() => {
+    streamKindsRef.current = streamKinds;
+  }, [streamKinds]);
+
   /**
    * Shared full cleanup for normal leave AND forced session termination (P1-04 / P2-04).
    */
@@ -822,11 +862,16 @@ export const App: React.FC = () => {
     setRecPaused(false);
     setRecElapsedSec(0);
     setActiveSpeakerState(createInitialActiveSpeakerState());
+    if (collabSyncRetryTimerRef.current !== null) {
+      clearInterval(collabSyncRetryTimerRef.current);
+      collabSyncRetryTimerRef.current = null;
+    }
+    remoteAudioMonitorRef.current?.dispose();
+    remoteAudioMonitorRef.current = null;
     compositeSourceRef.current?.dispose();
     compositeSourceRef.current = null;
     whiteboardEngineRef.current = null;
-    screenAnnotEngineRef.current = null;
-    screenAnnotTargetIdRef.current = "";
+    screenAnnotEnginesByTargetRef.current.clear();
     setSidebarTab("chat");
     setAudioBlocked(false);
     setSharePickerOpen(false);
@@ -993,22 +1038,74 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [inCall]);
 
+  // P2-06 (v0.7.6): Monitor ONLY remote camera/mic streams (strictly excluding screen-share system audio!)
+  useEffect(() => {
+    if (!inCall) {
+      remoteAudioMonitorRef.current?.dispose();
+      remoteAudioMonitorRef.current = null;
+      return;
+    }
+    if (!remoteAudioMonitorRef.current) {
+      remoteAudioMonitorRef.current = new RemoteAudioLevelMonitor();
+    }
+    const camStreamsByPeer: Record<string, MediaStream | null> = {};
+    for (const [pid, list] of Object.entries(remoteStreams)) {
+      let camStream: MediaStream | null = null;
+      for (let i = 0; i < list.length; i += 1) {
+        const st = list[i];
+        const kind = streamKinds[st.id] ?? (i === 0 ? "camera" : "screen");
+        if (kind !== "screen") {
+          camStream = st;
+          break;
+        }
+      }
+      camStreamsByPeer[pid] = camStream;
+    }
+    remoteAudioMonitorRef.current.syncRemoteCameraStreams(camStreamsByPeer);
+  }, [inCall, remoteStreams, streamKinds]);
+
   useEffect(() => {
     if (!inCall) return;
-    const id = window.setInterval(() => {
-      const localId = clientRef.current?.peerId ?? "";
-      if (!localId) return;
+    let active = true;
+    const sampleAndEvaluate = async () => {
+      const cli = clientRef.current;
+      const localId = cli?.peerId ?? "";
+      if (!localId || !active) return;
+
+      const excludedScreenAudioByPeer: Record<string, Set<string>> = {};
+      for (const [pid, list] of Object.entries(remoteStreamsRef.current)) {
+        const excluded = new Set<string>();
+        for (let i = 0; i < list.length; i += 1) {
+          const st = list[i];
+          const kind = streamKindsRef.current[st.id] ?? (i === 0 ? "camera" : "screen");
+          if (kind === "screen") {
+            for (const at of st.getAudioTracks()) {
+              if (at.id) excluded.add(at.id);
+            }
+          }
+        }
+        if (excluded.size > 0) excludedScreenAudioByPeer[pid] = excluded;
+      }
+
+      const analyserLevels = remoteAudioMonitorRef.current?.sampleLevels() ?? {};
+      const statsLevels = cli ? await cli.sampleRemoteAudioLevels(excludedScreenAudioByPeer) : {};
+      if (!active) return;
+
       const present = new Set<string>([localId]);
       const mutedSet = new Set<string>();
       const levels: Record<string, number> = { [localId]: audioMuted ? 0 : micLevel };
       if (audioMuted) mutedSet.add(localId);
+
       for (const p of peers) {
         present.add(p.peer_id);
         if (p.audio_muted) mutedSet.add(p.peer_id);
         if (p.peer_id !== localId) {
-          levels[p.peer_id] = p.audio_muted ? 0 : 0.02;
+          levels[p.peer_id] = p.audio_muted
+            ? 0
+            : Math.max(analyserLevels[p.peer_id] ?? 0, statsLevels[p.peer_id] ?? 0);
         }
       }
+
       setActiveSpeakerState((prev) =>
         evaluateActiveSpeaker({
           prev,
@@ -1018,8 +1115,13 @@ export const App: React.FC = () => {
           nowMs: Date.now(),
         })
       );
-    }, 450);
-    return () => window.clearInterval(id);
+    };
+
+    const id = window.setInterval(() => void sampleAndEvaluate(), 400);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
   }, [inCall, audioMuted, micLevel, peers]);
 
   useEffect(() => {
@@ -1760,6 +1862,34 @@ export const App: React.FC = () => {
               snap.self_permissions.can_screen_share,
               clientRef.current
             );
+            // P1-02 (v0.7.6): Automatically stop active recording safely if host revokes recording permission!
+            if (snap.self_permissions.can_record === false) {
+              const recCtrl = recCtrlRef.current;
+              if (recCtrl && (recCtrl.isRecording || recCtrl.currentPhase === "starting")) {
+                void recCtrl
+                  .toggle({
+                    roomId: joined.room_id,
+                    targetStream: null,
+                    sourceKind: recCtrl.currentSourceKind ?? "camera",
+                    getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+                  })
+                  .then((res) => {
+                    compositeSourceRef.current?.dispose();
+                    compositeSourceRef.current = null;
+                    setRecPaused(false);
+                    void clientRef.current?.setRecordingStatus(false).catch(() => {});
+                    if (res.kind === "stopped" && !res.detachedNotified) {
+                      presentRecordingOutcome(res, translate(detectInitialLocale(), "recRevokedAutoStopped"));
+                    } else {
+                      setNotice(translate(detectInitialLocale(), "recRevokedAutoStopped"));
+                    }
+                  })
+                  .catch(() => {
+                    compositeSourceRef.current?.dispose();
+                    compositeSourceRef.current = null;
+                  });
+              }
+            }
           },
           onForceMuteAudio: () => {
             mediaCtrlRef.current?.setAudioMuted(true);
@@ -1792,6 +1922,31 @@ export const App: React.FC = () => {
             setAuthLeaseSuspended(suspended);
             if (suspended) {
               setRemoteStreams({});
+              // P1-02 (v0.7.6): Fail-closed stop local recording when control-plane authorization lease expires!
+              const recCtrl = recCtrlRef.current;
+              if (recCtrl && (recCtrl.isRecording || recCtrl.currentPhase === "starting")) {
+                void recCtrl
+                  .toggle({
+                    roomId: joined.room_id,
+                    targetStream: null,
+                    sourceKind: recCtrl.currentSourceKind ?? "camera",
+                    getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+                  })
+                  .then((res) => {
+                    compositeSourceRef.current?.dispose();
+                    compositeSourceRef.current = null;
+                    setRecPaused(false);
+                    if (res.kind === "stopped" && !res.detachedNotified) {
+                      presentRecordingOutcome(res, translate(detectInitialLocale(), "recLeaseSuspendedStopped"));
+                    } else {
+                      setNotice(translate(detectInitialLocale(), "recLeaseSuspendedStopped"));
+                    }
+                  })
+                  .catch(() => {
+                    compositeSourceRef.current?.dispose();
+                    compositeSourceRef.current = null;
+                  });
+              }
             }
           },
           onMovedToWaitingRoom: (handoff: MovedToWaitingRoomHandoff) => {
@@ -1841,15 +1996,29 @@ export const App: React.FC = () => {
           },
           onChatMessage: (msg) => setChatLog((prev) => [...prev, msg]),
           onCollabPayload: (fromPeerId, payload) => {
-            const wbHandled = whiteboardEngineRef.current?.applyRemotePayload(fromPeerId, payload);
-            const saHandled = screenAnnotEngineRef.current?.applyRemotePayload(fromPeerId, payload);
-            if (wbHandled || saHandled) {
+            let handled = Boolean(whiteboardEngineRef.current?.applyRemotePayload(fromPeerId, payload));
+            for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+              if (saEng.applyRemotePayload(fromPeerId, payload)) {
+                handled = true;
+              }
+            }
+            if (handled) {
               setCollabRevision((r) => r + 1);
+            }
+          },
+          onPeerDataChannelConnected: (peerId) => {
+            // P2-04 (v0.7.6): Event-driven collaboration sync upon DataChannel connect OR ICE/TURN reconnect!
+            if (mediaCtrlRef.current?.currentEpoch !== joinEpoch) return;
+            whiteboardEngineRef.current?.requestSnapshotSync(peerId);
+            for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+              saEng.requestSnapshotSync(peerId);
             }
           },
           onPeerDisconnected: (peerId) => {
             whiteboardEngineRef.current?.handlePeerDisconnected(peerId);
-            screenAnnotEngineRef.current?.handlePeerDisconnected(peerId);
+            for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+              saEng.handlePeerDisconnected(peerId);
+            }
             setCollabRevision((r) => r + 1);
           },
           onReaction: (msg) => {
@@ -1904,7 +2073,7 @@ export const App: React.FC = () => {
         localDisplayName: displayName.trim(),
         canPeerAnnotate: (pid) => client.isPeerAllowedToAnnotate(pid),
         canPeerClearAll: (pid) => client.isPeerAllowedToClearBoard(pid),
-        onBroadcast: (wire) => client.sendCollabPayload(wire),
+        onBroadcast: (wire, targetPeerId) => client.sendCollabPayload(wire, targetPeerId),
         onChange: () => setCollabRevision((r) => r + 1),
       });
       await client.joinWithSession(joined, {
@@ -1928,9 +2097,30 @@ export const App: React.FC = () => {
 
       clientRef.current = client;
       hostRecoveryKeyRef.current = null;
-      window.setTimeout(() => {
-        whiteboardEngineRef.current?.requestSnapshotSync();
-      }, 600);
+      if (collabSyncRetryTimerRef.current !== null) {
+        clearInterval(collabSyncRetryTimerRef.current);
+      }
+      let syncAttempts = 0;
+      collabSyncRetryTimerRef.current = setInterval(() => {
+        if (mediaCtrlRef.current?.currentEpoch !== joinEpoch) {
+          if (collabSyncRetryTimerRef.current !== null) {
+            clearInterval(collabSyncRetryTimerRef.current);
+            collabSyncRetryTimerRef.current = null;
+          }
+          return;
+        }
+        const wb = whiteboardEngineRef.current;
+        if (wb) {
+          wb.requestMissingSnapshotChunks();
+          if (!wb.isSynced && syncAttempts < 5) {
+            wb.requestSnapshotSync();
+          }
+        }
+        for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+          saEng.requestMissingSnapshotChunks();
+        }
+        syncAttempts += 1;
+      }, 1500);
       setCoreIsWasm(client.isCoreWasm);
       if (joined.network_policy) {
         netSyncRef.current?.applyServerPolicy(apiBaseUrl, joined.network_policy);
@@ -2386,7 +2576,9 @@ export const App: React.FC = () => {
     }
 
     const screenStream = screenShareCtrlRef.current?.currentShare?.stream ?? activeRemoteScreen;
-    const saEng = screenAnnotEngineRef.current;
+    const saEng = screenStream
+      ? (screenAnnotEnginesByTargetRef.current.get(`screen:${screenStream.id}`) ?? null)
+      : null;
     const wbEng = whiteboardEngineRef.current;
     return {
       participants,
@@ -2460,6 +2652,39 @@ export const App: React.FC = () => {
       return;
     }
 
+    const cli = clientRef.current;
+    if (!cli || cli.isAuthLeaseSuspended) {
+      setError(t("authLeaseSuspendedBanner"));
+      return;
+    }
+    if (effectiveMode !== "composite" && !shareStream && mediaCtrlRef.current?.isSwitchingDevices) {
+      setNotice(t("recordingBlockedDuringDeviceSwitch"));
+      return;
+    }
+
+    // P1-02 (v0.7.6): Obtain server recording authorization STRICTLY BEFORE starting local recording!
+    try {
+      const authRes = await cli.setRecordingStatus(true);
+      if (!authRes || (mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch) {
+        return;
+      }
+      if (authRes.meeting_control?.self_permissions.can_record === false) {
+        setError(t("recRestrictedByHost"));
+        return;
+      }
+    } catch (authErr) {
+      if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
+        setError(
+          authErr instanceof SignalingHttpError && authErr.errorCode === "RECORDING_RESTRICTED"
+            ? t("recRestrictedByHost")
+            : authErr instanceof Error
+              ? authErr.message
+              : String(authErr)
+        );
+      }
+      return;
+    }
+
     let sourceKind: RecordingSourceKind;
     let targetStream: MediaStream | null;
     let recOptions:
@@ -2470,33 +2695,29 @@ export const App: React.FC = () => {
         }
       | undefined;
 
-    if (effectiveMode === "composite") {
-      sourceKind = "composite";
-      compositeSourceRef.current?.dispose();
-      const comp = new MeetingCompositeSource(recQualityPreset, () => compositeSceneRef.current());
-      compositeSourceRef.current = comp;
-      targetStream = comp.start();
-      const preset = COMPOSITE_QUALITY_PRESETS[recQualityPreset];
-      recOptions = {
-        preferredMimeType: recSelectedMime || undefined,
-        videoBitsPerSecond: preset.videoBitsPerSecond,
-        audioBitsPerSecond: preset.audioBitsPerSecond,
-      };
-    } else {
-      sourceKind = shareStream ? "screen" : "camera";
-      if (sourceKind === "camera" && mediaCtrlRef.current?.isSwitchingDevices) {
-        setNotice(t("recordingBlockedDuringDeviceSwitch"));
-        return;
-      }
-      const cameraRecStream = isEffectActive(videoEffectsSettingsRef.current)
-        ? (effectsEngineRef.current?.createRecordingStreamSnapshot(localCameraStream) ??
-            effectiveLocalCameraStream)
-        : effectiveLocalCameraStream;
-      targetStream = shareStream ?? cameraRecStream;
-      recOptions = recSelectedMime ? { preferredMimeType: recSelectedMime } : undefined;
-    }
-
     try {
+      if (effectiveMode === "composite") {
+        sourceKind = "composite";
+        compositeSourceRef.current?.dispose();
+        const comp = new MeetingCompositeSource(recQualityPreset, () => compositeSceneRef.current());
+        compositeSourceRef.current = comp;
+        targetStream = comp.start();
+        const preset = COMPOSITE_QUALITY_PRESETS[recQualityPreset];
+        recOptions = {
+          preferredMimeType: recSelectedMime || undefined,
+          videoBitsPerSecond: preset.videoBitsPerSecond,
+          audioBitsPerSecond: preset.audioBitsPerSecond,
+        };
+      } else {
+        sourceKind = shareStream ? "screen" : "camera";
+        const cameraRecStream = isEffectActive(videoEffectsSettingsRef.current)
+          ? (effectsEngineRef.current?.createRecordingStreamSnapshot(localCameraStream) ??
+              effectiveLocalCameraStream)
+          : effectiveLocalCameraStream;
+        targetStream = shareStream ?? cameraRecStream;
+        recOptions = recSelectedMime ? { preferredMimeType: recSelectedMime } : undefined;
+      }
+
       const res = await recCtrl.toggle({
         roomId: roomId || "room",
         targetStream,
@@ -2508,10 +2729,10 @@ export const App: React.FC = () => {
       if (res.kind === "started") {
         setRecPaused(false);
         setRecElapsedSec(0);
-        void clientRef.current?.setRecordingStatus(true).catch(() => {});
       } else {
         compositeSourceRef.current?.dispose();
         compositeSourceRef.current = null;
+        void clientRef.current?.setRecordingStatus(false).catch(() => {});
         if (res.kind === "stopped" && !res.detachedNotified) {
           presentRecordingOutcome(res);
         }
@@ -2519,6 +2740,7 @@ export const App: React.FC = () => {
     } catch (e) {
       compositeSourceRef.current?.dispose();
       compositeSourceRef.current = null;
+      void clientRef.current?.setRecordingStatus(false).catch(() => {});
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -3456,42 +3678,47 @@ export const App: React.FC = () => {
       {(() => {
         const localPeerId = clientRef.current?.peerId ?? "";
         const presentIds = new Set<string>([localPeerId, ...remotePeerList.map((p) => p.peer_id)]);
-        let screenTargetId = "";
+        // P2-07 (v0.7.6): Maintain an isolated CollabBoardEngine per active screen-share stream ID!
+        const activeScreenTargets = new Map<string, string>();
         let screenPresenterPeerId: string | null = null;
         if (activeShare) {
-          screenTargetId = `screen:${activeShare.stream.id}`;
+          activeScreenTargets.set(`screen:${activeShare.stream.id}`, localPeerId);
           screenPresenterPeerId = localPeerId;
-        } else {
-          for (const rp of remotePeerList) {
-            const pSt = remoteStreams[rp.peer_id] ?? [];
-            for (let i = 0; i < pSt.length; i += 1) {
-              const kind = streamKinds[pSt[i].id] ?? (i === 0 ? "camera" : "screen");
-              if (kind === "screen") {
-                screenTargetId = `screen:${pSt[i].id}`;
-                screenPresenterPeerId = rp.peer_id;
-                break;
-              }
+        }
+        for (const rp of remotePeerList) {
+          const pSt = remoteStreams[rp.peer_id] ?? [];
+          for (let i = 0; i < pSt.length; i += 1) {
+            const kind = streamKinds[pSt[i].id] ?? (i === 0 ? "camera" : "screen");
+            if (kind === "screen") {
+              activeScreenTargets.set(`screen:${pSt[i].id}`, rp.peer_id);
+              if (!screenPresenterPeerId) screenPresenterPeerId = rp.peer_id;
             }
-            if (screenTargetId) break;
           }
         }
-        if (screenTargetId && screenAnnotTargetIdRef.current !== screenTargetId && clientRef.current) {
+        const engMap = screenAnnotEnginesByTargetRef.current;
+        for (const existingTarget of Array.from(engMap.keys())) {
+          if (!activeScreenTargets.has(existingTarget)) {
+            engMap.delete(existingTarget);
+          }
+        }
+        if (clientRef.current) {
           const cli = clientRef.current;
-          screenAnnotTargetIdRef.current = screenTargetId;
-          screenAnnotEngineRef.current = new CollabBoardEngine({
-            roomId: roomId.trim() || "room",
-            targetId: screenTargetId,
-            localPeerId,
-            localDisplayName: displayName.trim(),
-            canPeerAnnotate: (pid) => cli.isPeerAllowedToAnnotate(pid, screenPresenterPeerId),
-            canPeerClearAll: (pid) => cli.isPeerAllowedToClearBoard(pid, screenPresenterPeerId),
-            onBroadcast: (wire) => cli.sendCollabPayload(wire),
-            onChange: () => setCollabRevision((r) => r + 1),
-          });
-          screenAnnotEngineRef.current.requestSnapshotSync();
-        } else if (!screenTargetId && screenAnnotTargetIdRef.current !== "") {
-          screenAnnotTargetIdRef.current = "";
-          screenAnnotEngineRef.current = null;
+          for (const [tid, presId] of activeScreenTargets.entries()) {
+            if (!engMap.has(tid)) {
+              const newEng = new CollabBoardEngine({
+                roomId: roomId.trim() || "room",
+                targetId: tid,
+                localPeerId,
+                localDisplayName: displayName.trim(),
+                canPeerAnnotate: (pid) => cli.isPeerAllowedToAnnotate(pid, presId),
+                canPeerClearAll: (pid) => cli.isPeerAllowedToClearBoard(pid, presId),
+                onBroadcast: (wire, targetPeerId) => cli.sendCollabPayload(wire, targetPeerId),
+                onChange: () => setCollabRevision((r) => r + 1),
+              });
+              engMap.set(tid, newEng);
+              newEng.requestSnapshotSync();
+            }
+          }
         }
 
         const stageRes = resolveMeetingStage({
@@ -3509,19 +3736,28 @@ export const App: React.FC = () => {
         const localCanClear =
           clientRef.current?.isPeerAllowedToClearBoard(localPeerId, screenPresenterPeerId) ?? false;
 
-        const screenOverlayNode = screenAnnotEngineRef.current ? (
-          <CollaborationOverlay
-            mode="screen_annotation"
-            engine={screenAnnotEngineRef.current}
-            revision={collabRevision}
-            canAnnotate={localCanAnnotate}
-            canClearAll={localCanClear}
-            interactive={annotatingScreen}
-            t={t}
-            onClose={() => setAnnotatingScreen(false)}
-            onNotice={setNotice}
-          />
-        ) : null;
+        const makeScreenOverlayRenderer = (streamId: string, presenterId: string) => {
+          const tid = `screen:${streamId}`;
+          const eng = engMap.get(tid);
+          if (!eng) return undefined;
+          const canAnn = clientRef.current?.isPeerAllowedToAnnotate(localPeerId, presenterId) ?? true;
+          const canClr = clientRef.current?.isPeerAllowedToClearBoard(localPeerId, presenterId) ?? false;
+          return (dims: { width: number; height: number }) => (
+            <CollaborationOverlay
+              mode="screen_annotation"
+              engine={eng}
+              revision={collabRevision}
+              canAnnotate={canAnn}
+              canClearAll={canClr}
+              interactive={annotatingScreen}
+              contentAspectWidth={dims.width}
+              contentAspectHeight={dims.height}
+              t={t}
+              onClose={() => setAnnotatingScreen(false)}
+              onNotice={setNotice}
+            />
+          );
+        };
 
         return (
       <div className={`call-body${sidebarOpen ? "" : " sidebar-closed"}`}>
@@ -3555,7 +3791,7 @@ export const App: React.FC = () => {
               isScreen
               featured={stageRes.effectiveMode === "presenter"}
               muted
-              overlay={screenOverlayNode}
+              renderOverlay={makeScreenOverlayRenderer(activeShare.stream.id, localPeerId)}
             />
           )}
           <VideoTile
@@ -3660,7 +3896,7 @@ export const App: React.FC = () => {
                       ? () => setPinnedPeerId((cur) => (cur === peer.peer_id ? null : peer.peer_id))
                       : undefined
                   }
-                  overlay={isScreen ? screenOverlayNode : undefined}
+                  renderOverlay={isScreen ? makeScreenOverlayRenderer(st.id, peer.peer_id) : undefined}
                   muted={remoteAudioBlocked}
                   forceVideoOff={videoRestricted || (!isScreen && peer.video_muted)}
                   speakerId={selectedSpeakerId}

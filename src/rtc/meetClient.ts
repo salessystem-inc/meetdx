@@ -66,6 +66,7 @@ export interface MeetClientEvents {
   onChatMessage?: (msg: Extract<DataChannelMessage, { type: "chat" }>) => void;
   onReaction?: (msg: Extract<DataChannelMessage, { type: "reaction" }>) => void;
   onCollabPayload?: (fromPeerId: string, payload: string) => void;
+  onPeerDataChannelConnected?: (peerId: string) => void;
   onPeerDisconnected?: (peerId: string) => void;
   onTransferMessage?: (peerId: string, data: string | ArrayBuffer) => void;
   onTransferPeerDisconnected?: (peerId: string, reason: string) => void;
@@ -324,13 +325,31 @@ export class MeetClient {
     return this.meetingControl.isPeerAllowedToClearBoard(peerId, activePresenterPeerId);
   }
 
-  public sendCollabPayload(payload: string): void {
-    if (!this.running || this.authLeaseSuspended) return;
-    this.broadcastDcMessage({
+  public sendCollabPayload(payload: string, targetPeerId?: string): boolean {
+    if (!this.running || this.authLeaseSuspended || !this.coreRuntime) return false;
+    const msg: DataChannelMessage = {
       type: "collab_op",
       peer_id: this.localPeerId,
       payload,
-    });
+    };
+    if (targetPeerId) {
+      return this.sendDcMessageTo(targetPeerId, msg);
+    }
+    return this.broadcastDcMessage(msg);
+  }
+
+  public async sampleRemoteAudioLevels(
+    excludedTrackIdsByPeer?: Record<string, Set<string>>
+  ): Promise<Record<string, number>> {
+    const out: Record<string, number> = {};
+    if (!this.running || this.authLeaseSuspended) return out;
+    const entries = Array.from(this.peerLinks.entries());
+    await Promise.all(
+      entries.map(async ([peerId, link]) => {
+        out[peerId] = await link.sampleInboundAudioLevel(excludedTrackIdsByPeer?.[peerId]);
+      })
+    );
+    return out;
   }
 
   public async setRecordingStatus(isRecording: boolean): Promise<RoomControlResponse | null> {
@@ -2146,6 +2165,7 @@ export class MeetClient {
                 this.advancePendingAckSafely();
               }
               this.syncLocalMetadataToPeer(peerId);
+              this.events.onPeerDataChannelConnected?.(peerId);
             } else {
               this.wakeFastSignaling();
             }
@@ -2550,20 +2570,33 @@ export class MeetClient {
     }
   }
 
-  private broadcastDcMessage(msg: DataChannelMessage): void {
-    if (!this.coreRuntime) return;
-    const raw = this.coreRuntime.serializeDcMessage(msg);
-    for (const link of this.peerLinks.values()) {
-      link.sendControlRaw(raw);
+  private broadcastDcMessage(msg: DataChannelMessage): boolean {
+    if (!this.coreRuntime) return false;
+    let raw: string;
+    try {
+      raw = this.coreRuntime.serializeDcMessage(msg);
+    } catch {
+      return false;
     }
+    let deliveredAny = false;
+    for (const link of this.peerLinks.values()) {
+      if (link.sendControlRaw(raw)) {
+        deliveredAny = true;
+      }
+    }
+    return deliveredAny;
   }
 
-  private sendDcMessageTo(peerId: string, msg: DataChannelMessage): void {
-    if (!this.coreRuntime) return;
+  private sendDcMessageTo(peerId: string, msg: DataChannelMessage): boolean {
+    if (!this.coreRuntime) return false;
     const link = this.peerLinks.get(peerId);
-    if (!link) return;
-    const raw = this.coreRuntime.serializeDcMessage(msg);
-    link.sendControlRaw(raw);
+    if (!link) return false;
+    try {
+      const raw = this.coreRuntime.serializeDcMessage(msg);
+      return link.sendControlRaw(raw);
+    } catch {
+      return false;
+    }
   }
 
   private isRetryableSignalingError(err: unknown): boolean {

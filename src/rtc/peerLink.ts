@@ -190,6 +190,40 @@ export class PeerLink {
       : null;
   }
 
+  /**
+   * P2-06 (v0.7.6): Samples real WebRTC `inbound-rtp` audio level [0..1] via `pc.getStats()`,
+   * excluding any screen-share system audio track IDs so screen audio never triggers speaker spotlight.
+   */
+  public async sampleInboundAudioLevel(excludedTrackIds?: Set<string>): Promise<number> {
+    if (this.disposed || !this.pc || typeof this.pc.getStats !== "function") {
+      return 0;
+    }
+    try {
+      const stats = await this.pc.getStats();
+      let maxLevel = 0;
+      stats.forEach((report) => {
+        if (report.type !== "inbound-rtp") return;
+        const r = report as unknown as {
+          kind?: string;
+          mediaType?: string;
+          trackIdentifier?: string;
+          audioLevel?: number;
+        };
+        const kind = r.kind ?? r.mediaType;
+        if (kind !== "audio") return;
+        if (r.trackIdentifier && excludedTrackIds?.has(r.trackIdentifier)) {
+          return;
+        }
+        if (typeof r.audioLevel === "number" && Number.isFinite(r.audioLevel)) {
+          maxLevel = Math.max(maxLevel, Math.min(1, Math.max(0, r.audioLevel)));
+        }
+      });
+      return maxLevel;
+    } catch {
+      return 0;
+    }
+  }
+
   public sendControlRaw(raw: string): boolean {
     if (!this.controlChannel || this.controlChannel.readyState !== "open") {
       return false;

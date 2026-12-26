@@ -100,15 +100,23 @@ export interface CompositeTileBox {
   height: number;
 }
 
+/**
+ * P2-05 (v0.7.6): Scales layout dynamically to include ALL participants up to 32+ (server max_peers)
+ * without silently truncating participant video tiles at 6 or 12!
+ */
 export function computeCompositeLayout(
   canvasWidth: number,
   canvasHeight: number,
   participantCount: number,
   hasPrimaryContent: boolean
 ): { primaryBox: CompositeTileBox | null; participantBoxes: CompositeTileBox[] } {
-  const pad = 10;
+  const safeCount = Math.max(0, Math.floor(participantCount));
+  const pad = safeCount > 16 ? 4 : safeCount > 8 ? 6 : 10;
+
   if (hasPrimaryContent) {
-    const stripW = participantCount > 0 ? Math.round(canvasWidth * 0.24) : 0;
+    const stripCols = safeCount <= 6 ? 1 : safeCount <= 16 ? 2 : safeCount <= 27 ? 3 : 4;
+    const stripRatio = stripCols === 1 ? 0.24 : stripCols === 2 ? 0.30 : stripCols === 3 ? 0.36 : 0.42;
+    const stripW = safeCount > 0 ? Math.round(canvasWidth * stripRatio) : 0;
     const primaryBox: CompositeTileBox = {
       x: pad,
       y: pad,
@@ -116,27 +124,30 @@ export function computeCompositeLayout(
       height: Math.max(64, canvasHeight - pad * 2),
     };
     const participantBoxes: CompositeTileBox[] = [];
-    if (participantCount > 0 && stripW > 0) {
-      const visibleCount = Math.min(participantCount, 6);
-      const cellH = Math.floor((canvasHeight - pad * (visibleCount + 1)) / visibleCount);
-      const x = primaryBox.x + primaryBox.width + pad;
-      for (let i = 0; i < visibleCount; i += 1) {
+    if (safeCount > 0 && stripW > 0) {
+      const stripRows = Math.ceil(safeCount / stripCols);
+      const cellW = Math.max(24, Math.floor((stripW - pad * (stripCols - 1)) / stripCols));
+      const cellH = Math.max(24, Math.floor((canvasHeight - pad * (stripRows + 1)) / stripRows));
+      const baseX = primaryBox.x + primaryBox.width + pad;
+      for (let i = 0; i < safeCount; i += 1) {
+        const col = i % stripCols;
+        const row = Math.floor(i / stripCols);
         participantBoxes.push({
-          x,
-          y: pad + i * (cellH + pad),
-          width: stripW,
-          height: Math.max(36, cellH),
+          x: baseX + col * (cellW + pad),
+          y: pad + row * (cellH + pad),
+          width: cellW,
+          height: cellH,
         });
       }
     }
     return { primaryBox, participantBoxes };
   }
 
-  const count = Math.max(1, Math.min(participantCount, 12));
-  const cols = count === 1 ? 1 : count <= 4 ? 2 : count <= 9 ? 3 : 4;
+  const count = Math.max(1, safeCount);
+  const cols = Math.ceil(Math.sqrt(count));
   const rows = Math.ceil(count / cols);
-  const cellW = Math.floor((canvasWidth - pad * (cols + 1)) / cols);
-  const cellH = Math.floor((canvasHeight - pad * (rows + 1)) / rows);
+  const cellW = Math.max(24, Math.floor((canvasWidth - pad * (cols + 1)) / cols));
+  const cellH = Math.max(24, Math.floor((canvasHeight - pad * (rows + 1)) / rows));
   const participantBoxes: CompositeTileBox[] = [];
   for (let i = 0; i < count; i += 1) {
     const col = i % cols;
@@ -144,8 +155,8 @@ export function computeCompositeLayout(
     participantBoxes.push({
       x: pad + col * (cellW + pad),
       y: pad + row * (cellH + pad),
-      width: Math.max(48, cellW),
-      height: Math.max(48, cellH),
+      width: cellW,
+      height: cellH,
     });
   }
   return { primaryBox: null, participantBoxes };
@@ -165,6 +176,7 @@ export class MeetingCompositeSource {
   >();
   private videoElsByStreamId = new Map<string, HTMLVideoElement>();
   private renderTimer: ReturnType<typeof setInterval> | null = null;
+  private frameTick = 0;
   private outputStream: MediaStream | null = null;
   private disposed = false;
 
@@ -376,6 +388,8 @@ export class MeetingCompositeSource {
     const w = this.canvas.width;
     const h = this.canvas.height;
     const scene = this.getScene();
+    this.frameTick += 1;
+    if (scene.participants.length > 16 && this.frameTick % 2 === 1) return;
     this.syncAudioTracks(scene);
 
     const activeStreamIds = new Set<string>();

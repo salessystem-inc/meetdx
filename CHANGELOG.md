@@ -4,6 +4,27 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.6 (2026-12-27)
+**v0.7.6 Collaboration Stability** — v0.7.5 徹底レビューで指摘された **P1 全 2 件・P2 全 8 件（計 10 件）** をすべて根本修正し、共同編集プロトコル・録画認可・全参加者合成・リモート音声検出を安定化しました。
+
+### P1（重大）修正
+- **P1-01 描画禁止参加者によるボード改変・置換の完全遮断 (`src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`)**: ボード置換（`board_replace` / `importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、管理権限（`canPeerClearAll`）を必須化。描画禁止ピアや未要求スナップショットからのボード改変を受信側で拒否。
+- **P1-02 サーバー先行録画認可＆録画中権限取り消し・リース失効時の自動停止 (`src/App.tsx`)**: 録画開始前に `setRecordingStatus(true)` のサーバー認可を必須化し、403 拒否や通信失敗時は録画を開始しないよう修正。録画中の `can_record === false` 取り消し・認可リース失効時に録画を安全に自動停止・保存し、全終了経路で `active-recorders-banner` を確実に解除。
+
+### P2（重要）修正
+- **P2-01 64 KiB 上限準拠のチャンク分割スナップショット同期 (`src/collab/types.ts`, `src/collab/collabBoardEngine.ts`)**: 20 KiB 超のスナップショットを UTF-8 24 KiB 以下の `snapshot_chunk` へ分割送信し、`snapshot_ack`・欠落チャンク再送・タイムアウト・2 MiB / 2,000 図形同期を実装。
+- **P2-02 図形単位リビジョン＆トゥームストーンによる Undo/Redo 再接続収束 (`src/collab/collabBoardEngine.ts`)**: 各図形に単調増加の `rev` を付与し、切断中に発生した Undo / Redo / 消去を再接続スナップショット同期で確実に反映。
+- **P2-03 同時全消去の決定論的 LWW 収束＆ページ単位消去の分離 (`src/collab/collabBoardEngine.ts`)**: `(clearEpoch, clearId)` による LWW 収束で 3 人以上の同時全消去でも全参加者が同一世代へ収束し、ページ単位消去が他ページへ波及しないよう分離。
+- **P2-04 DataChannel 確立・再接続イベント起点の同期 (`src/rtc/meetClient.ts`, `src/App.tsx`)**: `onPeerDataChannelConnected` イベントおよび `sendCollabPayload` の成否返却・ユニキャスト対応を導入し、600ms 固定タイマー依存を廃止。
+- **P2-05 最大 32 人対応の全参加者合成録画レイアウト (`src/media/meetingCompositeRecorder.ts`)**: 固定 6 人／12 人上限を撤廃し、8 / 16 / 32 人会議でも全員分の映像領域を自動確保（高人数時は描画負荷を動的調整）。
+- **P2-06 リモート参加者の実音声レベル計測による発言者自動拡大 (`src/media/remoteAudioLevelMonitor.ts`, `src/rtc/peerLink.ts`, `src/rtc/meetClient.ts`, `src/App.tsx`)**: Web Audio `AnalyserNode` と WebRTC `getStats()` `inbound-rtp` `audioLevel` を併用し、画面共有システム音声を除外した実リモート音声で発言者拡大を駆動。
+- **P2-07 画面共有の実解像度追従＆複数共有画面の注釈分離 (`src/App.tsx`)**: `VideoTile` から `videoWidth` / `videoHeight` を動的取得して注釈レイヤーへ渡し、共有ストリーム ID ごとに独立した `CollabBoardEngine` を管理。
+- **P2-08 ホワイトボードのページ表示同期＆個別閲覧モード (`src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`)**: 衝突しないページ ID、ページ追加／選択／削除の LWW 同期、「ページ同期 ON / 個別閲覧中」トグルを追加。
+
+### 自動テスト拡充（代表 OS 計 402 件 / +13 件）
+- **Vitest ユニットテスト 264 件（+12 件）**: P1-01 不正同期拒否、P2-01 180 KiB チャンク分割＆欠落再送・2,000 図形同期、P2-02 Undo/Redo 切断復旧、P2-03 3 者同時全消去＆ページ別消去、P2-04 遅延 DataChannel 同期、P2-05 8/16/32 人合成レイアウト、P2-06 リモート `inbound-rtp` 音声計測＆画面音声除外、P2-07 縦長/4:3/16:10/21:9 座標＆複数画面分離、P2-08 複数ページ同期＆ID 非衝突。
+- **Playwright WebRTC E2E 18 件（+1 件＋E2E #16 強化）**: E2E #16 に録画 WebM ファイルの実デコード寸法検証＆複数ページ同期を追加、新規 E2E #18（録画中権限取り消し自動停止＆サーバー 403 拒否検証）を追加。
+
 ## v0.7.5 (2026-12-27)
 - **通話中画面のバナー領域（`<div className="banner-stack">`）への録画中告知＆認可リース停止バナー移設 (`src/App.tsx`)**:
   - 誤ってロビー分岐（`if (!inCall)`）側の `{renderRecordingActionBanners()}` 直下に配置されていた `active-recorders-banner`（録画中・録画者告知）および `auth-lease-suspended-banner`（管理サーバー断絶時の一時停止警告）を通話中画面の `banner-stack` へ移設し、全通話中参加者へ正しく表示されるよう修正（E2E #16 で検出）。

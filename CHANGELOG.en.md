@@ -4,6 +4,26 @@
 
 # Changelog
 
+## v0.7.6 (2026-12-27)
+**v0.7.6 Collaboration Stability** — Resolved all **2 P1 and 8 P2 findings** from the v0.7.5 thorough review across collaborative board sync, recording authorization, composite layout, remote active-speaker detection, and multi-screen annotations.
+
+### P1 Fixes
+- **P1-01 Strict board authorization & replacement separation (`collabBoardEngine.ts`, `CollaborationOverlay.tsx`)**: Separated `board_replace` (`importJsonString`, requiring `canPeerClearAll`) from `snapshot_state`/`snapshot_chunk`; receivers reject unsolicited snapshots and all state mutations from drawing-restricted peers.
+- **P1-02 Server-first recording authorization & automatic revocation stop (`App.tsx`)**: Required `setRecordingStatus(true)` server approval before starting local recording, auto-stopped & saved recording on permission revocation or auth-lease suspension, and cleared `active-recorders-banner` on all stop paths.
+
+### P2 Fixes
+- **P2-01 Chunked snapshot sync under 64 KiB DC cap (`collab/types.ts`, `collabBoardEngine.ts`)**: Split >20 KiB snapshots into `<= 24 KiB` UTF-8 `snapshot_chunk` frames with `snapshot_ack`, missing-chunk retransmission, timeout, and 2 MiB / 2,000-shape support.
+- **P2-02 Per-shape `rev` & tombstones for Undo/Redo reconnect convergence (`collabBoardEngine.ts`)**.
+- **P2-03 Convergent LWW `(clearEpoch, clearId)` concurrent Clear All & isolated per-page clears (`collabBoardEngine.ts`)**.
+- **P2-04 Event-driven DataChannel sync on connect/reconnect (`meetClient.ts`, `App.tsx`)**: Added `onPeerDataChannelConnected`, unicast `sendCollabPayload` boolean return, and bounded retry/chunk-repair loop.
+- **P2-05 All-participant composite layout up to 32+ peers (`meetingCompositeRecorder.ts`)**: Removed 6/12 caps with dynamic multi-column strips and adaptive frame pacing.
+- **P2-06 Real remote active-speaker audio measurement (`remoteAudioLevelMonitor.ts`, `peerLink.ts`, `meetClient.ts`, `App.tsx`)**: Combined Web Audio `AnalyserNode` and WebRTC `inbound-rtp` `audioLevel` while excluding screen-share system audio.
+- **P2-07 Dynamic `<video>` aspect ratio tracking & per-screen-stream annotation engines (`App.tsx`)**.
+- **P2-08 Synchronized multi-page whiteboard navigation, Follow/Free-View toggle, `deletePage`, and collision-free page IDs (`collabBoardEngine.ts`, `CollaborationOverlay.tsx`)**.
+
+### Automated Tests (402 Representative-OS Tests / +13)
+- **Vitest 264 (+12)** covering P1-01 and P2-01..P2-08; **Playwright E2E 18 (+1 + WebM decode verification & page sync in E2E #16 + P1-02 recording revocation/403 E2E #18)**.
+
 ## v0.7.5 (2026-12-27)
 - **Relocate `active-recorders-banner` & `auth-lease-suspended-banner` into the in-call `banner-stack` (`src/App.tsx`)**: Moved both banners from the lobby (`if (!inCall)`) branch to the active call screen's `<div className="banner-stack">` so all in-call participants see recording disclosures and authorization-lease suspension alerts (caught by E2E #16).
 

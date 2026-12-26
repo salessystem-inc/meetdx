@@ -3221,4 +3221,89 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     expect(received).toEqual([{ from: "peer-b", payload: '{"k":1}' }]);
     await client.leave();
   });
+  it("P2-04 (v0.7.6): sendCollabPayload returns false before DataChannel opens, fires onPeerDataChannelConnected on open, and returns true once open", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const connectedPeers: string[] = [];
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-dc-delay", title: "DC Delay", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "Host", role: "host" as const },
+          { peer_id: "peer-b", display_name: "Guest", role: "participant" as const },
+        ],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({ ok: true, signals: [], last_id: 0, peers: [], locked: false, server_time: 1001 })),
+      heartbeat: vi.fn(async () => ({ ok: true, peers: [], locked: false, pending_signals: 0, server_time: 1002 })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      events: { onPeerDataChannelConnected: (pid) => connectedPeers.push(pid) },
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-dc-delay", displayName: "Host" });
+    // Before DC opens: sendCollabPayload returns false & no connect event yet!
+    expect(client.sendCollabPayload('{"v":1}', "peer-b")).toBe(false);
+    expect(connectedPeers).toEqual([]);
+
+    // Delayed DC open fires onPeerDataChannelConnected and allows delivery!
+    pcs[0].controlChannel.open();
+    expect(connectedPeers).toEqual(["peer-b"]);
+    expect(client.sendCollabPayload('{"v":1}', "peer-b")).toBe(true);
+    await client.leave();
+  });
+
+  it("P2-06 (v0.7.6): sampleRemoteAudioLevels reads real WebRTC inbound-rtp audioLevel and excludes screen-share system audio tracks", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-audio-lvl", title: "Audio Lvl", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "Host", role: "host" as const },
+          { peer_id: "peer-b", display_name: "SpeakerB", role: "participant" as const },
+        ],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({ ok: true, signals: [], last_id: 0, peers: [], locked: false, server_time: 1001 })),
+      heartbeat: vi.fn(async () => ({ ok: true, peers: [], locked: false, pending_signals: 0, server_time: 1002 })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        (pc as unknown as { getStats: () => Promise<Map<string, unknown>> }).getStats = async () =>
+          new Map([
+            ["in-mic", { type: "inbound-rtp", kind: "audio", trackIdentifier: "mic-track-b", audioLevel: 0.42 }],
+            ["in-scr", { type: "inbound-rtp", kind: "audio", trackIdentifier: "screen-audio-b", audioLevel: 0.95 }],
+          ]);
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-audio-lvl", displayName: "Host" });
+    // Exclude screen-share system audio track -> MUST return mic level (0.42), NOT screen audio (0.95)!
+    const levels = await client.sampleRemoteAudioLevels({
+      "peer-b": new Set(["screen-audio-b"]),
+    });
+    expect(levels["peer-b"]).toBeCloseTo(0.42, 2);
+    await client.leave();
+  });
 });

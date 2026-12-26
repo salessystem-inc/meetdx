@@ -1,6 +1,6 @@
-# MeetDX v0.7.5 Collaboration & Local Composite Recording Specification
+# MeetDX v0.7.6 Collaboration & Local Composite Recording Specification
 
-**Target Version:** MeetDX v0.7.5
+**Target Version:** MeetDX v0.7.6
 **Architecture:** Preserves MeetDX's zero-cloud, self-hosted PHP/SQLite signaling + WebRTC P2P design across all 26 Collaboration requirements without adding any external sync service or Node.js daemon.
 
 ---
@@ -34,3 +34,19 @@
 * **P2-01:** `App.tsx` reuses a stable `hostRecoveryKeyRef` keyed by `(roomId, hostSecret)` across retries after dropped HTTP responses.
 * **P2-02:** `MeetClient` separates microphone audio from screen-share system audio, disabling both screen video and system audio when screen sharing is restricted.
 * **P2-03:** `getMeetingPolicy` and `roomControl` include network `policy_revision`, required before lifting `authLeaseSuspended`.
+
+
+---
+
+## 5. v0.7.6 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
+
+* **P1-01 (Strict Board Authorization):** Separated `board_replace` (`importJsonString`, requiring `canPeerClearAll`) from `snapshot_state` / `snapshot_chunk`; receivers reject unsolicited snapshots and all state updates from drawing-restricted peers.
+* **P1-02 (Server-First Recording Auth & Mid-Call Revocation Stop):** `toggleRecording()` awaits server `setRecordingStatus(true)` before starting local recording, auto-stops & saves safely on permission revocation or auth-lease suspension, and clears `active-recorders-banner` on all stop paths.
+* **P2-01 (Chunked Snapshot Transfer <= 64 KiB):** Splits >20 KiB snapshots into UTF-8 chunks (`<= 24 KiB`) with `snapshot_ack`, missing-chunk retransmit, timeout, and 2 MiB / 2,000-shape capacity.
+* **P2-02 (Per-Shape Rev & Tombstones):** Converges Undo/Redo/Erase edits across disconnects via monotonic per-shape `rev`.
+* **P2-03 (Convergent LWW Concurrent Clear All & Per-Page Clear):** Converges concurrent clears across 3+ peers to identical `(clearEpoch, clearId)` and isolates per-page clears.
+* **P2-04 (Event-Driven DataChannel Sync):** Triggers sync directly from `onPeerDataChannelConnected` with bounded retries and chunk repair.
+* **P2-05 (32-Participant Composite Layout):** Removes 6/12 caps so all 8/16/32 participants receive dedicated tiles with or without screen/whiteboard.
+* **P2-06 (Real Remote Active-Speaker Audio):** Combines `RemoteAudioLevelMonitor` (`AnalyserNode`) and WebRTC `inbound-rtp` `audioLevel` while excluding screen-share system audio.
+* **P2-07 (Dynamic Video Aspect & Multi-Screen Isolation):** Tracks live `<video>` `videoWidth`/`videoHeight` and binds a dedicated `CollabBoardEngine` per `screen:${stream.id}`.
+* **P2-08 (Synchronized Multi-Page Navigation):** Collision-free page IDs, Follow Shared Page vs. Free View toggle, and LWW `page_add`/`page_select`/`page_delete` sync.

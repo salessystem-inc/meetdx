@@ -447,7 +447,7 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
                   type="button"
                   className="small-btn"
                   data-testid="collab-import-json-btn"
-                  disabled={!canAnnotate}
+                  disabled={!canClearAll}
                   onClick={() => importInputRef.current?.click()}
                 >
                   {t("collabLoadJson")}
@@ -495,6 +495,25 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
                   + {t("collabAddPage")}
                 </button>
               )}
+              {canClearAll && pages.length > 1 && (
+                <button
+                  type="button"
+                  className="small-btn"
+                  data-testid="whiteboard-delete-page-btn"
+                  onClick={() => engine.deletePage(activePageId)}
+                >
+                  {t("collabDeletePage")}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`small-btn${engine.isFollowingSharedPage ? " primary" : ""}`}
+                data-testid="collab-follow-page-btn"
+                aria-pressed={engine.isFollowingSharedPage}
+                onClick={() => engine.setFollowSharedPage(!engine.isFollowingSharedPage)}
+              >
+                {engine.isFollowingSharedPage ? t("collabFollowPageOn") : t("collabFollowPageOff")}
+              </button>
             </div>
           )}
 

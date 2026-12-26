@@ -4,6 +4,7 @@ import {
   clientPointToNormalized,
   computeContainedContentRect,
   normalizedToCanvasPoint,
+  utf8ByteLength,
 } from "./collabBoardEngine";
 import {
   createInitialActiveSpeakerState,
@@ -457,5 +458,313 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(eng.applyRemotePayload("p2", wire)).toBe(false);
     expect(eng.getVisibleShapes()).toHaveLength(1);
     expect(onChange).toHaveBeenCalledTimes(1);
+  });
+  it("P1-01 (v0.7.6): drawing-banned peer CANNOT alter or wipe board via snapshot_state, snapshot_chunk, board_replace, or importJsonString", () => {
+    const { engA, engB, flush } = makePair({ canAnnotateA: true, canClearA: true, canAnnotateB: false, canClearB: false });
+    engA.addLocalShape({ tool: "pen", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.2, y: 0.2 }] });
+    flush();
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+
+    // 1. Banned peer B attempts unsolicited snapshot_state with higher clearEpoch & empty shapes -> REJECTED!
+    const forgedSnap = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "room-collab",
+      targetId: "whiteboard",
+      boardEpoch: 99,
+      opId: "evil-snap-1",
+      seq: 1,
+      kind: "snapshot_state",
+      snapshot: {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: "whiteboard",
+        clearEpoch: 99,
+        clearId: "99:peer-b:evil",
+        pages: [{ id: "page-1", title: "Page 1", createdAtMs: 1000 }],
+        activePageId: "page-1",
+        shapes: [],
+      },
+    });
+    expect(engA.applyRemotePayload("peer-b", forgedSnap)).toBe(false);
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+    expect(engA.currentClearEpoch).toBe(1);
+
+    // 2. Banned peer B attempts board_replace -> REJECTED!
+    const forgedReplace = forgedSnap.replace('"snapshot_state"', '"board_replace"').replace("evil-snap-1", "evil-rep-1");
+    expect(engA.applyRemotePayload("peer-b", forgedReplace)).toBe(false);
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+
+    // 3. Even an annotate-allowed non-manager peer CANNOT call importJsonString() or send board_replace!
+    const { engA: hostEng, engB: guestEng } = makePair({ canAnnotateB: true, canClearB: false });
+    hostEng.addLocalShape({ tool: "rect", color: "#2563eb", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.5, y: 0.5 }] });
+    expect(guestEng.importJsonString(hostEng.exportJsonString()).ok).toBe(false);
+    expect(hostEng.applyRemotePayload("peer-b", forgedReplace.replace("evil-rep-1", "evil-rep-2"))).toBe(false);
+    expect(hostEng.getVisibleShapes()).toHaveLength(1);
+  });
+
+  it("P2-01 (v0.7.6) (1/2): >180 KiB board (8x 512-point strokes) chunks strictly under 64 KiB and recovers missing chunks via retransmit ACK", () => {
+    const { engA, engB, wireFromA, wireFromB } = makePair();
+    const bigPoints = Array.from({ length: 512 }, (_, idx) => ({
+      x: (idx % 64) / 64,
+      y: Math.floor(idx / 64) / 8,
+    }));
+    for (let s = 0; s < 8; s += 1) {
+      engA.addLocalShape({
+        tool: "pen",
+        color: "#2563eb",
+        width: 0.008,
+        opacity: 1,
+        points: bigPoints,
+      });
+    }
+    expect(utf8ByteLength(JSON.stringify(engA.exportSnapshot()))).toBeGreaterThan(100_000);
+
+    // Late joiner Bob requests snapshot sync
+    wireFromA.length = 0;
+    engB.requestSnapshotSync();
+    const reqMsg = wireFromB.shift()!;
+    engA.applyRemotePayload("peer-b", reqMsg);
+
+    // Verify EVERY single wire frame emitted by Alice fits strictly inside the 64 KiB DataChannel cap!
+    expect(wireFromA.length).toBeGreaterThan(3);
+    for (const frame of wireFromA) {
+      expect(utf8ByteLength(frame)).toBeLessThan(64 * 1024);
+    }
+
+    // Drop chunk #1 in transit to simulate packet loss!
+    const chunksSent = wireFromA.splice(0, wireFromA.length);
+    for (let i = 0; i < chunksSent.length; i += 1) {
+      if (i === 1) continue; // dropped!
+      engB.applyRemotePayload("peer-a", chunksSent[i]);
+    }
+    expect(engB.getVisibleShapes()).toHaveLength(0); // Not yet assembled
+
+    // Bob requests missing chunk -> Alice retransmits ONLY chunk #1 -> Bob completes full assembly!
+    expect(engB.requestMissingSnapshotChunks()).toBe(1);
+    while (wireFromB.length > 0 || wireFromA.length > 0) {
+      for (const m of wireFromB.splice(0)) engA.applyRemotePayload("peer-b", m);
+      for (const m of wireFromA.splice(0)) engB.applyRemotePayload("peer-a", m);
+    }
+    expect(engB.getVisibleShapes()).toHaveLength(8);
+    expect(engB.isSynced).toBe(true);
+  });
+
+  it("P2-01 (v0.7.6) (2/2): full 2,000-shape board syncs chunked with zero shape loss", () => {
+    const { engA, engB, wireFromA, flush } = makePair();
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({
+        tool: "line",
+        color: "#16a34a",
+        width: 0.004,
+        opacity: 1,
+        points: [{ x: (i % 100) / 100, y: 0.1 }, { x: 0.9, y: 0.9 }],
+      });
+    }
+    expect(engA.getVisibleShapes()).toHaveLength(2000);
+    wireFromA.length = 0;
+
+    engB.requestSnapshotSync();
+    flush();
+    expect(engB.getVisibleShapes()).toHaveLength(2000);
+  });
+
+  it("P2-02 (v0.7.6): Undo/Redo performed while another peer is disconnected converges accurately on reconnect snapshot sync", () => {
+    const { engA, engB, wireFromA, flush } = makePair();
+    engA.addLocalShape({ tool: "pen", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.2, y: 0.2 }] });
+    flush();
+    expect(engB.getVisibleShapes()).toHaveLength(1);
+
+    // Bob disconnects; Alice undoes (visible=0) then redoes (visible=1) while Bob misses messages!
+    engA.undoSelf();
+    flush(); // Bob sees undo -> 0
+    expect(engB.getVisibleShapes()).toHaveLength(0);
+
+    // Now Bob goes offline; Alice redoes (rev=3, deleted=false)
+    engA.redoSelf();
+    wireFromA.length = 0; // dropped while Bob offline
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+    expect(engB.getVisibleShapes()).toHaveLength(0);
+
+    // Bob reconnects & syncs snapshot -> Bob's existing shape MUST update to rev=3, deleted=false!
+    engB.requestSnapshotSync();
+    flush();
+    expect(engB.getVisibleShapes()).toHaveLength(1);
+
+    // Next, Bob goes offline again; Alice undoes (rev=4, deleted=true) -> Bob reconnects -> 0!
+    engA.undoSelf();
+    wireFromA.length = 0;
+    engB.requestSnapshotSync();
+    flush();
+    expect(engB.getVisibleShapes()).toHaveLength(0);
+  });
+
+  it("P2-03 (v0.7.6): 3-peer concurrent Clear All converges to identical clearEpoch & clearId and accepts subsequent strokes from all peers", () => {
+    const wire = new Map<string, string[]>([["a", []], ["b", []], ["c", []]]);
+    const mk = (id: string) =>
+      new CollabBoardEngine({
+        roomId: "r3",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id.toUpperCase(),
+        canPeerAnnotate: () => true,
+        canPeerClearAll: (pid) => pid === "a" || pid === "b",
+        onBroadcast: (m) => {
+          wire.get(id)!.push(m);
+          return true;
+        },
+      });
+    const engA = mk("a");
+    const engB = mk("b");
+    const engC = mk("c");
+
+    const deliverAll = () => {
+      let progress = true;
+      while (progress) {
+        progress = false;
+        for (const [sender, list] of wire.entries()) {
+          if (list.length === 0) continue;
+          progress = true;
+          const msgs = list.splice(0);
+          for (const m of msgs) {
+            if (sender !== "a") engA.applyRemotePayload(sender, m);
+            if (sender !== "b") engB.applyRemotePayload(sender, m);
+            if (sender !== "c") engC.applyRemotePayload(sender, m);
+          }
+        }
+      }
+    };
+
+    // A and B clear CONCURRENTLY at epoch 1!
+    expect(engA.clearBoard()).toBe(true);
+    expect(engB.clearBoard()).toBe(true);
+    deliverAll();
+
+    // ALL 3 peers MUST converge to exact same clearEpoch === 2 and identical clearId!
+    expect(engA.currentClearEpoch).toBe(2);
+    expect(engB.currentClearEpoch).toBe(2);
+    expect(engC.currentClearEpoch).toBe(2);
+    expect(engA.currentClearId).toBe(engB.currentClearId);
+    expect(engB.currentClearId).toBe(engC.currentClearId);
+
+    // C draws a new stroke after concurrent clear -> ACCEPTED by A, B, and C!
+    engC.addLocalShape({ tool: "rect", color: "#9333ea", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.4 }] });
+    deliverAll();
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+    expect(engB.getVisibleShapes()).toHaveLength(1);
+    expect(engC.getVisibleShapes()).toHaveLength(1);
+  });
+
+  it("P2-03 (v0.7.6): per-page Clear All wipes ONLY target page without incrementing whole-board epoch or affecting other pages", () => {
+    const { engA, engB, flush } = makePair();
+    engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }], pageId: "page-1" });
+    const p2 = engA.addPage()!;
+    engA.addLocalShape({ tool: "line", color: "#2563eb", width: 0.008, opacity: 1, points: [{ x: 0.3, y: 0.3 }, { x: 0.4, y: 0.4 }], pageId: p2.id });
+    flush();
+
+    expect(engA.clearBoard(p2.id)).toBe(true);
+    flush();
+    expect(engA.currentClearEpoch).toBe(1);
+    expect(engB.currentClearEpoch).toBe(1);
+    expect(engB.getVisibleShapes("page-1")).toHaveLength(1);
+    expect(engB.getVisibleShapes(p2.id)).toHaveLength(0);
+  });
+
+  it("P2-05 (v0.7.6): computeCompositeLayout allocates non-zero boxes for ALL 8, 16, and 32 participants both with and without screen/board", () => {
+    for (const count of [8, 16, 32]) {
+      for (const hasPrimary of [false, true]) {
+        const res = computeCompositeLayout(1280, 720, count, hasPrimary);
+        expect(res.participantBoxes).toHaveLength(count);
+        for (const box of res.participantBoxes) {
+          expect(box.width).toBeGreaterThanOrEqual(24);
+          expect(box.height).toBeGreaterThanOrEqual(24);
+        }
+        if (hasPrimary) {
+          expect(res.primaryBox).not.toBeNull();
+          expect(res.primaryBox!.width).toBeGreaterThan(500);
+        }
+      }
+    }
+  });
+
+  it("P2-07 (v0.7.6) (1/2): normalized coordinates map identically across portrait 9:16, 4:3, 16:10, and 21:9 screen shares", () => {
+    const aspectCases: Array<[number, number]> = [
+      [1080, 1920], // Portrait 9:16
+      [1600, 1200], // 4:3
+      [1920, 1200], // 16:10
+      [2560, 1080], // 21:9
+    ];
+    for (const [cw, ch] of aspectCases) {
+      const rectA = computeContainedContentRect(1000, 600, cw, ch);
+      const rectB = computeContainedContentRect(640, 480, cw, ch);
+      // Corner of actual shared video content on sender maps to exact corner on receiver!
+      const topLeftNorm = clientPointToNormalized(rectA.x, rectA.y, rectA)!;
+      const botRightNorm = clientPointToNormalized(rectA.x + rectA.width, rectA.y + rectA.height, rectA)!;
+      expect(topLeftNorm.x).toBeCloseTo(0, 3);
+      expect(topLeftNorm.y).toBeCloseTo(0, 3);
+      expect(botRightNorm.x).toBeCloseTo(1, 3);
+      expect(botRightNorm.y).toBeCloseTo(1, 3);
+
+      const mappedCenter = normalizedToCanvasPoint({ x: 0.5, y: 0.5 }, rectB);
+      expect(mappedCenter.x).toBeCloseTo(rectB.x + rectB.width / 2, 1);
+      expect(mappedCenter.y).toBeCloseTo(rectB.y + rectB.height / 2, 1);
+    }
+  });
+
+  it("P2-07 (v0.7.6) (2/2): multiple concurrent screen-share annotation engines isolate strokes strictly per targetId", () => {
+    const wires: string[] = [];
+    const engS1 = new CollabBoardEngine({
+      roomId: "r-multi",
+      targetId: "screen:stream-1",
+      localPeerId: "p-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wires.push(w); return true; },
+    });
+    const engS2 = new CollabBoardEngine({
+      roomId: "r-multi",
+      targetId: "screen:stream-2",
+      localPeerId: "p-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: () => true,
+    });
+    engS1.addLocalShape({ tool: "arrow", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.5, y: 0.5 }] });
+    expect(engS2.applyRemotePayload("p-a", wires[0])).toBe(false);
+    expect(engS2.getVisibleShapes()).toHaveLength(0);
+  });
+
+  it("P2-08 (v0.7.6): page_add & page_select synchronize activePageId in Follow mode, support Independent mode, deletePage, and prevent simultaneous ID collisions", () => {
+    const { engA, engB, flush } = makePair({ canClearA: true, canClearB: true });
+    // Follow mode ON by default: Alice adds Page 2 -> Bob automatically switches to Page 2!
+    const p2 = engA.addPage()!;
+    flush();
+    expect(engB.currentPages).toHaveLength(2);
+    expect(engB.currentActivePageId).toBe(p2.id);
+
+    // Bob switches to Independent View -> Alice selects Page 1 -> Bob stays on Page 2!
+    engB.setFollowSharedPage(false);
+    engA.selectPage("page-1", true);
+    flush();
+    expect(engB.currentActivePageId).toBe(p2.id);
+    expect(engB.currentSharedActivePageId).toBe("page-1");
+
+    // Re-enabling Follow mode snaps Bob back to shared Page 1
+    engB.setFollowSharedPage(true);
+    expect(engB.currentActivePageId).toBe("page-1");
+
+    // Simultaneous page creation by A and B produces distinct collision-free IDs!
+    const pA = engA.addPage()!;
+    const pB = engB.addPage()!;
+    expect(pA.id).not.toBe(pB.id);
+    flush();
+    expect(engA.currentPages).toHaveLength(4);
+    expect(engB.currentPages).toHaveLength(4);
+
+    // Deleting a page converges cleanly
+    expect(engA.deletePage(p2.id)).toBe(true);
+    flush();
+    expect(engB.currentPages).toHaveLength(3);
   });
 });
