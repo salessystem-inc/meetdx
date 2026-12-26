@@ -1,6 +1,6 @@
-# MeetDX v0.7.2 Meeting Control Specification
+# MeetDX v0.7.3 Meeting Control Specification
 
-* **Version:** `v0.7.2`
+* **Version:** `v0.7.3`
 * **Last Updated:** 2026-12-26
 * **Distribution:** Free MIT-licensed OSS (self-hosted PHP 8.2+ / SQLite WAL / WebRTC P2P; zero external services required)
 
@@ -8,7 +8,7 @@
 
 ## 1. Overview & Design Principles
 
-MeetDX v0.7.2 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
+MeetDX v0.7.3 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
 
 1. **Server-Authoritative Security:** Roles, waiting-room admission, and moderation policies are validated exclusively on the PHP/SQLite server with a monotonically increasing `meeting_policy_revision`.
 2. **Consent-First Privacy:** Hosts and Co-hosts never forcibly turn on a participant's microphone or camera. Unmute and camera activation are sent as consent prompts requiring explicit user approval.
@@ -68,7 +68,7 @@ Because MeetDX uses WebRTC P2P media without mandatory server media decryption, 
 
 ---
 
-## 7. v0.7.2 Authorization Lease & State Hardening (P1-01 / P2-01..P2-06)
+## 7. v0.7.3 Authorization Lease & State Hardening (P1-01 / P2-01..P2-06)
 
 * **Authorization Lease & Fail-Closed P2P Suspension (P1-01):** Each session tracks an authenticated server authorization lease (`auth_lease_ttl_sec`, default 25s). If the control server remains unreachable past the lease TTL, `MeetClient` fails closed by closing active `PeerConnection`s / DataChannels and blocking chat/media until re-verified by the server, reconnecting strictly to currently authorized peers on recovery.
 * **Atomic Revision-Gated Snapshots (P2-01):** Join, leave, and stale peer cleanup all increment `rooms.meeting_policy_revision`. Server reads execute within a single SQLite `BEGIN DEFERRED` snapshot transaction, and clients validate revision monotonicity strictly *before* mutating `peerSnapshotsById`, `roomLocked`, or `reconcileRoomPeers()`.
@@ -80,7 +80,7 @@ Because MeetDX uses WebRTC P2P media without mandatory server media decryption, 
 
 ---
 
-## 8. v0.7.2 Final Hardening (P2-01..P2-06)
+## 8. v0.7.3 Final Hardening (P2-01..P2-06)
 
 * **Lease Renewal Ordering & Freshness (P2-01):** `MeetClient.applyAuthoritativeRoomState()` verifies session epoch, local peer membership, and policy revision monotonicity *before* calling `recordServerAuthorization()` anchored to request start time, ensuring stale, `0`/missing-revision, or prior-session responses never renew or lift `authLeaseSuspended`.
 * **Generation-Scoped Compound Media Enforcement (P2-02):** `enforceReceiverMediaForPeer()` removes stream-count and receive-order heuristics in favor of per-peer, per-connection-generation stream tracking with an at-most-1-screen / at-most-1-camera slot rule, supporting single-stream screen-share-only participants while blocking multi-stream `stream_meta` spoofing and stale-generation metadata. **Known P2P Limitation:** An honest receiver cannot cryptographically distinguish a modified sender piping camera pixels into an authorized screen-share track; combine with Closed Intranet Mode, Forced TURN, and managed endpoints where required.

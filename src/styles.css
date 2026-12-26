@@ -2562,13 +2562,31 @@ button.net-mode-card.is-selected.is-closed {
 
 
 /* === MeetDX v0.7.0 Collaboration, Whiteboard, Annotation, Pin & Presenter Layout === */
+.stage-grid:has(.collab-surface--whiteboard) {
+  align-content: start;
+  align-items: start;
+}
 .stage-grid[data-layout-mode="presenter"],
 .stage-grid[data-layout-mode="spotlight"] {
-  grid-template-columns: minmax(0, 3fr) minmax(200px, 1fr);
-  align-items: stretch;
+  grid-template-columns: minmax(0, 3fr) minmax(220px, 1fr);
+  align-content: start;
+  align-items: start;
+}
+.stage-grid[data-layout-mode="presenter"] .collab-surface--whiteboard,
+.stage-grid[data-layout-mode="presenter"] .video-tile--screen {
+  grid-column: 1 / 2;
+  grid-row: 1 / span 3;
+  width: 100%;
+  height: clamp(320px, 56vh, 520px);
+}
+.stage-grid[data-layout-mode="presenter"] .video-tile:not(.video-tile--screen) {
+  grid-column: 2 / 3;
+}
+.stage-grid[data-layout-mode="spotlight"] .video-tile--featured {
+  grid-column: 1 / 2;
+  grid-row: 1 / span 2;
 }
 .video-tile--featured {
-  grid-row: span 2;
   border: 2px solid var(--accent);
 }
 .video-tile--speaking {
@@ -2605,8 +2623,9 @@ button.net-mode-card.is-selected.is-closed {
 }
 .collab-surface--whiteboard {
   grid-column: 1 / -1;
-  min-height: 360px;
-  height: 100%;
+  width: 100%;
+  min-height: 280px;
+  height: clamp(280px, 46vh, 440px);
   display: flex;
   flex-direction: column;
   background: #ffffff;
@@ -2687,6 +2706,13 @@ button.net-mode-card.is-selected.is-closed {
   .stage-grid[data-layout-mode="presenter"],
   .stage-grid[data-layout-mode="spotlight"] {
     grid-template-columns: 1fr;
+  }
+  .stage-grid[data-layout-mode="presenter"] .collab-surface--whiteboard,
+  .stage-grid[data-layout-mode="presenter"] .video-tile--screen,
+  .stage-grid[data-layout-mode="presenter"] .video-tile:not(.video-tile--screen),
+  .stage-grid[data-layout-mode="spotlight"] .video-tile--featured {
+    grid-column: 1 / -1;
+    grid-row: auto;
   }
   .control-bar {
     flex-wrap: wrap;

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.3 (2026-12-27)
+- **Fix Presenter Mode & Whiteboard CSS grid layout overlap (`src/styles.css`)**: Replaced `height: 100%` on `.collab-surface--whiteboard` and centered grid overflow with `align-content: start` and explicit two-column Presenter placement (whiteboard/screen in column 1, participant tiles in column 2; single-column responsive fallback on narrow viewports), resolving pointer interception on tile Pin buttons caught by E2E #16.
+
 ## v0.7.2 (2026-12-27)
 - **Fix late-join whiteboard snapshot test & harden out-of-order page merge (`src/collab/collaboration.test.ts`, `src/collab/collabBoardEngine.ts`)**: Cleared `wireFromA` prior to `requestSnapshotSync()` in the late-join unit test and merged missing pages from `snapshot_state` even when live shapes arrived ahead of the snapshot.
 

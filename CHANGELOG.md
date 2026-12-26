@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.3 (2026-12-27)
+- **プレゼンターモード＆ホワイトボード表示時のグリッド配置・操作干渉を修正 (`src/styles.css`)**:
+  - `.stage-grid` の `align-content: center` と `.collab-surface--whiteboard` の `height: 100%` の組み合わせにより、プレゼンターモード＋ホワイトボード表示時に参加者タイルの「ピン留め」ボタンがクリッピング／ポインター干渉を起こしていた不具合（E2E #16 で検出）を修正。
+  - ホワイトボード／プレゼンター／スポットライト時は `align-content: start; align-items: start` を適用し、プレゼンターモードでは左列（1 列目）へホワイトボード・共有画面、右列（2 列目）へ参加者タイルを重なりなく並列配置（モバイル狭幅時は 1 列へフォールバック）。
+
 ## v0.7.2 (2026-12-27)
 - **ホワイトボード遅延参加スナップショット同期テスト修正＆ページマージ強化 (`src/collab/collaboration.test.ts`, `src/collab/collabBoardEngine.ts`)**:
   - `collaboration.test.ts` の遅延参加テストで未送信キュー `wireFromA.length = 0` を明示クリアして正当な遅延参加シナリオを再現するよう修正。
