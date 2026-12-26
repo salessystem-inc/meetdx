@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.22 (2026-12-26)
+- **Reset `isSwitchingDevices` immediately inside `CallMediaController.leaveCall()` (`src/media/callMediaController.ts`)**: Added `this.resetSwitchingDevicesState()` inside `leaveCall()` (in addition to `beginJoin()` and `dispose()`) so leaving a call during an in-flight device switch clears the recording-start lock immediately.
+
 ## v0.5.21 (2026-12-26)
 - **Fix missing `RecordingController` import in `callMediaController.test.ts` (`src/media/callMediaController.test.ts`)**: Added `import { RecordingController } from "./recordingController";` after the multi-line `callMediaController` import to resolve TS2304 / TS7006 errors.
 

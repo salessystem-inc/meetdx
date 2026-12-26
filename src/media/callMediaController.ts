@@ -728,6 +728,7 @@ export class CallMediaController {
 
     this.epochSwitchChain = Promise.resolve();
     this.epochSwitchSeq = 0;
+    this.resetSwitchingDevicesState();
 
     this.lobbyAbort?.abort();
     this.lobbyAbort = null;

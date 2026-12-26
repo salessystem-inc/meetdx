@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.22 (2026-12-26)
+- **`CallMediaController.leaveCall()` での `isSwitchingDevices` 即時リセット漏れを修正 (`src/media/callMediaController.ts`)**: `resetSwitchingDevicesState()` が `beginJoin()` と `dispose()` のみに入っており `leaveCall()` 内で呼ばれていなかった不具合を修正し、デバイス切替中の退室直後に `isSwitchingDevices` が即座に `false` へ戻るよう解消。
+
 ## v0.5.21 (2026-12-26)
 - **`callMediaController.test.ts` の `RecordingController` インポート漏れ（TS2304 / TS7006）を修正 (`src/media/callMediaController.test.ts`)**: 複数行インポート直後に `import { RecordingController } from "./recordingController";` を追加し、`tsc --noEmit` の型エラーを解消。
 
