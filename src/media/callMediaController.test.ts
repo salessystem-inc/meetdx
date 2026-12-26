@@ -3,6 +3,7 @@ import {
   CallMediaController,
   type MediaTrackClientAdapter,
 } from "./callMediaController";
+import { MediaAcquireTimeoutError } from "./deviceManager";
 import { RecordingController } from "./recordingController";
 
 interface FakeTrack extends MediaStreamTrack {
@@ -1317,6 +1318,430 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     expect(mediaCtrl.isSwitchingDevices).toBe(false);
     expect(mediaCtrl.stream).toBe(s2);
 
+    mediaCtrl.dispose();
+  });
+  it("P2-01 (v0.5.23): combined RecordingController + CallMediaController keeps Stream A live across 2 recoveries during cancelled-start delayed stop and disposes intermediate Stream B", async () => {
+    const makeTrack = (kind: "audio" | "video", id: string) => {
+      const t = {
+        kind,
+        id,
+        readyState: "live",
+        enabled: true,
+        stop: vi.fn(() => { t.readyState = "ended"; }),
+        getSettings: () => ({ deviceId: id }),
+      };
+      return t;
+    };
+    const makeAv = (tag: string) => {
+      const a = makeTrack("audio", `${tag}-a`);
+      const v = makeTrack("video", `${tag}-v`);
+      return {
+        a,
+        v,
+        stream: { id: tag, getTracks: () => [a, v], getAudioTracks: () => [a], getVideoTracks: () => [v] } as unknown as MediaStream,
+      };
+    };
+
+    const sA = makeAv("A");
+    const sB = makeAv("B");
+    const sC = makeAv("C");
+    const seq = [sA.stream, sB.stream, sC.stream];
+    let idx = 0;
+
+    let resolveLateStart!: () => void;
+    let resolveLateStop!: () => void;
+    let mediaCtrl!: CallMediaController;
+
+    const recCtrl = new RecordingController(
+      {
+        onRecordingHoldReleased: (holdKey) => mediaCtrl.releaseDeferredStreams(holdKey),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: () =>
+          new Promise((resolve) => {
+            resolveLateStart = () =>
+              resolve({
+                id: "rec-p201-combined",
+                stop: () =>
+                  new Promise((resolveStop) => {
+                    resolveLateStop = () =>
+                      resolveStop({
+                        outcome: "saved",
+                        recordingId: "rec-p201-combined",
+                        location: "/tmp/p201.webm",
+                        totalBytes: 4096,
+                        partial: true,
+                      });
+                  }),
+              });
+          }),
+      }
+    );
+
+    mediaCtrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async (reason, oldStream) => {
+          if (reason !== "manual" && recCtrl.isCameraRecordingLocked) {
+            const guard = await recCtrl.abortOrStopForDeviceSwitch({
+              roomId: "r-p201",
+              reason,
+              getCallEpoch: () => mediaCtrl.currentEpoch,
+              timeoutMs: 25,
+            });
+            const mustHoldOld = Boolean(
+              !guard.allowImmediateTrackDisposal &&
+                guard.holdKey &&
+                (!oldStream || recCtrl.doesHoldReferenceStream(guard.holdKey, oldStream))
+            );
+            return {
+              proceed: guard.allowDeviceRecovery,
+              deferOldStreamStop: mustHoldOld,
+              ...(mustHoldOld && guard.holdKey ? { deferHoldKey: guard.holdKey } : {}),
+            };
+          }
+          return { proceed: true, deferOldStreamStop: false };
+        },
+        onBeforeDeviceSwitchCommit: async ({ oldStream }) => {
+          const hold = recCtrl.findActiveHoldForStream(oldStream);
+          return hold ? { deferOldStreamStop: true, deferHoldKey: hold } : { deferOldStreamStop: false };
+        },
+      },
+      { openStream: vi.fn(async () => seq[idx++]) }
+    );
+
+    const joinRes = await mediaCtrl.beginJoin({ cameraId: "A-v", microphoneId: "A-a", audioMuted: false, videoMuted: false });
+    mediaCtrl.completeJoin(joinRes.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    // 1. Start camera recording on Stream A (stays in "starting")
+    const recStartP = recCtrl.toggle({ roomId: "r-p201", targetStream: sA.stream, sourceKind: "camera", getCallEpoch: () => mediaCtrl.currentEpoch });
+    expect(recCtrl.currentPhase).toBe("starting");
+
+    // 2. Recovery #1 (A -> B): cancels start, times out -> Stream A held under rec_epoch_1
+    await mediaCtrl.switchDevices("B-v", "B-a", "auto_track_ended");
+    expect(sA.a.readyState).toBe("live");
+    expect(sA.v.readyState).toBe("live");
+    expect(sB.a.readyState).toBe("live");
+    expect(mediaCtrl.deferredStreamCount).toBe(1);
+
+    // 3. Delayed start resolves -> enters finalizeCancelledStart ("stopping", rec.stop() pending)
+    resolveLateStart();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recCtrl.currentPhase).toBe("stopping");
+
+    // 4. Recovery #2 (B -> C) WHILE finalizeCancelledStart() is STILL awaiting rec.stop():
+    //    Stream A MUST remain LIVE; unused intermediate Stream B MUST be ended; current stream is C!
+    await mediaCtrl.switchDevices("C-v", "C-a", "auto_device_change");
+    expect(recCtrl.currentPhase).toBe("stopping");
+    expect(sA.a.readyState).toBe("live");
+    expect(sA.v.readyState).toBe("live");
+    expect(sB.a.readyState).toBe("ended");
+    expect(sB.v.readyState).toBe("ended");
+    expect(sC.a.readyState).toBe("live");
+    expect(mediaCtrl.stream).toBe(sC.stream);
+    expect(mediaCtrl.deferredStreamCount).toBe(1);
+
+    // 5. Delayed stop completes -> Stream A is freed cleanly while Stream C stays live!
+    resolveLateStop();
+    await recStartP;
+    expect(recCtrl.currentPhase).toBe("idle");
+    expect(mediaCtrl.deferredStreamCount).toBe(0);
+    expect(sA.a.readyState).toBe("ended");
+    expect(sA.v.readyState).toBe("ended");
+    expect(sC.a.readyState).toBe("live");
+
+    recCtrl.dispose();
+    mediaCtrl.dispose();
+  });
+
+  it("P2-02 (v0.5.23): hung openStream times out cleanly, keeps existing activeStream, clears isSwitchingDevices so recording works, notifies onError, and stops late tracks", async () => {
+    const existingA = { kind: "audio", id: "exist-a", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "m1" }) };
+    const lateA = { kind: "audio", id: "late-a", readyState: "live", enabled: true, stop: vi.fn(() => { lateA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const sExisting = { id: "s-exist", getTracks: () => [existingA], getAudioTracks: () => [existingA], getVideoTracks: () => [] } as unknown as MediaStream;
+    const sLate = { id: "s-late", getTracks: () => [lateA], getAudioTracks: () => [lateA], getVideoTracks: () => [] } as unknown as MediaStream;
+
+    let resolveHungOpen!: (s: MediaStream) => void;
+    let callNum = 0;
+    const errors: Error[] = [];
+    const rollbacks: Array<[string, string]> = [];
+
+    const mediaCtrl = new CallMediaController(
+      {
+        onError: (err) => errors.push(err),
+        onDeviceRollback: (c, m) => rollbacks.push([c, m]),
+      },
+      {
+        deviceAcquireTimeoutMs: 35,
+        openStream: vi.fn(() => {
+          callNum += 1;
+          if (callNum === 1) return Promise.resolve(sExisting);
+          return new Promise<MediaStream>((resolve) => {
+            resolveHungOpen = resolve;
+          });
+        }),
+      }
+    );
+
+    const recCtrl = new RecordingController(
+      {},
+      {
+        isNativeRuntime: () => true,
+        canStartCameraRecording: () => !mediaCtrl.isSwitchingDevices,
+        startRecording: async () => ({
+          id: "rec-after-timeout",
+          stop: async () => ({ outcome: "saved", recordingId: "rec-after-timeout", location: "/tmp/t.webm", totalBytes: 128 }),
+        }),
+      }
+    );
+
+    const j = await mediaCtrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    mediaCtrl.completeJoin(j.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    // Switch to hung m2 -> times out after 35ms!
+    await mediaCtrl.switchDevices("", "m2", "manual");
+
+    expect(mediaCtrl.isSwitchingDevices).toBe(false);
+    expect(mediaCtrl.stream).toBe(sExisting);
+    expect(existingA.stop).not.toHaveBeenCalled();
+    expect(rollbacks).toEqual([["", "m1"]]);
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toBeInstanceOf(MediaAcquireTimeoutError);
+
+    // Camera recording is unlocked again after timeout!
+    const recStart = await recCtrl.toggle({ roomId: "r-to", targetStream: sExisting, sourceKind: "camera", getCallEpoch: () => mediaCtrl.currentEpoch });
+    expect(recStart.kind).toBe("started");
+
+    // Hung browser openStream resolves late -> MUST be stopped immediately without touching sExisting!
+    resolveHungOpen(sLate);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateA.readyState).toBe("ended");
+    expect(lateA.stop).toHaveBeenCalledTimes(1);
+    expect(mediaCtrl.stream).toBe(sExisting);
+
+    recCtrl.dispose();
+    mediaCtrl.dispose();
+  });
+
+  it("P2-02 (v0.5.23): newer switchDevices immediately aborts a hung earlier openStream and completes cleanly without waiting for timeout", async () => {
+    const a1 = { kind: "audio", id: "a1", readyState: "live", enabled: true, stop: vi.fn(() => { a1.readyState = "ended"; }), getSettings: () => ({ deviceId: "m1" }) };
+    const hungA = { kind: "audio", id: "hung-a", readyState: "live", enabled: true, stop: vi.fn(() => { hungA.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const a3 = { kind: "audio", id: "a3", readyState: "live", enabled: true, stop: vi.fn(() => { a3.readyState = "ended"; }), getSettings: () => ({ deviceId: "m3" }) };
+    const s1 = { id: "s1", getTracks: () => [a1], getAudioTracks: () => [a1], getVideoTracks: () => [] } as unknown as MediaStream;
+    const sHung = { id: "s-hung", getTracks: () => [hungA], getAudioTracks: () => [hungA], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s3 = { id: "s3", getTracks: () => [a3], getAudioTracks: () => [a3], getVideoTracks: () => [] } as unknown as MediaStream;
+
+    let hungSignal: AbortSignal | undefined;
+    let resolveHung!: (s: MediaStream) => void;
+    let markHungStarted!: () => void;
+    const hungStarted = new Promise<void>((resolve) => { markHungStarted = resolve; });
+    const requestedMics: string[] = [];
+
+    const mediaCtrl = new CallMediaController(
+      {},
+      {
+        deviceAcquireTimeoutMs: 5_000,
+        openStream: vi.fn((sel, opts) => {
+          const mic = sel.microphoneId ?? "";
+          requestedMics.push(mic);
+          if (mic === "m1") return Promise.resolve(s1);
+          if (mic === "m2") {
+            hungSignal = opts?.signal;
+            markHungStarted();
+            return new Promise<MediaStream>((resolve) => { resolveHung = resolve; });
+          }
+          return Promise.resolve(s3);
+        }),
+      }
+    );
+
+    const j = await mediaCtrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    mediaCtrl.completeJoin(j.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    // 1. Start switch #1 to m2 (hangs forever unless aborted!)
+    const sw1 = mediaCtrl.switchDevices("", "m2", "manual");
+    await hungStarted;
+    expect(mediaCtrl.isSwitchingDevices).toBe(true);
+    expect(hungSignal?.aborted).toBe(false);
+
+    // 2. Start switch #2 to m3 -> MUST abort sw1 synchronously and complete m3 immediately!
+    const sw2 = mediaCtrl.switchDevices("", "m3", "manual");
+    expect(hungSignal?.aborted).toBe(true);
+
+    await Promise.all([sw1, sw2]);
+    expect(requestedMics).toEqual(["m1", "m2", "m3"]);
+    expect(mediaCtrl.stream).toBe(s3);
+    expect(mediaCtrl.isSwitchingDevices).toBe(false);
+    expect(a3.readyState).toBe("live");
+
+    // 3. Hung m2 resolves late -> stopped immediately!
+    resolveHung(sHung);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hungA.readyState).toBe("ended");
+    expect(hungA.stop).toHaveBeenCalledTimes(1);
+
+    mediaCtrl.dispose();
+  });
+
+  it("P2-02 (v0.5.23): device acquisition timeout racing with leaveCall() + rejoin never pollutes the new call", async () => {
+    const a1 = { kind: "audio", id: "a1", readyState: "live", enabled: true, stop: vi.fn(() => { a1.readyState = "ended"; }), getSettings: () => ({ deviceId: "m1" }) };
+    const a2 = { kind: "audio", id: "a2", readyState: "live", enabled: true, stop: vi.fn(() => { a2.readyState = "ended"; }), getSettings: () => ({ deviceId: "m2" }) };
+    const s1 = { id: "s1", getTracks: () => [a1], getAudioTracks: () => [a1], getVideoTracks: () => [] } as unknown as MediaStream;
+    const s2 = { id: "s2", getTracks: () => [a2], getAudioTracks: () => [a2], getVideoTracks: () => [] } as unknown as MediaStream;
+
+    let callCount = 0;
+    const errors: Error[] = [];
+    const mediaCtrl = new CallMediaController(
+      { onError: (e) => errors.push(e) },
+      {
+        deviceAcquireTimeoutMs: 40,
+        openStream: vi.fn(() => {
+          callCount += 1;
+          if (callCount === 1) return Promise.resolve(s1);
+          if (callCount === 2) return new Promise<MediaStream>(() => {}); // Hangs in call #1
+          return Promise.resolve(s2); // Succeeds in call #2
+        }),
+      }
+    );
+
+    const j1 = await mediaCtrl.beginJoin({ cameraId: "", microphoneId: "m1", audioMuted: false, videoMuted: true });
+    mediaCtrl.completeJoin(j1.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    const hungSw = mediaCtrl.switchDevices("", "m-hung", "manual");
+    await Promise.resolve();
+    mediaCtrl.leaveCall();
+    expect(mediaCtrl.isSwitchingDevices).toBe(false);
+
+    // Rejoin call #2 cleanly
+    const j2 = await mediaCtrl.beginJoin({ cameraId: "", microphoneId: "m2", audioMuted: false, videoMuted: true });
+    mediaCtrl.completeJoin(j2.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    await hungSw;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(mediaCtrl.stream).toBe(s2);
+    expect(mediaCtrl.isSwitchingDevices).toBe(false);
+    expect(a2.readyState).toBe("live");
+    expect(errors).toEqual([]);
+
+    mediaCtrl.dispose();
+  });
+
+  it("P2-01 & P2-02 (v0.5.23): multi-event combined state transition stress test (cancel start -> delayed stop -> hung switch timeout -> retry switch -> new recording -> leave/rejoin)", async () => {
+    const makeStream = (id: string) => {
+      const a = { kind: "audio", id: `${id}-a`, readyState: "live", enabled: true, stop: vi.fn(() => { a.readyState = "ended"; }), getSettings: () => ({ deviceId: id }) };
+      return { a, stream: { id, getTracks: () => [a], getAudioTracks: () => [a], getVideoTracks: () => [] } as unknown as MediaStream };
+    };
+    const s1 = makeStream("st1");
+    const s2 = makeStream("st2");
+    const s3 = makeStream("st3");
+    const s4 = makeStream("st4");
+
+    let resolveStart1!: () => void;
+    let resolveStop1!: () => void;
+    let recStartCount = 0;
+    let mediaCtrl!: CallMediaController;
+
+    const recCtrl = new RecordingController(
+      { onRecordingHoldReleased: (key) => mediaCtrl.releaseDeferredStreams(key) },
+      {
+        isNativeRuntime: () => true,
+        canStartCameraRecording: () => !mediaCtrl.isSwitchingDevices,
+        startRecording: () => {
+          recStartCount += 1;
+          if (recStartCount === 1) {
+            return new Promise((resolve) => {
+              resolveStart1 = () =>
+                resolve({
+                  id: "rec-stress-1",
+                  stop: () =>
+                    new Promise((resolveStop) => {
+                      resolveStop1 = () =>
+                        resolveStop({ outcome: "saved", recordingId: "rec-stress-1", location: "/tmp/s1.webm", totalBytes: 512 });
+                    }),
+                });
+            });
+          }
+          return Promise.resolve({
+            id: "rec-stress-2",
+            stop: async () => ({ outcome: "saved", recordingId: "rec-stress-2", location: "/tmp/s2.webm", totalBytes: 1024 }),
+          });
+        },
+      }
+    );
+
+    let openStep = 0;
+    mediaCtrl = new CallMediaController(
+      {
+        onBeforeDeviceSwitch: async (reason, oldStream) => {
+          if (reason !== "manual" && recCtrl.isCameraRecordingLocked) {
+            const g = await recCtrl.abortOrStopForDeviceSwitch({
+              roomId: "r-st",
+              reason,
+              getCallEpoch: () => mediaCtrl.currentEpoch,
+              timeoutMs: 25,
+            });
+            const holdOld = Boolean(!g.allowImmediateTrackDisposal && g.holdKey && (!oldStream || recCtrl.doesHoldReferenceStream(g.holdKey, oldStream)));
+            return { proceed: g.allowDeviceRecovery, deferOldStreamStop: holdOld, ...(holdOld && g.holdKey ? { deferHoldKey: g.holdKey } : {}) };
+          }
+          return { proceed: true, deferOldStreamStop: false };
+        },
+      },
+      {
+        deviceAcquireTimeoutMs: 30,
+        openStream: vi.fn(() => {
+          openStep += 1;
+          if (openStep === 1) return Promise.resolve(s1.stream);
+          if (openStep === 2) return Promise.resolve(s2.stream);
+          if (openStep === 3) return new Promise<MediaStream>(() => {}); // Hung switch!
+          if (openStep === 4) return Promise.resolve(s3.stream);
+          return Promise.resolve(s4.stream);
+        }),
+      }
+    );
+
+    const j1 = await mediaCtrl.beginJoin({ cameraId: "", microphoneId: "st1", audioMuted: false, videoMuted: true });
+    mediaCtrl.completeJoin(j1.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+
+    // Step 1: Recording #1 starts (pending) + USB recovery switches s1 -> s2 (s1 deferred)
+    const pRec1 = recCtrl.toggle({ roomId: "r-st", targetStream: s1.stream, sourceKind: "camera", getCallEpoch: () => mediaCtrl.currentEpoch });
+    await mediaCtrl.switchDevices("", "st2", "auto_track_ended");
+    resolveStart1();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(s1.a.readyState).toBe("live");
+
+    // Step 2: Manual switch hangs & times out -> s2 kept, s1 still held for rec #1, lock clears!
+    await mediaCtrl.switchDevices("", "st-hung", "manual");
+    expect(mediaCtrl.isSwitchingDevices).toBe(false);
+    expect(mediaCtrl.stream).toBe(s2.stream);
+    expect(s1.a.readyState).toBe("live");
+
+    // Step 3: Retry switch succeeds (s2 -> s3) & rec #1 finishes -> s1 freed!
+    await mediaCtrl.switchDevices("", "st3", "manual");
+    expect(mediaCtrl.stream).toBe(s3.stream);
+    expect(s2.a.readyState).toBe("ended");
+    resolveStop1();
+    await pRec1;
+    expect(s1.a.readyState).toBe("ended");
+    expect(mediaCtrl.deferredStreamCount).toBe(0);
+
+    // Step 4: New recording #2 starts & stops cleanly on s3, then leave & rejoin with s4!
+    const r2Start = await recCtrl.toggle({ roomId: "r-st", targetStream: s3.stream, sourceKind: "camera", getCallEpoch: () => mediaCtrl.currentEpoch });
+    expect(r2Start.kind).toBe("started");
+    const r2Stop = await recCtrl.toggle({ roomId: "r-st", targetStream: null, getCallEpoch: () => mediaCtrl.currentEpoch });
+    expect(r2Stop.kind).toBe("stopped");
+
+    mediaCtrl.leaveCall();
+    expect(s3.a.readyState).toBe("ended");
+    const j2 = await mediaCtrl.beginJoin({ cameraId: "", microphoneId: "st4", audioMuted: false, videoMuted: true });
+    mediaCtrl.completeJoin(j2.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
+    expect(mediaCtrl.stream).toBe(s4.stream);
+    expect(mediaCtrl.isSwitchingDevices).toBe(false);
+    expect(s4.a.readyState).toBe("live");
+
+    recCtrl.dispose();
     mediaCtrl.dispose();
   });
 });

@@ -1247,4 +1247,222 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.currentPhase).toBe("idle");
     ctrl.dispose();
   });
+  it("P2-01 (v0.5.23): 2nd abortOrStopForDeviceSwitch during cancelled-start delayed stop returns detached_pending (NEVER releases hold early) and releases hold only when rec.stop() finishes", async () => {
+    let resolveLateStart!: () => void;
+    let resolveLateStop!: () => void;
+    const releasedHolds: string[] = [];
+    const salvageResults: Array<{ outcome: string; totalBytes: number }> = [];
+
+    const ctrl = new RecordingController(
+      {
+        onRecordingHoldReleased: (key) => releasedHolds.push(key),
+        onSalvageResolved: (res) => salvageResults.push({ outcome: res.outcome, totalBytes: res.totalBytes }),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: () =>
+          new Promise((resolve) => {
+            resolveLateStart = () =>
+              resolve({
+                id: "rec-cancel-delayed-stop",
+                stop: () =>
+                  new Promise((resolveStop) => {
+                    resolveLateStop = () =>
+                      resolveStop({
+                        outcome: "saved",
+                        recordingId: "rec-cancel-delayed-stop",
+                        location: "/tmp/rec-cancel-delayed.webm",
+                        totalBytes: 3072,
+                        partial: true,
+                      });
+                  }),
+              });
+          }),
+      }
+    );
+
+    const tA = { kind: "audio", id: "rec-a" } as unknown as MediaStreamTrack;
+    const streamA = { id: "stream-a", getTracks: () => [tA] } as unknown as MediaStream;
+
+    // 1. Start recording (pending in "starting")
+    const startP = ctrl.toggle({ roomId: "r-cds", targetStream: streamA, sourceKind: "camera", getCallEpoch: () => 1 });
+    expect(ctrl.currentPhase).toBe("starting");
+
+    // 2. Recovery #1 cancels start and times out -> detached_pending, hold active
+    const guard1 = await ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-cds",
+      reason: "auto_track_ended",
+      getCallEpoch: () => 1,
+      timeoutMs: 25,
+    });
+    expect(guard1.status).toBe("detached_pending");
+    expect(guard1.allowImmediateTrackDisposal).toBe(false);
+    expect(guard1.holdKey).toBeTruthy();
+    expect(ctrl.findActiveHoldForStream(streamA)).toBe(guard1.holdKey);
+
+    // 3. Late recorder resolves -> enters finalizeCancelledStart() ("stopping", rec.stop() pending)
+    resolveLateStart();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.currentPhase).toBe("stopping");
+
+    // 4. Recovery #2 runs WHILE finalizeCancelledStart() is STILL awaiting rec.stop()!
+    //    MUST return detached_pending, MUST NOT release holdKey, MUST keep findActiveHoldForStream(streamA) intact!
+    const guard2 = await ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-cds",
+      reason: "auto_device_change",
+      getCallEpoch: () => 1,
+      timeoutMs: 25,
+    });
+    expect(guard2.status).toBe("detached_pending");
+    expect(guard2.allowImmediateTrackDisposal).toBe(false);
+    expect(guard2.holdKey).toBe(guard1.holdKey);
+    expect(ctrl.isHoldResolved(guard1.holdKey!)).toBe(false);
+    expect(ctrl.findActiveHoldForStream(streamA)).toBe(guard1.holdKey);
+    expect(releasedHolds).toEqual([]);
+
+    // 5. Delayed rec.stop() finally resolves -> hold releases cleanly & salvage is delivered!
+    resolveLateStop();
+    await startP;
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.isHoldResolved(guard1.holdKey!)).toBe(true);
+    expect(ctrl.findActiveHoldForStream(streamA)).toBeNull();
+    expect(releasedHolds).toEqual([guard1.holdKey]);
+    expect(salvageResults).toEqual([{ outcome: "saved", totalBytes: 3072 }]);
+
+    ctrl.dispose();
+  });
+
+  it("P2-01 (v0.5.23): cancelled-start delayed rec.stop() throwing an error preserves partial-failure notification, transitions to idle, and releases hold without stranding", async () => {
+    let resolveLateStart!: () => void;
+    let rejectLateStop!: (err: Error) => void;
+    const releasedHolds: string[] = [];
+    const salvageResults: Array<{ outcome: string; partial?: boolean; error?: string }> = [];
+
+    const ctrl = new RecordingController(
+      {
+        onRecordingHoldReleased: (key) => releasedHolds.push(key),
+        onSalvageResolved: (res) =>
+          salvageResults.push({ outcome: res.outcome, partial: res.partial, error: res.error }),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: () =>
+          new Promise((resolve) => {
+            resolveLateStart = () =>
+              resolve({
+                id: "rec-cancel-stop-err",
+                stop: () =>
+                  new Promise((_resolve, reject) => {
+                    rejectLateStop = reject;
+                  }),
+              });
+          }),
+      }
+    );
+
+    const streamA = { id: "stream-err", getTracks: () => [] } as unknown as MediaStream;
+    const startP = ctrl.toggle({ roomId: "r-ce", targetStream: streamA, sourceKind: "camera", getCallEpoch: () => 1 });
+    const guard1 = await ctrl.abortOrStopForDeviceSwitch({
+      roomId: "r-ce",
+      reason: "auto_track_ended",
+      getCallEpoch: () => 1,
+      timeoutMs: 25,
+    });
+    expect(guard1.status).toBe("detached_pending");
+
+    resolveLateStart();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.currentPhase).toBe("stopping");
+    expect(releasedHolds).toEqual([]);
+
+    // Delayed stop fails -> MUST emit salvage failure, return to idle, and release hold!
+    rejectLateStop(new Error("Disk write failed during cancelled stop"));
+    await startP;
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.isHoldResolved(guard1.holdKey!)).toBe(true);
+    expect(releasedHolds).toEqual([guard1.holdKey]);
+    expect(salvageResults.length).toBe(1);
+    expect(salvageResults[0].outcome).toBe("failed");
+    expect(salvageResults[0].partial).toBe(true);
+    expect(salvageResults[0].error).toContain("Disk write failed");
+
+    ctrl.dispose();
+  });
+
+  it("P2-01 (v0.5.23): late-finishing cancelled-start stop from epoch #1 NEVER overwrites newer recording epoch #2 state", async () => {
+    let resolveStart1!: () => void;
+    let resolveStop1!: () => void;
+    let startCall = 0;
+    const releasedHolds: string[] = [];
+
+    const ctrl = new RecordingController(
+      { onRecordingHoldReleased: (key) => releasedHolds.push(key) },
+      {
+        isNativeRuntime: () => true,
+        startRecording: () => {
+          startCall += 1;
+          if (startCall === 1) {
+            return new Promise((resolve) => {
+              resolveStart1 = () =>
+                resolve({
+                  id: "rec-ep-1",
+                  stop: () =>
+                    new Promise((resolveStop) => {
+                      resolveStop1 = () =>
+                        resolveStop({
+                          outcome: "saved",
+                          recordingId: "rec-ep-1",
+                          location: "/tmp/ep1.webm",
+                          totalBytes: 1024,
+                        });
+                    }),
+                });
+            });
+          }
+          return Promise.resolve({
+            id: "rec-ep-2",
+            stop: async () => ({
+              outcome: "saved",
+              recordingId: "rec-ep-2",
+              location: "/tmp/ep2.webm",
+              totalBytes: 2048,
+            }),
+          });
+        },
+      }
+    );
+
+    const s1 = { id: "s1", getTracks: () => [] } as unknown as MediaStream;
+    const s2 = { id: "s2", getTracks: () => [] } as unknown as MediaStream;
+
+    // 1. Start recording #1 (pending), then leave call (forceStopDetached advances recordingEpoch -> 2, phase -> idle)
+    const p1 = ctrl.toggle({ roomId: "r1", targetStream: s1, sourceKind: "camera", getCallEpoch: () => 1 });
+    ctrl.forceStopDetached(1000);
+    expect(ctrl.currentPhase).toBe("idle");
+
+    // 2. Start new recording #2 cleanly in call epoch #2
+    await ctrl.toggle({ roomId: "r2", targetStream: s2, sourceKind: "screen", getCallEpoch: () => 2 });
+    expect(ctrl.currentPhase).toBe("recording");
+    expect(ctrl.currentSourceKind).toBe("screen");
+
+    // 3. Old recording #1's start & delayed stop finally settle -> MUST NOT touch recording #2!
+    resolveStart1();
+    await Promise.resolve();
+    await Promise.resolve();
+    resolveStop1();
+    await p1;
+
+    expect(ctrl.currentPhase).toBe("recording");
+    expect(ctrl.currentSourceKind).toBe("screen");
+    expect(ctrl.findActiveHoldForStream(s2)).toBeTruthy();
+    expect(releasedHolds).toContain("rec_epoch_1");
+
+    // Recording #2 still stops normally!
+    const stop2 = await ctrl.toggle({ roomId: "r2", targetStream: null, getCallEpoch: () => 2 });
+    expect(stop2.kind).toBe("stopped");
+    expect(ctrl.currentPhase).toBe("idle");
+    ctrl.dispose();
+  });
 });

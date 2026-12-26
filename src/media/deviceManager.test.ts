@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openCameraMicStream } from "./deviceManager";
+import { MediaAcquireTimeoutError, openCameraMicStream } from "./deviceManager";
 
 function makeTrack(kind: "audio" | "video"): MediaStreamTrack {
   return {
@@ -158,5 +158,56 @@ describe("openCameraMicStream (P2-03 all 4 device combinations)", () => {
     const result = await acquirePromise;
     expect(result).toBeNull();
     expect(videoTrack.stop).toHaveBeenCalledTimes(1);
+  });
+  it("P2-02 (v0.5.23): hung getUserMedia rejects with MediaAcquireTimeoutError after timeoutMs and stops late-resolving tracks", async () => {
+    const lateAudio = makeTrack("audio");
+    const lateVideo = makeTrack("video");
+    let resolveHungGum!: (s: MediaStream) => void;
+
+    setMockGetUserMedia(
+      () =>
+        new Promise<MediaStream>((resolve) => {
+          resolveHungGum = resolve;
+        })
+    );
+
+    await expect(
+      openCameraMicStream({ audioEnabled: true, videoEnabled: true }, { timeoutMs: 30 })
+    ).rejects.toBeInstanceOf(MediaAcquireTimeoutError);
+
+    // Hung browser getUserMedia resolves AFTER timeout -> tracks MUST be stopped immediately!
+    resolveHungGum(makeStream([lateAudio, lateVideo]));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateAudio.stop).toHaveBeenCalledTimes(1);
+    expect(lateVideo.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("P2-02 (v0.5.23): aborting AbortSignal while combined getUserMedia is hung returns null immediately and stops late tracks", async () => {
+    const lateAudio = makeTrack("audio");
+    let resolveHungGum!: (s: MediaStream) => void;
+
+    setMockGetUserMedia(
+      () =>
+        new Promise<MediaStream>((resolve) => {
+          resolveHungGum = resolve;
+        })
+    );
+
+    const abortCtrl = new AbortController();
+    const acquirePromise = openCameraMicStream(
+      { audioEnabled: true, videoEnabled: true },
+      { signal: abortCtrl.signal, timeoutMs: 5_000 }
+    );
+
+    abortCtrl.abort();
+    const res = await acquirePromise;
+    expect(res).toBeNull();
+
+    // Late resolution after abort -> stopped immediately!
+    resolveHungGum(makeStream([lateAudio]));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateAudio.stop).toHaveBeenCalledTimes(1);
   });
 });

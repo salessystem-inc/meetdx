@@ -4,6 +4,24 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.23 (2026-12-26)
+v0.5.22 徹底レビューで指摘された残存 **P2 全 2 件（録画開始キャンセル後の遅延停止処理における保持リース早期解放防止・デバイス取得タイムアウトおよび切替キュー復旧）** を根本修正し、録画開始・録画停止・デバイス取得・デバイス復旧の非同期状態管理を完成させたリリースです。
+
+### P2：録画キャンセル遅延停止の一元管理＆デバイス取得タイムアウト復旧
+- **P2-01 録画開始キャンセル後の遅延停止処理を共通の世代別停止レジストリへ統合 (`src/media/recordingController.ts`)**:
+  - `stopPromisesByEpoch`（録画世代ごとの停止 Promise マップ）を新設し、通常停止・録画開始キャンセル後の遅延停止（`finalizeCancelledStart`）・強制デタッチ停止（`forceStopDetached`）のすべてを単一の終了管理経路へ統合。
+  - `abortOrStopForDeviceSwitch()` の `"stopping"` / `"starting"` 経路で `stopPromisesByEpoch.get(targetEpoch)` を必ず参照し、`pendingStop` が未登録でも `isHoldResolved(holdKey)` が `false` の場合は絶対に `"stopped_saved"` へ誤判定せず `detached_pending`（`allowImmediateTrackDisposal: false`）へ Fail-Closed するよう修正。
+  - 旧録画世代の遅延停止が新しい録画世代の開始後に完了した場合も、`this.getRecordingEpoch() === myRecEpoch` 確認により新録画の状態（`phase` / `activeStopPromise` / `activeSourceKind`）を上書きしないよう保護。
+- **P2-02 `getUserMedia` タイムアウト＆切替キューの即時キャンセル復旧 (`src/media/deviceManager.ts`, `src/media/callMediaController.ts`, `src/i18n/messages.ts`, `src/App.tsx`)**:
+  - `deviceManager.ts` に `MediaAcquireTimeoutError`・`DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS`（10 秒）・`acquireGetUserMediaBounded()` を導入し、すべての `getUserMedia()` 呼び出しを `AbortSignal` とタイムアウトの双方で競合待機（タイムアウト／中断後に遅延解決したストリームの全トラックを即時 `stop()`）。
+  - `CallMediaController` に `invokeOpenStreamBounded()`（`deviceAcquireTimeoutMs`）を導入し、さらに `switchDevices()` 入口で `epochSwitchChain` へ連結する**前**に同期的に `this.epochMediaAbort?.abort()` を発火するよう修正。応答しない `getUserMedia()` があってもタイムアウトで自動復旧（既存ストリーム維持・選択ロールバック・`isSwitchingDevices` 解除・再試行可能な日英エラー通知）でき、後続の新しいデバイス切替要求も先行の停滞を即時キャンセルして即座に実行可能に。
+
+### CI・回帰テスト拡充（代表 OS 計 314 件 / +10 件）
+- **Vitest ユニットテスト（208 件 / +10 件）:**
+  - `recordingController.test.ts`（+3 件）：録画開始キャンセル後の遅延停止中の 2 回目復旧保護、遅延停止例外時の状態・リース整合、旧録画遅延停止による新録画世代の非上書き。
+  - `deviceManager.test.ts`（+2 件）：応答しない `getUserMedia` の `MediaAcquireTimeoutError`＆遅延トラック停止、複合 `getUserMedia` 保留中の `AbortSignal` 即時中断＆遅延トラック停止。
+  - `callMediaController.test.ts`（+5 件）：録画開始キャンセル遅延停止＋2 回連続復旧の結合テスト（A 維持・中間 B 解放・完了後 A 解放）、`openStream` タイムアウト時の既存ストリーム維持＆録画再開可能化＆遅延トラック停止、停滞中切替への新規切替即時割り込み、タイムアウトと退室・再入室の競合隔離、複合非同期状態遷移ストレステスト。
+
 ## v0.5.22 (2026-12-26)
 - **`CallMediaController.leaveCall()` での `isSwitchingDevices` 即時リセット漏れを修正 (`src/media/callMediaController.ts`)**: `resetSwitchingDevicesState()` が `beginJoin()` と `dispose()` のみに入っており `leaveCall()` 内で呼ばれていなかった不具合を修正し、デバイス切替中の退室直後に `isSwitchingDevices` が即座に `false` へ戻るよう解消。
 

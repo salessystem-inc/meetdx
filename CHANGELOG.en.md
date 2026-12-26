@@ -4,6 +4,16 @@
 
 # Changelog
 
+## v0.5.23 (2026-12-26)
+Completed v0.5 async state management for recording and device recovery by resolving both remaining P2 issues from the v0.5.22 review (unified epoch-keyed stop tracking for cancelled starts & bounded `getUserMedia` timeout with immediate switch-queue recovery).
+
+### P2 Unified Cancelled-Start Stop Tracking & Bounded Device Acquisition Timeout
+- **P2-01 Prevent premature lease release during cancelled-start delayed stop (`src/media/recordingController.ts`)**: Added `stopPromisesByEpoch` unifying normal stop, `finalizeCancelledStart()`, and `forceStopDetached()`. `abortOrStopForDeviceSwitch()` now resolves `stopPromisesByEpoch.get(targetEpoch) ?? this.activeStopPromise`, never treats a missing handle as `"stopped_saved"` while `isHoldResolved(holdKey)` is false (failing closed to `"detached_pending"`), and guards all state transitions by `this.getRecordingEpoch() === myRecEpoch` so a late old stop never overwrites a newer recording.
+- **P2-02 Bounded device acquisition timeout & immediate switch-queue preemption (`src/media/deviceManager.ts`, `src/media/callMediaController.ts`, `src/i18n/messages.ts`, `src/App.tsx`)**: Added `MediaAcquireTimeoutError`, `DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS` (10s), and `acquireGetUserMediaBounded()` in `deviceManager.ts` plus `invokeOpenStreamBounded()` in `CallMediaController` (immediately stopping any late-resolving tracks after abort or timeout). Invoked `this.epochMediaAbort?.abort()` synchronously at the start of `switchDevices()` BEFORE chaining onto `epochSwitchChain`, unblocking superseding switches immediately, preserving the existing stream on timeout, clearing `isSwitchingDevices` so recording resumes cleanly, and notifying the user with a localized retryable error message.
+
+### CI & Regression Tests (314 Representative-OS Tests / +10)
+- **Vitest unit tests (208 / +10)**: Added 3 tests in `recordingController.test.ts` (2nd recovery during cancelled-start delayed stop, delayed stop exception cleanup, old epoch not overwriting new epoch), 2 tests in `deviceManager.test.ts` (`getUserMedia` timeout + late-track stop, combined abort + late-track stop), and 5 tests in `callMediaController.test.ts` (combined cancelled-start 2-recovery hold test, hung `openStream` timeout + recording unlock + late-track stop, superseding switch preempting hung switch, timeout racing with leave/rejoin, full multi-event async state-transition stress test).
+
 ## v0.5.22 (2026-12-26)
 - **Reset `isSwitchingDevices` immediately inside `CallMediaController.leaveCall()` (`src/media/callMediaController.ts`)**: Added `this.resetSwitchingDevicesState()` inside `leaveCall()` (in addition to `beginJoin()` and `dispose()`) so leaving a call during an in-flight device switch clears the recording-start lock immediately.
 

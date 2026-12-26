@@ -12,9 +12,26 @@ export interface CameraMicSelection {
   videoEnabled: boolean;
 }
 
+export const DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS = 10_000;
+
+export class MediaAcquireTimeoutError extends Error {
+  public readonly timeoutMs: number;
+
+  constructor(timeoutMs: number, message?: string) {
+    super(
+      message ??
+        `Camera/microphone acquisition timed out after ${timeoutMs}ms. Please check device permissions and retry.`
+    );
+    this.name = "MediaAcquireTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export interface OpenMediaOptions {
   signal?: AbortSignal;
   onPartialStream?: (stream: MediaStream) => void;
+  /** Maximum wait time (ms) for getUserMedia() before aborting and allowing retry */
+  timeoutMs?: number;
 }
 
 export async function enumerateAvDevices(): Promise<MediaDeviceList> {
@@ -70,27 +87,115 @@ function stopStreamQuietly(stream: MediaStream | null | undefined): void {
   }
 }
 
+/**
+ * P2-02 (v0.5.23): Races `navigator.mediaDevices.getUserMedia()` against BOTH
+ * `AbortSignal` cancellation AND a hard `timeoutMs` ceiling.
+ * If the browser promise eventually resolves AFTER abort or timeout, immediately
+ * stops all tracks on the late-arriving stream to prevent hardware/camera leaks.
+ */
+function acquireGetUserMediaBounded(
+  constraints: MediaStreamConstraints,
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS
+): Promise<MediaStream | null> {
+  if (signal?.aborted) {
+    return Promise.resolve(null);
+  }
+  const effectiveTimeoutMs = Math.max(20, timeoutMs);
+
+  return new Promise<MediaStream | null>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(null);
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new MediaAcquireTimeoutError(effectiveTimeoutMs));
+    }, effectiveTimeoutMs);
+
+    let gumPromise: Promise<MediaStream>;
+    try {
+      gumPromise = navigator.mediaDevices.getUserMedia(constraints);
+    } catch (syncErr) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(syncErr);
+      }
+      return;
+    }
+
+    gumPromise.then(
+      (stream) => {
+        if (settled || signal?.aborted) {
+          stopStreamQuietly(stream);
+          if (!settled) {
+            settled = true;
+            cleanup();
+            resolve(null);
+          }
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(stream);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
 async function tryAcquireSingleKind(
   kind: "audio" | "video",
-  specificDeviceId?: string,
-  signal?: AbortSignal
+  specificDeviceId: string | undefined,
+  signal: AbortSignal | undefined,
+  timeoutMs: number
 ): Promise<MediaStream | null> {
   if (signal?.aborted) {
     return null;
   }
-  const gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   const primaryConstraint =
     kind === "audio"
       ? { audio: buildAudioConstraint(specificDeviceId), video: false }
       : { audio: false, video: buildVideoConstraint(specificDeviceId) };
   try {
-    const st = await gum(primaryConstraint);
-    if (signal?.aborted) {
+    const st = await acquireGetUserMediaBounded(primaryConstraint, signal, timeoutMs);
+    if (!st || signal?.aborted) {
       stopStreamQuietly(st);
       return null;
     }
     return st;
-  } catch {
+  } catch (err) {
+    if (err instanceof MediaAcquireTimeoutError) {
+      throw err;
+    }
     if (!specificDeviceId || signal?.aborted) {
       return null;
     }
@@ -100,51 +205,63 @@ async function tryAcquireSingleKind(
         ? { audio: buildAudioConstraint(undefined), video: false }
         : { audio: false, video: buildVideoConstraint(undefined) };
     try {
-      const st = await gum(defaultConstraint);
-      if (signal?.aborted) {
+      const st = await acquireGetUserMediaBounded(defaultConstraint, signal, timeoutMs);
+      if (!st || signal?.aborted) {
         stopStreamQuietly(st);
         return null;
       }
       return st;
-    } catch {
+    } catch (fallbackErr) {
+      if (fallbackErr instanceof MediaAcquireTimeoutError) {
+        throw fallbackErr;
+      }
       return null;
     }
   }
 }
 
 /**
- * P2-03 & P2-06 (v0.2.24): Full fallback matrix with AbortSignal cancellation:
- *   1) Camera + Microphone (single combined request)
- *   2) Microphone only (camera missing/busy/denied)
- *   3) Camera only (microphone missing/busy/denied)
- *   4) Neither (returns null for listen-only mode)
- * If cancelled mid-fallback (e.g. audio acquired while video permission is pending),
- * the already-acquired partial stream is stopped immediately on abort.
+ * P2-03 & P2-06 (v0.2.24) + P2-02 (v0.5.23): Full fallback matrix with AbortSignal
+ * cancellation and bounded timeout protection:
+ *   1. Camera + Microphone (single combined request)
+ *   2. Microphone only (camera missing/busy/denied)
+ *   3. Camera only (microphone missing/busy/denied)
+ *   4. Neither (returns null for listen-only mode)
+ * If getUserMedia() hangs past `timeoutMs`, throws `MediaAcquireTimeoutError` and
+ * automatically stops any late-arriving streams.
  */
 export async function openCameraMicStream(
   sel: Partial<CameraMicSelection>,
   options?: OpenMediaOptions
 ): Promise<MediaStream | null> {
   const signal = options?.signal;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS;
   if (!navigator.mediaDevices?.getUserMedia || signal?.aborted) {
     return null;
   }
 
   let stream: MediaStream | null = null;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: buildAudioConstraint(sel.microphoneId),
-      video: buildVideoConstraint(sel.cameraId),
-    });
-    if (signal?.aborted) {
+    stream = await acquireGetUserMediaBounded(
+      {
+        audio: buildAudioConstraint(sel.microphoneId),
+        video: buildVideoConstraint(sel.cameraId),
+      },
+      signal,
+      timeoutMs
+    );
+    if (!stream || signal?.aborted) {
       stopStreamQuietly(stream);
       return null;
     }
-  } catch {
+  } catch (primaryErr) {
+    if (primaryErr instanceof MediaAcquireTimeoutError) {
+      throw primaryErr;
+    }
     if (signal?.aborted) {
       return null;
     }
-    const audioStream = await tryAcquireSingleKind("audio", sel.microphoneId, signal);
+    const audioStream = await tryAcquireSingleKind("audio", sel.microphoneId, signal, timeoutMs);
     if (signal?.aborted) {
       stopStreamQuietly(audioStream);
       return null;
@@ -167,7 +284,13 @@ export async function openCameraMicStream(
 
     let videoStream: MediaStream | null = null;
     try {
-      videoStream = await tryAcquireSingleKind("video", sel.cameraId, signal);
+      videoStream = await tryAcquireSingleKind("video", sel.cameraId, signal, timeoutMs);
+    } catch (videoErr) {
+      if (videoErr instanceof MediaAcquireTimeoutError) {
+        stopStreamQuietly(audioStream);
+        throw videoErr;
+      }
+      videoStream = null;
     } finally {
       if (signal && onAbortPartial) {
         signal.removeEventListener("abort", onAbortPartial);

@@ -56,6 +56,7 @@ import {
   applySpeakerDevice,
   createMicLevelMonitor,
   enumerateAvDevices,
+  MediaAcquireTimeoutError,
   type MediaDeviceList,
 } from "./media/deviceManager";
 import { createPageLeaveHandlers } from "./media/pageLeaveGuard";
@@ -580,7 +581,12 @@ export const App: React.FC = () => {
         });
         return safe ?? new MediaStream(rawStream.getAudioTracks());
       },
-      onError: (err) => setError(err.message),
+      onError: (err) =>
+        setError(
+          err instanceof MediaAcquireTimeoutError
+            ? translate(detectInitialLocale(), "deviceAcquireTimeoutError")
+            : err.message
+        ),
     });
   }
 
