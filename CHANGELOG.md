@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.7 (2026-12-27)
+- **TypeScript テスト型チェックエラー（TS2322 / TS6133）の修正 (`src/collab/collaboration.test.ts`)**: `makePair()` の `onBroadcast` コールバックが `Array.push` の戻り値（`number`）を返していた 2 箇所を `{ ...push(w); return true; }` へ修正し、P1-01 テスト内の未使用変数 `engB` を削除。
+
 ## v0.7.6 (2026-12-27)
 **v0.7.6 Collaboration Stability** — v0.7.5 徹底レビューで指摘された **P1 全 2 件・P2 全 8 件（計 10 件）** をすべて根本修正し、共同編集プロトコル・録画認可・全参加者合成・リモート音声検出を安定化しました。
 

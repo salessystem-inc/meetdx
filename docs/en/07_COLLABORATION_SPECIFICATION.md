@@ -1,6 +1,6 @@
-# MeetDX v0.7.6 Collaboration & Local Composite Recording Specification
+# MeetDX v0.7.7 Collaboration & Local Composite Recording Specification
 
-**Target Version:** MeetDX v0.7.6
+**Target Version:** MeetDX v0.7.7
 **Architecture:** Preserves MeetDX's zero-cloud, self-hosted PHP/SQLite signaling + WebRTC P2P design across all 26 Collaboration requirements without adding any external sync service or Node.js daemon.
 
 ---
@@ -38,7 +38,7 @@
 
 ---
 
-## 5. v0.7.6 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
+## 5. v0.7.7 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
 
 * **P1-01 (Strict Board Authorization):** Separated `board_replace` (`importJsonString`, requiring `canPeerClearAll`) from `snapshot_state` / `snapshot_chunk`; receivers reject unsolicited snapshots and all state updates from drawing-restricted peers.
 * **P1-02 (Server-First Recording Auth & Mid-Call Revocation Stop):** `toggleRecording()` awaits server `setRecordingStatus(true)` before starting local recording, auto-stops & saves safely on permission revocation or auth-lease suspension, and clears `active-recorders-banner` on all stop paths.

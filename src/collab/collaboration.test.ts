@@ -38,7 +38,7 @@ function makePair(opts?: {
     localDisplayName: "Alice",
     canPeerAnnotate: (pid) => (pid === "peer-a" ? (opts?.canAnnotateA ?? true) : (opts?.canAnnotateB ?? true)),
     canPeerClearAll: (pid) => (pid === "peer-a" ? (opts?.canClearA ?? true) : (opts?.canClearB ?? false)),
-    onBroadcast: (w) => wireFromA.push(w),
+    onBroadcast: (w) => { wireFromA.push(w); return true; },
   });
 
   const engB = new CollabBoardEngine({
@@ -48,7 +48,7 @@ function makePair(opts?: {
     localDisplayName: "Bob",
     canPeerAnnotate: (pid) => (pid === "peer-a" ? (opts?.canAnnotateA ?? true) : (opts?.canAnnotateB ?? true)),
     canPeerClearAll: (pid) => (pid === "peer-a" ? (opts?.canClearA ?? true) : (opts?.canClearB ?? false)),
-    onBroadcast: (w) => wireFromB.push(w),
+    onBroadcast: (w) => { wireFromB.push(w); return true; },
   });
 
   const flush = () => {
@@ -460,7 +460,7 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(onChange).toHaveBeenCalledTimes(1);
   });
   it("P1-01 (v0.7.6): drawing-banned peer CANNOT alter or wipe board via snapshot_state, snapshot_chunk, board_replace, or importJsonString", () => {
-    const { engA, engB, flush } = makePair({ canAnnotateA: true, canClearA: true, canAnnotateB: false, canClearB: false });
+    const { engA, flush } = makePair({ canAnnotateA: true, canClearA: true, canAnnotateB: false, canClearB: false });
     engA.addLocalShape({ tool: "pen", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.2, y: 0.2 }] });
     flush();
     expect(engA.getVisibleShapes()).toHaveLength(1);

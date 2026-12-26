@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.7 (2026-12-27)
+- **Fix TypeScript test typecheck errors (TS2322 / TS6133) (`src/collab/collaboration.test.ts`)**: Updated `makePair()` `onBroadcast` callbacks to return `true` instead of `Array.push()`'s `number`, and removed unused `engB` destructuring in the P1-01 test.
+
 ## v0.7.6 (2026-12-27)
 **v0.7.6 Collaboration Stability** — Resolved all **2 P1 and 8 P2 findings** from the v0.7.5 thorough review across collaborative board sync, recording authorization, composite layout, remote active-speaker detection, and multi-screen annotations.
 
