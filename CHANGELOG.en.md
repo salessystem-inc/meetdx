@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.25 (2026-12-26)
+- **Make leave/rejoin timeout race test deterministic (`src/media/callMediaController.test.ts`)**: Routed mock `openStream` by `sel.microphoneId` and awaited an explicit `hungStarted` promise before calling `leaveCall()`, preventing `leaveCall()` from firing before `"m-hung"` entered `openStream`.
+
 ## v0.5.24 (2026-12-26)
 - **Fix variable typo (TS2304) in `CallMediaController.requestLobbyPreview()` (`src/media/callMediaController.ts`)**: Replaced undefined `mySeq` with `myLobbySeq` in the lobby preview error handler.
 

@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.25 (2026-12-26)
+- **デバイス取得タイムアウト×退室・再入室テストの非同期同期を決定論化 (`src/media/callMediaController.test.ts`)**: `await Promise.resolve()` 1 回では `m-hung` の `openStream` 到達前に `leaveCall()` が走って再入室側の `m2` がタイムアウト用ブランチを踏んでいたため、`sel.microphoneId` 分岐と明示的な `await hungStarted` 待機へ修正。
+
 ## v0.5.24 (2026-12-26)
 - **`CallMediaController.requestLobbyPreview()` の変数名タイポ（TS2304）を修正 (`src/media/callMediaController.ts`)**: ロビープレビュー取得エラー時の世代照合で未定義識別子 `mySeq` を参照していた箇所を正しい `myLobbySeq` へ修正。
 

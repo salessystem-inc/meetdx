@@ -8,7 +8,7 @@
 
 MeetDX は GitHub Actions（`.github/workflows/ci.yml`）の 10 ジョブで以下を毎コミット自動検証します。
 
-| テストスイート | コマンド | 件数（v0.5.24） |
+| テストスイート | コマンド | 件数（v0.5.25） |
 | :--- | :--- | :--- |
 | **Rust Core (`meetdx-core`)** | `cargo test -p meetdx-core --all-features` | 5 件（3 OS 実行） |
 | **Rust Tauri (`src-tauri`)** | `cargo test --manifest-path src-tauri/Cargo.toml --lib` | 36 件（3 OS 実行） |
@@ -41,12 +41,12 @@ push_to_github.bat --push-only   --no-pause   & rem [2] ソース更新・CI 確
 
 実行フロー（自動処理）:
 
-1. `package.json` からバージョン（例: `0.5.24`）を自動取得し、4 マニフェスト（`package.json`・`src-tauri/tauri.conf.json`・`src-tauri/Cargo.toml`・`crates/meetdx-core/Cargo.toml`）・日英 `README`・日英 `CHANGELOG`・配布ファイル名の整合性を検証。
+1. `package.json` からバージョン（例: `0.5.25`）を自動取得し、4 マニフェスト（`package.json`・`src-tauri/tauri.conf.json`・`src-tauri/Cargo.toml`・`crates/meetdx-core/Cargo.toml`）・日英 `README`・日英 `CHANGELOG`・配布ファイル名の整合性を検証。
 2. 新規解凍ディレクトリ（`.git` なし）でも `origin/main` の履歴へ安全に接続（`--force` 不使用・履歴保持）。
 3. 秘密情報・`server-php/config.php`・SQLite DB・録画ファイル・証明書・トークンがコミット対象に含まれていないことを検証。
 4. 実行前サマリー（対象リポジトリ・ブランチ・バージョン・コミットメッセージ・変更ファイル）を表示し、既存公開済みリリースの上書きを防止。
-5. `Release MeetDX v0.5.24` でコミット・`main` へプッシュし、プッシュしたコミット SHA の `ci.yml` 全 10 ジョブの成功を確認。
-6. モード `[1]` の場合、注釈付きタグ（`v0.5.24`）を作成・プッシュ（既存タグの削除・再作成は禁止）し、`release.yml` の進行状況と最終的な Releases URL を表示（途中で BAT を閉じても GitHub Actions 側は継続実行されます）。
+5. `Release MeetDX v0.5.25` でコミット・`main` へプッシュし、プッシュしたコミット SHA の `ci.yml` 全 10 ジョブの成功を確認。
+6. モード `[1]` の場合、注釈付きタグ（`v0.5.25`）を作成・プッシュ（既存タグの削除・再作成は禁止）し、`release.yml` の進行状況と最終的な Releases URL を表示（途中で BAT を閉じても GitHub Actions 側は継続実行されます）。
 
 ### `release.yml` の安全設計と配布物
 
@@ -78,7 +78,7 @@ push_to_github.bat --push-only   --no-pause   & rem [2] ソース更新・CI 確
 
 ## 4. Web サーバー（Plesk / Apache / Nginx）への運用設置
 
-1. [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) から `MeetDX-Web-FTP-v0.5.24.zip` をダウンロードして解凍し、`meetdx-web/` の中身を公開ディレクトリへアップロードします。
+1. [GitHub Releases](https://github.com/salessystem-inc/meetdx/releases) から `MeetDX-Web-FTP-v0.5.25.zip` をダウンロードして解凍し、`meetdx-web/` の中身を公開ディレクトリへアップロードします。
 2. 既定では `DOCUMENT_ROOT` の 1 階層上に `meetdx-data/<instance_id>/meetdx.sqlite` が自動作成されます。
 3. 公開ディレクトリ外への書き込みが制限された共有サーバーでやむを得ず `data/` を使用する場合のみ、`config.php` で以下を明示設定します（既定では fail-closed 拒否されます）。
    ```php

@@ -1591,16 +1591,23 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     const s1 = { id: "s1", getTracks: () => [a1], getAudioTracks: () => [a1], getVideoTracks: () => [] } as unknown as MediaStream;
     const s2 = { id: "s2", getTracks: () => [a2], getAudioTracks: () => [a2], getVideoTracks: () => [] } as unknown as MediaStream;
 
+    let markHungStarted!: () => void;
+    const hungStarted = new Promise<void>((resolve) => {
+      markHungStarted = resolve;
+    });
     let callCount = 0;
     const errors: Error[] = [];
     const mediaCtrl = new CallMediaController(
       { onError: (e) => errors.push(e) },
       {
         deviceAcquireTimeoutMs: 40,
-        openStream: vi.fn(() => {
+        openStream: vi.fn((sel) => {
           callCount += 1;
-          if (callCount === 1) return Promise.resolve(s1);
-          if (callCount === 2) return new Promise<MediaStream>(() => {}); // Hangs in call #1
+          if (sel.microphoneId === "m-hung") {
+            markHungStarted();
+            return new Promise<MediaStream>(() => {}); // Hangs in call #1
+          }
+          if (sel.microphoneId === "m1") return Promise.resolve(s1);
           return Promise.resolve(s2); // Succeeds in call #2
         }),
       }
@@ -1610,7 +1617,9 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     mediaCtrl.completeJoin(j1.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() });
 
     const hungSw = mediaCtrl.switchDevices("", "m-hung", "manual");
-    await Promise.resolve();
+    await hungStarted;
+    expect(mediaCtrl.isSwitchingDevices).toBe(true);
+
     mediaCtrl.leaveCall();
     expect(mediaCtrl.isSwitchingDevices).toBe(false);
 
@@ -1620,6 +1629,7 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
 
     await hungSw;
     await new Promise((r) => setTimeout(r, 60));
+    expect(callCount).toBe(3);
     expect(mediaCtrl.stream).toBe(s2);
     expect(mediaCtrl.isSwitchingDevices).toBe(false);
     expect(a2.readyState).toBe("live");
