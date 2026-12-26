@@ -1,6 +1,6 @@
-# MeetDX v0.6.7 Meeting Control Specification
+# MeetDX v0.6.8 Meeting Control Specification
 
-* **Version:** `v0.6.7`
+* **Version:** `v0.6.8`
 * **Last Updated:** 2026-12-26
 * **Distribution:** Free MIT-licensed OSS (self-hosted PHP 8.2+ / SQLite WAL / WebRTC P2P; zero external services required)
 
@@ -8,7 +8,7 @@
 
 ## 1. Overview & Design Principles
 
-MeetDX v0.6.7 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
+MeetDX v0.6.8 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
 
 1. **Server-Authoritative Security:** Roles, waiting-room admission, and moderation policies are validated exclusively on the PHP/SQLite server with a monotonically increasing `meeting_policy_revision`.
 2. **Consent-First Privacy:** Hosts and Co-hosts never forcibly turn on a participant's microphone or camera. Unmute and camera activation are sent as consent prompts requiring explicit user approval.
@@ -68,7 +68,7 @@ Because MeetDX uses WebRTC P2P media without mandatory server media decryption, 
 
 ---
 
-## 7. v0.6.7 Authorization Lease & State Hardening (P1-01 / P2-01..P2-06)
+## 7. v0.6.8 Authorization Lease & State Hardening (P1-01 / P2-01..P2-06)
 
 * **Authorization Lease & Fail-Closed P2P Suspension (P1-01):** Each session tracks an authenticated server authorization lease (`auth_lease_ttl_sec`, default 25s). If the control server remains unreachable past the lease TTL, `MeetClient` fails closed by closing active `PeerConnection`s / DataChannels and blocking chat/media until re-verified by the server, reconnecting strictly to currently authorized peers on recovery.
 * **Atomic Revision-Gated Snapshots (P2-01):** Join, leave, and stale peer cleanup all increment `rooms.meeting_policy_revision`. Server reads execute within a single SQLite `BEGIN DEFERRED` snapshot transaction, and clients validate revision monotonicity strictly *before* mutating `peerSnapshotsById`, `roomLocked`, or `reconcileRoomPeers()`.
@@ -76,3 +76,14 @@ Because MeetDX uses WebRTC P2P media without mandatory server media decryption, 
 * **Protocol Capability Check & Receiver-Side Media Enforcement (P2-03):** Enforces `meeting_control_version >= 2` (`426 CLIENT_UPGRADE_REQUIRED`) on strict/moderated rooms and disables unauthorized remote audio, camera, and screen-share tracks on the receiving client (while honestly documenting P2P limits against modified clients / OS capture).
 * **Fault-Tolerant Waiting-Room Handoff & Idempotent Redemption (P2-04 / P2-05):** `MOVED_TO_WAITING_ROOM` is handled across all authenticated APIs and stays idempotently re-fetchable until acknowledged via `waiting_status` / `ack_waiting_handoff`. `redeem_admission` accepts an `idempotency_key` for safe dropped-response recovery and releases unacknowledged peer slots on `cancel_join`.
 * **Expiring Private Host Recovery Token (P2-06):** `transfer_host` and co-host auto-promotion invalidate the old `host_secret_hash` and issue a private 1-hour rotating `host_recovery_token` strictly to the new host (never visible to other participants).
+
+
+---
+
+## 8. v0.6.8 Final Hardening (P2-01..P2-06)
+
+* **Lease Renewal Ordering & Freshness (P2-01):** `MeetClient.applyAuthoritativeRoomState()` verifies session epoch, local peer membership, and policy revision monotonicity *before* calling `recordServerAuthorization()` anchored to request start time, ensuring stale, `0`/missing-revision, or prior-session responses never renew or lift `authLeaseSuspended`.
+* **Generation-Scoped Compound Media Enforcement (P2-02):** `enforceReceiverMediaForPeer()` removes stream-count and receive-order heuristics in favor of per-peer, per-connection-generation stream tracking with an at-most-1-screen / at-most-1-camera slot rule, supporting single-stream screen-share-only participants while blocking multi-stream `stream_meta` spoofing and stale-generation metadata. **Known P2P Limitation:** An honest receiver cannot cryptographically distinguish a modified sender piping camera pixels into an authorized screen-share track; combine with Closed Intranet Mode, Forced TURN, and managed endpoints where required.
+* **Strict Protocol Compatibility & Mid-Call Re-Evaluation (P2-03):** Moderated or strict meetings reject both omitted `client_capabilities` and `v1` declarations with `426 CLIENT_UPGRADE_REQUIRED` (plain unmoderated rooms retain legacy compatibility) and re-evaluate existing peers if security is tightened mid-call. Client version reporting is for compatibility governance, distinct from cryptographic client attestation.
+* **Dropped-Response Recovery & Host Recovery Code UX (P2-04 / P2-05):** Waiting-room polling automatically retries unacknowledged `redeemed` (`redeem_recoverable: true`) admissions using the same `idempotency_key`. Hosts can reveal/copy their private recovery code in the Security modal and enter it in the Lobby after an app restart (never added to invite URLs or plaintext localStorage; wiped on demotion or room change; idempotent via `recovery_idempotency_key`).
+* **Zero-Skip Forced-TURN E2E Gate (P2-06):** Unified `MEETDX_E2E_COTURN_ENABLED` and added a CI JSON report audit that fails the workflow if any mandatory E2E test is skipped.

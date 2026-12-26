@@ -65,7 +65,8 @@ try {
                 passcode: isset($body['passcode']) ? (string) $body['passcode'] : null,
                 hostSecret: isset($body['host_secret']) ? (string) $body['host_secret'] : null,
                 now: null,
-                clientCapabilities: is_array($body['client_capabilities'] ?? null) ? $body['client_capabilities'] : null
+                clientCapabilities: is_array($body['client_capabilities'] ?? null) ? $body['client_capabilities'] : null,
+                recoveryIdempotencyKey: isset($body['recovery_idempotency_key']) ? (string) $body['recovery_idempotency_key'] : null
             );
             meetdx_json_response($res);
 

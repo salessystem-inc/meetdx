@@ -81,7 +81,7 @@ export type TriPermissionScope = "all" | "host_cohost" | "host_only";
 export type ChatPermissionScope = "all" | "host_cohost" | "host_only" | "disabled";
 export type AudioModerationState = "normal" | "muted_by_host" | "unmute_requested";
 export type MeetingStatus = "active" | "ended";
-export type WaitingAdmissionStatus = "waiting" | "approved" | "rejected" | "expired" | "cancelled" | "ended" | "admitted";
+export type WaitingAdmissionStatus = "waiting" | "approved" | "redeemed" | "rejected" | "expired" | "cancelled" | "ended" | "admitted";
 export type NegotiationRole = "polite" | "impolite";
 export type PollCadence = "fast_signaling" | "idle_heartbeat";
 export type StreamKind = "camera" | "screen";
@@ -90,6 +90,7 @@ export type SessionTerminationReason =
   | "room_closed"
   | "meeting_ended"
   | "moved_to_waiting_room"
+  | "client_upgrade_required"
   | "unauthorized"
   | "policy_changed";
 
@@ -345,6 +346,7 @@ export interface WaitingStatusResponse {
   request_id: string;
   display_name?: string;
   admission_status: WaitingAdmissionStatus;
+  redeem_recoverable?: boolean;
   reason?: string | null;
   admission_expires_at?: number | null;
   poll_interval_ms?: number;

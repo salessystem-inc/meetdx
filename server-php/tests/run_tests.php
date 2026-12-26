@@ -2645,11 +2645,11 @@ run_test('v0.6.0 Waiting Room isolates waiting_token from meeting APIs and enfor
     $room = $svc->createRoom('Waiting Room Test', null, 8, null, 1000, ['waiting_room_enabled' => true]);
     assert_true($room['waiting_room_enabled'] === true, 'waiting_room_enabled returned true');
 
-    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 1001);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 1001, ['meeting_control_version' => 2]);
     assert_same('host', $host['role'], 'host admitted immediately');
     assert_same('admitted', $host['admission_status'], 'host admission_status is admitted');
 
-    $wait = $svc->requestJoin($room['room_id'], 'GuestA', null, null, 1002);
+    $wait = $svc->requestJoin($room['room_id'], 'GuestA', null, null, 1002, ['meeting_control_version' => 2]);
     assert_same('waiting', $wait['admission_status'], 'guest enters waiting room');
     assert_true(!isset($wait['peers']), 'waiting response leaks zero peers');
     assert_true(!isset($wait['ice_servers']), 'waiting response leaks zero ICE/TURN credentials');
@@ -2671,7 +2671,7 @@ run_test('v0.6.0 Waiting Room isolates waiting_token from meeting APIs and enfor
 
     $earlyFailed = false;
     try {
-        $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 1004);
+        $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 1004, null, ['meeting_control_version' => 2]);
     } catch (ApiException $e) {
         $earlyFailed = $e->errorCode === 'WAITING_FOR_ADMISSION';
     }
@@ -2684,13 +2684,13 @@ run_test('v0.6.0 Waiting Room isolates waiting_token from meeting APIs and enfor
     $st = $svc->waitingStatus($room['room_id'], $wait['request_id'], $wait['waiting_token'], 1007);
     assert_same('approved', $st['admission_status'], 'waiting_status reports approved');
 
-    $admitted = $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 1008);
+    $admitted = $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 1008, null, ['meeting_control_version' => 2]);
     assert_same('participant', $admitted['role'], 'redeemed guest is participant');
     assert_same(2, count($admitted['peers']), 'redeemed guest sees 2 admitted peers');
 
     $replayBlocked = false;
     try {
-        $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 1009);
+        $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 1009, null, ['meeting_control_version' => 2]);
     } catch (ApiException $e) {
         $replayBlocked = in_array($e->errorCode, ['UNAUTHORIZED', 'ADMISSION_EXPIRED'], true);
     }
@@ -2700,9 +2700,9 @@ run_test('v0.6.0 Waiting Room isolates waiting_token from meeting APIs and enfor
 run_test('v0.6.0 Waiting Room enforces deny, max_peers cap on approve_all, lock override, and approval expiry', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Cap Room', null, 2, null, 2000, ['waiting_room_enabled' => true]);
-    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 2001);
-    $w1 = $svc->requestJoin($room['room_id'], 'W1', null, null, 2002);
-    $w2 = $svc->requestJoin($room['room_id'], 'W2', null, null, 2003);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 2001, ['meeting_control_version' => 2]);
+    $w1 = $svc->requestJoin($room['room_id'], 'W1', null, null, 2002, ['meeting_control_version' => 2]);
+    $w2 = $svc->requestJoin($room['room_id'], 'W2', null, null, 2003, ['meeting_control_version' => 2]);
 
     $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'lock', null, 2004);
     $lockBlocked = false;
@@ -2722,7 +2722,7 @@ run_test('v0.6.0 Waiting Room enforces deny, max_peers cap on approve_all, lock 
 
     $expFailed = false;
     try {
-        $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 2070);
+        $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 2070, null, ['meeting_control_version' => 2]);
     } catch (ApiException $e) {
         $expFailed = $e->errorCode === 'ADMISSION_EXPIRED';
     }
@@ -2732,10 +2732,10 @@ run_test('v0.6.0 Waiting Room enforces deny, max_peers cap on approve_all, lock 
 run_test('v0.6.0 Co-host RBAC allows moderating participants while blocking Host/Co-host moderation and host-only commands', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('RBAC Room', null, 8, null, 3000, ['waiting_room_enabled' => false]);
-    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 3001);
-    $co1  = $svc->joinRoom($room['room_id'], 'Co1', null, null, 3002);
-    $co2  = $svc->joinRoom($room['room_id'], 'Co2', null, null, 3003);
-    $p1   = $svc->joinRoom($room['room_id'], 'Part1', null, null, 3004);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 3001, ['meeting_control_version' => 2]);
+    $co1  = $svc->joinRoom($room['room_id'], 'Co1', null, null, 3002, ['meeting_control_version' => 2]);
+    $co2  = $svc->joinRoom($room['room_id'], 'Co2', null, null, 3003, ['meeting_control_version' => 2]);
+    $p1   = $svc->joinRoom($room['room_id'], 'Part1', null, null, 3004, ['meeting_control_version' => 2]);
 
     $pDenied = false;
     try {
@@ -2773,8 +2773,8 @@ run_test('v0.6.0 Host Transfer atomically updates roles, revokes old host_secret
 
     $room = $svc->createRoom('Transfer Room', null, 8, null, 4000);
     $oldSecret = $room['host_secret'];
-    $host = $svc->joinRoom($room['room_id'], 'OldHost', null, $oldSecret, 4001);
-    $p1   = $svc->joinRoom($room['room_id'], 'NewHost', null, null, 4002);
+    $host = $svc->joinRoom($room['room_id'], 'OldHost', null, $oldSecret, 4001, ['meeting_control_version' => 2]);
+    $p1   = $svc->joinRoom($room['room_id'], 'NewHost', null, null, 4002, ['meeting_control_version' => 2]);
 
     $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'transfer_host', $p1['peer_id'], 4003, ['old_host_role' => 'cohost']);
 
@@ -2793,7 +2793,7 @@ run_test('v0.6.0 Host Transfer atomically updates roles, revokes old host_secret
 
     $secretRevoked = false;
     try {
-        $svc->joinRoom($room['room_id'], 'Impostor', null, $oldSecret, 4006);
+        $svc->joinRoom($room['room_id'], 'Impostor', null, $oldSecret, 4006, ['meeting_control_version' => 2]);
     } catch (ApiException $e) {
         $secretRevoked = $e->errorCode === 'INVALID_HOST_SECRET';
     }
@@ -2803,8 +2803,8 @@ run_test('v0.6.0 Host Transfer atomically updates roles, revokes old host_secret
 run_test('v0.6.0 Mute All, Ask Unmute, Camera/Screen/Chat permissions & monotonic meeting_policy_revision', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Policy Room', null, 8, null, 5000);
-    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 5001);
-    $p1   = $svc->joinRoom($room['room_id'], 'Part1', null, null, 5002);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 5001, ['meeting_control_version' => 2]);
+    $p1   = $svc->joinRoom($room['room_id'], 'Part1', null, null, 5002, ['meeting_control_version' => 2]);
 
     $r1 = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'mute_all', null, 5003, ['allow_self_unmute' => false]);
     $r2 = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'update_meeting_policy', null, 5004, [
@@ -2833,8 +2833,8 @@ run_test('v0.6.0 Mute All, Ask Unmute, Camera/Screen/Chat permissions & monotoni
 run_test('v0.6.0 move_to_waiting_room revokes peer session, hands off new waiting_token once, and allows re-admission', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('Move Wait Room', null, 8, null, 6000);
-    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 6001);
-    $p1   = $svc->joinRoom($room['room_id'], 'Guest', null, null, 6002);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 6001, ['meeting_control_version' => 2]);
+    $p1   = $svc->joinRoom($room['room_id'], 'Guest', null, null, 6002, ['meeting_control_version' => 2]);
 
     $mv = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'move_to_waiting_room', $p1['peer_id'], 6003);
     assert_same($p1['peer_id'], $mv['moved_peer_id'], 'moved_peer_id returned');
@@ -2862,7 +2862,7 @@ run_test('v0.6.0 move_to_waiting_room revokes peer session, hands off new waitin
     assert_true($oldDead, 'old peer token permanently dead');
 
     $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'approve_join', null, 6006, ['request_id' => $handoff['request_id']]);
-    $re = $svc->redeemAdmission($room['room_id'], $handoff['request_id'], $handoff['waiting_token'], 6007);
+    $re = $svc->redeemAdmission($room['room_id'], $handoff['request_id'], $handoff['waiting_token'], 6007, null, ['meeting_control_version' => 2]);
     assert_same('admitted', $re['admission_status'], 'guest re-admitted cleanly');
     assert_true($re['peer_id'] !== $p1['peer_id'], 'brand new peer_id issued on re-admission');
 }, $passed, $failed);
@@ -2870,8 +2870,8 @@ run_test('v0.6.0 move_to_waiting_room revokes peer session, hands off new waitin
 run_test('v0.6.0 end_meeting revokes all sessions and waiting approvals and blocks re-entry with MEETING_ENDED', function (SignalingService $svc): void {
 
     $room = $svc->createRoom('End Room', null, 8, null, 7000, ['waiting_room_enabled' => true]);
-    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 7001);
-    $wait = $svc->requestJoin($room['room_id'], 'Waiter', null, null, 7002);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 7001, ['meeting_control_version' => 2]);
+    $wait = $svc->requestJoin($room['room_id'], 'Waiter', null, null, 7002, ['meeting_control_version' => 2]);
     $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'approve_join', null, 7003, ['request_id' => $wait['request_id']]);
 
     $end = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'end_meeting', null, 7004);
@@ -2879,7 +2879,7 @@ run_test('v0.6.0 end_meeting revokes all sessions and waiting approvals and bloc
 
     $redeemBlocked = false;
     try {
-        $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 7005);
+        $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 7005, null, ['meeting_control_version' => 2]);
     } catch (ApiException $e) {
         $redeemBlocked = $e->errorCode === 'MEETING_ENDED';
     }
@@ -2887,7 +2887,7 @@ run_test('v0.6.0 end_meeting revokes all sessions and waiting approvals and bloc
 
     $joinBlocked = false;
     try {
-        $svc->joinRoom($room['room_id'], 'LateUser', null, null, 7006);
+        $svc->joinRoom($room['room_id'], 'LateUser', null, null, 7006, ['meeting_control_version' => 2]);
     } catch (ApiException $e) {
         $joinBlocked = $e->errorCode === 'MEETING_ENDED';
     }
@@ -2932,12 +2932,12 @@ run_test('v0.6.0 non-destructive SQLite schema migration preserves legacy v0.5.x
 
 run_test('v0.6.4 P2-01: join, leave, and stale peer cleanup all monotonically bump meeting_policy_revision in consistent snapshots', function (SignalingService $svc): void {
     $room = $svc->createRoom('Rev Room', null, 8, null, 10000);
-    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 10001);
+    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 10001, ['meeting_control_version' => 2]);
     $rev1 = (int) $h['meeting_policy_revision'];
     assert_true($rev1 >= 2, 'join bumps revision');
     assert_true((int) $h['auth_lease_ttl_sec'] >= 10, 'auth_lease_ttl_sec returned on join');
 
-    $g = $svc->joinRoom($room['room_id'], 'Guest', null, null, 10002);
+    $g = $svc->joinRoom($room['room_id'], 'Guest', null, null, 10002, ['meeting_control_version' => 2]);
     $rev2 = (int) $g['meeting_policy_revision'];
     assert_true($rev2 > $rev1, 'second join bumps revision');
 
@@ -2947,7 +2947,7 @@ run_test('v0.6.4 P2-01: join, leave, and stale peer cleanup all monotonically bu
     assert_same(1, count($hb['peers']), 'consistent snapshot shows 1 peer after leave');
 
     // Join third peer & let them time out -> cleanup MUST bump revision!
-    $g2 = $svc->joinRoom($room['room_id'], 'TimeoutGuest', null, null, 10005);
+    $g2 = $svc->joinRoom($room['room_id'], 'TimeoutGuest', null, null, 10005, ['meeting_control_version' => 2]);
     $rev3 = (int) $g2['meeting_policy_revision'];
     $svc->heartbeat($room['room_id'], $h['peer_id'], $h['token'], 0, 10040); // keeps host fresh
     $svc->cleanup(10045, true);
@@ -2958,8 +2958,8 @@ run_test('v0.6.4 P2-01: join, leave, and stale peer cleanup all monotonically bu
 
 run_test('v0.6.4 P2-02: mute_all & mute_peer increment audio_mute_epoch distinct from persistent self_unmute_allowed', function (SignalingService $svc): void {
     $room = $svc->createRoom('Mute Epoch Room', null, 8, null, 11000);
-    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 11001);
-    $p = $svc->joinRoom($room['room_id'], 'Part', null, null, 11002);
+    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 11001, ['meeting_control_version' => 2]);
+    $p = $svc->joinRoom($room['room_id'], 'Part', null, null, 11002, ['meeting_control_version' => 2]);
 
     assert_same(0, (int) $p['meeting_control']['self_permissions']['audio_mute_epoch'], 'initial audio_mute_epoch is 0');
 
@@ -3011,8 +3011,8 @@ run_test('v0.6.4 P2-03: legacy non-Meeting-Control clients are rejected with 426
 
 run_test('v0.6.4 P2-04: concurrent API calls after move_to_waiting_room idempotently receive same handoff until waiting_status ack burns it', function (SignalingService $svc): void {
     $room = $svc->createRoom('Handoff Room', null, 8, null, 13000);
-    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 13001);
-    $g = $svc->joinRoom($room['room_id'], 'Guest', null, null, 13002);
+    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 13001, ['meeting_control_version' => 2]);
+    $g = $svc->joinRoom($room['room_id'], 'Guest', null, null, 13002, ['meeting_control_version' => 2]);
 
     $svc->roomControl($room['room_id'], $h['peer_id'], $h['token'], 'move_to_waiting_room', $g['peer_id'], 13003);
 
@@ -3051,21 +3051,21 @@ run_test('v0.6.4 P2-04: concurrent API calls after move_to_waiting_room idempote
 
 run_test('v0.6.4 P2-05: redeemAdmission idempotency recovers from dropped HTTP response without duplicate peers, and cancelJoin releases unacked slot', function (SignalingService $svc): void {
     $room = $svc->createRoom('Redeem Idem Room', null, 2, null, 14000, ['waiting_room_enabled' => true]);
-    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 14001);
-    $w1 = $svc->requestJoin($room['room_id'], 'Guest1', null, null, 14002);
+    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 14001, ['meeting_control_version' => 2]);
+    $w1 = $svc->requestJoin($room['room_id'], 'Guest1', null, null, 14002, ['meeting_control_version' => 2]);
     $svc->roomControl($room['room_id'], $h['peer_id'], $h['token'], 'approve_join', null, 14003, ['request_id' => $w1['request_id']]);
 
     // First redeem succeeds on server (suppose HTTP response dropped)
-    $r1 = $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 14004, 'idem-key-1');
+    $r1 = $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 14004, 'idem-key-1', ['meeting_control_version' => 2]);
     // Retry with SAME idempotency key returns EXACT SAME peer_id & token (zero duplicate peer!)
-    $r2 = $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 14005, 'idem-key-1');
+    $r2 = $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 14005, 'idem-key-1', ['meeting_control_version' => 2]);
     assert_same($r1['peer_id'], $r2['peer_id'], 'same peer_id returned on idempotent retry');
     assert_same($r1['token'], $r2['token'], 'same token returned on idempotent retry');
     assert_same(2, count($r2['peers']), 'only 2 peers in room (no duplicate)');
 
     // Different idempotency key MUST be rejected!
     assert_api_error(
-        fn() => $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 14006, 'wrong-key'),
+        fn() => $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 14006, 'wrong-key', ['meeting_control_version' => 2]),
         'ADMISSION_EXPIRED',
         409,
         'wrong idempotency key rejected'
@@ -3077,13 +3077,13 @@ run_test('v0.6.4 P2-05: redeemAdmission idempotency recovers from dropped HTTP r
     assert_same(1, count($hb['peers']), 'unacked peer removed on cancelJoin, freeing room slot');
 
     // Another guest can now be admitted into the freed slot (max_peers=2)!
-    $w2 = $svc->requestJoin($room['room_id'], 'Guest2', null, null, 14009);
+    $w2 = $svc->requestJoin($room['room_id'], 'Guest2', null, null, 14009, ['meeting_control_version' => 2]);
     $svc->roomControl($room['room_id'], $h['peer_id'], $h['token'], 'approve_join', null, 14010, ['request_id' => $w2['request_id']]);
-    $r3 = $svc->redeemAdmission($room['room_id'], $w2['request_id'], $w2['waiting_token'], 14011, 'idem-key-2');
+    $r3 = $svc->redeemAdmission($room['room_id'], $w2['request_id'], $w2['waiting_token'], 14011, 'idem-key-2', ['meeting_control_version' => 2]);
     // First heartbeat by r3 permanently burns w2's waiting token
     $svc->heartbeat($room['room_id'], $r3['peer_id'], $r3['token'], 0, 14012);
     assert_api_error(
-        fn() => $svc->redeemAdmission($room['room_id'], $w2['request_id'], $w2['waiting_token'], 14013, 'idem-key-2'),
+        fn() => $svc->redeemAdmission($room['room_id'], $w2['request_id'], $w2['waiting_token'], 14013, 'idem-key-2', ['meeting_control_version' => 2]),
         'UNAUTHORIZED',
         401,
         'waiting token permanently burned after peer first heartbeat'
@@ -3093,10 +3093,10 @@ run_test('v0.6.4 P2-05: redeemAdmission idempotency recovers from dropped HTTP r
 run_test('v0.6.4 P2-06: host transfer & co-host promotion issue private expiring host_recovery_token allowing ONLY new host to rejoin', function (SignalingService $svc): void {
     $room = $svc->createRoom('Recovery Host Room', null, 8, null, 15000, ['waiting_room_enabled' => true]);
     $oldSecret = $room['host_secret'];
-    $h = $svc->joinRoom($room['room_id'], 'OldHost', null, $oldSecret, 15001);
-    $w1 = $svc->requestJoin($room['room_id'], 'NewHost', null, null, 15002);
+    $h = $svc->joinRoom($room['room_id'], 'OldHost', null, $oldSecret, 15001, ['meeting_control_version' => 2]);
+    $w1 = $svc->requestJoin($room['room_id'], 'NewHost', null, null, 15002, ['meeting_control_version' => 2]);
     $svc->roomControl($room['room_id'], $h['peer_id'], $h['token'], 'approve_join', null, 15003, ['request_id' => $w1['request_id']]);
-    $p1 = $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 15004);
+    $p1 = $svc->redeemAdmission($room['room_id'], $w1['request_id'], $w1['waiting_token'], 15004, null, ['meeting_control_version' => 2]);
 
     // Transfer host to NewHost (OldHost becomes participant so no co-host remains)
     $trRes = $svc->roomControl($room['room_id'], $h['peer_id'], $h['token'], 'transfer_host', $p1['peer_id'], 15005, ['old_host_role' => 'participant']);
@@ -3113,21 +3113,21 @@ run_test('v0.6.4 P2-06: host transfer & co-host promotion issue private expiring
 
     // Old host secret is STILL permanently rejected!
     assert_api_error(
-        fn() => $svc->joinRoom($room['room_id'], 'OldHostSneak', null, $oldSecret, 15008),
+        fn() => $svc->joinRoom($room['room_id'], 'OldHostSneak', null, $oldSecret, 15008, ['meeting_control_version' => 2]),
         'INVALID_HOST_SECRET',
         401,
         'old host secret remains invalid'
     );
 
     // New host rejoins cleanly with recovery token -> rotated fresh recovery token issued!
-    $rejoined = $svc->joinRoom($room['room_id'], 'NewHostBack', null, $recTok, 15009);
+    $rejoined = $svc->joinRoom($room['room_id'], 'NewHostBack', null, $recTok, 15009, ['meeting_control_version' => 2]);
     assert_same('host', $rejoined['role'], 'new host rejoined with host role');
     assert_true(!empty($rejoined['host_recovery_token']) && $rejoined['host_recovery_token'] !== $recTok, 'recovery token rotated on use');
 
     // Prior recovery token cannot be replayed!
     $svc->leaveRoom($room['room_id'], $rejoined['peer_id'], $rejoined['token'], 15010);
     assert_api_error(
-        fn() => $svc->joinRoom($room['room_id'], 'Replay', null, $recTok, 15011),
+        fn() => $svc->joinRoom($room['room_id'], 'Replay', null, $recTok, 15011, ['meeting_control_version' => 2]),
         'INVALID_HOST_SECRET',
         401,
         'consumed recovery token cannot be replayed'
@@ -3136,8 +3136,8 @@ run_test('v0.6.4 P2-06: host transfer & co-host promotion issue private expiring
 
 run_test('v0.6.4 P2-06 (2/2): co-host auto-promotion on host leave issues recovery token and end_meeting revokes all recovery tokens', function (SignalingService $svc): void {
     $room = $svc->createRoom('Auto Promo Room', null, 8, null, 16000);
-    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 16001);
-    $co = $svc->joinRoom($room['room_id'], 'CoHost', null, null, 16002);
+    $h = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 16001, ['meeting_control_version' => 2]);
+    $co = $svc->joinRoom($room['room_id'], 'CoHost', null, null, 16002, ['meeting_control_version' => 2]);
     $svc->roomControl($room['room_id'], $h['peer_id'], $h['token'], 'assign_cohost', $co['peer_id'], 16003);
 
     // Host leaves without explicit transfer -> CoHost auto-promoted to Host with recovery token
@@ -3150,10 +3150,145 @@ run_test('v0.6.4 P2-06 (2/2): co-host auto-promotion on host leave issues recove
     // Promoted host ends meeting -> recovery token cannot reopen ended room!
     $svc->roomControl($room['room_id'], $co['peer_id'], $co['token'], 'end_meeting', null, 16006);
     assert_api_error(
-        fn() => $svc->joinRoom($room['room_id'], 'AfterEnd', null, $recTok, 16007),
+        fn() => $svc->joinRoom($room['room_id'], 'AfterEnd', null, $recTok, 16007, ['meeting_control_version' => 2]),
         'MEETING_ENDED',
         410,
         'recovery token blocked after end_meeting'
+    );
+}, $passed, $failed);
+
+
+// ============================================================================
+// v0.6.8 Hardening Tests: P2-03 (omitted caps + mid-call re-eval), P2-04, P2-05 (+4 -> 69 total)
+// ============================================================================
+
+run_test('v0.6.8 P2-03 (1/2): omitting client_capabilities is rejected with 426 on ANY moderated room (even strict=false) while plain rooms stay legacy-compatible', function (SignalingService $svc): void {
+    // 1. Plain unmoderated room: legacy client omitting capabilities IS still permitted
+    $plain = $svc->createRoom('Plain Legacy Room', null, 8, null, 17000);
+    $legacyOk = $svc->joinRoom($plain['room_id'], 'LegacyPeer', null, null, 17001, null);
+    assert_same('participant', $legacyOk['role'], 'plain unmoderated room stays compatible with legacy client');
+
+    // 2. Waiting Room enabled with require_meeting_control_protocol=false: omitting capabilities MUST fail 426!
+    $wrRoom = $svc->createRoom('Moderated WR Room', null, 8, null, 17010, [
+        'waiting_room_enabled' => true,
+        'require_meeting_control_protocol' => false,
+    ]);
+    assert_api_error(
+        fn() => $svc->requestJoin($wrRoom['room_id'], 'NoCapsLegacy', null, null, 17011, null),
+        'CLIENT_UPGRADE_REQUIRED',
+        426,
+        'omitted capabilities rejected on waiting-room meeting'
+    );
+    assert_api_error(
+        fn() => $svc->requestJoin($wrRoom['room_id'], 'EmptyCapsLegacy', null, null, 17012, []),
+        'CLIENT_UPGRADE_REQUIRED',
+        426,
+        'empty capabilities array rejected on waiting-room meeting'
+    );
+    // v2 client succeeds
+    $v2Wait = $svc->requestJoin($wrRoom['room_id'], 'V2Guest', null, null, 17013, ['meeting_control_version' => 2]);
+    assert_same('waiting', $v2Wait['admission_status'], 'v2 client enters waiting room');
+}, $passed, $failed);
+
+run_test('v0.6.8 P2-03 (2/2): enabling strict mode or moderation mid-call re-evaluates existing legacy participant with 426 CLIENT_UPGRADE_REQUIRED', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $room = $svc->createRoom('Upgrade MidCall Room', null, 8, null, 18000);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 18001, $v2);
+    // Legacy participant joins while room is unmoderated (client_mc_version = 0)
+    $legacy = $svc->joinRoom($room['room_id'], 'LegacyGuest', null, null, 18002, null);
+
+    // Host tightens security mid-call (enables strict mode)
+    $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'update_meeting_policy', null, 18003, [
+        'require_meeting_control_protocol' => true,
+    ]);
+
+    // Legacy participant's next heartbeat & pollSignals are rejected with 426 CLIENT_UPGRADE_REQUIRED!
+    assert_api_error(
+        fn() => $svc->heartbeat($room['room_id'], $legacy['peer_id'], $legacy['token'], 0, 18004),
+        'CLIENT_UPGRADE_REQUIRED',
+        426,
+        'legacy peer rejected on heartbeat after strict mode enabled'
+    );
+    assert_api_error(
+        fn() => $svc->pollSignals($room['room_id'], $legacy['peer_id'], $legacy['token'], 0, 0, 18005),
+        'CLIENT_UPGRADE_REQUIRED',
+        426,
+        'legacy peer rejected on pollSignals after strict mode enabled'
+    );
+    // Host (v2) continues normally
+    $hbHost = $svc->heartbeat($room['room_id'], $host['peer_id'], $host['token'], 0, 18006);
+    assert_true($hbHost['ok'] === true, 'v2 host continues normally');
+}, $passed, $failed);
+
+run_test('v0.6.8 P2-04: waitingStatus reports redeemed + redeem_recoverable=true after dropped HTTP response until first peer heartbeat burns token', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $room = $svc->createRoom('Recoverable Redeem Room', null, 8, null, 19000, ['waiting_room_enabled' => true]);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 19001, $v2);
+    $wait = $svc->requestJoin($room['room_id'], 'GuestDrop', null, null, 19002, $v2);
+    $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'approve_join', null, 19003, ['request_id' => $wait['request_id']]);
+
+    // First redeem succeeds on server (suppose HTTP response dropped)
+    $r1 = $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 19004, 'drop-key-1', $v2);
+
+    // Waiting-room UI polls waitingStatus -> MUST report admission_status='redeemed' & redeem_recoverable=true!
+    $ws = $svc->waitingStatus($room['room_id'], $wait['request_id'], $wait['waiting_token'], 19005);
+    assert_same('redeemed', $ws['admission_status'], 'waitingStatus reports redeemed');
+    assert_same(true, $ws['redeem_recoverable'], 'waitingStatus marks unacked redeemed as recoverable');
+
+    // UI retries redeemAdmission with SAME idempotency key -> recovers exact same session!
+    $r2 = $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 19006, 'drop-key-1', $v2);
+    assert_same($r1['peer_id'], $r2['peer_id'], 'recovered exact peer_id');
+    assert_same($r1['token'], $r2['token'], 'recovered exact token');
+
+    // Once peer sends first heartbeat, waiting token is permanently burned!
+    $svc->heartbeat($room['room_id'], $r2['peer_id'], $r2['token'], 0, 19007);
+    assert_api_error(
+        fn() => $svc->waitingStatus($room['room_id'], $wait['request_id'], $wait['waiting_token'], 19008),
+        'UNAUTHORIZED',
+        401,
+        'waiting token burned after peer confirms arrival'
+    );
+}, $passed, $failed);
+
+run_test('v0.6.8 P2-05: host_recovery_token rejoin with recovery_idempotency_key recovers from dropped HTTP response without duplicate hosts', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $room = $svc->createRoom('Host Rec Replay Room', null, 8, null, 20000, ['waiting_room_enabled' => true]);
+    $oldHost = $svc->joinRoom($room['room_id'], 'OldHost', null, $room['host_secret'], 20001, $v2);
+    $wait = $svc->requestJoin($room['room_id'], 'NewHost', null, null, 20002, $v2);
+    $svc->roomControl($room['room_id'], $oldHost['peer_id'], $oldHost['token'], 'approve_join', null, 20003, ['request_id' => $wait['request_id']]);
+    $newHost = $svc->redeemAdmission($room['room_id'], $wait['request_id'], $wait['waiting_token'], 20004, null, $v2);
+
+    $svc->roomControl($room['room_id'], $oldHost['peer_id'], $oldHost['token'], 'transfer_host', $newHost['peer_id'], 20005, ['old_host_role' => 'participant']);
+    $pol = $svc->getMeetingPolicy($room['room_id'], $newHost['peer_id'], $newHost['token'], 20006);
+    $recTok = (string) ($pol['meeting_control']['host_recovery_token'] ?? '');
+    assert_true(str_starts_with($recTok, 'hrt_'), 'new host got recovery token');
+
+    // NewHost leaves (e.g. app restart)
+    $svc->leaveRoom($room['room_id'], $newHost['peer_id'], $newHost['token'], 20007);
+
+    // Rejoin with recTok + recovery_idempotency_key succeeds on server (suppose HTTP response dropped!)
+    $re1 = $svc->joinRoom($room['room_id'], 'NewHost', null, $recTok, 20008, $v2, 'hrk-retry-1');
+    // Retry with SAME recTok + SAME recovery_idempotency_key recovers EXACT SAME host session + rotated token!
+    $re2 = $svc->joinRoom($room['room_id'], 'NewHost', null, $recTok, 20009, $v2, 'hrk-retry-1');
+    assert_same($re1['peer_id'], $re2['peer_id'], 'idempotent host recovery returns same peer_id');
+    assert_same($re1['token'], $re2['token'], 'idempotent host recovery returns same peer token');
+    assert_same($re1['host_recovery_token'], $re2['host_recovery_token'], 'idempotent host recovery returns same rotated recovery token');
+
+    // Wrong recovery_idempotency_key MUST be rejected (401 INVALID_HOST_SECRET)!
+    assert_api_error(
+        fn() => $svc->joinRoom($room['room_id'], 'Attacker', null, $recTok, 20010, $v2, 'wrong-hrk'),
+        'INVALID_HOST_SECRET',
+        401,
+        'wrong recovery idempotency key rejected'
+    );
+
+    // First heartbeat by recovered host permanently burns replay buffer!
+    $svc->heartbeat($room['room_id'], $re2['peer_id'], $re2['token'], 0, 20011);
+    assert_api_error(
+        fn() => $svc->joinRoom($room['room_id'], 'LateReplay', null, $recTok, 20012, $v2, 'hrk-retry-1'),
+        'INVALID_HOST_SECRET',
+        401,
+        'replay buffer burned after host first heartbeat'
     );
 }, $passed, $failed);
 

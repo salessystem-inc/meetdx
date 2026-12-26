@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.8 (2026-12-26)
+v0.6.7 徹底レビューで指摘された **残存 P2 全 6 件** をすべて根本修正し、v0.6 系 Meeting Control の認可リース・メディア複合権限・入室復旧・ホスト復帰・実 coturn 強制 TURN テストを完成させました。
+
+- **P2-01 古いポリシー応答による認可リース誤更新の防止 (`src/rtc/meetClient.ts`)**: `applyAuthoritativeRoomState()` でセッション世代・自ピア在籍・ポリシー改訂番号の検証が成功した後にのみ `recordServerAuthorization()` を実行し、リクエスト開始時刻基準で鮮度を評価するよう修正。古い応答・`0`/欠落リビジョン・前セッションの遅延応答では `authLeaseSuspended` が解除されないことを保証。
+- **P2-02 カメラ・画面共有の複合権限判定を接続世代ベースへ刷新 (`src/rtc/meetClient.ts`)**: ストリーム本数（`length > 1`）や受信順序（`idx === 0`）への依存を廃止し、ピア別・接続世代別の `remoteStreamsByPeer` / `remoteStreamMetaByPeer` と最大 1 画面共有／最大 1 カメラスロット規律を導入。カメラ禁止＋画面共有許可の 1 ストリーム画面共有を正常再生しつつ、複数ストリーム種別偽装や旧世代メタ情報の残留を防止。
+- **P2-03 プロトコル申告なし旧クライアントの遮断と会議中再評価 (`server-php/api/SignalingService.php`, `src/App.tsx`, `src/components/MeetingControlPanels.tsx`)**: 待機室または管理制限が有効な会議では `client_capabilities` 省略時も `426 CLIENT_UPGRADE_REQUIRED` で拒否（通常会議の旧版互換は維持）。会議中に厳格モードを有効化した際の既存参加者再評価およびロビー／セキュリティモーダルの厳格モード UI を追加。
+- **P2-04 承認交換応答消失後の待機室 UI 自動復旧 (`server-php/api/SignalingService.php`, `src/App.tsx`)**: `waiting_status` に `redeem_recoverable` を追加し、待機室ポーリングが未確認 `redeemed` 状態でも同一 `idempotency_key` で `redeem_admission` を自動再試行するよう修正。
+- **P2-05 ホスト復帰コードの UI 導線・降格時消去・応答消失復旧 (`server-php/api/SignalingService.php`, `server-php/api/index.php`, `src/components/MeetingControlPanels.tsx`, `src/App.tsx`)**: セキュリティモーダル（ホスト専用）にホスト復帰コードの表示／コピー欄、ロビーに再入室用入力欄と「ホストコードを消去して通常参加者として参加」ボタンを追加。降格時および会議 ID 変更時に旧コードを自動消去し、`recovery_idempotency_key` による重複ホスト防止を実装。
+- **P2-06 強制 TURN 会議管理 E2E のスキップ解消＆CI ゼロスキップ監査 (`.github/workflows/ci.yml`, `e2e/meeting.spec.ts`)**: 環境変数名を `MEETDX_E2E_COTURN_ENABLED` へ統一し、`turn-relay` ルートと DataChannel チャット検証を追加。CI で必須 E2E が 1 件でもスキップされた場合は即失敗する JSON レポート監査を導入。
+- **回帰・E2E テスト拡充（代表 OS 計 365 件 / +10 件）**: PHP 結合テスト 69 件（+4）、Vitest 235 件（+5）、Playwright E2E 15 件（+1：承認交換応答消失自動復旧＋ホスト復帰コード再起動復帰 E2E、および強制 TURN E2E 実実行）。
+
 ## v0.6.7 (2026-12-26)
 - **`CallMediaController` 型・プロパティ名タイポ（TS2339 / TS2304）の修正 (`src/media/callMediaController.ts`)**: `setVideoMuted()` 内の `this.epoch` を `this.callEpoch` へ、`republishCameraStreamAfterRestriction()` の引数型 `CallMediaClientAdapter` を正しい `MediaTrackClientAdapter` へ修正。
 

@@ -119,6 +119,8 @@ function classifyTerminalSignalingError(
       return { reason: "kicked", message: err.message };
     case "MEETING_ENDED":
       return { reason: "meeting_ended", message: err.message };
+    case "CLIENT_UPGRADE_REQUIRED":
+      return { reason: "client_upgrade_required", message: err.message };
     case "MOVED_TO_WAITING_ROOM": {
       const p = err.payload;
       const handoff =
@@ -193,8 +195,14 @@ export class MeetClient {
   private lastAuthorizedAtMs = 0;
   private authLeaseSuspended = false;
   private authLeaseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
-  private remoteStreamsByPeer = new Map<string, Map<string, MediaStream>>();
-  private remoteStreamKindById = new Map<string, StreamKind>();
+  private remoteStreamsByPeer = new Map<
+    string,
+    Map<string, { stream: MediaStream; generation: number }>
+  >();
+  private remoteStreamMetaByPeer = new Map<
+    string,
+    Map<string, { kind: StreamKind; generation: number; active: boolean; updatedAtMs: number }>
+  >();
   private allowedProcessedVideoTrackIds = new Set<string>();
   private rawTransmitClonesByCaptureId = new Map<string, MediaStreamTrack>();
   private activeRawTransmitClones = new Set<MediaStreamTrack>();
@@ -460,7 +468,7 @@ export class MeetClient {
     this.cameraEffectsRequired = Boolean(params.cameraEffectsRequired);
     this.cameraPolicyAllowed = true;
     this.remoteStreamsByPeer.clear();
-    this.remoteStreamKindById.clear();
+    this.remoteStreamMetaByPeer.clear();
     const serverLeaseMs =
       typeof joined.auth_lease_ttl_sec === "number" && joined.auth_lease_ttl_sec > 0
         ? joined.auth_lease_ttl_sec * 1000
@@ -1014,7 +1022,10 @@ export class MeetClient {
     return Promise.all(peerTasks).then(() => undefined);
   }
 
-  private recordServerAuthorization(authLeaseTtlSec?: number): void {
+  private recordServerAuthorization(
+    authLeaseTtlSec?: number,
+    requestStartedAtMs?: number
+  ): void {
     if (
       !this.configuredAuthLeaseTimeoutMs &&
       typeof authLeaseTtlSec === "number" &&
@@ -1022,7 +1033,17 @@ export class MeetClient {
     ) {
       this.authLeaseTimeoutMs = authLeaseTtlSec * 1000;
     }
-    this.lastAuthorizedAtMs = Date.now();
+    const now = Date.now();
+    // Anchor lease freshness to when the request started (capped at now) so heavily delayed responses
+    // cannot extend an already-expired authorization window!
+    const effectiveAuthAt =
+      typeof requestStartedAtMs === "number" && requestStartedAtMs > 0
+        ? Math.min(now, requestStartedAtMs)
+        : now;
+    if (now - effectiveAuthAt >= this.authLeaseTimeoutMs) {
+      return;
+    }
+    this.lastAuthorizedAtMs = Math.max(this.lastAuthorizedAtMs, effectiveAuthAt);
     if (this.authLeaseSuspended) {
       this.authLeaseSuspended = false;
       this.events.onAuthLeaseChanged?.(false);
@@ -1081,11 +1102,24 @@ export class MeetClient {
     meetingControl?: MeetingControlSnapshot;
     peers?: PeerSnapshot[];
     authLeaseTtlSec?: number;
+    expectedSessionEpoch?: number;
+    requestStartedAtMs?: number;
   }): { accepted: boolean; addedPeers: string[] } {
-    this.recordServerAuthorization(
-      params.authLeaseTtlSec ?? params.meetingControl?.auth_lease_ttl_sec
-    );
+    if (!this.running) {
+      return { accepted: false, addedPeers: [] };
+    }
+    if (
+      params.expectedSessionEpoch !== undefined &&
+      params.expectedSessionEpoch !== this.sessionEpoch
+    ) {
+      return { accepted: false, addedPeers: [] };
+    }
+    // Verify local peer is still an authorized member of the room BEFORE renewing lease or applying state
+    if (params.peers && !params.peers.some((p) => p.peer_id === this.localPeerId)) {
+      return { accepted: false, addedPeers: [] };
+    }
 
+    // P2-01 (v0.6.8): Validate policy revision STRICTLY BEFORE renewing authorization lease!
     const mustValidatePolicy =
       params.meetingControl !== undefined || this.meetingControl.currentRevision > 0;
     if (mustValidatePolicy) {
@@ -1100,6 +1134,12 @@ export class MeetClient {
       this.meetingControl.applyServerSnapshot(undefined, params.peers);
     }
 
+    // Only AFTER latest valid snapshot is accepted do we renew the authorization lease!
+    this.recordServerAuthorization(
+      params.authLeaseTtlSec ?? params.meetingControl?.auth_lease_ttl_sec,
+      params.requestStartedAtMs
+    );
+
     if (typeof params.locked === "boolean") {
       this.syncRoomLock(params.locked);
     }
@@ -1107,28 +1147,36 @@ export class MeetClient {
     let addedPeers: string[] = [];
     if (params.peers) {
       addedPeers = this.reconcileRoomPeers(params.peers);
-      for (const snap of params.peers) {
-        if (
-          snap.peer_id !== this.localPeerId &&
-          !this.peerLinks.has(snap.peer_id) &&
-          !this.pendingPeerCreations.has(snap.peer_id)
-        ) {
-          this.peersAwaitingLink.add(snap.peer_id);
+      if (!this.authLeaseSuspended) {
+        for (const snap of params.peers) {
+          if (
+            snap.peer_id !== this.localPeerId &&
+            !this.peerLinks.has(snap.peer_id) &&
+            !this.pendingPeerCreations.has(snap.peer_id)
+          ) {
+            this.peersAwaitingLink.add(snap.peer_id);
+          }
         }
+        this.ensureAwaitingPeerLinks();
       }
-      this.ensureAwaitingPeerLinks();
     }
 
     this.enforceReceiverMediaPolicies();
     return { accepted: true, addedPeers };
   }
 
-  private applyMeetingControlResponse(res: RoomControlResponse): void {
+  private applyMeetingControlResponse(
+    res: RoomControlResponse,
+    expectedSessionEpoch?: number,
+    requestStartedAtMs?: number
+  ): void {
     const { accepted } = this.applyAuthoritativeRoomState({
       locked: res.locked,
       meetingControl: res.meeting_control,
       peers: res.peers,
       authLeaseTtlSec: res.auth_lease_ttl_sec,
+      expectedSessionEpoch,
+      requestStartedAtMs,
     });
     if (!accepted) return;
     const rev = res.meeting_policy_revision ?? res.meeting_control?.policy.meeting_policy_revision ?? 0;
@@ -1147,6 +1195,8 @@ export class MeetClient {
     extra?: Record<string, unknown>
   ): Promise<RoomControlResponse | null> {
     if (!this.running) return null;
+    const myEpoch = this.sessionEpoch;
+    const startedAt = Date.now();
     try {
       const res = await this.signaling.roomControl({
         roomId: this.roomId,
@@ -1156,7 +1206,7 @@ export class MeetClient {
         targetPeerId,
         extra,
       });
-      if (!this.running) return res;
+      if (!this.running || this.sessionEpoch !== myEpoch) return res;
       if (command === "kick" || command === "move_to_waiting_room") {
         if (targetPeerId) {
           this.dropPeerConnection(
@@ -1166,7 +1216,7 @@ export class MeetClient {
         }
         this.wakeFastSignaling();
       }
-      this.applyMeetingControlResponse(res);
+      this.applyMeetingControlResponse(res, myEpoch, startedAt);
       return res;
     } catch (err) {
       if (this.handleTerminalSignalingError(err)) {
@@ -1178,6 +1228,8 @@ export class MeetClient {
 
   public async refreshMeetingPolicy(): Promise<void> {
     if (!this.running) return;
+    const myEpoch = this.sessionEpoch;
+    const startedAt = Date.now();
     try {
       const res = await this.signaling.getMeetingPolicy({
         roomId: this.roomId,
@@ -1185,12 +1237,14 @@ export class MeetClient {
         token: this.token,
         timeoutMs: this.signalRequestTimeoutMs,
       });
-      if (!this.running) return;
+      if (!this.running || this.sessionEpoch !== myEpoch) return;
       this.applyAuthoritativeRoomState({
         locked: res.meeting_control?.policy.room_locked,
         meetingControl: res.meeting_control,
         peers: res.peers,
         authLeaseTtlSec: res.auth_lease_ttl_sec,
+        expectedSessionEpoch: myEpoch,
+        requestStartedAtMs: startedAt,
       });
     } catch (err) {
       this.handleTerminalSignalingError(err);
@@ -1332,6 +1386,7 @@ export class MeetClient {
       this.peerAbortControllers.delete(peerId);
     }
     this.remoteStreamsByPeer.delete(peerId);
+    this.remoteStreamMetaByPeer.delete(peerId);
     const link = this.peerLinks.get(peerId);
     if (link) {
       this.events.onTransferPeerDisconnected?.(peerId, reason);
@@ -1357,7 +1412,7 @@ export class MeetClient {
     this.authLeaseSuspended = false;
     this.lastAuthorizedAtMs = 0;
     this.remoteStreamsByPeer.clear();
-    this.remoteStreamKindById.clear();
+    this.remoteStreamMetaByPeer.clear();
     this.sessionEpoch += 1;
     this.refreshIceSeq += 1;
     this.refreshIceInFlight = null;
@@ -1476,6 +1531,8 @@ export class MeetClient {
     const cadence = this.computeEffectiveCadence();
     this.updateCadenceNotice(cadence);
 
+    const myEpoch = this.sessionEpoch;
+    const tickStartedAt = Date.now();
     const abort = new AbortController();
     this.inFlightAbort = abort;
     let nextDelayOverrideMs: number | undefined = undefined;
@@ -1509,6 +1566,8 @@ export class MeetClient {
           meetingControl: res.meeting_control,
           peers: res.peers,
           authLeaseTtlSec: res.auth_lease_ttl_sec,
+          expectedSessionEpoch: myEpoch,
+          requestStartedAtMs: tickStartedAt,
         });
 
         if (res.signals.length > 0) {
@@ -1603,6 +1662,8 @@ export class MeetClient {
           meetingControl: res.meeting_control,
           peers: res.peers,
           authLeaseTtlSec: res.auth_lease_ttl_sec,
+          expectedSessionEpoch: myEpoch,
+          requestStartedAtMs: tickStartedAt,
         });
         if (added.length > 0 || (res.pending_signals ?? 0) > 0) {
           this.signalingGraceUntil = Math.max(
@@ -2052,6 +2113,9 @@ export class MeetClient {
           onTransferMessage: (peerId, data) =>
             this.events.onTransferMessage?.(peerId, data),
           onRecoveryStarted: (peerId, gen, reason) => {
+            // P2-02 (v0.6.8): Purge stale generation stream metadata when a peer connection recovers
+            this.remoteStreamsByPeer.delete(peerId);
+            this.remoteStreamMetaByPeer.delete(peerId);
             // Abort any stale generation HTTP retries for this peer immediately
             const prevAbort = this.peerAbortControllers.get(peerId);
             prevAbort?.abort();
@@ -2275,40 +2339,106 @@ export class MeetClient {
   }
 
   private registerRemoteStream(peerId: string, stream: MediaStream): void {
+    const gen = this.peerLinks.get(peerId)?.currentGeneration ?? 0;
     let map = this.remoteStreamsByPeer.get(peerId);
     if (!map) {
-      map = new Map<string, MediaStream>();
+      map = new Map<string, { stream: MediaStream; generation: number }>();
       this.remoteStreamsByPeer.set(peerId, map);
     }
-    map.set(stream.id, stream);
+    // Prune any older-generation streams for this peer
+    for (const [sid, rec] of Array.from(map.entries())) {
+      if (rec.generation !== gen) {
+        map.delete(sid);
+      }
+    }
+    map.set(stream.id, { stream, generation: gen });
   }
 
+  /**
+   * P2-02 (v0.6.8): Generation-scoped, peer-isolated receiver media enforcement.
+   * - Never relies on stream count (`length > 1`) or receive order (`idx === 0`).
+   * - Allows a screen-share-only participant (1 stream) when camera is restricted & screen is allowed.
+   * - Enforces at-most-1 active screen slot and at-most-1 active camera slot per peer to prevent
+   *   multi-stream `stream_meta` spoofing when one modality is restricted.
+   */
   private enforceReceiverMediaForPeer(peerId: string): void {
     const map = this.remoteStreamsByPeer.get(peerId);
     if (!map || map.size === 0) return;
 
-    const audioAllowed = !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedAudio(peerId);
-    const cameraAllowed = !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedCamera(peerId);
-    const screenAllowed = !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedScreenShare(peerId);
+    const currentGen = this.peerLinks.get(peerId)?.currentGeneration ?? 0;
+    const peerMeta = this.remoteStreamMetaByPeer.get(peerId);
 
-    const orderedStreams = Array.from(map.values());
-    for (let idx = 0; idx < orderedStreams.length; idx += 1) {
-      const st = orderedStreams[idx];
-      const declaredKind = this.remoteStreamKindById.get(st.id);
+    const audioAllowed =
+      !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedAudio(peerId);
+    const cameraAllowed =
+      !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedCamera(peerId);
+    const screenAllowed =
+      !this.authLeaseSuspended && this.meetingControl.isRemotePeerAllowedScreenShare(peerId);
+
+    const currentEntries = Array.from(map.values()).filter((e) => e.generation === currentGen);
+
+    // Designate at most ONE verified screen stream (latest active screen meta for this peer & generation)
+    let allowedScreenStreamId: string | null = null;
+    if (screenAllowed) {
+      let latestScreenTs = -1;
+      for (const entry of currentEntries) {
+        const meta = peerMeta?.get(entry.stream.id);
+        if (meta && meta.generation === currentGen && meta.kind === "screen" && meta.active) {
+          if (meta.updatedAtMs >= latestScreenTs) {
+            latestScreenTs = meta.updatedAtMs;
+            allowedScreenStreamId = entry.stream.id;
+          }
+        }
+      }
+    }
+
+    // Designate at most ONE verified camera stream (explicit "camera" meta first; fallback to 1 untagged stream)
+    let allowedCameraStreamId: string | null = null;
+    if (cameraAllowed) {
+      for (const entry of currentEntries) {
+        const meta = peerMeta?.get(entry.stream.id);
+        if (meta && meta.generation === currentGen && meta.kind === "camera" && meta.active) {
+          allowedCameraStreamId = entry.stream.id;
+          break;
+        }
+      }
+      if (allowedCameraStreamId === null) {
+        for (const entry of currentEntries) {
+          const meta = peerMeta?.get(entry.stream.id);
+          if (!meta || meta.generation !== currentGen) {
+            allowedCameraStreamId = entry.stream.id;
+            break;
+          }
+        }
+      }
+    }
+
+    for (const entry of currentEntries) {
+      const st = entry.stream;
+      const meta = peerMeta?.get(st.id);
+      const validMeta = meta && meta.generation === currentGen ? meta : undefined;
 
       for (const at of st.getAudioTracks()) {
         at.enabled = audioAllowed;
       }
 
-      let allowVideo: boolean;
+      let allowVideo = false;
       if (!cameraAllowed && !screenAllowed) {
         allowVideo = false;
-      } else if (!cameraAllowed) {
-        allowVideo = declaredKind === "screen" && screenAllowed && orderedStreams.length > 1;
-      } else if (!screenAllowed) {
-        allowVideo = declaredKind !== "screen" && idx === 0;
+      } else if (!cameraAllowed && screenAllowed) {
+        // Camera blocked, screen allowed: allow ONLY the single designated active "screen" stream
+        // (works for 1-stream screen-only participants AND blocks 2nd spoofed stream!)
+        allowVideo = allowedScreenStreamId !== null && st.id === allowedScreenStreamId;
+      } else if (cameraAllowed && !screenAllowed) {
+        // Screen blocked, camera allowed: allow ONLY the single designated "camera" stream,
+        // NEVER any stream tagged "screen"!
+        allowVideo =
+          validMeta?.kind !== "screen" &&
+          allowedCameraStreamId !== null &&
+          st.id === allowedCameraStreamId;
       } else {
-        allowVideo = true;
+        // Both allowed: respect explicit active=false deactivation
+        allowVideo = validMeta ? validMeta.active : true;
       }
 
       for (const vt of st.getVideoTracks()) {
@@ -2335,7 +2465,18 @@ export class MeetClient {
       } else if (msg.type === "reaction") {
         this.events.onReaction?.(msg);
       } else if (msg.type === "stream_meta") {
-        this.remoteStreamKindById.set(msg.stream_id, msg.kind);
+        const gen = this.peerLinks.get(fromPeerId)?.currentGeneration ?? 0;
+        let peerMeta = this.remoteStreamMetaByPeer.get(fromPeerId);
+        if (!peerMeta) {
+          peerMeta = new Map();
+          this.remoteStreamMetaByPeer.set(fromPeerId, peerMeta);
+        }
+        peerMeta.set(msg.stream_id, {
+          kind: msg.kind,
+          generation: gen,
+          active: msg.active,
+          updatedAtMs: Date.now(),
+        });
         this.enforceReceiverMediaForPeer(fromPeerId);
         this.events.onStreamMeta?.(msg);
         this.events.onPeersChanged?.(this.getPeersSnapshot());

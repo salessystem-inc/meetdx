@@ -290,7 +290,23 @@ jobs:
           MEETDX_E2E_COTURN_ENABLED=1 \
           MEETDX_E2E_COTURN_SECRET="${COTURN_SECRET}" \
           MEETDX_E2E_SETUP_TOKEN="${E2E_SETUP_TOKEN}" \
-          npm run test:e2e
+          PLAYWRIGHT_JSON_OUTPUT_NAME=playwright-results.json \
+          npx playwright test --reporter=list,json
+
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("playwright-results.json", "utf8"));
+            const s = r.stats || {};
+            console.log("[E2E Audit] expected=" + s.expected + " skipped=" + s.skipped + " unexpected=" + s.unexpected + " flaky=" + s.flaky);
+            if ((s.skipped || 0) > 0) {
+              console.error("[FAIL] Mandatory E2E test(s) were skipped while MEETDX_E2E_COTURN_ENABLED=1!");
+              process.exit(1);
+            }
+            if ((s.unexpected || 0) > 0) {
+              console.error("[FAIL] Unexpected E2E failures detected!");
+              process.exit(1);
+            }
+          '
 
   windows-package-verify:
     name: Windows Installer (NSIS+MSI) & Portable ZIP Verify

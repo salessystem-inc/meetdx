@@ -98,6 +98,8 @@ export interface SecurityMenuModalProps {
   policy: MeetingControlPolicy;
   waitingCount: number;
   saving: boolean;
+  isHost?: boolean;
+  hostRecoveryCode?: string;
   t: TranslateFn;
   onClose: () => void;
   onUpdatePolicy: (patch: Partial<MeetingControlPolicy>) => Promise<void>;
@@ -108,11 +110,34 @@ export const SecurityMenuModal: React.FC<SecurityMenuModalProps> = ({
   policy,
   waitingCount,
   saving,
+  isHost = false,
+  hostRecoveryCode = "",
   t,
   onClose,
   onUpdatePolicy,
 }) => {
+  const [revealRecovery, setRevealRecovery] = useState(false);
+  const [copiedRecovery, setCopiedRecovery] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setRevealRecovery(false);
+      setCopiedRecovery(false);
+    }
+  }, [open]);
+
   if (!open) return null;
+
+  const handleCopyRecovery = async () => {
+    if (!hostRecoveryCode) return;
+    try {
+      await navigator.clipboard.writeText(hostRecoveryCode);
+      setCopiedRecovery(true);
+      window.setTimeout(() => setCopiedRecovery(false), 2000);
+    } catch {
+      setRevealRecovery(true);
+    }
+  };
 
   const handleWaitingToggle = (nextVal: boolean) => {
     if (!nextVal && waitingCount > 0) {
@@ -171,6 +196,18 @@ export const SecurityMenuModal: React.FC<SecurityMenuModalProps> = ({
               onChange={(e) => void onUpdatePolicy({ mute_on_entry: e.target.checked })}
             />
             <span>{t("muteOnEntryLabel")}</span>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              data-testid="security-strict-mc-toggle"
+              checked={Boolean(policy.require_meeting_control_protocol)}
+              disabled={saving}
+              onChange={(e) =>
+                void onUpdatePolicy({ require_meeting_control_protocol: e.target.checked })
+              }
+            />
+            <span>{t("strictMcProtocolLabel")}</span>
           </label>
         </div>
 
@@ -237,6 +274,36 @@ export const SecurityMenuModal: React.FC<SecurityMenuModalProps> = ({
             </select>
           </label>
         </div>
+
+        {isHost && hostRecoveryCode && (
+          <div className="security-section" data-testid="host-recovery-section">
+            <h3>{t("hostRecoverySectionTitle")}</h3>
+            <p className="waiting-room-privacy-note">{t("hostRecoveryHint")}</p>
+            <div className="inline-input">
+              <input
+                type={revealRecovery ? "text" : "password"}
+                readOnly
+                value={hostRecoveryCode}
+                data-testid="host-recovery-value"
+              />
+              <button
+                type="button"
+                data-testid="host-recovery-reveal-btn"
+                onClick={() => setRevealRecovery((v) => !v)}
+              >
+                {revealRecovery ? t("hostRecoveryHideBtn") : t("hostRecoveryShowBtn")}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                data-testid="host-recovery-copy-btn"
+                onClick={() => void handleCopyRecovery()}
+              >
+                {copiedRecovery ? t("copiedBadge") : t("hostRecoveryCopyBtn")}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="modal-footer">
           <button type="button" className="primary" onClick={onClose}>

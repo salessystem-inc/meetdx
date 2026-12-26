@@ -159,6 +159,7 @@ export class SignalingClient {
     displayName: string;
     passcode?: string;
     hostSecret?: string;
+    recoveryIdempotencyKey?: string;
     clientCapabilities?: ClientCapabilities;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -172,6 +173,7 @@ export class SignalingClient {
         display_name: params.displayName,
         passcode: params.passcode,
         host_secret: params.hostSecret,
+        ...(params.recoveryIdempotencyKey ? { recovery_idempotency_key: params.recoveryIdempotencyKey } : {}),
         client_capabilities: params.clientCapabilities ?? {
           meeting_control_version: MEETING_CONTROL_PROTOCOL_VERSION,
         },

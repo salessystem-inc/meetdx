@@ -4,6 +4,17 @@
 
 # Changelog
 
+## v0.6.8 (2026-12-26)
+Resolved all **6 remaining P2 findings** from the v0.6.7 review, completing v0.6 Meeting Control authorization lease integrity, compound media enforcement, dropped-response recovery, Host Recovery Code UX, and mandatory Forced-TURN E2E verification.
+
+- **P2-01 Prevent stale policy responses from renewing authorization lease (`src/rtc/meetClient.ts`)**: Moved `recordServerAuthorization()` strictly after session-epoch, local-peer membership, and policy-revision validation succeed, anchored to request start time so stale, `0`/missing-revision, or prior-session responses never lift `authLeaseSuspended`.
+- **P2-02 Generation-scoped compound camera/screen-share receiver enforcement (`src/rtc/meetClient.ts`)**: Removed stream-count and receive-order heuristics in favor of per-peer, per-generation stream metadata with at-most-1-screen / at-most-1-camera slot enforcement (fixing single-stream screen-share-only playback and blocking multi-stream `stream_meta` spoofing).
+- **P2-03 Block omitted-capability legacy clients on moderated rooms & mid-call re-evaluation (`SignalingService.php`, `App.tsx`, `MeetingControlPanels.tsx`)**: Rejected omitted `client_capabilities` with `426 CLIENT_UPGRADE_REQUIRED` on any moderated or strict room (preserving unmoderated legacy compatibility), re-evaluated existing peers when security tightens mid-call, and added Strict Mode UI toggles.
+- **P2-04 Client-side waiting-room recovery from unacknowledged `redeemed` state (`SignalingService.php`, `App.tsx`)**: Added `redeem_recoverable` to `waiting_status` and updated waiting-room polling to retry `redeem_admission` with the same `idempotency_key` after dropped HTTP responses.
+- **P2-05 Host Recovery Code UX, demotion cleanup & dropped-response idempotency (`SignalingService.php`, `index.php`, `MeetingControlPanels.tsx`, `App.tsx`)**: Added Host-only show/copy Recovery Code UI in Security modal, Lobby recovery input + "Clear host code & join as participant" fallback, automatic wipe on demotion/room change, and `recovery_idempotency_key` replay protection.
+- **P2-06 Fix Forced-TURN Meeting Control E2E env var & zero-skip CI audit (`.github/workflows/ci.yml`, `e2e/meeting.spec.ts`)**: Unified `MEETDX_E2E_COTURN_ENABLED`, added `turn-relay` + DataChannel chat assertions, and enforced `skipped === 0` via Playwright JSON report audit in CI.
+- **Regression & E2E Tests (365 Representative-OS Tests / +10)**: PHP/SQLite 69 (+4), Vitest 235 (+5), Playwright E2E 15 (+1 dropped-redeem recovery & host recovery reload E2E + active Forced-TURN Meeting Control E2E).
+
 ## v0.6.7 (2026-12-26)
 - **Fix `CallMediaController` property & type typos (TS2339 / TS2304) (`src/media/callMediaController.ts`)**: Replaced `this.epoch` with `this.callEpoch` and `CallMediaClientAdapter` with `MediaTrackClientAdapter` in `republishCameraStreamAfterRestriction()`.
 

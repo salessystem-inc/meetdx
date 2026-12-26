@@ -170,6 +170,11 @@ final class SignalingService
             'host_recovery_token_hash'        => 'TEXT',
             'host_recovery_for_peer_id'       => 'TEXT',
             'host_recovery_expires_at'        => 'INTEGER',
+            'host_recovery_replay_key'        => 'TEXT',
+            'host_recovery_replay_peer_id'    => 'TEXT',
+            'host_recovery_replay_token'      => 'TEXT',
+            'host_recovery_replay_secret'     => 'TEXT',
+            'host_recovery_replay_hash'       => 'TEXT',
             'ended_at'                        => 'INTEGER',
         ];
         foreach ($roomAdditions as $col => $def) {
@@ -191,6 +196,7 @@ final class SignalingService
             'unmute_request_pending'       => 'INTEGER NOT NULL DEFAULT 0',
             'screen_share_request_pending' => 'INTEGER NOT NULL DEFAULT 0',
             'pending_host_recovery_token'  => 'TEXT',
+            'client_mc_version'            => 'INTEGER NOT NULL DEFAULT 0',
             'peer_policy_revision'         => 'INTEGER NOT NULL DEFAULT 1',
         ];
         foreach ($peerAdditions as $col => $def) {
@@ -424,7 +430,8 @@ final class SignalingService
         ?string $passcode = null,
         ?string $hostSecret = null,
         ?int $now = null,
-        ?array $clientCapabilities = null
+        ?array $clientCapabilities = null,
+        ?string $recoveryIdempotencyKey = null
     ): array {
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
@@ -432,11 +439,17 @@ final class SignalingService
         if ($displayName === '') {
             throw new ApiException('Display name is required', 400, 'INVALID_DISPLAY_NAME');
         }
+        $cleanRecKey = ($recoveryIdempotencyKey !== null && trim($recoveryIdempotencyKey) !== '')
+            ? substr(trim($recoveryIdempotencyKey), 0, 128)
+            : null;
+        $clientMcVer = is_array($clientCapabilities)
+            ? max(0, (int) ($clientCapabilities['meeting_control_version'] ?? 0))
+            : 0;
 
         $this->cleanup($now, false);
 
         return $this->runImmediateTransaction(function () use (
-            $roomId, $displayName, $passcode, $hostSecret, $now, $clientCapabilities
+            $roomId, $displayName, $passcode, $hostSecret, $now, $clientCapabilities, $cleanRecKey, $clientMcVer
         ): array {
             $room = $this->fetchRoomOrFail($roomId);
             if (((string) ($room['meeting_status'] ?? 'active')) === 'ended') {
@@ -447,17 +460,50 @@ final class SignalingService
 
             $isHost = false;
             $usedRecoveryToken = false;
+            $providedRecoveryHash = '';
             if ($hostSecret !== null && $hostSecret !== '') {
                 $providedHash = hash('sha256', $hostSecret);
+
+                // P2-05 (v0.6.8): Idempotent recovery if prior host_recovery_token exchange succeeded on server
+                // but HTTP response was lost before the new host's first poll/heartbeat!
+                $replayKey    = (string) ($room['host_recovery_replay_key'] ?? '');
+                $replayHash   = (string) ($room['host_recovery_replay_hash'] ?? '');
+                $replayPeerId = (string) ($room['host_recovery_replay_peer_id'] ?? '');
+                $replayTok    = (string) ($room['host_recovery_replay_token'] ?? '');
+                $replaySecret = (string) ($room['host_recovery_replay_secret'] ?? '');
+                $recoveryExp  = (int) ($room['host_recovery_expires_at'] ?? 0);
+                if (
+                    $cleanRecKey !== null
+                    && $replayKey !== ''
+                    && $replayHash !== ''
+                    && $replayPeerId !== ''
+                    && $replayTok !== ''
+                    && $recoveryExp >= $now
+                    && hash_equals($replayKey, $cleanRecKey)
+                    && hash_equals($replayHash, $providedHash)
+                ) {
+                    $existingHost = $this->authenticatePeer($roomId, $replayPeerId, $replayTok, $now);
+                    if ($existingHost['role'] === 'host') {
+                        $payload = $this->buildAdmittedSessionPayload($room, $existingHost, $replayTok, $now);
+                        if ($replaySecret !== '') {
+                            $payload['host_recovery_token'] = $replaySecret;
+                            if (isset($payload['meeting_control']) && is_array($payload['meeting_control'])) {
+                                $payload['meeting_control']['host_recovery_token'] = $replaySecret;
+                            }
+                        }
+                        return $payload;
+                    }
+                }
+
                 $matchesPrimary = hash_equals((string) $room['host_secret_hash'], $providedHash);
                 $recoveryHash = (string) ($room['host_recovery_token_hash'] ?? '');
-                $recoveryExp  = (int) ($room['host_recovery_expires_at'] ?? 0);
                 $matchesRecovery = $recoveryHash !== ''
                     && $recoveryExp >= $now
                     && hash_equals($recoveryHash, $providedHash);
 
                 $isHost = $matchesPrimary || $matchesRecovery;
                 $usedRecoveryToken = !$matchesPrimary && $matchesRecovery;
+                $providedRecoveryHash = $providedHash;
                 if (!$isHost) {
                     throw new ApiException('Invalid host secret', 401, 'INVALID_HOST_SECRET');
                 }
@@ -484,13 +530,30 @@ final class SignalingService
                 }
             }
 
-            $admitted = $this->admitPeerLocked($room, $displayName, $isHost ? 'host' : 'participant', $now);
+            $admitted = $this->admitPeerLocked($room, $displayName, $isHost ? 'host' : 'participant', $now, $clientMcVer);
             if ($usedRecoveryToken) {
-                // Rotate host recovery token upon successful re-entry so prior recovery token cannot be replayed
                 $freshRecovery = $this->issueHostRecoveryTokenLocked($roomId, (string) $admitted['peer_id'], $now);
                 $admitted['host_recovery_token'] = $freshRecovery;
                 if (isset($admitted['meeting_control']) && is_array($admitted['meeting_control'])) {
                     $admitted['meeting_control']['host_recovery_token'] = $freshRecovery;
+                }
+                if ($cleanRecKey !== null) {
+                    $this->pdo->prepare(<<<'SQL'
+                        UPDATE rooms
+                        SET host_recovery_replay_key = :rk,
+                            host_recovery_replay_hash = :rh,
+                            host_recovery_replay_peer_id = :rpid,
+                            host_recovery_replay_token = :rtok,
+                            host_recovery_replay_secret = :rsec
+                        WHERE room_id = :room_id
+                    SQL)->execute([
+                        ':rk'      => $cleanRecKey,
+                        ':rh'      => $providedRecoveryHash,
+                        ':rpid'    => (string) $admitted['peer_id'],
+                        ':rtok'    => (string) $admitted['token'],
+                        ':rsec'    => $freshRecovery,
+                        ':room_id' => $roomId,
+                    ]);
                 }
                 $this->recordControlEvent($roomId, (string) $admitted['peer_id'], null, 'host_recovery_rejoin', 'ok', $now);
             }
@@ -508,9 +571,10 @@ final class SignalingService
         ?string $passcode = null,
         ?string $hostSecret = null,
         ?int $now = null,
-        ?array $clientCapabilities = null
+        ?array $clientCapabilities = null,
+        ?string $recoveryIdempotencyKey = null
     ): array {
-        return $this->joinRoom($roomId, $displayName, $passcode, $hostSecret, $now, $clientCapabilities);
+        return $this->joinRoom($roomId, $displayName, $passcode, $hostSecret, $now, $clientCapabilities, $recoveryIdempotencyKey);
     }
 
     /**
@@ -558,6 +622,18 @@ final class SignalingService
                     ->execute([':now' => $now, ':rid' => $requestId]);
             }
 
+            $redeemRecoverable = false;
+            if ($status === 'redeemed') {
+                $notAcked = ($req['redeem_acked_at'] ?? null) === null;
+                $hasToken = is_string($req['redeemed_peer_token'] ?? null) && $req['redeemed_peer_token'] !== '';
+                $withinExp = $req['admission_expires_at'] === null || (int) $req['admission_expires_at'] >= $now;
+                if ($notAcked && $hasToken && $withinExp) {
+                    $redeemRecoverable = true;
+                } else {
+                    $status = 'expired';
+                }
+            }
+
             return [
                 'ok'                   => true,
                 'room_id'              => $roomId,
@@ -565,6 +641,7 @@ final class SignalingService
                 'request_id'           => $requestId,
                 'display_name'         => $req['display_name'],
                 'admission_status'     => $status,
+                'redeem_recoverable'   => $redeemRecoverable,
                 'reason'               => $req['reason'],
                 'admission_expires_at' => $req['admission_expires_at'] !== null ? (int) $req['admission_expires_at'] : null,
                 'poll_interval_ms'     => 2000,
@@ -720,7 +797,8 @@ final class SignalingService
                 throw new ApiException('Admission token already redeemed', 409, 'ADMISSION_EXPIRED');
             }
 
-            $joined = $this->admitPeerLocked($room, (string) $req['display_name'], 'participant', $now);
+            $redeemMcVer = is_array($clientCapabilities) ? max(0, (int) ($clientCapabilities['meeting_control_version'] ?? 0)) : 0;
+            $joined = $this->admitPeerLocked($room, (string) $req['display_name'], 'participant', $now, $redeemMcVer);
 
             if ($cleanIdemKey !== null) {
                 // Retain encrypted/scoped retry state ONLY until peer sends first authenticated heartbeat/poll or 60s expiry
@@ -789,6 +867,7 @@ final class SignalingService
         return $this->runConsistentReadTransaction(function () use ($roomId, $peerId, $token, $now): array {
             $peer = $this->authenticatePeer($roomId, $peerId, $token, $now);
             $room = $this->fetchRoomOrFail($roomId);
+            $this->assertExistingPeerProtocolCompatible($room, $peer);
             return [
                 'ok'                      => true,
                 'meeting_policy_revision' => (int) ($room['meeting_policy_revision'] ?? 1),
@@ -1303,6 +1382,11 @@ final class SignalingService
                             host_recovery_token_hash = NULL,
                             host_recovery_for_peer_id = NULL,
                             host_recovery_expires_at = NULL,
+                            host_recovery_replay_key = NULL,
+                            host_recovery_replay_hash = NULL,
+                            host_recovery_replay_peer_id = NULL,
+                            host_recovery_replay_token = NULL,
+                            host_recovery_replay_secret = NULL,
                             meeting_policy_revision = meeting_policy_revision + 1,
                             last_activity_at = :now2
                         WHERE room_id = :room_id
@@ -1599,6 +1683,7 @@ final class SignalingService
         $snapshot = $this->runConsistentReadTransaction(function () use ($roomId, $peerId, $token, $now): array {
             $room = $this->fetchRoomOrFail($roomId);
             $selfPeer = $this->authenticatePeer($roomId, $peerId, $token, $now);
+            $this->assertExistingPeerProtocolCompatible($room, $selfPeer);
             return [
                 'room'            => $room,
                 'peers'           => $this->listPeersWithPermissions($roomId, $room),
@@ -1640,6 +1725,7 @@ final class SignalingService
         $snapshot = $this->runConsistentReadTransaction(function () use ($roomId, $peerId, $token, $afterId, $now): array {
             $room = $this->fetchRoomOrFail($roomId);
             $selfPeer = $this->authenticatePeer($roomId, $peerId, $token, $now);
+            $this->assertExistingPeerProtocolCompatible($room, $selfPeer);
             $pendingStmt = $this->pdo->prepare(<<<'SQL'
                 SELECT COUNT(*)
                 FROM signals
@@ -3002,7 +3088,7 @@ final class SignalingService
                    camera_allowed, camera_enable_requested,
                    screen_share_allowed, chat_allowed,
                    unmute_request_pending, screen_share_request_pending,
-                   pending_host_recovery_token,
+                   pending_host_recovery_token, client_mc_version,
                    peer_policy_revision, joined_at, last_seen_at
             FROM peers
             WHERE room_id = :room_id AND peer_id = :peer_id
@@ -3106,10 +3192,20 @@ final class SignalingService
             'UPDATE peers SET last_seen_at = :now WHERE room_id = :room_id AND peer_id = :peer_id'
         );
         $p->execute([':now' => $now, ':room_id' => $roomId, ':peer_id' => $peerId]);
-        // P2-05 (v0.6.4): First authenticated poll/heartbeat permanently burns any unacked redeem waiting token!
+        // P2-05 (v0.6.4): First authenticated poll/heartbeat permanently burns any unacked redeem waiting token
+        // AND burns any pending host-recovery replay buffer for this peer!
         $this->pdo->prepare(
             "UPDATE waiting_room_requests SET waiting_token_hash = '', redeemed_peer_token = NULL, redeem_acked_at = :now WHERE room_id = :room_id AND redeemed_peer_id = :pid AND redeem_acked_at IS NULL"
         )->execute([':now' => $now, ':room_id' => $roomId, ':pid' => $peerId]);
+        $this->pdo->prepare(<<<'SQL'
+            UPDATE rooms
+            SET host_recovery_replay_key = NULL,
+                host_recovery_replay_hash = NULL,
+                host_recovery_replay_peer_id = NULL,
+                host_recovery_replay_token = NULL,
+                host_recovery_replay_secret = NULL
+            WHERE room_id = :room_id AND host_recovery_replay_peer_id = :pid
+        SQL)->execute([':room_id' => $roomId, ':pid' => $peerId]);
         $this->touchRoom($roomId, $now);
     }
 
@@ -3237,7 +3333,7 @@ final class SignalingService
      * @param array<string, mixed> $room
      * @return array<string, mixed>
      */
-    private function admitPeerLocked(array $room, string $displayName, string $role, int $now): array
+    private function admitPeerLocked(array $room, string $displayName, string $role, int $now, int $clientMcVer = 0): array
     {
         $roomId = (string) $room['room_id'];
         $countStmt = $this->pdo->prepare('SELECT COUNT(*) FROM peers WHERE room_id = :room_id');
@@ -3257,11 +3353,11 @@ final class SignalingService
         $this->pdo->prepare(<<<'SQL'
             INSERT INTO peers (
                 peer_id, room_id, display_name, role, token_hash,
-                audio_moderation_state, audio_mute_epoch, peer_policy_revision,
+                audio_moderation_state, audio_mute_epoch, client_mc_version, peer_policy_revision,
                 joined_at, last_seen_at
             ) VALUES (
                 :peer_id, :room_id, :display_name, :role, :token_hash,
-                :audio_mod, :mute_epoch, 1,
+                :audio_mod, :mute_epoch, :mc_ver, 1,
                 :joined_at, :last_seen_at
             )
         SQL)->execute([
@@ -3272,6 +3368,7 @@ final class SignalingService
             ':token_hash'   => hash('sha256', $token),
             ':audio_mod'    => $initialAudioMod,
             ':mute_epoch'   => $initialMuteEpoch,
+            ':mc_ver'       => $clientMcVer,
             ':joined_at'    => $now,
             ':last_seen_at' => $now,
         ]);
@@ -3701,32 +3798,63 @@ final class SignalingService
      * @param array<string, mixed> $room
      * @param array<string, mixed>|null $clientCapabilities
      */
-    private function assertClientProtocolCompatible(array $room, ?array $clientCapabilities): void
+    /**
+     * @param array<string, mixed> $room
+     */
+    private function roomRequiresMeetingControlProtocol(array $room): bool
     {
-        $roomRequiresStrict = ((int) ($room['require_meeting_control_protocol'] ?? 0)) === 1;
-        $hasActiveModeration = ((int) ($room['waiting_room_enabled'] ?? 0)) === 1
+        return ((int) ($room['require_meeting_control_protocol'] ?? 0)) === 1
+            || ((int) ($room['waiting_room_enabled'] ?? 0)) === 1
             || ((int) ($room['self_unmute_allowed'] ?? 1)) === 0
             || ((int) ($room['mute_on_entry'] ?? 0)) === 1
             || ((string) ($room['screen_share_permission'] ?? 'all')) !== 'all'
             || ((string) ($room['chat_permission'] ?? 'all')) !== 'all'
             || ((string) ($room['camera_permission'] ?? 'all')) !== 'all';
+    }
 
-        if ($clientCapabilities !== null) {
-            $ver = (int) ($clientCapabilities['meeting_control_version'] ?? 0);
-            if (($roomRequiresStrict || $hasActiveModeration) && $ver < self::MEETING_CONTROL_PROTOCOL_VERSION) {
-                throw new ApiException(
-                    'This meeting requires MeetDX v0.6.4 or newer (Meeting Control protocol v2). Please upgrade your client.',
-                    426,
-                    'CLIENT_UPGRADE_REQUIRED',
-                    ['required_meeting_control_version' => self::MEETING_CONTROL_PROTOCOL_VERSION]
-                );
-            }
+    /**
+     * P2-03 (v0.6.8): Enforces Meeting Control protocol v2 on ANY moderated or strict room —
+     * omitting `client_capabilities` can NO LONGER bypass the version check!
+     * Plain unmoderated rooms retain legacy compatibility.
+     * @param array<string, mixed> $room
+     * @param array<string, mixed>|null $clientCapabilities
+     */
+    private function assertClientProtocolCompatible(array $room, ?array $clientCapabilities): void
+    {
+        if (!$this->roomRequiresMeetingControlProtocol($room)) {
             return;
         }
-
-        if ($roomRequiresStrict) {
+        $ver = is_array($clientCapabilities)
+            ? (int) ($clientCapabilities['meeting_control_version'] ?? 0)
+            : 0;
+        if ($ver < self::MEETING_CONTROL_PROTOCOL_VERSION) {
             throw new ApiException(
-                'This meeting requires MeetDX v0.6.4 or newer (Meeting Control protocol v2). Please upgrade your client.',
+                'This meeting requires MeetDX v0.6.8 or newer (Meeting Control protocol v2). Please upgrade your client.',
+                426,
+                'CLIENT_UPGRADE_REQUIRED',
+                ['required_meeting_control_version' => self::MEETING_CONTROL_PROTOCOL_VERSION]
+            );
+        }
+    }
+
+    /**
+     * P2-03 (v0.6.8): Re-evaluates existing participants if the host turns on strict mode or
+     * strengthens meeting moderation mid-call, rejecting incompatible legacy clients cleanly.
+     * @param array<string, mixed> $room
+     * @param array<string, mixed> $peer
+     */
+    private function assertExistingPeerProtocolCompatible(array $room, array $peer): void
+    {
+        if (!$this->roomRequiresMeetingControlProtocol($room)) {
+            return;
+        }
+        if (((string) ($peer['role'] ?? 'participant')) === 'host') {
+            return;
+        }
+        $ver = (int) ($peer['client_mc_version'] ?? 0);
+        if ($ver < self::MEETING_CONTROL_PROTOCOL_VERSION) {
+            throw new ApiException(
+                'Meeting security settings were tightened and require MeetDX v0.6.8 or newer. Please upgrade and rejoin.',
                 426,
                 'CLIENT_UPGRADE_REQUIRED',
                 ['required_meeting_control_version' => self::MEETING_CONTROL_PROTOCOL_VERSION]
@@ -3751,7 +3879,12 @@ final class SignalingService
             UPDATE rooms
             SET host_recovery_token_hash = :rth,
                 host_recovery_for_peer_id = :pid,
-                host_recovery_expires_at = :exp
+                host_recovery_expires_at = :exp,
+                host_recovery_replay_key = NULL,
+                host_recovery_replay_hash = NULL,
+                host_recovery_replay_peer_id = NULL,
+                host_recovery_replay_token = NULL,
+                host_recovery_replay_secret = NULL
             WHERE room_id = :room_id
         SQL)->execute([
             ':rth'     => $recoveryHash,

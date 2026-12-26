@@ -136,7 +136,7 @@ import {
   NetworkPolicySyncController,
   type NetworkPolicySyncState,
 } from "./rtc/networkPolicySync";
-import { SignalingClient } from "./rtc/signalingClient";
+import { SignalingClient, SignalingHttpError } from "./rtc/signalingClient";
 import type {
   ChatPermissionScope,
   DataChannelMessage,
@@ -312,6 +312,8 @@ export const App: React.FC = () => {
   const [roomId, setRoomId] = useState(initialRoomFromUrl);
   const [passcode, setPasscode] = useState("");
   const [hostSecret, setHostSecret] = useState("");
+  const [hostSecretRoomId, setHostSecretRoomId] = useState("");
+  const [hostSecretRejected, setHostSecretRejected] = useState(false);
 
   const [devices, setDevices] = useState<MediaDeviceList>({
     cameras: [],
@@ -363,6 +365,7 @@ export const App: React.FC = () => {
   const [createScreenSharePerm, setCreateScreenSharePerm] = useState<TriPermissionScope>("all");
   const [createChatPerm, setCreateChatPerm] = useState<ChatPermissionScope>("all");
   const [createCameraPerm, setCreateCameraPerm] = useState<TriPermissionScope>("all");
+  const [createRequireStrictMc, setCreateRequireStrictMc] = useState(false);
   const meetingControlRef = useRef<MeetingControlSnapshot>(meetingControl);
   meetingControlRef.current = meetingControl;
   const sidebarOpenRef = useRef(false);
@@ -1159,10 +1162,13 @@ export const App: React.FC = () => {
           screen_share_permission: createScreenSharePerm,
           chat_permission: createChatPerm,
           camera_permission: createCameraPerm,
+          require_meeting_control_protocol: createRequireStrictMc,
         },
       });
       setRoomId(created.room_id);
       setHostSecret(created.host_secret);
+      setHostSecretRoomId(created.room_id);
+      setHostSecretRejected(false);
       setNotice(t("roomCreatedNotice", { roomId: created.room_id }));
       persistCurrentSettings();
     } catch (e) {
@@ -1202,8 +1208,10 @@ export const App: React.FC = () => {
           ? "terminatedKicked"
           : reason === "meeting_ended"
             ? "terminatedMeetingEnded"
-            : reason === "moved_to_waiting_room"
-              ? "terminatedMovedToWaiting"
+            : reason === "client_upgrade_required"
+              ? "terminatedUpgradeRequired"
+              : reason === "moved_to_waiting_room"
+                ? "terminatedMovedToWaiting"
               : reason === "room_closed"
                 ? "terminatedRoomClosed"
                 : reason === "policy_changed"
@@ -1602,7 +1610,12 @@ export const App: React.FC = () => {
           onRoomLockedChanged: setRoomLocked,
           onMeetingControlChanged: (snap) => {
             setMeetingControl(snap);
-            setIsHost(snap.self_role === "host");
+            const nowHost = snap.self_role === "host";
+            setIsHost(nowHost);
+            if (!nowHost) {
+              setHostSecret("");
+              setHostSecretRoomId("");
+            }
             setRoomLocked(snap.policy.room_locked);
             const snaps = client.getMeetingControlPeerSnapshots();
             if (snaps.length > 0) setPeerSnapshots(snaps);
@@ -1643,6 +1656,7 @@ export const App: React.FC = () => {
           },
           onHostRecoveryTokenReceived: (recoveryTok) => {
             setHostSecret(recoveryTok);
+            setHostSecretRoomId(joined.room_id);
           },
           onAuthLeaseChanged: (suspended) => {
             setAuthLeaseSuspended(suspended);
@@ -1769,6 +1783,7 @@ export const App: React.FC = () => {
       setIsHost(joined.role === "host");
       if (joined.host_recovery_token) {
         setHostSecret(joined.host_recovery_token);
+        setHostSecretRoomId(joined.room_id);
       }
       if (joined.meeting_control) {
         setMeetingControl(joined.meeting_control);
@@ -1812,7 +1827,10 @@ export const App: React.FC = () => {
           signal: abortCtrl.signal,
         });
         if (cancelled) return;
-        if (st.admission_status === "approved") {
+        if (
+          st.admission_status === "approved" ||
+          (st.admission_status === "redeemed" && st.redeem_recoverable !== false)
+        ) {
           const redeemed = await api.redeemAdmission({
             roomId: waitingSession.roomId,
             requestId: waitingSession.requestId,
@@ -1935,22 +1953,40 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleJoin = async () => {
+  const handleJoin = async (opts?: { forceParticipant?: boolean }) => {
     if (!apiBaseUrl.trim() || !roomId.trim() || !displayName.trim()) {
       setError(t("missingFieldsError"));
       return;
     }
     setError("");
     setTerminationNotice("");
+    setHostSecretRejected(false);
     setBusy(true);
+
+    const effectiveRoomId = roomId.trim();
+    const effectiveHostSecret = opts?.forceParticipant
+      ? ""
+      : hostSecretRoomId && hostSecretRoomId !== effectiveRoomId
+        ? ""
+        : hostSecret.trim();
+
+    if (opts?.forceParticipant) {
+      setHostSecret("");
+      setHostSecretRoomId("");
+    }
 
     try {
       const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
+      const recoveryKey =
+        effectiveHostSecret.startsWith("hrt_")
+          ? `hrk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+          : undefined;
       const res = await api.requestJoin({
-        roomId: roomId.trim(),
+        roomId: effectiveRoomId,
         displayName: displayName.trim(),
         passcode: passcode.trim() || undefined,
-        hostSecret: hostSecret.trim() || undefined,
+        hostSecret: effectiveHostSecret || undefined,
+        recoveryIdempotencyKey: recoveryKey,
       });
 
       if ("admission_status" in res && res.admission_status === "waiting") {
@@ -1967,6 +2003,13 @@ export const App: React.FC = () => {
 
       await enterCallWithAdmittedSession(res as JoinRoomResponse);
     } catch (e) {
+      if (
+        e instanceof SignalingHttpError &&
+        effectiveHostSecret !== "" &&
+        (e.errorCode === "INVALID_HOST_SECRET" || e.errorCode === "POLICY_CONFLICT")
+      ) {
+        setHostSecretRejected(true);
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -2638,7 +2681,15 @@ export const App: React.FC = () => {
                 <input
                   data-testid="room-id-input"
                   value={roomId}
-                  onChange={(e) => setRoomId(e.target.value)}
+                  onChange={(e) => {
+                    const nextRoom = e.target.value;
+                    setRoomId(nextRoom);
+                    if (hostSecretRoomId && nextRoom.trim() !== hostSecretRoomId) {
+                      setHostSecret("");
+                      setHostSecretRoomId("");
+                      setHostSecretRejected(false);
+                    }
+                  }}
                   placeholder="abc-1234-xyz"
                 />
                 {roomId.trim() && (
@@ -2690,6 +2741,29 @@ export const App: React.FC = () => {
                       onChange={(e) => setCreateMuteOnEntry(e.target.checked)}
                     />
                     <span>{t("muteOnEntryLabel")}</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      data-testid="create-strict-mc-checkbox"
+                      checked={createRequireStrictMc}
+                      onChange={(e) => setCreateRequireStrictMc(e.target.checked)}
+                    />
+                    <span>{t("strictMcProtocolLabel")}</span>
+                  </label>
+                  <label className="field">
+                    <span>{t("lobbyHostRecoveryLabel")}</span>
+                    <input
+                      type="password"
+                      data-testid="host-secret-input"
+                      value={hostSecret}
+                      placeholder={t("lobbyHostRecoveryPlaceholder")}
+                      onChange={(e) => {
+                        setHostSecret(e.target.value);
+                        setHostSecretRoomId(roomId.trim());
+                        setHostSecretRejected(false);
+                      }}
+                    />
                   </label>
                   <label className="field">
                     <span>{t("allowScreenShareLabel")}</span>
@@ -2746,13 +2820,25 @@ export const App: React.FC = () => {
                 type="button"
                 data-testid="join-room-btn"
                 className="primary"
-                onClick={handleJoin}
+                onClick={() => void handleJoin()}
                 disabled={busy}
               >
                 <VideoIcon size={16} />
                 {t("joinRoom")}
               </button>
             </div>
+            {hostSecretRejected && (
+              <div className="banner info banner-actions" data-testid="host-secret-rejected-banner">
+                <button
+                  type="button"
+                  className="small-btn primary"
+                  data-testid="clear-host-secret-btn"
+                  onClick={() => void handleJoin({ forceParticipant: true })}
+                >
+                  {t("clearHostSecretAndJoinBtn")}
+                </button>
+              </div>
+            )}
           </section>
         </div>
         <NetworkPolicyModal
@@ -3734,6 +3820,8 @@ export const App: React.FC = () => {
         policy={meetingControl.policy}
         waitingCount={meetingControl.waiting_count}
         saving={securitySaving}
+        isHost={isHost}
+        hostRecoveryCode={isHost ? hostSecret : ""}
         t={t}
         onClose={() => setSecurityModalOpen(false)}
         onUpdatePolicy={handleUpdateMeetingPolicy}
