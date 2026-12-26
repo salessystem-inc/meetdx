@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.1 (2026-12-26)
+- **Rust Core コンパイルエラー（E0004 / E0308 / E0599）の修正 (`crates/meetdx-core/src/state.rs`)**: `apply_dc_message()` の `match` 式へ `DataChannelMessage::ControlSync { .. }` アームを追加し、テスト `cohost_role_and_control_sync_roundtrip` の `RoomState::new()` 引数（`String`）および `peers_snapshot()` 呼び出しを修正。
+- **TypeScript 型整合の先行修正 (`src/rtc/signalingClient.ts`, `src/rtc/meetClient.test.ts`, `src/components/MeetingControlPanels.tsx`)**: `SignalingClient` の v0.6 Meeting Control API（`requestJoin`, `waitingStatus`, `cancelJoin`, `redeemAdmission`, `getMeetingPolicy`, `leaveRoom` 移譲対応, `roomControl` 拡張コマンド）を `signal` / `timeoutMs` 対応で反映し、`SignalingHttpError` の引数順序および参加者パネルの `youSuffix` キー参照を修正。
+
 ## v0.6.0 (2026-12-26)
 v0.5.25 徹底レビューで指摘された残存 **P2 全 3 件の先行修正** に加え、v0.5.26 の全 OS 公式アイコン統一をベースとして、無料 OSS 版の **Meeting Control（会議管理機能全 8 機能＋関連管理機能）** を実装したメジャーマイルストーンリリースです。
 

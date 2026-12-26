@@ -134,6 +134,7 @@ export class SignalingClient {
     passcode?: string;
     maxPeers?: number;
     roomId?: string;
+    meetingOptions?: CreateRoomMeetingOptions;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<CreateRoomResponse> {
@@ -146,19 +147,20 @@ export class SignalingClient {
         passcode: params.passcode,
         max_peers: params.maxPeers,
         room_id: params.roomId,
+        meeting_options: params.meetingOptions,
       },
     });
   }
 
-  public async joinRoom(params: {
+  public async requestJoin(params: {
     roomId: string;
     displayName: string;
     passcode?: string;
     hostSecret?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
-  }): Promise<JoinRoomResponse> {
-    return this.request<JoinRoomResponse>("index.php?action=join_room", {
+  }): Promise<JoinRoomResponse | WaitingRoomJoinResponse> {
+    return this.request<JoinRoomResponse | WaitingRoomJoinResponse>("index.php?action=request_join", {
       method: "POST",
       signal: params.signal,
       timeoutMs: params.timeoutMs,
@@ -171,17 +173,120 @@ export class SignalingClient {
     });
   }
 
+  public async joinRoom(params: {
+    roomId: string;
+    displayName: string;
+    passcode?: string;
+    hostSecret?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<JoinRoomResponse> {
+    const res = await this.requestJoin(params);
+    if ("admission_status" in res && res.admission_status === "waiting") {
+      throw new SignalingHttpError(
+        "Waiting for host admission",
+        403,
+        "WAITING_FOR_ADMISSION",
+        res as unknown as Record<string, unknown>
+      );
+    }
+    return res as JoinRoomResponse;
+  }
+
+  public async waitingStatus(params: {
+    roomId: string;
+    requestId: string;
+    waitingToken: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<WaitingStatusResponse> {
+    const q = new URLSearchParams({
+      action: "waiting_status",
+      room_id: params.roomId,
+      request_id: params.requestId,
+    });
+    return this.request<WaitingStatusResponse>(`index.php?${q.toString()}`, {
+      method: "GET",
+      token: params.waitingToken,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+    });
+  }
+
+  public async cancelJoin(params: {
+    roomId: string;
+    requestId: string;
+    waitingToken: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<{ ok: true; admission_status: string; server_time: number }> {
+    return this.request("index.php?action=cancel_join", {
+      method: "POST",
+      token: params.waitingToken,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+      body: {
+        room_id: params.roomId,
+        request_id: params.requestId,
+      },
+    });
+  }
+
+  public async redeemAdmission(params: {
+    roomId: string;
+    requestId: string;
+    waitingToken: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<JoinRoomResponse> {
+    return this.request<JoinRoomResponse>("index.php?action=redeem_admission", {
+      method: "POST",
+      token: params.waitingToken,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+      body: {
+        room_id: params.roomId,
+        request_id: params.requestId,
+      },
+    });
+  }
+
+  public async getMeetingPolicy(params: {
+    roomId: string;
+    peerId: string;
+    token: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<{ ok: true; meeting_control: MeetingControlSnapshot; peers: PeerSnapshot[]; server_time: number }> {
+    const q = new URLSearchParams({
+      action: "get_meeting_policy",
+      room_id: params.roomId,
+      peer_id: params.peerId,
+    });
+    return this.request(`index.php?${q.toString()}`, {
+      method: "GET",
+      token: params.token,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+    });
+  }
+
   public async leaveRoom(
     roomId: string,
     peerId: string,
     token: string,
-    keepalive = false
+    keepalive = false,
+    transferToPeerId?: string
   ): Promise<void> {
     await this.request("index.php?action=leave_room", {
       method: "POST",
       token,
       keepalive,
-      body: { room_id: roomId, peer_id: peerId },
+      body: {
+        room_id: roomId,
+        peer_id: peerId,
+        ...(transferToPeerId ? { transfer_to_peer_id: transferToPeerId } : {}),
+      },
     });
   }
 
@@ -189,17 +294,19 @@ export class SignalingClient {
     roomId: string;
     peerId: string;
     token: string;
-    command: "lock" | "unlock" | "kick";
+    command: string;
     targetPeerId?: string;
+    extra?: Record<string, unknown>;
     signal?: AbortSignal;
     timeoutMs?: number;
-  }): Promise<{ ok: true; locked?: boolean; kicked_peer_id?: string; server_time: number }> {
-    return this.request("index.php?action=room_control", {
+  }): Promise<RoomControlResponse> {
+    return this.request<RoomControlResponse>("index.php?action=room_control", {
       method: "POST",
       token: params.token,
       signal: params.signal,
       timeoutMs: params.timeoutMs,
       body: {
+        ...(params.extra ?? {}),
         room_id: params.roomId,
         peer_id: params.peerId,
         command: params.command,

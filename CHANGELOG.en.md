@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.6.1 (2026-12-26)
+- **Fix Rust Core compile errors (E0004 / E0308 / E0599) (`crates/meetdx-core/src/state.rs`)**: Covered `DataChannelMessage::ControlSync { .. }` in `apply_dc_message()` and fixed `RoomState::new()` `String` arguments and `peers_snapshot()` call in `cohost_role_and_control_sync_roundtrip`.
+- **Proactive TypeScript typecheck fixes (`src/rtc/signalingClient.ts`, `src/rtc/meetClient.test.ts`, `src/components/MeetingControlPanels.tsx`)**: Completed v0.6 Meeting Control methods in `SignalingClient` (`requestJoin`, `waitingStatus`, `cancelJoin`, `redeemAdmission`, `getMeetingPolicy`, `leaveRoom` transfer support, extended `roomControl`), fixed `SignalingHttpError` constructor argument order in tests, and aligned `youSuffix` i18n key in `MeetingControlPanels`.
+
 ## v0.6.0 (2026-12-26)
 Major milestone release delivering **Meeting Control** (free MIT OSS) built on top of v0.5.26 unified multi-OS icons and resolving all **3 remaining v0.5.25 P2 issues**.
 

@@ -413,7 +413,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({
                 <div className="mc-row-info">
                   <div className="mc-name-line">
                     <span className="mc-name">
-                      {peer.display_name} {isSelf ? `(${t("you")})` : ""}
+                      {peer.display_name} {isSelf ? t("youSuffix") : ""}
                     </span>
                     <span
                       className={`mc-role-badge role-${effRole}`}

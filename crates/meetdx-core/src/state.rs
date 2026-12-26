@@ -170,7 +170,8 @@ impl RoomState {
             DataChannelMessage::Chat { .. }
             | DataChannelMessage::Reaction { .. }
             | DataChannelMessage::SyncRequest { .. }
-            | DataChannelMessage::SignalWake { .. } => {}
+            | DataChannelMessage::SignalWake { .. }
+            | DataChannelMessage::ControlSync { .. } => {}
         }
     }
 
@@ -412,7 +413,7 @@ mod tests {
 
     #[test]
     fn cohost_role_and_control_sync_roundtrip() {
-        let mut room = RoomState::new("room_v06", "peer_host");
+        let mut room = RoomState::new("room_v06".to_string(), "peer_host".to_string());
         let diff = room.reconcile_peers(&[
             PeerSnapshot {
                 peer_id: "peer_host".into(),
@@ -426,7 +427,7 @@ mod tests {
             },
         ]);
         assert_eq!(diff.added_peer_ids, vec!["peer_co".to_string()]);
-        let co = room.peers().into_iter().find(|p| p.peer_id == "peer_co").unwrap();
+        let co = room.peers_snapshot().into_iter().find(|p| p.peer_id == "peer_co").unwrap();
         assert_eq!(co.role, PeerRole::Cohost);
 
         let sync_msg = DataChannelMessage::ControlSync {

@@ -2314,7 +2314,7 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
         ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 20, heartbeat_interval_ms: 10000, server_time: 1000,
       })),
       pollSignals: vi.fn(async () => {
-        throw new SignalingHttpError(401, "MOVED_TO_WAITING_ROOM", "Moved to waiting room", {
+        throw new SignalingHttpError("Moved to waiting room", 401, "MOVED_TO_WAITING_ROOM", {
           room_id: "room-handoff", title: "Handoff", request_id: "wr_99", waiting_token: "wt_secret",
         });
       }),
@@ -2339,7 +2339,7 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     const mockSignaling2 = {
       ...mockSignaling1,
       pollSignals: vi.fn(async () => {
-        throw new SignalingHttpError(410, "MEETING_ENDED", "Meeting ended by host");
+        throw new SignalingHttpError("Meeting ended by host", 410, "MEETING_ENDED");
       }),
     } as unknown as SignalingClient;
 
