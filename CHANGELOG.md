@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.8 (2026-12-27)
+- **描画洪水レート制限（120 ops/秒）とチャンク転送バケット（240/秒）の分離 (`src/collab/collabBoardEngine.ts`)**: `snapshot_chunk` / `snapshot_ack` を専用のバーストバケットへ分離しつつ、通常の描画・操作メッセージに対する 120 ops/秒の洪水制限を厳格に維持。
+- **大規模ホワイトボード（180 KiB 超）チャンク分割テストの座標精度調整 (`src/collab/collaboration.test.ts`)**: 実ポインター座標相当の浮動小数点（`/ 63`, `/ 7`）で 8 本×512 点ストロークが確実に 180 KiB を超えるデータで 64 KiB 未満チャンク分割・欠落再送を検証するよう修正。
+
 ## v0.7.7 (2026-12-27)
 - **TypeScript テスト型チェックエラー（TS2322 / TS6133）の修正 (`src/collab/collaboration.test.ts`)**: `makePair()` の `onBroadcast` コールバックが `Array.push` の戻り値（`number`）を返していた 2 箇所を `{ ...push(w); return true; }` へ修正し、P1-01 テスト内の未使用変数 `engB` を削除。
 

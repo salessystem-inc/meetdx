@@ -1,6 +1,6 @@
-# MeetDX v0.7.7 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.7.8 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.7.7
+**対象バージョン:** MeetDX v0.7.8
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 5. v0.7.7 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
+## 5. v0.7.8 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
 
 * **P1-01（ボード同期・置換の厳格な権限分離）:** `board_replace`（`importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、ボード置換・JSON 読込には管理権限（`canPeerClearAll`）を必須化。描画禁止ピアからのスナップショットや未要求スナップショットは受信側で完全に拒否します。
 * **P1-02（サーバー先行録画認可＆権限取り消し時自動停止）:** `toggleRecording()` はローカル録画開始前にサーバーの `setRecordingStatus(true)` で認可と告知を取得し、403 拒否や通信失敗時は録画を開始しません。録画中に権限が取り消された場合・認可リースが失効した場合は安全に自動停止して録画済みデータを保存し、告知バナーを更新します。

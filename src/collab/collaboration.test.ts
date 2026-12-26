@@ -505,8 +505,8 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
   it("P2-01 (v0.7.6) (1/2): >180 KiB board (8x 512-point strokes) chunks strictly under 64 KiB and recovers missing chunks via retransmit ACK", () => {
     const { engA, engB, wireFromA, wireFromB } = makePair();
     const bigPoints = Array.from({ length: 512 }, (_, idx) => ({
-      x: (idx % 64) / 64,
-      y: Math.floor(idx / 64) / 8,
+      x: (idx % 64) / 63,
+      y: Math.floor(idx / 64) / 7,
     }));
     for (let s = 0; s < 8; s += 1) {
       engA.addLocalShape({
@@ -517,7 +517,7 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
         points: bigPoints,
       });
     }
-    expect(utf8ByteLength(JSON.stringify(engA.exportSnapshot()))).toBeGreaterThan(100_000);
+    expect(utf8ByteLength(JSON.stringify(engA.exportSnapshot()))).toBeGreaterThan(180_000);
 
     // Late joiner Bob requests snapshot sync
     wireFromA.length = 0;

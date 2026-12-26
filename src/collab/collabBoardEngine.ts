@@ -34,7 +34,8 @@ const VALID_SHAPE_TOOLS = new Set<ShapeTool>([
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const LASER_TTL_MS = 1600;
 const LASER_THROTTLE_MS = 32;
-const MAX_OPS_PER_PEER_PER_SEC = 240; // Allows burst chunked snapshot sync while blocking DoS
+const MAX_OPS_PER_PEER_PER_SEC = 120;
+const MAX_SNAPSHOT_CHUNKS_PER_PEER_PER_SEC = 240;
 const MAX_PENDING_INCOMING_TRANSFERS = 8;
 const MAX_CACHED_OUTBOUND_TRANSFERS = 4;
 const INLINE_SNAPSHOT_MAX_BYTES = 20 * 1024;
@@ -468,6 +469,7 @@ export class CollabBoardEngine {
   private lasersByPeer = new Map<string, LaserPointerState>();
   private lastLaserSentAtMs = 0;
   private peerRateWindow = new Map<string, { windowStartMs: number; count: number }>();
+  private peerChunkRateWindow = new Map<string, { windowStartMs: number; count: number }>();
 
   // P2-01 & P2-04 sync/chunk tracking
   private pendingSyncRequests = new Map<string, number>(); // syncRequestId -> createdAtMs
@@ -547,6 +549,7 @@ export class CollabBoardEngine {
       changed = true;
     }
     this.peerRateWindow.delete(peerId);
+    this.peerChunkRateWindow.delete(peerId);
     for (const [tid, tr] of Array.from(this.incomingTransfers.entries())) {
       if (tr.fromPeerId === peerId) {
         this.incomingTransfers.delete(tid);
@@ -624,14 +627,16 @@ export class CollabBoardEngine {
     return true;
   }
 
-  private checkPeerRateLimit(peerId: string, nowMs: number): boolean {
-    const rec = this.peerRateWindow.get(peerId);
+  private checkPeerRateLimit(peerId: string, nowMs: number, isChunkMsg = false): boolean {
+    const map = isChunkMsg ? this.peerChunkRateWindow : this.peerRateWindow;
+    const limit = isChunkMsg ? MAX_SNAPSHOT_CHUNKS_PER_PEER_PER_SEC : MAX_OPS_PER_PEER_PER_SEC;
+    const rec = map.get(peerId);
     if (!rec || nowMs - rec.windowStartMs >= 1000) {
-      this.peerRateWindow.set(peerId, { windowStartMs: nowMs, count: 1 });
+      map.set(peerId, { windowStartMs: nowMs, count: 1 });
       return true;
     }
     rec.count += 1;
-    return rec.count <= MAX_OPS_PER_PEER_PER_SEC;
+    return rec.count <= limit;
   }
 
   private trimBoundedHistory(): void {
@@ -1458,7 +1463,6 @@ export class CollabBoardEngine {
 
   public applyRemotePayload(fromPeerId: string, rawJson: string, nowMs = Date.now()): boolean {
     if (!fromPeerId || fromPeerId === this.localPeerId) return false;
-    if (!this.checkPeerRateLimit(fromPeerId, nowMs)) return false;
     this.pruneExpiredTransfers(nowMs);
 
     let msg: CollabWireMessage;
@@ -1467,6 +1471,8 @@ export class CollabBoardEngine {
     } catch {
       return false;
     }
+    const isChunkMsg = msg?.kind === "snapshot_chunk" || msg?.kind === "snapshot_ack";
+    if (!this.checkPeerRateLimit(fromPeerId, nowMs, isChunkMsg)) return false;
     if (
       !msg ||
       typeof msg !== "object" ||

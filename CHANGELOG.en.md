@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.7.8 (2026-12-27)
+- **Separate drawing flood cap (120 ops/s) from snapshot chunk bucket (240/s) (`src/collab/collabBoardEngine.ts`)**: Kept strict 120 ops/s flood protection for regular collaboration operations while giving `snapshot_chunk`/`snapshot_ack` a dedicated burst window.
+- **Align >180 KiB chunked sync test coordinates (`src/collab/collaboration.test.ts`)**: Used realistic non-dyadic float coordinates (`/ 63`, `/ 7`) so 8x 512-point strokes reliably exceed 180 KiB and exercise multi-chunk delivery and retransmit ACK.
+
 ## v0.7.7 (2026-12-27)
 - **Fix TypeScript test typecheck errors (TS2322 / TS6133) (`src/collab/collaboration.test.ts`)**: Updated `makePair()` `onBroadcast` callbacks to return `true` instead of `Array.push()`'s `number`, and removed unused `engB` destructuring in the P1-01 test.
 
