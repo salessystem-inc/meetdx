@@ -4,6 +4,11 @@
 
 # Changelog
 
+## v0.6.3 (2026-12-26)
+- **Fix Waiting Room expiry error reporting & atomic one-time `MOVED_TO_WAITING_ROOM` handoff (`server-php/api/SignalingService.php`)**:
+  - Preserved `waiting_token_hash` when marking waiting requests `expired` or `MEETING_ENDED` so legitimate waiting clients receive explicit `410 ADMISSION_EXPIRED` / `ended` responses instead of `401 UNAUTHORIZED` (while still burning the hash immediately on single-use `redeemed` and `cancelled`).
+  - Added `?int $now = null` to `authenticatePeer()` for consistent `peer_revocations.expires_at >= $now` evaluation, and committed the one-time `peer_revocations` row deletion atomically when throwing `MOVED_TO_WAITING_ROOM` inside `runImmediateTransaction()`.
+
 ## v0.6.2 (2026-12-26)
 - **Fix TypeScript typecheck errors (`src/App.tsx`, `src/rtc/meetClient.ts`, `src/rtc/meetingControlController.test.ts`)**: Moved `sidebarOpenRef`/`sidebarTabRef` assignments below their declarations, relocated `<WaitingRoomScreen>` early return from `useEffect` to the component render path before `if (!inCall)`, added missing v0.6 type imports in `meetClient.ts`, and added `isNative: false` to the `ActiveScreenShare` mock in `meetingControlController.test.ts`.
 - **Fix PHP integration test helper calls (`server-php/tests/run_tests.php`)**: Replaced undefined `make_test_db()` calls across the 8 v0.6.0 tests with the `SignalingService $svc` parameter injected by `run_test()` (and an isolated temporary SQLite DB with cleanup for the legacy v0.5 migration test).

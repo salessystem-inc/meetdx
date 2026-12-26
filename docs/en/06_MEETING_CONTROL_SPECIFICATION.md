@@ -1,6 +1,6 @@
-# MeetDX v0.6.2 Meeting Control Specification
+# MeetDX v0.6.3 Meeting Control Specification
 
-* **Version:** `v0.6.2`
+* **Version:** `v0.6.3`
 * **Last Updated:** 2026-12-26
 * **Distribution:** Free MIT-licensed OSS (self-hosted PHP 8.2+ / SQLite WAL / WebRTC P2P; zero external services required)
 
@@ -8,7 +8,7 @@
 
 ## 1. Overview & Design Principles
 
-MeetDX v0.6.2 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
+MeetDX v0.6.3 introduces **Meeting Control** for secure, self-hosted online meetings without requiring Node.js daemons, Redis, or cloud subscriptions.
 
 1. **Server-Authoritative Security:** Roles, waiting-room admission, and moderation policies are validated exclusively on the PHP/SQLite server with a monotonically increasing `meeting_policy_revision`.
 2. **Consent-First Privacy:** Hosts and Co-hosts never forcibly turn on a participant's microphone or camera. Unmute and camera activation are sent as consent prompts requiring explicit user approval.

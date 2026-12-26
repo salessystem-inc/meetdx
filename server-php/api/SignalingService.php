@@ -497,7 +497,7 @@ final class SignalingService
                     ->execute([':now' => $now, ':rid' => $requestId]);
                 $status = 'expired';
             } elseif ($status === 'approved' && $req['admission_expires_at'] !== null && (int) $req['admission_expires_at'] < $now) {
-                $this->pdo->prepare("UPDATE waiting_room_requests SET status = 'expired', updated_at = :now, waiting_token_hash = '' WHERE request_id = :rid")
+                $this->pdo->prepare("UPDATE waiting_room_requests SET status = 'expired', updated_at = :now WHERE request_id = :rid")
                     ->execute([':now' => $now, ':rid' => $requestId]);
                 $status = 'expired';
             } else {
@@ -578,7 +578,7 @@ final class SignalingService
             }
             if ($req['admission_expires_at'] !== null && (int) $req['admission_expires_at'] < $now) {
                 $this->pdo->prepare(
-                    "UPDATE waiting_room_requests SET status = 'expired', waiting_token_hash = '', updated_at = :now WHERE request_id = :rid"
+                    "UPDATE waiting_room_requests SET status = 'expired', updated_at = :now WHERE request_id = :rid"
                 )->execute([':now' => $now, ':rid' => $requestId]);
                 throw new ApiException('Admission approval expired', 410, 'ADMISSION_EXPIRED');
             }
@@ -616,7 +616,7 @@ final class SignalingService
         $roomId = $this->validateRoomId($roomId);
 
         $this->runImmediateTransaction(function () use ($roomId, $peerId, $token, $now, $transferToPeerId): void {
-            $peer = $this->authenticatePeer($roomId, $peerId, $token);
+            $peer = $this->authenticatePeer($roomId, $peerId, $token, $now);
             if ($peer['role'] === 'host' && $transferToPeerId !== null && trim($transferToPeerId) !== '') {
                 $this->performHostTransferLocked($roomId, $peerId, trim($transferToPeerId), 'participant', $now);
             }
@@ -637,7 +637,7 @@ final class SignalingService
     {
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
-        $peer = $this->authenticatePeer($roomId, $peerId, $token);
+        $peer = $this->authenticatePeer($roomId, $peerId, $token, $now);
         $room = $this->fetchRoomOrFail($roomId);
 
         return [
@@ -667,7 +667,7 @@ final class SignalingService
         return $this->runImmediateTransaction(function () use (
             $roomId, $peerId, $token, $command, $targetPeerId, $now, $params
         ): array {
-            $actor = $this->authenticatePeer($roomId, $peerId, $token);
+            $actor = $this->authenticatePeer($roomId, $peerId, $token, $now);
             $room  = $this->fetchRoomOrFail($roomId);
             $role  = (string) $actor['role'];
             $isHost = $role === 'host';
@@ -1151,7 +1151,7 @@ final class SignalingService
                     $this->pdo->prepare('DELETE FROM signals WHERE room_id = :room_id')->execute([':room_id' => $roomId]);
                     $this->pdo->prepare('DELETE FROM peers WHERE room_id = :room_id')->execute([':room_id' => $roomId]);
                     $this->pdo->prepare(
-                        "UPDATE waiting_room_requests SET status = 'rejected', reason = 'MEETING_ENDED', waiting_token_hash = '', updated_at = :now WHERE room_id = :room_id AND status IN ('waiting', 'approved')"
+                        "UPDATE waiting_room_requests SET status = 'rejected', reason = 'MEETING_ENDED', updated_at = :now WHERE room_id = :room_id AND status IN ('waiting', 'approved')"
                     )->execute([':now' => $now, ':room_id' => $roomId]);
                     $this->pdo->prepare('DELETE FROM peer_revocations WHERE room_id = :room_id')->execute([':room_id' => $roomId]);
                     $this->recordControlEvent($roomId, $peerId, null, 'end_meeting', 'ok', $now);
@@ -1208,7 +1208,7 @@ final class SignalingService
         }
 
         // Authenticate before dedupe/rate-limit so forged tokens cannot probe or DoS valid peers
-        $this->authenticatePeer($roomId, $fromPeerId, $token);
+        $this->authenticatePeer($roomId, $fromPeerId, $token, $now);
 
         // P2-04: Fast-path idempotency check before consuming rate-limit or queue quota
         if ($dedupeId !== null) {
@@ -1265,7 +1265,7 @@ final class SignalingService
             $dedupeId,
             &$deduplicated
         ): int {
-            $this->authenticatePeer($roomId, $fromPeerId, $token);
+            $this->authenticatePeer($roomId, $fromPeerId, $token, $now);
 
             // Re-check idempotency atomically inside BEGIN IMMEDIATE for concurrent retry races
             if ($dedupeId !== null) {
@@ -1382,7 +1382,7 @@ final class SignalingService
         $ackId   = max(0, $ackId);
 
         $this->runImmediateTransaction(function () use ($roomId, $peerId, $token, $ackId, $now): void {
-            $this->authenticatePeer($roomId, $peerId, $token);
+            $this->authenticatePeer($roomId, $peerId, $token, $now);
 
             if ($ackId > 0) {
                 $del = $this->pdo->prepare(<<<'SQL'
@@ -1433,7 +1433,7 @@ final class SignalingService
         }
 
         $room = $this->fetchRoomOrFail($roomId);
-        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token);
+        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token, $now);
         $policyRevision = $this->getActivePolicyRevision();
 
         return [
@@ -1459,7 +1459,7 @@ final class SignalingService
         $afterId = max(0, $afterId);
 
         $this->runImmediateTransaction(function () use ($roomId, $peerId, $token, $now): void {
-            $this->authenticatePeer($roomId, $peerId, $token);
+            $this->authenticatePeer($roomId, $peerId, $token, $now);
             $this->touchPeerAndRoom($roomId, $peerId, $now);
         });
 
@@ -1481,7 +1481,7 @@ final class SignalingService
         $pendingSignals = (int) $pendingStmt->fetchColumn();
         $pendingStmt->closeCursor();
 
-        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token);
+        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token, $now);
         $policyRevision = $this->getActivePolicyRevision();
 
         return [
@@ -1560,10 +1560,10 @@ final class SignalingService
             }
 
             $this->pdo->prepare(
-                "UPDATE waiting_room_requests SET status = 'expired', waiting_token_hash = '', updated_at = :now WHERE status = 'waiting' AND (expires_at < :now2 OR last_seen_at < :wait_cut)"
+                "UPDATE waiting_room_requests SET status = 'expired', updated_at = :now WHERE status = 'waiting' AND (expires_at < :now2 OR last_seen_at < :wait_cut)"
             )->execute([':now' => $now, ':now2' => $now, ':wait_cut' => $now - 90]);
             $this->pdo->prepare(
-                "UPDATE waiting_room_requests SET status = 'expired', waiting_token_hash = '', updated_at = :now WHERE status = 'approved' AND admission_expires_at IS NOT NULL AND admission_expires_at < :now2"
+                "UPDATE waiting_room_requests SET status = 'expired', updated_at = :now WHERE status = 'approved' AND admission_expires_at IS NOT NULL AND admission_expires_at < :now2"
             )->execute([':now' => $now, ':now2' => $now]);
             $this->pdo->prepare(
                 'DELETE FROM waiting_room_requests WHERE updated_at < :old'
@@ -1696,7 +1696,7 @@ final class SignalingService
     ): array {
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
-        $this->authenticatePeer($roomId, $peerId, $token);
+        $this->authenticatePeer($roomId, $peerId, $token, $now);
         // P2-04 (v0.4.5): Authenticated per-peer rate limit (20 per 5 min) so enterprise shared-NAT/VPN IPs
         // do not starve legitimate peers while still preventing single-peer abuse.
         $this->rateLimiter->enforce('refresh_ice_peer', 20, 300, $roomId . ':' . $peerId, $now);
@@ -2795,8 +2795,9 @@ final class SignalingService
     /**
      * @return array<string, mixed>
      */
-    private function authenticatePeer(string $roomId, string $peerId, string $token): array
+    private function authenticatePeer(string $roomId, string $peerId, string $token, ?int $now = null): array
     {
+        $now ??= time();
         if ($peerId === '' || $token === '') {
             throw new ApiException('Authentication required', 401, 'UNAUTHORIZED');
         }
@@ -2835,7 +2836,7 @@ final class SignalingService
             $revStmt->execute([':th' => $tokenHash, ':room_id' => $roomId, ':pid' => $peerId]);
             $revRow = $revStmt->fetch();
             $revStmt->closeCursor();
-            if ($revRow !== false && (int) $revRow['expires_at'] >= time()) {
+            if ($revRow !== false && (int) $revRow['expires_at'] >= $now) {
                 $this->pdo->prepare('DELETE FROM peer_revocations WHERE token_hash = :th')->execute([':th' => $tokenHash]);
                 if (((string) $revRow['reason']) === 'MOVED_TO_WAITING_ROOM') {
                     throw new ApiException(
@@ -3075,7 +3076,7 @@ final class SignalingService
 
         $this->touchRoom($roomId, $now);
         $iceBundle = $this->buildIceConfig($peerId, $now);
-        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token);
+        $selfPeer = $this->authenticatePeer($roomId, $peerId, $token, $now);
 
         return [
             'ok'                      => true,
@@ -3495,6 +3496,19 @@ final class SignalingService
             $this->pdo->exec('COMMIT');
             return $result;
         } catch (Throwable $e) {
+            if ($e instanceof ApiException && $e->errorCode === 'MOVED_TO_WAITING_ROOM') {
+                // Commit the atomic one-time consumption of peer_revocations (authenticatePeer runs first)
+                try {
+                    $this->pdo->exec('COMMIT');
+                } catch (Throwable) {
+                    try {
+                        $this->pdo->exec('ROLLBACK');
+                    } catch (Throwable) {
+                        // ignore
+                    }
+                }
+                throw $e;
+            }
             try {
                 $this->pdo->exec('ROLLBACK');
             } catch (Throwable) {

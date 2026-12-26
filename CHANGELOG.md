@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.3 (2026-12-26)
+- **待機室承認期限切れレスポンス＆待機室移動 1 回限りハンドオフの修正 (`server-php/api/SignalingService.php`)**:
+  - `cleanup()` / `waitingStatus()` / `redeemAdmission()` / `end_meeting` で待機申請を期限切れ・終了済みに更新する際、`waiting_token_hash` を空文字で消去せず保持することで、正規待機クライアントが `401 UNAUTHORIZED` ではなく明示的な `410 ADMISSION_EXPIRED` / `ended` 状態を受け取れるよう修正（単回消費 `redeemed` と `cancelled` では従来どおりハッシュを即時破棄）。
+  - `authenticatePeer()` へ `?int $now = null` を導入して `peer_revocations.expires_at >= $now` の時刻基準を統一し、`runImmediateTransaction()` で `MOVED_TO_WAITING_ROOM` 例外送出時に 1 回限りハンドオフ行の削除を原子的にコミットするよう修正。
+
 ## v0.6.2 (2026-12-26)
 - **TypeScript 型チェックエラー（TS2448 / TS2454 / TS2345 / TS2304）の修正 (`src/App.tsx`, `src/rtc/meetClient.ts`, `src/rtc/meetingControlController.test.ts`)**:
   - `src/App.tsx` の `sidebarOpenRef` / `sidebarTabRef` 同期代入を宣言直後へ移動し、誤って `useEffect` 内に入っていた `<WaitingRoomScreen>` 早期 return をレンダー本体 `if (!inCall)` 直前へ修正。
