@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.5.21 (2026-12-26)
+- **Fix missing `RecordingController` import in `callMediaController.test.ts` (`src/media/callMediaController.test.ts`)**: Added `import { RecordingController } from "./recordingController";` after the multi-line `callMediaController` import to resolve TS2304 / TS7006 errors.
+
 ## v0.5.20 (2026-12-26)
 Completed v0.5 recording and device-recovery state management by resolving both remaining code-level P2 issues from the v0.5.19 review (multi-recovery recording stream ownership & mutual exclusion between recording start and device switching).
 

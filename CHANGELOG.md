@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.5.21 (2026-12-26)
+- **`callMediaController.test.ts` の `RecordingController` インポート漏れ（TS2304 / TS7006）を修正 (`src/media/callMediaController.test.ts`)**: 複数行インポート直後に `import { RecordingController } from "./recordingController";` を追加し、`tsc --noEmit` の型エラーを解消。
+
 ## v0.5.20 (2026-12-26)
 v0.5.19 徹底レビューで指摘された残存 **P2 実装 2 件（同一録画中の複数回デバイス復旧における保持ストリーム保護・録画開始とデバイス切替の相互排他制御）** を根本修正し、v0.5 系の映像加工・録画・デバイス復旧の状態管理を完成させたリリースです。
 

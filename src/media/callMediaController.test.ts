@@ -3,6 +3,7 @@ import {
   CallMediaController,
   type MediaTrackClientAdapter,
 } from "./callMediaController";
+import { RecordingController } from "./recordingController";
 
 interface FakeTrack extends MediaStreamTrack {
   stop: ReturnType<typeof vi.fn>;
