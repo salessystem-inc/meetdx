@@ -8,7 +8,7 @@
 
 MeetDX は、ブラウザからの URL 参加（Web 版）とネイティブデスクトップアプリ（Tauri v2 + Rust）の両方を同一の PHP / SQLite シグナリングバックエンドで接続できる、セルフホスト型オープンソースオンライン会議システムです。
 
-- **現行バージョン:** `v0.6.8`
+- **現行バージョン:** `v0.6.9`
 - **ライセンス:** MIT License
 - **対象リポジトリ:** https://github.com/salessystem-inc/meetdx
 

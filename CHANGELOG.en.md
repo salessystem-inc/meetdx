@@ -4,6 +4,12 @@
 
 # Changelog
 
+## v0.6.9 (2026-12-26)
+- **Stabilize Forced-TURN Meeting Control E2E (#14) and Dropped-Redeem / Host Recovery E2E (#15) (`e2e/meeting.spec.ts`, `server-php/api/index.php`)**:
+  - Switched Host's sidebar back to `sidebar-tab-chat` before verifying Forced-TURN chat receipt in E2E #14 and sent `X-MeetDX-Admin-Secret` first to avoid wasting a `save_network_config` rate-limit slot.
+  - Replaced synchronous `.uncheck()` on the async controlled checkbox `security-waiting-room-toggle` with `.click()` + `not.toBeChecked()` in E2E #15, and waited for `leaveOnUnload()` completion before host reclaim after page reload.
+  - Separated `redeem_admission` into its own per-IP rate-limit bucket (`80/300s`, alongside `join_room` `80/300s`) in `server-php/api/index.php` so shared-NAT Waiting Room admissions do not collide while keeping `save_network_config` strictly at `10/300s`.
+
 ## v0.6.8 (2026-12-26)
 Resolved all **6 remaining P2 findings** from the v0.6.7 review, completing v0.6 Meeting Control authorization lease integrity, compound media enforcement, dropped-response recovery, Host Recovery Code UX, and mandatory Forced-TURN E2E verification.
 

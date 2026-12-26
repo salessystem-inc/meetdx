@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.9 (2026-12-26)
+- **実 coturn 強制 TURN 会議管理 E2E (#14) および承認交換復旧・ホスト復帰 E2E (#15) の安定化 (`e2e/meeting.spec.ts`, `server-php/api/index.php`)**:
+  - E2E #14 でホスト側サイドバーを参加者タブからチャットタブ（`sidebar-tab-chat`）へ戻してからチャット受信を検証し、管理設定呼び出しも `X-MeetDX-Admin-Secret` を先に送信して不要な 401 消費を解消。
+  - E2E #15 で非同期制御チェックボックス `security-waiting-room-toggle` の操作を `.click()`＋`not.toBeChecked()` 待機へ修正し、ページ再読み込み後のホスト復帰前に `leaveOnUnload()` 完了を待機するよう改善。
+  - `server-php/api/index.php` で `redeem_admission` のレート制限バケットを `join_room` から独立（各 80/5分）させ、企業共有 NAT や連続待機室入室時の誤った 429 を防止（`save_network_config` の厳格上限 10/5分は維持）。
+
 ## v0.6.8 (2026-12-26)
 v0.6.7 徹底レビューで指摘された **残存 P2 全 6 件** をすべて根本修正し、v0.6 系 Meeting Control の認可リース・メディア複合権限・入室復旧・ホスト復帰・実 coturn 強制 TURN テストを完成させました。
 

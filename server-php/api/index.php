@@ -57,7 +57,7 @@ try {
             if ($method !== 'POST') {
                 throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
             }
-            $limiter->enforce('join_room', 40, 300);
+            $limiter->enforce('join_room', 80, 300);
             $body = meetdx_read_json_body();
             $res = $service->joinRoom(
                 roomId: (string) ($body['room_id'] ?? ''),
@@ -109,7 +109,7 @@ try {
             if ($method !== 'POST') {
                 throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
             }
-            $limiter->enforce('join_room', 40, 300);
+            $limiter->enforce('redeem_admission', 80, 300);
             $body = meetdx_read_json_body();
             $res = $service->redeemAdmission(
                 roomId: (string) ($body['room_id'] ?? ''),
