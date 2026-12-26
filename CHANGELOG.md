@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.6.6 (2026-12-26)
+- **カメラ制限解除後の明示カメラ ON で WebRTC 映像送信トラックを再接続する修正 (`src/media/callMediaController.ts`, `src/media/callMediaController.test.ts`)**:
+  - ホストによるカメラ制限適用時、`MeetClient.setCameraPolicyAllowed(false)` が送信用クローンを停止し `RTCRtpSender.replaceTrack(null)` で送信を遮断していたため、制限解除後に参加者が明示的にカメラ ON しても `tr.enabled = true` のみでは相手側へ映像フレームが復帰しない不具合（強化 E2E の実画素検証で検出）を修正。
+  - `CallMediaController` に `cameraVideoRepublishNeeded` フラグを導入し、制限解除後に本人が明示的に `setVideoMuted(false)` を実行した時点で `transformOutboundStream` 経由で `replaceLocalStreamTracks("camera", outboundStream)` を呼び出して安全に映像送信を再開（制限解除のみでの自動有効化禁止および背景効果保護を維持）。回帰テスト +1 件追加（代表 OS 計 355 件）。
+
 ## v0.6.5 (2026-12-26)
 - **`MeetClient` メソッド名タイポ（TS2551）の修正 (`src/rtc/meetClient.ts`)**: `applyAuthoritativeRoomState()` 内の `this.processPeersAwaitingLink()` を正しい既存メソッド名 `this.ensureAwaitingPeerLinks()` へ修正。
 - **PHP 結合テストの P2-04 冪等ハンドオフ受領仕様への整合 (`server-php/tests/run_tests.php`)**: 既存の `v0.6.0 move_to_waiting_room` テストで、ハンドオフ受領後に `waitingStatus()` で受領確認してから旧トークンの `PEER_NOT_FOUND` 失効を検証するよう更新。

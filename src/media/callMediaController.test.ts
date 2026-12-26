@@ -1901,4 +1901,34 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     expect(ctrl.isVideoMuted).toBe(false);
     ctrl.dispose();
   });
+
+  it("v0.6.6 regression: explicit setVideoMuted(false) after camera restriction lift republishes outbound camera track via replaceLocalStreamTracks", async () => {
+    const a = { kind: "audio", id: "repub-a", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "m1" }) };
+    const v = { kind: "video", id: "repub-v", readyState: "live", enabled: true, stop: vi.fn(), getSettings: () => ({ deviceId: "c1" }) };
+    const s = { id: "s-repub", getTracks: () => [a, v], getAudioTracks: () => [a], getVideoTracks: () => [v] } as unknown as MediaStream;
+
+    const replaceSpy = vi.fn(async () => {});
+    const ctrl = new CallMediaController({}, { openStream: vi.fn(async () => s) });
+    const j = await ctrl.beginJoin({ cameraId: "c1", microphoneId: "m1", audioMuted: false, videoMuted: false });
+    ctrl.completeJoin(j.epoch, { replaceLocalStreamTracks: replaceSpy, updateLocalMediaState: vi.fn() });
+
+    // Host restricts camera -> camera muted, no republish yet
+    ctrl.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: false });
+    expect(ctrl.isVideoMuted).toBe(true);
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    // Host lifts restriction -> camera MUST stay muted & MUST NOT republish automatically!
+    ctrl.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: true });
+    expect(ctrl.isVideoMuted).toBe(true);
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    // User explicitly clicks Camera ON -> MUST republish camera stream to WebRTC senders!
+    ctrl.setVideoMuted(false);
+    await Promise.resolve();
+    expect(ctrl.isVideoMuted).toBe(false);
+    expect(replaceSpy).toHaveBeenCalledTimes(1);
+    expect(replaceSpy).toHaveBeenCalledWith("camera", s);
+
+    ctrl.dispose();
+  });
 });

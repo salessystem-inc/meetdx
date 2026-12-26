@@ -4,6 +4,11 @@
 
 # Changelog
 
+## v0.6.6 (2026-12-26)
+- **Republish outbound WebRTC camera track on explicit Camera ON after restriction lift (`src/media/callMediaController.ts`, `src/media/callMediaController.test.ts`)**:
+  - Fixed a real sender-side bug caught by the strengthened remote pixel E2E test: when a host restricted a participant's camera, `MeetClient.setCameraPolicyAllowed(false)` halted the `RTCRtpSender` via `replaceTrack(null)` and stopped raw transmit clones, so toggling `tr.enabled = true` later did not resume remote video frames.
+  - Added `cameraVideoRepublishNeeded` to `CallMediaController` so explicit user `setVideoMuted(false)` after restriction lift safely republishes the outbound stream via `transformOutboundStream` + `replaceLocalStreamTracks("camera", outboundStream)` while preserving non-auto-enable privacy and Video Effects protection (+1 regression test; 355 representative-OS tests).
+
 ## v0.6.5 (2026-12-26)
 - **Fix `MeetClient` method name typo (TS2551) (`src/rtc/meetClient.ts`)**: Replaced `this.processPeersAwaitingLink()` with `this.ensureAwaitingPeerLinks()` in `applyAuthoritativeRoomState()`.
 - **Align `v0.6.0 move_to_waiting_room` PHP test with P2-04 acknowledged handoff (`server-php/tests/run_tests.php`)**: Confirmed waiting-room handoff via `waitingStatus()` before asserting that the old peer token returns `PEER_NOT_FOUND`.

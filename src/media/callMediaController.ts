@@ -143,6 +143,7 @@ export class CallMediaController {
   private committedMicId = "";
   private moderationSelfUnmuteAllowed = true;
   private moderationCameraAllowed = true;
+  private cameraVideoRepublishNeeded = false;
 
   private epochSwitchChain: Promise<void> = Promise.resolve();
   private epochSwitchSeq = 0;
@@ -196,6 +197,11 @@ export class CallMediaController {
   }): void {
     this.moderationSelfUnmuteAllowed = policy.selfUnmuteAllowed;
     this.moderationCameraAllowed = policy.cameraAllowed;
+    if (!policy.cameraAllowed) {
+      // MeetClient halts camera video senders via replaceTrack(null) and stops raw transmit clones;
+      // mark republish needed so explicit user Camera ON restores WebRTC video frames once allowed!
+      this.cameraVideoRepublishNeeded = true;
+    }
     if (policy.forceMuteAudioNow && !this.audioMuted) {
       this.setAudioMuted(true);
     }
@@ -790,6 +796,7 @@ export class CallMediaController {
     this.epochSwitchSeq = 0;
     this.moderationSelfUnmuteAllowed = true;
     this.moderationCameraAllowed = true;
+    this.cameraVideoRepublishNeeded = false;
     this.resetSwitchingDevicesState();
 
     const reqCamId = opts.cameraId ?? "";
@@ -951,6 +958,7 @@ export class CallMediaController {
     this.epochSwitchSeq = 0;
     this.moderationSelfUnmuteAllowed = true;
     this.moderationCameraAllowed = true;
+    this.cameraVideoRepublishNeeded = false;
     this.resetSwitchingDevicesState();
 
     this.lobbyAbort?.abort();
@@ -1042,7 +1050,53 @@ export class CallMediaController {
       !this.hasLiveTrackOfKind(this.activeStream, "video") &&
       this.pendingStreams.size === 0
     ) {
+      this.cameraVideoRepublishNeeded = false;
       void this.switchDevices(this.selectedCameraId, this.selectedMicId, "auto_unmute_reacquire");
+      return;
+    }
+
+    if (
+      this.getPhase() === "in_call" &&
+      !muted &&
+      this.cameraVideoRepublishNeeded &&
+      this.activeStream &&
+      this.activeClient &&
+      this.hasLiveTrackOfKind(this.activeStream, "video")
+    ) {
+      this.cameraVideoRepublishNeeded = false;
+      void this.republishCameraStreamAfterRestriction(
+        this.epoch,
+        this.activeClient,
+        this.activeStream
+      );
+    }
+  }
+
+  private async republishCameraStreamAfterRestriction(
+    myEpoch: number,
+    myClient: CallMediaClientAdapter,
+    rawStream: MediaStream
+  ): Promise<void> {
+    try {
+      const outboundStream = this.callbacks.transformOutboundStream
+        ? await this.callbacks.transformOutboundStream(rawStream)
+        : rawStream;
+      if (
+        this.getEpoch() !== myEpoch ||
+        this.getPhase() !== "in_call" ||
+        this.getClient() !== myClient ||
+        this.activeStream !== rawStream ||
+        this.videoMuted ||
+        !this.moderationCameraAllowed
+      ) {
+        return;
+      }
+      await myClient.replaceLocalStreamTracks("camera", outboundStream);
+    } catch (err) {
+      if (this.getEpoch() === myEpoch && this.getPhase() === "in_call") {
+        this.cameraVideoRepublishNeeded = true;
+        this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
     }
   }
 
