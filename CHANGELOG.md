@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.9 (2026-12-27)
+- **発言者自動拡大（`spotlight` モード）とホワイトボード／共有画面のグリッド重なりを修正 (`src/styles.css`)**:
+  - P2-06 の実リモート音声計測により発言者が自動拡大された際、`.stage-grid[data-layout-mode="spotlight"] .video-tile--featured` の `grid-row: 1 / span 2` がホワイトボード（`.collab-surface--whiteboard`）の前面へ重なって描画入力を遮っていた不具合（E2E #16 で検出）を修正。
+  - ホワイトボードまたは共有画面が表示されている場合は `.video-tile--featured` の `grid-row: 1 / span 2` 強制配置を除外し、ホワイトボードを常に最上段（`grid-row: 1; z-index: 4`）へ安全配置。
+- **企業共有 NAT・連続会議作成向け `create_room` レート上限の適正化 (`server-php/api/index.php`)**: 同一 IP からの部屋作成上限を `20/600秒` から `60/600秒` へ見直し、共有 NAT 環境や全 18 件の連続 E2E 実行で 429 制限に衝突しないよう改善。
+
 ## v0.7.8 (2026-12-27)
 - **描画洪水レート制限（120 ops/秒）とチャンク転送バケット（240/秒）の分離 (`src/collab/collabBoardEngine.ts`)**: `snapshot_chunk` / `snapshot_ack` を専用のバーストバケットへ分離しつつ、通常の描画・操作メッセージに対する 120 ops/秒の洪水制限を厳格に維持。
 - **大規模ホワイトボード（180 KiB 超）チャンク分割テストの座標精度調整 (`src/collab/collaboration.test.ts`)**: 実ポインター座標相当の浮動小数点（`/ 63`, `/ 7`）で 8 本×512 点ストロークが確実に 180 KiB を超えるデータで 64 KiB 未満チャンク分割・欠落再送を検証するよう修正。

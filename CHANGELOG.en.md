@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.7.9 (2026-12-27)
+- **Prevent active-speaker spotlight tile from overlapping Whiteboard or Screen Share (`src/styles.css`)**: Scoped `.video-tile--featured` `grid-row: 1 / span 2` placement to non-whiteboard / non-screen-share spotlight states so live remote speaker detection (P2-06) never covers the interactive Whiteboard canvas (caught by E2E #16).
+- **Tune per-IP `create_room` rate limit (`server-php/api/index.php`)**: Adjusted `create_room` quota from `20/600s` to `60/600s` to support shared corporate NAT environments and full 18-test sequential E2E runs without hitting 429.
+
 ## v0.7.8 (2026-12-27)
 - **Separate drawing flood cap (120 ops/s) from snapshot chunk bucket (240/s) (`src/collab/collabBoardEngine.ts`)**: Kept strict 120 ops/s flood protection for regular collaboration operations while giving `snapshot_chunk`/`snapshot_ack` a dedicated burst window.
 - **Align >180 KiB chunked sync test coordinates (`src/collab/collaboration.test.ts`)**: Used realistic non-dyadic float coordinates (`/ 63`, `/ 7`) so 8x 512-point strokes reliably exceed 180 KiB and exercise multi-chunk delivery and retransmit ACK.

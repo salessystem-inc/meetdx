@@ -2582,9 +2582,15 @@ button.net-mode-card.is-selected.is-closed {
 .stage-grid[data-layout-mode="presenter"] .video-tile:not(.video-tile--screen) {
   grid-column: 2 / 3;
 }
-.stage-grid[data-layout-mode="spotlight"] .video-tile--featured {
+.stage-grid[data-layout-mode="spotlight"]:not(:has(.collab-surface--whiteboard)):not([data-has-screen="true"]) .video-tile--featured {
   grid-column: 1 / 2;
   grid-row: 1 / span 2;
+}
+.stage-grid[data-layout-mode="spotlight"]:has(.collab-surface--whiteboard) .collab-surface--whiteboard {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  position: relative;
+  z-index: 4;
 }
 .video-tile--featured {
   border: 2px solid var(--accent);
@@ -2624,8 +2630,10 @@ button.net-mode-card.is-selected.is-closed {
 .collab-surface--whiteboard {
   grid-column: 1 / -1;
   width: 100%;
-  min-height: 280px;
-  height: clamp(280px, 46vh, 440px);
+  min-height: 300px;
+  height: clamp(300px, 48vh, 460px);
+  position: relative;
+  z-index: 4;
   display: flex;
   flex-direction: column;
   background: #ffffff;
@@ -2710,7 +2718,8 @@ button.net-mode-card.is-selected.is-closed {
   .stage-grid[data-layout-mode="presenter"] .collab-surface--whiteboard,
   .stage-grid[data-layout-mode="presenter"] .video-tile--screen,
   .stage-grid[data-layout-mode="presenter"] .video-tile:not(.video-tile--screen),
-  .stage-grid[data-layout-mode="spotlight"] .video-tile--featured {
+  .stage-grid[data-layout-mode="spotlight"] .video-tile--featured,
+  .stage-grid[data-layout-mode="spotlight"] .collab-surface--whiteboard {
     grid-column: 1 / -1;
     grid-row: auto;
   }

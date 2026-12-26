@@ -34,7 +34,7 @@ try {
             if ($method !== 'POST') {
                 throw new ApiException('Method not allowed', 405, 'METHOD_NOT_ALLOWED');
             }
-            $limiter->enforce('create_room', 20, 600);
+            $limiter->enforce('create_room', 60, 600);
             $body = meetdx_read_json_body();
             $meetingOpts = is_array($body['meeting_options'] ?? null) ? $body['meeting_options'] : [];
             foreach (['waiting_room_enabled', 'mute_on_entry', 'screen_share_permission', 'chat_permission', 'camera_permission', 'self_unmute_allowed', 'require_meeting_control_protocol', 'recording_permission', 'annotation_permission'] as $optKey) {
