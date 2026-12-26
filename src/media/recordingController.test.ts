@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ActiveLocalRecording } from "./platformMedia";
-import { RecordingController, type RecordingPhase } from "./recordingController";
+import { RecordingController, type RecordingSourceKind, type RecordingPhase } from "./recordingController";
 
 const dummyStream = {} as unknown as MediaStream;
 
@@ -811,7 +811,7 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     }
   });
   it("P2-01 (v0.5.5): explicit sourceKind='camera' stays locked across recording even if screen share starts mid-recording, while sourceKind='screen' never locks camera effects", async () => {
-    const sourceEvents: Array<"camera" | "screen" | null> = [];
+    const sourceEvents: Array<RecordingSourceKind | null> = [];
     const ctrl = new RecordingController(
       { onSourceKindChange: (kind) => sourceEvents.push(kind) },
       {

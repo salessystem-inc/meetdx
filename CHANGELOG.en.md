@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.7.1 (2026-12-27)
+- **Fix SQLite INTEGER vs TEXT comparison in legacy peer revocation (`server-php/api/SignalingService.php`)**: Fixed `COALESCE(client_mc_version, 0) < :min_ver` where PDO's default string binding evaluated `2 < '2'` as true in SQLite, revoking valid v2 peers; enforced explicit `CAST(... AS INTEGER)` and `PDO::PARAM_INT` binding.
+- **Fix TypeScript test annotation (TS2345) (`src/media/recordingController.test.ts`)**: Updated `sourceEvents` array type from `Array<"camera" | "screen" | null>` to `Array<RecordingSourceKind | null>` to accept `"composite"`.
+
 ## v0.7.0 (2026-12-27)
 Implemented **MeetDX v0.7.0 Collaboration (26 integrated requirements)** including full-meeting local composite recording, live screen annotations, laser pointer, collaborative whiteboard, pinning, active-speaker spotlight, and presenter mode — after resolving all **1 P1 and 3 P2 findings** from the v0.6.9 review.
 

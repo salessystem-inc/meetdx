@@ -3970,9 +3970,11 @@ final class SignalingService
             FROM peers
             WHERE room_id = :room_id
               AND role != 'host'
-              AND COALESCE(client_mc_version, 0) < :min_ver
+              AND CAST(COALESCE(client_mc_version, 0) AS INTEGER) < CAST(:min_ver AS INTEGER)
         SQL);
-        $stmt->execute([':room_id' => $roomId, ':min_ver' => self::MEETING_CONTROL_PROTOCOL_VERSION]);
+        $stmt->bindValue(':room_id', $roomId, PDO::PARAM_STR);
+        $stmt->bindValue(':min_ver', self::MEETING_CONTROL_PROTOCOL_VERSION, PDO::PARAM_INT);
+        $stmt->execute();
         $legacyPeers = $stmt->fetchAll();
         $stmt->closeCursor();
         if ($legacyPeers === []) {

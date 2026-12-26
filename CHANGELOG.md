@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.1 (2026-12-27)
+- **SQLite 型比較バグ（PHP 結合テスト 6 件失敗）の根本修正 (`server-php/api/SignalingService.php`)**: `revokeIncompatibleLegacyPeersIfRequiredLocked()` の `COALESCE(client_mc_version, 0) < :min_ver` が、PDO 配列バインド（`PDO::PARAM_STR`）により SQLite 上で `INTEGER < TEXT`（`2 < '2'` が真）と誤評価され v2 クライアントまで誤失効していた不具合を、`CAST(COALESCE(client_mc_version, 0) AS INTEGER) < CAST(:min_ver AS INTEGER)` および `PDO::PARAM_INT` 明示バインドで修正。
+- **TypeScript テスト型注釈（TS2345）の修正 (`src/media/recordingController.test.ts`)**: `sourceEvents` 配列の型を `Array<"camera" | "screen" | null>` から `Array<RecordingSourceKind | null>` へ更新し、`"composite"` 録画種別と整合。
+
 ## v0.7.0 (2026-12-27)
 **v0.7.0 Collaboration（共同作業・会議全体ローカル合成録画・全 26 項目）** を実装するとともに、v0.6.9 徹底レビューの **P1 全 1 件・P2 全 3 件** を先行して根本修正しました。
 
