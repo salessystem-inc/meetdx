@@ -11,7 +11,7 @@ import {
 } from "./platformMedia";
 
 export type RecordingPhase = "idle" | "starting" | "recording" | "stopping";
-export type RecordingSourceKind = "camera" | "screen";
+export type RecordingSourceKind = "camera" | "screen" | "composite";
 
 export type DeviceSwitchRecordingGuardStatus =
   | "no_recording"
@@ -273,6 +273,20 @@ export class RecordingController {
 
   public get isRecording(): boolean {
     return this.phase === "recording";
+  }
+
+  public get canPauseActiveRecording(): boolean {
+    return this.phase === "recording" && Boolean(this.activeRec?.canPause);
+  }
+
+  public pauseRecording(): boolean {
+    if (this.phase !== "recording" || !this.activeRec?.pause) return false;
+    return this.activeRec.pause();
+  }
+
+  public resumeRecording(): boolean {
+    if (this.phase !== "recording" || !this.activeRec?.resume) return false;
+    return this.activeRec.resume();
   }
 
   public get isBusy(): boolean {

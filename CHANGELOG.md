@@ -4,6 +4,21 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.0 (2026-12-27)
+**v0.7.0 Collaboration（共同作業・会議全体ローカル合成録画・全 26 項目）** を実装するとともに、v0.6.9 徹底レビューの **P1 全 1 件・P2 全 3 件** を先行して根本修正しました。
+
+### v0.6.9 レビュー修正（P1 全 1 件・P2 全 3 件）
+- **P1-01 会議中の厳格化・管理制限強化時に非対応旧版クライアントを原子的に失効 (`server-php/api/SignalingService.php`)**: `roomRequiresMeetingControlProtocol()` を共同ホスト・個別権限・録画／注釈制限まで拡張し、`revokeIncompatibleLegacyPeersIfRequiredLocked()` で非対応旧版ピア（`client_mc_version < 2`）を DB から即時削除・シグナル破棄して正常参加者へ通知。`heartbeat` / `pollSignals` / `sendSignal` / `refreshIceCredentials` は `last_seen_at` 更新前に互換性検査を行い `426 CLIENT_UPGRADE_REQUIRED` を返却。
+- **P2-01 ホスト復帰コード再試行時の冪等性キー固定 (`src/App.tsx`)**: `(roomId, hostSecret)` に紐づく `hostRecoveryKeyRef` を再試行間で再利用し、HTTP 応答消失後の再クリックでも重複ホストなしで安全に復帰。
+- **P2-02 画面共有禁止時のシステム音声受信遮断 (`src/rtc/meetClient.ts`)**: `enforceReceiverMediaForPeer()` でマイク音声と画面共有システム音声を分離し、画面共有禁止時は映像・システム音声の双方を無効化。
+- **P2-03 認可リース復旧時のネットワークポリシー確認 (`server-php/api/SignalingService.php`, `src/rtc/meetClient.ts`)**: `getMeetingPolicy` / `roomControl` へ `policy_revision` を追加し、ネットワークポリシー確認完了前には `authLeaseSuspended` を解除しないよう統一。
+
+### v0.7.0 Collaboration 新機能（全 26 項目統合）
+- **会議全体のローカル合成録画 (`src/media/meetingCompositeRecorder.ts`, `src/components/RecordingControlModal.tsx`, `src/media/platformMedia.ts`, `src/media/recordingController.ts`)**: Canvas 2D による全員映像・共有画面＋注釈・共同ホワイトボード合成と、スピーカー再出力しない Web Audio ミキサーを実装。品質プリセット（軽量／標準／高画質）、実行時 MIME 検査＆拡張子一致、一時停止／再開・経過時間表示、`recording_permission` 制御および全参加者（途中参加含む）への `active-recorders-banner` 告知を追加。
+- **画面共有中の書き込み・レーザーポインター・共同ホワイトボード (`src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`, `crates/meetdx-core/src/protocol.rs`)**: 正規化座標による異解像度・レターボックス補正、8 描画ツール（ペン・蛍光ペン・直線・矢印・矩形・楕円・テキスト・消しゴム）＋一時フェード式レーザーポインター、個人別 Undo/Redo、世代番号付き全消去、複数ページ管理、PNG／検証済み JSON 入出力、`annotation_permission` の送受信側強制、DataChannel `CollabOp`（64 KiB・なりすまし防止・120 ops/秒洪水制限）を実装。
+- **ピン留め・発言者自動拡大・プレゼンターモード (`src/collab/layoutController.ts`, `src/App.tsx`, `src/styles.css`)**: `ローカルピン留め > プレゼンターモード > 発言者自動拡大（ヒステリシス・最低保持時間） > 通常グリッド` の優先順位を固定実装。
+- **自動テスト・仕様書・レポート拡充（代表 OS 計 389 件 / +24 件）**: PHP 73 件（+4）、Vitest 252 件（+17）、Rust Core 7 件（+1）、Tauri 40 件、Playwright E2E 17 件（+2：共同作業＋会議全体合成録画 E2E、ホスト復帰応答消失リトライ E2E）。`docs/07_COLLABORATION_SPECIFICATION.md`（日英）・`IMPLEMENTATION_REPORT.md`・`TEST_REPORT.md` を追加。
+
 ## v0.6.9 (2026-12-26)
 - **実 coturn 強制 TURN 会議管理 E2E (#14) および承認交換復旧・ホスト復帰 E2E (#15) の安定化 (`e2e/meeting.spec.ts`, `server-php/api/index.php`)**:
   - E2E #14 でホスト側サイドバーを参加者タブからチャットタブ（`sidebar-tab-chat`）へ戻してからチャット受信を検証し、管理設定呼び出しも `X-MeetDX-Admin-Secret` を先に送信して不要な 401 消費を解消。

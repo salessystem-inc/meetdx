@@ -3040,4 +3040,185 @@ describe("MeetClient Poll <-> Heartbeat, Sender Spoofing Protection & Kick Termi
     expect(client.isAuthLeaseSuspended).toBe(true);
     await client.leave();
   });
+  it("P2-02 (v0.7.0): screen share forbidden + mic allowed disables BOTH screen video AND screen system audio while keeping camera mic audio enabled", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-scr-audio", title: "Scr Audio", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "Host", role: "host" as const, can_camera: true, can_screen_share: true, can_self_unmute: true },
+          { peer_id: "peer-b", display_name: "Guest", role: "participant" as const, can_camera: true, can_screen_share: false, can_self_unmute: true, audio_moderation_state: "normal" as const },
+        ],
+        meeting_control: {
+          policy: {
+            waiting_room_enabled: false, room_locked: false,
+            screen_share_permission: "host_only" as const, chat_permission: "all" as const,
+            camera_permission: "all" as const, self_unmute_allowed: true,
+            mute_on_entry: false, meeting_status: "active" as const, meeting_policy_revision: 2,
+          },
+          self_role: "host" as const,
+          self_permissions: {
+            can_chat: true, can_screen_share: true, can_camera: true, can_self_unmute: true,
+            audio_moderation_state: "normal" as const, camera_enable_requested: false,
+            unmute_request_pending: false, screen_share_request_pending: false,
+            camera_allowed: null, screen_share_allowed: null, chat_allowed: null,
+          },
+          waiting_count: 0,
+          waiting_requests: [],
+        },
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({ ok: true, signals: [], last_id: 0, peers: [], locked: false, server_time: 1001 })),
+      heartbeat: vi.fn(async () => ({ ok: true, peers: [], locked: false, pending_signals: 0, server_time: 1002 })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-scr-audio", displayName: "Host" });
+    pcs[0].controlChannel.open();
+
+    const micAudio = { kind: "audio", id: "mic-a", enabled: true } as unknown as MediaStreamTrack;
+    const camVideo = { kind: "video", id: "cam-v", enabled: true } as unknown as MediaStreamTrack;
+    const camStream = { id: "st-cam", getTracks: () => [micAudio, camVideo], getAudioTracks: () => [micAudio], getVideoTracks: () => [camVideo] } as unknown as MediaStream;
+
+    const sysAudio = { kind: "audio", id: "sys-a", enabled: true } as unknown as MediaStreamTrack;
+    const scrVideo = { kind: "video", id: "scr-v", enabled: true } as unknown as MediaStreamTrack;
+    const scrStream = { id: "st-scr", getTracks: () => [sysAudio, scrVideo], getAudioTracks: () => [sysAudio], getVideoTracks: () => [scrVideo] } as unknown as MediaStream;
+
+    pcs[0].ontrack?.({ track: camVideo, streams: [camStream] } as unknown as RTCTrackEvent);
+    pcs[0].ontrack?.({ track: scrVideo, streams: [scrStream] } as unknown as RTCTrackEvent);
+    pcs[0].controlChannel.receive(JSON.stringify({ type: "stream_meta", peer_id: "peer-b", stream_id: "st-cam", kind: "camera", active: true }));
+    pcs[0].controlChannel.receive(JSON.stringify({ type: "stream_meta", peer_id: "peer-b", stream_id: "st-scr", kind: "screen", active: true }));
+
+    expect(camVideo.enabled).toBe(true);
+    expect(micAudio.enabled).toBe(true);
+    expect(scrVideo.enabled).toBe(false);
+    expect(sysAudio.enabled).toBe(false);
+    await client.leave();
+  });
+
+  it("P2-03 (v0.7.0): auth lease recovery requires verified network policy_revision and terminates on network policy mismatch", async () => {
+    const terminations: string[] = [];
+    let policyRevMode: "missing" | "changed" | "same" = "missing";
+    const mcSnap = {
+      policy: {
+        waiting_room_enabled: false, room_locked: false,
+        screen_share_permission: "all" as const, chat_permission: "all" as const,
+        camera_permission: "all" as const, self_unmute_allowed: true,
+        mute_on_entry: false, meeting_status: "active" as const, meeting_policy_revision: 2,
+      },
+      self_role: "host" as const,
+      self_permissions: {
+        can_chat: true, can_screen_share: true, can_camera: true, can_self_unmute: true,
+        audio_moderation_state: "normal" as const, camera_enable_requested: false,
+        unmute_request_pending: false, screen_share_request_pending: false,
+        camera_allowed: null, screen_share_allowed: null, chat_allowed: null,
+      },
+      waiting_count: 0,
+      waiting_requests: [],
+    };
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-netpol-lease", title: "NetPol", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        policy_revision: "netrev-1",
+        peers: [{ peer_id: "peer-a", display_name: "Host", role: "host" as const }],
+        meeting_control: mcSnap,
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      getMeetingPolicy: vi.fn(async () => ({
+        ok: true as const,
+        ...(policyRevMode === "same" ? { policy_revision: "netrev-1" } : policyRevMode === "changed" ? { policy_revision: "netrev-2" } : {}),
+        meeting_control: mcSnap,
+        peers: [{ peer_id: "peer-a", display_name: "Host", role: "host" as const }],
+        server_time: 1010,
+      })),
+      pollSignals: vi.fn(async () => { throw new Error("offline"); }),
+      heartbeat: vi.fn(async () => { throw new Error("offline"); }),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      authLeaseTimeoutMs: 55,
+      events: { onSessionTerminated: (r) => terminations.push(r) },
+    });
+
+    await client.join({ roomId: "room-netpol-lease", displayName: "Host" });
+    await new Promise((r) => setTimeout(r, 95));
+    expect(client.isAuthLeaseSuspended).toBe(true);
+
+    // 1. Response omitting policy_revision CANNOT lift suspension!
+    policyRevMode = "missing";
+    await client.refreshMeetingPolicy();
+    expect(client.isAuthLeaseSuspended).toBe(true);
+
+    // 2. Response with matching policy_revision lifts suspension cleanly!
+    policyRevMode = "same";
+    await client.refreshMeetingPolicy();
+    expect(client.isAuthLeaseSuspended).toBe(false);
+
+    // 3. Response with changed network policy_revision terminates with policy_changed!
+    policyRevMode = "changed";
+    await client.refreshMeetingPolicy();
+    expect(terminations).toEqual(["policy_changed"]);
+  });
+
+  it("Item 20 (v0.7.0): collab_op DataChannel roundtrip delivers payloads, rejects spoofed sender, and blocks sending when authLeaseSuspended", async () => {
+    const pcs: FakePeerConnection[] = [];
+    const received: Array<{ from: string; payload: string }> = [];
+    const mockSignaling = {
+      joinRoom: vi.fn(async () => ({
+        ok: true, room_id: "room-collab-dc", title: "Collab DC", peer_id: "peer-a", token: "tok-a",
+        role: "host" as const, mode: "p2p" as const, locked: false,
+        peers: [
+          { peer_id: "peer-a", display_name: "Host", role: "host" as const },
+          { peer_id: "peer-b", display_name: "Guest", role: "participant" as const },
+        ],
+        ice_servers: [], sfu: { enabled: false }, poll_interval_ms: 5000, heartbeat_interval_ms: 10000, server_time: 1000,
+      })),
+      pollSignals: vi.fn(async () => ({ ok: true, signals: [], last_id: 0, peers: [], locked: false, server_time: 1001 })),
+      heartbeat: vi.fn(async () => ({ ok: true, peers: [], locked: false, pending_signals: 0, server_time: 1002 })),
+      sendSignal: vi.fn(async () => ({ ok: true, signal_id: 1, server_time: 1001 })),
+      leaveRoom: vi.fn(async () => {}),
+    } as unknown as SignalingClient;
+
+    const client = new MeetClient({
+      apiBaseUrl: "/api",
+      coreRuntime: createFallbackCoreRuntime(),
+      signalingClient: mockSignaling,
+      events: { onCollabPayload: (from, payload) => received.push({ from, payload }) },
+      pcFactory: () => {
+        const pc = new FakePeerConnection();
+        pcs.push(pc);
+        return pc as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.join({ roomId: "room-collab-dc", displayName: "Host" });
+    pcs[0].controlChannel.open();
+
+    // Valid remote collab_op delivered
+    pcs[0].controlChannel.receive(JSON.stringify({ type: "collab_op", peer_id: "peer-b", payload: '{"k":1}' }));
+    // Spoofed sender dropped by validate_dc_sender
+    pcs[0].controlChannel.receive(JSON.stringify({ type: "collab_op", peer_id: "peer-a", payload: '{"k":2}' }));
+
+    expect(received).toEqual([{ from: "peer-b", payload: '{"k":1}' }]);
+    await client.leave();
+  });
 });

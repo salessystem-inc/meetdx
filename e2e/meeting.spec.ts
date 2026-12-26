@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.0)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.6.9 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.7.0 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.6.9): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.7.0): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.6.9): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.7.0): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.6.9): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.7.0): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.6.9 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.7.0 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       });
     }
   });
-  test("v0.6.9 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.7.0 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       });
     }
   });
-  test("v0.6.9 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.7.0 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,7 +1202,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       });
     }
   });
-  test("v0.6.9 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
+  test("v0.7.0 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1385,7 +1385,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await ctx2.close();
     }
   });
-  test("v0.6.9 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
+  test("v0.7.0 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
     browser,
   }) => {
     test.setTimeout(90_000);
@@ -1462,7 +1462,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await ctx2.close();
     }
   });
-  test("v0.6.9 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
+  test("v0.7.0 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1590,7 +1590,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
         expect(s.avgB).toBeGreaterThan(95);
       }).toPass({ timeout: 15_000 });
 
-      // 4. P2-01 & P2-03 (v0.6.9): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
+      // 4. P2-01 & P2-03 (v0.7.0): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
       await expect(async () => {
@@ -1599,7 +1599,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
         expect(s.avgR).toBeLessThan(75);
       }).toPass({ timeout: 15_000 });
 
-      // 4b. P2-03 (v0.6.9): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
+      // 4b. P2-03 (v0.7.0): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
       await hostPage.getByTestId("call-camera-menu-btn").click();
       await hostPage.getByTestId("call-menu-effects-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toBeVisible();
@@ -1608,7 +1608,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
 
-      // 5. P2-03 (v0.6.9): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
+      // 5. P2-03 (v0.7.0): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
       //    with the NEW Blue Gradient background (dominant Blue channel over Red)!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
@@ -1660,7 +1660,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await ctx2.close();
     }
   });
-  test("v0.6.9 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
+  test("v0.7.0 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -1759,7 +1759,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
     }
   });
 
-  test("v0.6.9 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
+  test("v0.7.0 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1852,7 +1852,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.6.9 Real coturn Forced-TURN + Meeting Control E2E: Waiting Room admission, P2-02 Mute All self-unmute persistence & Host Transfer over forced TURN relay", async ({
+  test("v0.7.0 Real coturn Forced-TURN + Meeting Control E2E: Waiting Room admission, P2-02 Mute All self-unmute persistence & Host Transfer over forced TURN relay", async ({
     browser,
     request,
   }) => {
@@ -1959,7 +1959,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       }).catch(() => {});
     }
   });
-  test("v0.6.9 P2-04 & P2-05 E2E: Waiting Room recovers automatically from dropped redeem_admission HTTP response (zero duplicate peers), New Host copies recovery code & reclaims Host after page reload, and demoted former Host rejoins as participant", async ({
+  test("v0.7.0 P2-04 & P2-05 E2E: Waiting Room recovers automatically from dropped redeem_admission HTTP response (zero duplicate peers), New Host copies recovery code & reclaims Host after page reload, and demoted former Host rejoins as participant", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2049,6 +2049,175 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.6.9)", () => {
       await guestPage.getByTestId("join-room-btn").click();
       await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 20_000 });
       await expect(guestPage.getByTestId("security-btn")).toBeVisible({ timeout: 15_000 });
+    } finally {
+      await ctxHost.close();
+      await ctxGuest.close();
+    }
+  });
+  test("v0.7.0 Collaboration E2E (1/2): Whiteboard sync across 2 browsers, per-user Undo/Redo, Clear All, Pin & Presenter mode, and Full Meeting Composite Recording with active-recorders banner", async ({
+    browser,
+  }) => {
+    test.setTimeout(150_000);
+    const ctxHost = await browser.newContext({ permissions: ["camera", "microphone"], acceptDownloads: true });
+    const ctxGuest = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctxHost.newPage();
+    const guestPage = await ctxGuest.newPage();
+    hostPage.on("dialog", (d) => void d.accept());
+
+    try {
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("display-name-input").fill("CollabHost");
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await guestPage.getByTestId("display-name-input").fill("CollabGuest");
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 20_000 });
+      await expect(hostPage.getByTestId("cadence-chip")).toHaveAttribute("data-cadence", "idle_heartbeat", { timeout: 20_000 });
+
+      // 1. Both open Whiteboard; Host draws a line with mouse drag -> synced to Guest!
+      await hostPage.getByTestId("whiteboard-btn").click();
+      await guestPage.getByTestId("whiteboard-btn").click();
+      await expect(hostPage.getByTestId("whiteboard-panel")).toBeVisible();
+      await expect(guestPage.getByTestId("whiteboard-panel")).toBeVisible();
+
+      const canvas = hostPage.getByTestId("whiteboard-canvas");
+      const box = await canvas.boundingBox();
+      expect(box).not.toBeNull();
+      await hostPage.mouse.move(box!.x + 40, box!.y + 40);
+      await hostPage.mouse.down();
+      await hostPage.mouse.move(box!.x + 140, box!.y + 110);
+      await hostPage.mouse.up();
+
+      await expect(hostPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "1", { timeout: 10_000 });
+      await expect(guestPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "1", { timeout: 15_000 });
+
+      // 2. Per-user Undo & Redo syncs to Guest
+      await hostPage.getByTestId("collab-undo-btn").click();
+      await expect(guestPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "0", { timeout: 10_000 });
+      await hostPage.getByTestId("collab-redo-btn").click();
+      await expect(guestPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "1", { timeout: 10_000 });
+
+      // 3. Clear All clears both boards
+      await hostPage.getByTestId("collab-clear-btn").click();
+      await expect(guestPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "0", { timeout: 10_000 });
+
+      // 4. Local Pin & Presenter Mode toggles
+      await hostPage.getByTestId("presenter-mode-btn").click();
+      await expect(hostPage.locator("main.stage-grid")).toHaveAttribute("data-layout-mode", "presenter");
+      await hostPage.getByTestId("pin-btn-CollabGuest").click();
+      await expect(hostPage.getByTestId("remote-video-tile").first()).toHaveAttribute("data-pinned", "true");
+
+      // 5. Full Meeting Composite Recording via Recording Options modal -> Guest sees active-recorders-banner -> non-empty WebM download!
+      await hostPage.getByTestId("record-options-btn").click();
+      await expect(hostPage.getByTestId("recording-settings-modal")).toBeVisible();
+      await hostPage.getByTestId("rec-mode-select").selectOption("composite");
+      await hostPage.getByTestId("rec-quality-select").selectOption("low");
+      await hostPage.getByTestId("rec-confirm-start-btn").click();
+
+      await expect(hostPage.getByTestId("record-btn")).toHaveClass(/is-recording/, { timeout: 15_000 });
+      await expect(guestPage.getByTestId("active-recorders-banner")).toContainText("CollabHost", { timeout: 15_000 });
+
+      await hostPage.waitForTimeout(1500);
+      const downloadPromise = hostPage.waitForEvent("download", { timeout: 20_000 });
+      await hostPage.getByTestId("record-btn").click();
+      const dl = await downloadPromise;
+      expect(dl.suggestedFilename()).toMatch(/\.(webm|mp4)$/);
+      const dlPath = await dl.path();
+      expect(dlPath).toBeTruthy();
+      await expect(guestPage.getByTestId("active-recorders-banner")).toHaveCount(0, { timeout: 15_000 });
+    } finally {
+      await ctxHost.close();
+      await ctxGuest.close();
+    }
+  });
+
+  test("v0.7.0 P2-01 E2E (2/2): Host Recovery Code rejoin recovers automatically from dropped request_join HTTP response using stable idempotency key (zero duplicate hosts)", async ({
+    browser,
+  }) => {
+    test.setTimeout(150_000);
+    const ctxHost = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const ctxGuest = await browser.newContext({ permissions: ["camera", "microphone"] });
+    const hostPage = await ctxHost.newPage();
+    const guestPage = await ctxGuest.newPage();
+    hostPage.on("dialog", (d) => void d.accept());
+
+    try {
+      await hostPage.goto("http://127.0.0.1:4173/");
+      await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("display-name-input").fill("RecOrigHost");
+      await hostPage.getByTestId("create-room-btn").click();
+      const roomIdInput = hostPage.getByTestId("room-id-input");
+      await expect(roomIdInput).not.toHaveValue("", { timeout: 10_000 });
+      const roomId = await roomIdInput.inputValue();
+
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await guestPage.getByTestId("display-name-input").fill("RecNewHost");
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 20_000 });
+
+      // Transfer Host to RecNewHost -> RecNewHost copies recovery code
+      await hostPage.getByTestId("participants-btn").click();
+      await hostPage.getByTestId("peer-menu-btn-RecNewHost").click();
+      await hostPage.getByTestId("peer-make-host-RecNewHost").click();
+      await expect(guestPage.getByTestId("security-btn")).toBeVisible({ timeout: 15_000 });
+
+      await guestPage.getByTestId("security-btn").click();
+      await expect(guestPage.getByTestId("host-recovery-section")).toBeVisible({ timeout: 10_000 });
+      const recoveryCode = await guestPage.getByTestId("host-recovery-value").inputValue();
+      expect(recoveryCode.startsWith("hrt_")).toBe(true);
+      await guestPage.getByTestId("security-modal").getByRole("button", { name: /閉じる|Close/ }).first().click();
+
+      // OrigHost leaves & rejoins as regular participant (so no active cohost auto-promotes)
+      await hostPage.getByTestId("leave-btn").click();
+      await expect(hostPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("join-room-btn").click();
+      await expect(hostPage.getByTestId("call-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 15_000 });
+
+      // NewHost reloads page (app restart) & waits until OrigHost sees 1 participant
+      await guestPage.goto(`http://127.0.0.1:4173/?room=${encodeURIComponent(roomId)}`);
+      await expect(guestPage.getByTestId("lobby-screen")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("1", { timeout: 15_000 });
+
+      // Drop HTTP response of the FIRST recovery request_join AFTER PHP server executes & rotates token!
+      let droppedRecovery = false;
+      await guestPage.route("**/api/index.php?action=request_join*", async (route) => {
+        if (!droppedRecovery) {
+          droppedRecovery = true;
+          await route.fetch();
+          await route.abort("failed");
+          return;
+        }
+        await route.continue();
+      });
+
+      await guestPage.getByTestId("display-name-input").fill("RecNewHost");
+      await guestPage.getByTestId("lobby-meeting-options-toggle").click();
+      await guestPage.getByTestId("host-secret-input").fill(recoveryCode);
+
+      // 1st click fails due to dropped HTTP response (server already rotated token!)
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.locator(".banner.error")).toBeVisible({ timeout: 10_000 });
+      expect(droppedRecovery).toBe(true);
+
+      // 2nd click reuses the EXACT SAME stable recoveryIdempotencyKey -> reclaims Host seamlessly!
+      await guestPage.getByTestId("join-room-btn").click();
+      await expect(guestPage.getByTestId("call-screen")).toBeVisible({ timeout: 20_000 });
+      await expect(guestPage.getByTestId("security-btn")).toBeVisible({ timeout: 15_000 });
+      await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 15_000 });
     } finally {
       await ctxHost.close();
       await ctxGuest.close();

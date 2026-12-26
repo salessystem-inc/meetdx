@@ -73,10 +73,17 @@ export interface RecordingStopOutput {
 
 export interface ActiveLocalRecording {
   id: string;
+  mimeType?: string;
+  canPause?: boolean;
+  pause?: () => boolean;
+  resume?: () => boolean;
   stop: () => Promise<RecordingStopOutput>;
 }
 
 export interface StartRecordingOptions {
+  preferredMimeType?: string;
+  videoBitsPerSecond?: number;
+  audioBitsPerSecond?: number;
   /** Web edition strict byte ceiling (overflowing chunks are never pushed into RAM) */
   maxWebRecordingBytes?: number;
   /** Native edition cap on queued in-memory bytes awaiting Rust disk writes */
@@ -106,7 +113,7 @@ export async function fetchRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) {
     return {
       isTauri: false,
-      version: "0.6.9",
+      version: "0.7.0",
       isPortable: false,
       dataDir: "browser",
       os: "web",
@@ -304,8 +311,32 @@ export async function startPlatformRecording(
   stream: MediaStream,
   options: StartRecordingOptions = {}
 ): Promise<ActiveLocalRecording> {
-  const mimeType = selectRecordingMimeType();
-  const recorder = new MediaRecorder(stream, { mimeType });
+  const preferred = options.preferredMimeType;
+  const mimeType =
+    preferred &&
+    typeof MediaRecorder !== "undefined" &&
+    typeof MediaRecorder.isTypeSupported === "function" &&
+    MediaRecorder.isTypeSupported(preferred)
+      ? preferred
+      : selectRecordingMimeType();
+  const recorderOpts: MediaRecorderOptions = { mimeType };
+  if (typeof options.videoBitsPerSecond === "number" && options.videoBitsPerSecond > 0) {
+    recorderOpts.videoBitsPerSecond = options.videoBitsPerSecond;
+  }
+  if (typeof options.audioBitsPerSecond === "number" && options.audioBitsPerSecond > 0) {
+    recorderOpts.audioBitsPerSecond = options.audioBitsPerSecond;
+  }
+  const recorder = new MediaRecorder(stream, recorderOpts);
+  const canPauseRecorder =
+    typeof recorder.pause === "function" && typeof recorder.resume === "function";
+  const pauseRecorder = (): boolean => {
+    if (!canPauseRecorder || recorder.state !== "recording") return false;
+    try { recorder.pause(); return true; } catch { return false; }
+  };
+  const resumeRecorder = (): boolean => {
+    if (!canPauseRecorder || recorder.state !== "paused") return false;
+    try { recorder.resume(); return true; } catch { return false; }
+  };
   const startTimeoutMs = Math.max(
     20,
     options.startTimeoutMs ?? DEFAULT_RECORDING_START_TIMEOUT_MS
@@ -732,6 +763,10 @@ export async function startPlatformRecording(
 
     return {
       id: handle.recording_id,
+      mimeType,
+      canPause: canPauseRecorder,
+      pause: pauseRecorder,
+      resume: resumeRecorder,
       stop: () => finalizeNative(),
     };
   }
@@ -887,6 +922,10 @@ export async function startPlatformRecording(
 
   return {
     id: webRecId,
+    mimeType,
+    canPause: canPauseRecorder,
+    pause: pauseRecorder,
+    resume: resumeRecorder,
     stop: () => finalizeWeb(),
   };
 }

@@ -65,6 +65,8 @@ export interface MeetClientEvents {
   onStreamMeta?: (msg: Extract<DataChannelMessage, { type: "stream_meta" }>) => void;
   onChatMessage?: (msg: Extract<DataChannelMessage, { type: "chat" }>) => void;
   onReaction?: (msg: Extract<DataChannelMessage, { type: "reaction" }>) => void;
+  onCollabPayload?: (fromPeerId: string, payload: string) => void;
+  onPeerDisconnected?: (peerId: string) => void;
   onTransferMessage?: (peerId: string, data: string | ArrayBuffer) => void;
   onTransferPeerDisconnected?: (peerId: string, reason: string) => void;
   onPeerTelemetry?: (telemetry: PeerTelemetry) => void;
@@ -302,6 +304,39 @@ export class MeetClient {
 
   public get canSendChat(): boolean {
     return !this.authLeaseSuspended && this.meetingControl.canSendChat;
+  }
+
+  public get canRecord(): boolean {
+    return !this.authLeaseSuspended && this.meetingControl.canRecord;
+  }
+
+  public get canAnnotate(): boolean {
+    return !this.authLeaseSuspended && this.meetingControl.canAnnotate;
+  }
+
+  public isPeerAllowedToAnnotate(peerId: string, activePresenterPeerId?: string | null): boolean {
+    if (this.authLeaseSuspended) return false;
+    return this.meetingControl.isPeerAllowedToAnnotate(peerId, activePresenterPeerId);
+  }
+
+  public isPeerAllowedToClearBoard(peerId: string, activePresenterPeerId?: string | null): boolean {
+    if (this.authLeaseSuspended) return false;
+    return this.meetingControl.isPeerAllowedToClearBoard(peerId, activePresenterPeerId);
+  }
+
+  public sendCollabPayload(payload: string): void {
+    if (!this.running || this.authLeaseSuspended) return;
+    this.broadcastDcMessage({
+      type: "collab_op",
+      peer_id: this.localPeerId,
+      payload,
+    });
+  }
+
+  public async setRecordingStatus(isRecording: boolean): Promise<RoomControlResponse | null> {
+    return this.executeMeetingControl("set_recording_status", undefined, {
+      is_recording: isRecording,
+    });
   }
 
   public get isAuthLeaseSuspended(): boolean {
@@ -1101,6 +1136,7 @@ export class MeetClient {
     locked?: boolean;
     meetingControl?: MeetingControlSnapshot;
     peers?: PeerSnapshot[];
+    networkPolicyRevision?: string;
     authLeaseTtlSec?: number;
     expectedSessionEpoch?: number;
     requestStartedAtMs?: number;
@@ -1114,8 +1150,14 @@ export class MeetClient {
     ) {
       return { accepted: false, addedPeers: [] };
     }
-    // Verify local peer is still an authorized member of the room BEFORE renewing lease or applying state
     if (params.peers && !params.peers.some((p) => p.peer_id === this.localPeerId)) {
+      return { accepted: false, addedPeers: [] };
+    }
+    // P2-03 (v0.7.0): Verify Network Policy revision BEFORE renewing authorization lease!
+    if (!this.checkPolicyRevisionOrTerminate(params.networkPolicyRevision)) {
+      return { accepted: false, addedPeers: [] };
+    }
+    if (this.authLeaseSuspended && this.policyRevision && !params.networkPolicyRevision) {
       return { accepted: false, addedPeers: [] };
     }
 
@@ -1174,6 +1216,7 @@ export class MeetClient {
       locked: res.locked,
       meetingControl: res.meeting_control,
       peers: res.peers,
+      networkPolicyRevision: res.policy_revision,
       authLeaseTtlSec: res.auth_lease_ttl_sec,
       expectedSessionEpoch,
       requestStartedAtMs,
@@ -1242,6 +1285,7 @@ export class MeetClient {
         locked: res.meeting_control?.policy.room_locked,
         meetingControl: res.meeting_control,
         peers: res.peers,
+        networkPolicyRevision: res.policy_revision,
         authLeaseTtlSec: res.auth_lease_ttl_sec,
         expectedSessionEpoch: myEpoch,
         requestStartedAtMs: startedAt,
@@ -1390,6 +1434,7 @@ export class MeetClient {
     const link = this.peerLinks.get(peerId);
     if (link) {
       this.events.onTransferPeerDisconnected?.(peerId, reason);
+      this.events.onPeerDisconnected?.(peerId);
       link.dispose();
       this.peerLinks.delete(peerId);
     }
@@ -1565,6 +1610,7 @@ export class MeetClient {
           locked: res.locked,
           meetingControl: res.meeting_control,
           peers: res.peers,
+          networkPolicyRevision: res.policy_revision,
           authLeaseTtlSec: res.auth_lease_ttl_sec,
           expectedSessionEpoch: myEpoch,
           requestStartedAtMs: tickStartedAt,
@@ -1661,6 +1707,7 @@ export class MeetClient {
           locked: res.locked,
           meetingControl: res.meeting_control,
           peers: res.peers,
+          networkPolicyRevision: res.policy_revision,
           authLeaseTtlSec: res.auth_lease_ttl_sec,
           expectedSessionEpoch: myEpoch,
           requestStartedAtMs: tickStartedAt,
@@ -2417,27 +2464,32 @@ export class MeetClient {
       const st = entry.stream;
       const meta = peerMeta?.get(st.id);
       const validMeta = meta && meta.generation === currentGen ? meta : undefined;
+      const isScreenStream = validMeta?.kind === "screen";
+
+      let allowAudio: boolean;
+      if (isScreenStream) {
+        allowAudio =
+          screenAllowed &&
+          audioAllowed &&
+          (allowedScreenStreamId === null || st.id === allowedScreenStreamId);
+      } else if (!screenAllowed && allowedCameraStreamId !== null && st.id !== allowedCameraStreamId) {
+        allowAudio = false;
+      } else {
+        allowAudio = audioAllowed;
+      }
 
       for (const at of st.getAudioTracks()) {
-        at.enabled = audioAllowed;
+        at.enabled = allowAudio;
       }
 
       let allowVideo = false;
       if (!cameraAllowed && !screenAllowed) {
         allowVideo = false;
       } else if (!cameraAllowed && screenAllowed) {
-        // Camera blocked, screen allowed: allow ONLY the single designated active "screen" stream
-        // (works for 1-stream screen-only participants AND blocks 2nd spoofed stream!)
         allowVideo = allowedScreenStreamId !== null && st.id === allowedScreenStreamId;
       } else if (cameraAllowed && !screenAllowed) {
-        // Screen blocked, camera allowed: allow ONLY the single designated "camera" stream,
-        // NEVER any stream tagged "screen"!
-        allowVideo =
-          validMeta?.kind !== "screen" &&
-          allowedCameraStreamId !== null &&
-          st.id === allowedCameraStreamId;
+        allowVideo = !isScreenStream && allowedCameraStreamId !== null && st.id === allowedCameraStreamId;
       } else {
-        // Both allowed: respect explicit active=false deactivation
         allowVideo = validMeta ? validMeta.active : true;
       }
 
@@ -2486,6 +2538,8 @@ export class MeetClient {
         if (msg.meeting_policy_revision > this.meetingControl.currentRevision) {
           void this.refreshMeetingPolicy();
         }
+      } else if (msg.type === "collab_op") {
+        this.events.onCollabPayload?.(fromPeerId, msg.payload);
       } else if (msg.type === "sync_request") {
         this.syncLocalMetadataToPeer(fromPeerId);
       } else {

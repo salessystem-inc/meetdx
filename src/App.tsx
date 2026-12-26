@@ -30,7 +30,24 @@ import {
   VolumeIcon,
   XIcon,
 } from "./components/Icons";
+import { CollabBoardEngine } from "./collab/collabBoardEngine";
+import {
+  createInitialActiveSpeakerState,
+  evaluateActiveSpeaker,
+  resolveMeetingStage,
+  type ActiveSpeakerState,
+} from "./collab/layoutController";
+import { CollaborationOverlay } from "./components/CollaborationOverlay";
 import { LanguageThemeBar } from "./components/LanguageThemeBar";
+import {
+  RecordingControlModal,
+  type RecordingCaptureMode,
+} from "./components/RecordingControlModal";
+import {
+  COMPOSITE_QUALITY_PRESETS,
+  MeetingCompositeSource,
+  type CompositeQualityPresetId,
+} from "./media/meetingCompositeRecorder";
 import { NetworkPolicyModal } from "./components/NetworkPolicyModal";
 import {
   HostLeaveModal,
@@ -191,6 +208,13 @@ const VideoTile: React.FC<{
   forceVideoOff?: boolean;
   speakerId?: string;
   badges?: string[];
+  featured?: boolean;
+  speaking?: boolean;
+  pinLabel?: string;
+  pinTestId?: string;
+  isPinned?: boolean;
+  onTogglePin?: () => void;
+  overlay?: React.ReactNode;
   actionLabel?: string;
   actionTestId?: string;
   onAction?: () => void;
@@ -207,6 +231,13 @@ const VideoTile: React.FC<{
   forceVideoOff = false,
   speakerId = "",
   badges = [],
+  featured = false,
+  speaking = false,
+  pinLabel,
+  pinTestId,
+  isPinned = false,
+  onTogglePin,
+  overlay,
   actionLabel,
   actionTestId,
   onAction,
@@ -239,9 +270,11 @@ const VideoTile: React.FC<{
 
   return (
     <div
-      className={`video-tile${isScreen ? " video-tile--screen" : ""}`}
+      className={`video-tile${isScreen ? " video-tile--screen" : ""}${featured ? " video-tile--featured" : ""}${speaking ? " video-tile--speaking" : ""}`}
       data-testid={tileTestId}
       data-tile-kind={isScreen ? "screen" : "camera"}
+      data-featured={featured ? "true" : undefined}
+      data-pinned={isPinned ? "true" : undefined}
       data-peer-generation={peerGeneration !== undefined ? String(peerGeneration) : undefined}
       data-peer-dc-connected={peerDcConnected !== undefined ? String(peerDcConnected) : undefined}
     >
@@ -260,6 +293,7 @@ const VideoTile: React.FC<{
           <span>{placeholderText}</span>
         </div>
       )}
+      {overlay}
       <div className="tile-footer">
         <span className="tile-label">{label}</span>
         <div className="tile-badges">
@@ -268,6 +302,17 @@ const VideoTile: React.FC<{
               {b}
             </span>
           ))}
+          {pinLabel && onTogglePin && (
+            <button
+              type="button"
+              className={`tile-pin-btn${isPinned ? " is-pinned" : ""}`}
+              data-testid={pinTestId}
+              aria-pressed={isPinned}
+              onClick={onTogglePin}
+            >
+              {pinLabel}
+            </button>
+          )}
           {actionLabel && onAction && (
             <button
               type="button"
@@ -314,6 +359,28 @@ export const App: React.FC = () => {
   const [hostSecret, setHostSecret] = useState("");
   const [hostSecretRoomId, setHostSecretRoomId] = useState("");
   const [hostSecretRejected, setHostSecretRejected] = useState(false);
+  const hostRecoveryKeyRef = useRef<{ roomId: string; secret: string; key: string } | null>(null);
+
+  const [whiteboardOpen, setWhiteboardOpen] = useState(false);
+  const [annotatingScreen, setAnnotatingScreen] = useState(false);
+  const [collabRevision, setCollabRevision] = useState(0);
+  const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
+  const [presenterMode, setPresenterMode] = useState(false);
+  const [autoSpeakerSpotlight, setAutoSpeakerSpotlight] = useState(true);
+  const [activeSpeakerState, setActiveSpeakerState] = useState<ActiveSpeakerState>(() =>
+    createInitialActiveSpeakerState()
+  );
+  const [recModalOpen, setRecModalOpen] = useState(false);
+  const [recCaptureMode, setRecCaptureMode] = useState<RecordingCaptureMode>("screen_or_camera");
+  const [recQualityPreset, setRecQualityPreset] = useState<CompositeQualityPresetId>("standard");
+  const [recSelectedMime, setRecSelectedMime] = useState("");
+  const [recPaused, setRecPaused] = useState(false);
+  const [recElapsedSec, setRecElapsedSec] = useState(0);
+
+  const whiteboardEngineRef = useRef<CollabBoardEngine | null>(null);
+  const screenAnnotEngineRef = useRef<CollabBoardEngine | null>(null);
+  const screenAnnotTargetIdRef = useRef<string>("");
+  const compositeSourceRef = useRef<MeetingCompositeSource | null>(null);
 
   const [devices, setDevices] = useState<MediaDeviceList>({
     cameras: [],
@@ -747,6 +814,19 @@ export const App: React.FC = () => {
     setHostCameraPrompt(false);
     setAuthLeaseSuspended(false);
     setWaitingToast(null);
+    setWhiteboardOpen(false);
+    setAnnotatingScreen(false);
+    setPinnedPeerId(null);
+    setPresenterMode(false);
+    setRecModalOpen(false);
+    setRecPaused(false);
+    setRecElapsedSec(0);
+    setActiveSpeakerState(createInitialActiveSpeakerState());
+    compositeSourceRef.current?.dispose();
+    compositeSourceRef.current = null;
+    whiteboardEngineRef.current = null;
+    screenAnnotEngineRef.current = null;
+    screenAnnotTargetIdRef.current = "";
     setSidebarTab("chat");
     setAudioBlocked(false);
     setSharePickerOpen(false);
@@ -884,6 +964,25 @@ export const App: React.FC = () => {
   }, [theme]);
 
   useEffect(() => {
+    if (recordingPhase !== "recording") {
+      if (recordingPhase === "idle") {
+        setRecElapsedSec(0);
+        setRecPaused(false);
+        if (compositeSourceRef.current) {
+          compositeSourceRef.current.dispose();
+          compositeSourceRef.current = null;
+        }
+      }
+      return;
+    }
+    if (recPaused) return;
+    const tmr = window.setInterval(() => {
+      setRecElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(tmr);
+  }, [recordingPhase, recPaused]);
+
+  useEffect(() => {
     if (!inCall) {
       setCallSeconds(0);
       return;
@@ -895,7 +994,36 @@ export const App: React.FC = () => {
   }, [inCall]);
 
   useEffect(() => {
-    if (!sharePickerOpen && !devicesModalOpen && !networkModalOpen && !effectsModalOpen && !cameraMenuOpen) return;
+    if (!inCall) return;
+    const id = window.setInterval(() => {
+      const localId = clientRef.current?.peerId ?? "";
+      if (!localId) return;
+      const present = new Set<string>([localId]);
+      const mutedSet = new Set<string>();
+      const levels: Record<string, number> = { [localId]: audioMuted ? 0 : micLevel };
+      if (audioMuted) mutedSet.add(localId);
+      for (const p of peers) {
+        present.add(p.peer_id);
+        if (p.audio_muted) mutedSet.add(p.peer_id);
+        if (p.peer_id !== localId) {
+          levels[p.peer_id] = p.audio_muted ? 0 : 0.02;
+        }
+      }
+      setActiveSpeakerState((prev) =>
+        evaluateActiveSpeaker({
+          prev,
+          levelsByPeerId: levels,
+          mutedPeerIds: mutedSet,
+          presentPeerIds: present,
+          nowMs: Date.now(),
+        })
+      );
+    }, 450);
+    return () => window.clearInterval(id);
+  }, [inCall, audioMuted, micLevel, peers]);
+
+  useEffect(() => {
+    if (!sharePickerOpen && !devicesModalOpen && !networkModalOpen && !effectsModalOpen && !cameraMenuOpen && !recModalOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setSharePickerOpen(false);
@@ -903,11 +1031,12 @@ export const App: React.FC = () => {
         setNetworkModalOpen(false);
         setEffectsModalOpen(false);
         setCameraMenuOpen(false);
+        setRecModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [sharePickerOpen, devicesModalOpen, networkModalOpen, effectsModalOpen, cameraMenuOpen]);
+  }, [sharePickerOpen, devicesModalOpen, networkModalOpen, effectsModalOpen, cameraMenuOpen, recModalOpen]);
 
   const refreshNetworkPolicy = useCallback(async (baseUrl: string) => {
     await netSyncRef.current?.refresh(baseUrl);
@@ -1169,6 +1298,7 @@ export const App: React.FC = () => {
       setHostSecret(created.host_secret);
       setHostSecretRoomId(created.room_id);
       setHostSecretRejected(false);
+      hostRecoveryKeyRef.current = null;
       setNotice(t("roomCreatedNotice", { roomId: created.room_id }));
       persistCurrentSettings();
     } catch (e) {
@@ -1710,6 +1840,18 @@ export const App: React.FC = () => {
             }
           },
           onChatMessage: (msg) => setChatLog((prev) => [...prev, msg]),
+          onCollabPayload: (fromPeerId, payload) => {
+            const wbHandled = whiteboardEngineRef.current?.applyRemotePayload(fromPeerId, payload);
+            const saHandled = screenAnnotEngineRef.current?.applyRemotePayload(fromPeerId, payload);
+            if (wbHandled || saHandled) {
+              setCollabRevision((r) => r + 1);
+            }
+          },
+          onPeerDisconnected: (peerId) => {
+            whiteboardEngineRef.current?.handlePeerDisconnected(peerId);
+            screenAnnotEngineRef.current?.handlePeerDisconnected(peerId);
+            setCollabRevision((r) => r + 1);
+          },
           onReaction: (msg) => {
             const toastId = `${msg.peer_id}-${msg.sent_at_ms}-${Math.random()}`;
             const senderName =
@@ -1755,6 +1897,16 @@ export const App: React.FC = () => {
         },
       });
 
+      whiteboardEngineRef.current = new CollabBoardEngine({
+        roomId: joined.room_id,
+        targetId: "whiteboard",
+        localPeerId: joined.peer_id,
+        localDisplayName: displayName.trim(),
+        canPeerAnnotate: (pid) => client.isPeerAllowedToAnnotate(pid),
+        canPeerClearAll: (pid) => client.isPeerAllowedToClearBoard(pid),
+        onBroadcast: (wire) => client.sendCollabPayload(wire),
+        onChange: () => setCollabRevision((r) => r + 1),
+      });
       await client.joinWithSession(joined, {
         initialStreams: outboundJoinStream ? { camera: outboundJoinStream } : undefined,
         cameraEffectsRequired: isEffectActive(videoEffectsSettingsRef.current),
@@ -1775,6 +1927,10 @@ export const App: React.FC = () => {
       }
 
       clientRef.current = client;
+      hostRecoveryKeyRef.current = null;
+      window.setTimeout(() => {
+        whiteboardEngineRef.current?.requestSnapshotSync();
+      }, 600);
       setCoreIsWasm(client.isCoreWasm);
       if (joined.network_policy) {
         netSyncRef.current?.applyServerPolicy(apiBaseUrl, joined.network_policy);
@@ -1977,10 +2133,20 @@ export const App: React.FC = () => {
 
     try {
       const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
-      const recoveryKey =
-        effectiveHostSecret.startsWith("hrt_")
-          ? `hrk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
-          : undefined;
+      let recoveryKey: string | undefined = undefined;
+      if (effectiveHostSecret.startsWith("hrt_")) {
+        const cur = hostRecoveryKeyRef.current;
+        if (cur && cur.roomId === effectiveRoomId && cur.secret === effectiveHostSecret) {
+          recoveryKey = cur.key;
+        } else {
+          recoveryKey = `hrk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+          hostRecoveryKeyRef.current = {
+            roomId: effectiveRoomId,
+            secret: effectiveHostSecret,
+            key: recoveryKey,
+          };
+        }
+      }
       const res = await api.requestJoin({
         roomId: effectiveRoomId,
         displayName: displayName.trim(),
@@ -2172,26 +2338,164 @@ export const App: React.FC = () => {
     }
   };
 
-  const toggleRecording = async () => {
+  const buildCompositeSceneSnapshot = useCallback(() => {
+    const localId = clientRef.current?.peerId ?? "local";
+    const participants: Array<{
+      peerId: string;
+      displayName: string;
+      videoStream: MediaStream | null;
+      audioStream: MediaStream | null;
+      videoMuted: boolean;
+      audioMuted: boolean;
+      isActiveSpeaker: boolean;
+    }> = [
+      {
+        peerId: localId,
+        displayName: `${displayName} ${t("youSuffix")}`,
+        videoStream: effectiveLocalCameraStream,
+        audioStream: localCameraStream,
+        videoMuted,
+        audioMuted,
+        isActiveSpeaker: activeSpeakerState.activeSpeakerPeerId === localId,
+      },
+    ];
+
+    let activeRemoteScreen: MediaStream | null = null;
+    for (const peer of peers) {
+      if (peer.peer_id === localId) continue;
+      const pStreams = remoteStreams[peer.peer_id] ?? [];
+      let camSt: MediaStream | null = null;
+      for (let i = 0; i < pStreams.length; i += 1) {
+        const st = pStreams[i];
+        const kind = streamKinds[st.id] ?? (i === 0 ? "camera" : "screen");
+        if (kind === "screen") {
+          activeRemoteScreen = st;
+        } else if (!camSt) {
+          camSt = st;
+        }
+      }
+      participants.push({
+        peerId: peer.peer_id,
+        displayName: peer.display_name,
+        videoStream: camSt,
+        audioStream: camSt,
+        videoMuted: peer.video_muted,
+        audioMuted: peer.audio_muted,
+        isActiveSpeaker: activeSpeakerState.activeSpeakerPeerId === peer.peer_id,
+      });
+    }
+
+    const screenStream = screenShareCtrlRef.current?.currentShare?.stream ?? activeRemoteScreen;
+    const saEng = screenAnnotEngineRef.current;
+    const wbEng = whiteboardEngineRef.current;
+    return {
+      participants,
+      screenStream,
+      screenAnnotations: saEng
+        ? {
+            shapes: saEng.getVisibleShapes(),
+            lasers: saEng.getActiveLasers(),
+            pageId: saEng.currentActivePageId,
+          }
+        : null,
+      whiteboard: wbEng
+        ? {
+            open: whiteboardOpen,
+            shapes: wbEng.getVisibleShapes(),
+            lasers: wbEng.getActiveLasers(),
+            pageId: wbEng.currentActivePageId,
+          }
+        : null,
+    };
+  }, [
+    displayName,
+    t,
+    effectiveLocalCameraStream,
+    localCameraStream,
+    videoMuted,
+    audioMuted,
+    activeSpeakerState.activeSpeakerPeerId,
+    peers,
+    remoteStreams,
+    streamKinds,
+    whiteboardOpen,
+  ]);
+
+  const compositeSceneRef = useRef(buildCompositeSceneSnapshot);
+  compositeSceneRef.current = buildCompositeSceneSnapshot;
+
+  const toggleRecording = async (overrideMode?: RecordingCaptureMode) => {
     const recCtrl = recCtrlRef.current;
     if (!recCtrl) return;
     const myEpoch = mediaCtrlRef.current?.currentEpoch ?? 0;
-    const shareStream = screenShareCtrlRef.current?.currentShare?.stream ?? null;
-    const sourceKind: RecordingSourceKind = shareStream ? "screen" : "camera";
-    if (
-      recCtrl.currentPhase === "idle" &&
-      sourceKind === "camera" &&
-      mediaCtrlRef.current?.isSwitchingDevices
-    ) {
-      setNotice(t("recordingBlockedDuringDeviceSwitch"));
+
+    if (recCtrl.currentPhase === "idle" && meetingControl.self_permissions.can_record === false) {
+      setError(t("recRestrictedByHost"));
       return;
     }
-    const cameraRecStream =
-      isEffectActive(videoEffectsSettingsRef.current)
+
+    const effectiveMode = overrideMode ?? recCaptureMode;
+    const shareStream = screenShareCtrlRef.current?.currentShare?.stream ?? null;
+
+    if (recCtrl.currentPhase === "recording") {
+      try {
+        const res = await recCtrl.toggle({
+          roomId: roomId || "room",
+          targetStream: null,
+          sourceKind: recCtrl.currentSourceKind ?? "camera",
+          getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+        });
+        compositeSourceRef.current?.dispose();
+        compositeSourceRef.current = null;
+        setRecPaused(false);
+        void clientRef.current?.setRecordingStatus(false).catch(() => {});
+        if (res.kind === "stopped" && !res.detachedNotified) {
+          presentRecordingOutcome(res);
+        }
+      } catch (e) {
+        if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
+          setError(e instanceof Error ? e.message : String(e));
+        }
+      }
+      return;
+    }
+
+    let sourceKind: RecordingSourceKind;
+    let targetStream: MediaStream | null;
+    let recOptions:
+      | {
+          preferredMimeType?: string;
+          videoBitsPerSecond?: number;
+          audioBitsPerSecond?: number;
+        }
+      | undefined;
+
+    if (effectiveMode === "composite") {
+      sourceKind = "composite";
+      compositeSourceRef.current?.dispose();
+      const comp = new MeetingCompositeSource(recQualityPreset, () => compositeSceneRef.current());
+      compositeSourceRef.current = comp;
+      targetStream = comp.start();
+      const preset = COMPOSITE_QUALITY_PRESETS[recQualityPreset];
+      recOptions = {
+        preferredMimeType: recSelectedMime || undefined,
+        videoBitsPerSecond: preset.videoBitsPerSecond,
+        audioBitsPerSecond: preset.audioBitsPerSecond,
+      };
+    } else {
+      sourceKind = shareStream ? "screen" : "camera";
+      if (sourceKind === "camera" && mediaCtrlRef.current?.isSwitchingDevices) {
+        setNotice(t("recordingBlockedDuringDeviceSwitch"));
+        return;
+      }
+      const cameraRecStream = isEffectActive(videoEffectsSettingsRef.current)
         ? (effectsEngineRef.current?.createRecordingStreamSnapshot(localCameraStream) ??
             effectiveLocalCameraStream)
         : effectiveLocalCameraStream;
-    const targetStream = shareStream ?? cameraRecStream;
+      targetStream = shareStream ?? cameraRecStream;
+      recOptions = recSelectedMime ? { preferredMimeType: recSelectedMime } : undefined;
+    }
+
     try {
       const res = await recCtrl.toggle({
         roomId: roomId || "room",
@@ -2199,14 +2503,35 @@ export const App: React.FC = () => {
         sourceKind,
         associatedRawStream: sourceKind === "camera" ? localCameraStream : null,
         getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+        options: recOptions,
       });
-      if (res.kind === "stopped" && !res.detachedNotified) {
-        presentRecordingOutcome(res);
+      if (res.kind === "started") {
+        setRecPaused(false);
+        setRecElapsedSec(0);
+        void clientRef.current?.setRecordingStatus(true).catch(() => {});
+      } else {
+        compositeSourceRef.current?.dispose();
+        compositeSourceRef.current = null;
+        if (res.kind === "stopped" && !res.detachedNotified) {
+          presentRecordingOutcome(res);
+        }
       }
     } catch (e) {
+      compositeSourceRef.current?.dispose();
+      compositeSourceRef.current = null;
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
       }
+    }
+  };
+
+  const handleTogglePauseRecording = () => {
+    const recCtrl = recCtrlRef.current;
+    if (!recCtrl || !recCtrl.isRecording) return;
+    if (recPaused) {
+      if (recCtrl.resumeRecording()) setRecPaused(false);
+    } else {
+      if (recCtrl.pauseRecording()) setRecPaused(true);
     }
   };
 
@@ -2543,6 +2868,14 @@ export const App: React.FC = () => {
             {t("authLeaseSuspendedBanner")}
           </div>
         )}
+        {(meetingControl.active_recorders?.length ?? 0) > 0 && (
+          <div className="banner info" data-testid="active-recorders-banner">
+            <RecordIcon size={14} />{" "}
+            {t("recordingActiveBanner", {
+              names: (meetingControl.active_recorders ?? []).map((r) => r.display_name).join(", "),
+            })}
+          </div>
+        )}
 
             <label className="field">
               <span>{t("apiUrlLabel")}</span>
@@ -2688,6 +3021,7 @@ export const App: React.FC = () => {
                       setHostSecret("");
                       setHostSecretRoomId("");
                       setHostSecretRejected(false);
+                      hostRecoveryKeyRef.current = null;
                     }
                   }}
                   placeholder="abc-1234-xyz"
@@ -2851,7 +3185,26 @@ export const App: React.FC = () => {
           onClose={() => setNetworkModalOpen(false)}
           onSave={handleSaveNetworkPolicy}
         />
-        <VideoEffectsModal
+        <RecordingControlModal
+        open={recModalOpen}
+        canRecord={meetingControl.self_permissions.can_record !== false}
+        isTauri={Boolean(runtime?.isTauri)}
+        dataDir={runtime?.dataDir ?? ""}
+        captureMode={recCaptureMode}
+        qualityPreset={recQualityPreset}
+        selectedMimeType={recSelectedMime}
+        onChangeCaptureMode={setRecCaptureMode}
+        onChangeQualityPreset={setRecQualityPreset}
+        onChangeMimeType={setRecSelectedMime}
+        onConfirmStart={() => {
+          setRecModalOpen(false);
+          void toggleRecording(recCaptureMode);
+        }}
+        onClose={() => setRecModalOpen(false)}
+        t={t}
+      />
+
+      <VideoEffectsModal
           open={effectsModalOpen}
           inCall={false}
           rawCameraStream={localCameraStream}
@@ -3119,12 +3472,97 @@ export const App: React.FC = () => {
         )}
       </div>
 
+      {(() => {
+        const localPeerId = clientRef.current?.peerId ?? "";
+        const presentIds = new Set<string>([localPeerId, ...remotePeerList.map((p) => p.peer_id)]);
+        let screenTargetId = "";
+        let screenPresenterPeerId: string | null = null;
+        if (activeShare) {
+          screenTargetId = `screen:${activeShare.stream.id}`;
+          screenPresenterPeerId = localPeerId;
+        } else {
+          for (const rp of remotePeerList) {
+            const pSt = remoteStreams[rp.peer_id] ?? [];
+            for (let i = 0; i < pSt.length; i += 1) {
+              const kind = streamKinds[pSt[i].id] ?? (i === 0 ? "camera" : "screen");
+              if (kind === "screen") {
+                screenTargetId = `screen:${pSt[i].id}`;
+                screenPresenterPeerId = rp.peer_id;
+                break;
+              }
+            }
+            if (screenTargetId) break;
+          }
+        }
+        if (screenTargetId && screenAnnotTargetIdRef.current !== screenTargetId && clientRef.current) {
+          const cli = clientRef.current;
+          screenAnnotTargetIdRef.current = screenTargetId;
+          screenAnnotEngineRef.current = new CollabBoardEngine({
+            roomId: roomId.trim() || "room",
+            targetId: screenTargetId,
+            localPeerId,
+            localDisplayName: displayName.trim(),
+            canPeerAnnotate: (pid) => cli.isPeerAllowedToAnnotate(pid, screenPresenterPeerId),
+            canPeerClearAll: (pid) => cli.isPeerAllowedToClearBoard(pid, screenPresenterPeerId),
+            onBroadcast: (wire) => cli.sendCollabPayload(wire),
+            onChange: () => setCollabRevision((r) => r + 1),
+          });
+          screenAnnotEngineRef.current.requestSnapshotSync();
+        } else if (!screenTargetId && screenAnnotTargetIdRef.current !== "") {
+          screenAnnotTargetIdRef.current = "";
+          screenAnnotEngineRef.current = null;
+        }
+
+        const stageRes = resolveMeetingStage({
+          pinnedPeerId,
+          presenterMode,
+          autoSpeakerSpotlight,
+          activeSpeakerPeerId: activeSpeakerState.activeSpeakerPeerId,
+          hasScreenShare: hasAnyScreen,
+          screenPresenterPeerId,
+          whiteboardOpen,
+          presentPeerIds: presentIds,
+        });
+        const localCanAnnotate =
+          clientRef.current?.isPeerAllowedToAnnotate(localPeerId, screenPresenterPeerId) ?? true;
+        const localCanClear =
+          clientRef.current?.isPeerAllowedToClearBoard(localPeerId, screenPresenterPeerId) ?? false;
+
+        const screenOverlayNode = screenAnnotEngineRef.current ? (
+          <CollaborationOverlay
+            mode="screen_annotation"
+            engine={screenAnnotEngineRef.current}
+            revision={collabRevision}
+            canAnnotate={localCanAnnotate}
+            canClearAll={localCanClear}
+            interactive={annotatingScreen}
+            t={t}
+            onClose={() => setAnnotatingScreen(false)}
+            onNotice={setNotice}
+          />
+        ) : null;
+
+        return (
       <div className={`call-body${sidebarOpen ? "" : " sidebar-closed"}`}>
         <main
           className="stage-grid"
           data-tile-count={tileCountBucket}
           data-has-screen={hasAnyScreen ? "true" : "false"}
+          data-layout-mode={stageRes.effectiveMode}
         >
+          {whiteboardOpen && whiteboardEngineRef.current && (
+            <CollaborationOverlay
+              mode="whiteboard"
+              engine={whiteboardEngineRef.current}
+              revision={collabRevision}
+              canAnnotate={localCanAnnotate}
+              canClearAll={localCanClear}
+              interactive={true}
+              t={t}
+              onClose={() => setWhiteboardOpen(false)}
+              onNotice={setNotice}
+            />
+          )}
           {activeShare && (
             <VideoTile
               stream={activeShare.stream}
@@ -3134,7 +3572,9 @@ export const App: React.FC = () => {
               placeholderText={t("videoOff")}
               tileTestId="local-screen-tile"
               isScreen
+              featured={stageRes.effectiveMode === "presenter"}
               muted
+              overlay={screenOverlayNode}
             />
           )}
           <VideoTile
@@ -3144,7 +3584,17 @@ export const App: React.FC = () => {
             tileTestId="local-video-tile"
             muted
             forceVideoOff={videoMuted}
+            featured={stageRes.featuredPeerId === localPeerId}
+            speaking={activeSpeakerState.activeSpeakerPeerId === localPeerId}
+            pinLabel={stageRes.effectivePinnedPeerId === localPeerId ? t("unpinTileBtn") : t("pinTileBtn")}
+            pinTestId="pin-btn-self"
+            isPinned={stageRes.effectivePinnedPeerId === localPeerId}
+            onTogglePin={() =>
+              setPinnedPeerId((cur) => (cur === localPeerId ? null : localPeerId))
+            }
             badges={[
+              ...(stageRes.effectivePinnedPeerId === localPeerId ? [t("pinnedBadge")] : []),
+              ...(activeSpeakerState.activeSpeakerPeerId === localPeerId ? [t("activeSpeakerBadge")] : []),
               ...(audioMuted ? [t("mutedBadge")] : []),
               ...(handRaised ? [t("handBadge")] : []),
             ]}
@@ -3162,6 +3612,8 @@ export const App: React.FC = () => {
                   : tm.routeClass
               );
             }
+            if (stageRes.effectivePinnedPeerId === peer.peer_id) badges.unshift(t("pinnedBadge"));
+            if (activeSpeakerState.activeSpeakerPeerId === peer.peer_id) badges.unshift(t("activeSpeakerBadge"));
             if (streams.length === 0) {
               return [
                 <VideoTile
@@ -3173,6 +3625,14 @@ export const App: React.FC = () => {
                   peerGeneration={tm?.generation ?? 0}
                   peerDcConnected={peer.dc_connected}
                   speakerId={selectedSpeakerId}
+                  featured={stageRes.featuredPeerId === peer.peer_id}
+                  speaking={activeSpeakerState.activeSpeakerPeerId === peer.peer_id}
+                  pinLabel={stageRes.effectivePinnedPeerId === peer.peer_id ? t("unpinTileBtn") : t("pinTileBtn")}
+                  pinTestId={`pin-btn-${peer.display_name}`}
+                  isPinned={stageRes.effectivePinnedPeerId === peer.peer_id}
+                  onTogglePin={() =>
+                    setPinnedPeerId((cur) => (cur === peer.peer_id ? null : peer.peer_id))
+                  }
                   badges={badges}
                   actionLabel={isHost ? t("kickPeer") : undefined}
                   actionTestId={`kick-btn-${peer.display_name}`}
@@ -3209,6 +3669,17 @@ export const App: React.FC = () => {
                   peerGeneration={!isScreen ? (tm?.generation ?? 0) : undefined}
                   peerDcConnected={!isScreen ? peer.dc_connected : undefined}
                   isScreen={isScreen}
+                  featured={isScreen ? stageRes.effectiveMode === "presenter" : stageRes.featuredPeerId === peer.peer_id}
+                  speaking={!isScreen && activeSpeakerState.activeSpeakerPeerId === peer.peer_id}
+                  pinLabel={!isScreen ? (stageRes.effectivePinnedPeerId === peer.peer_id ? t("unpinTileBtn") : t("pinTileBtn")) : undefined}
+                  pinTestId={!isScreen ? `pin-btn-${peer.display_name}` : undefined}
+                  isPinned={!isScreen && stageRes.effectivePinnedPeerId === peer.peer_id}
+                  onTogglePin={
+                    !isScreen
+                      ? () => setPinnedPeerId((cur) => (cur === peer.peer_id ? null : peer.peer_id))
+                      : undefined
+                  }
+                  overlay={isScreen ? screenOverlayNode : undefined}
                   muted={remoteAudioBlocked}
                   forceVideoOff={videoRestricted || (!isScreen && peer.video_muted)}
                   speakerId={selectedSpeakerId}
@@ -3450,6 +3921,8 @@ export const App: React.FC = () => {
           </aside>
         )}
       </div>
+        );
+      })()}
 
       <footer className="control-bar">
         <div className="control-group">
@@ -3558,15 +4031,73 @@ export const App: React.FC = () => {
             <ScreenShareIcon size={17} />
             {screenSharePhase === "sharing" ? t("shareStop") : t("shareStart")}
           </button>
+          <div className="ctrl-split-wrap">
+            <button
+              type="button"
+              className={`ctrl-btn ctrl-btn--split-main${recordingPhase === "recording" ? " is-recording" : ""}`}
+              data-testid="record-btn"
+              disabled={recordingPhase === "starting" || recordingPhase === "stopping" || (recordingPhase === "idle" && !activeShare && switchingDevices)}
+              onClick={() => void toggleRecording()}
+            >
+              <RecordIcon size={17} />
+              {recordingPhase === "recording"
+                ? `${t("recStop")} (${formatElapsedDuration(recElapsedSec)})`
+                : t("recStart")}
+            </button>
+            <button
+              type="button"
+              className="ctrl-btn ctrl-btn--split-caret"
+              data-testid="record-options-btn"
+              aria-label={t("recModalTitle")}
+              disabled={recordingPhase !== "idle"}
+              onClick={() => setRecModalOpen(true)}
+            >
+              <ChevronUpIcon size={14} />
+            </button>
+          </div>
+          {recordingPhase === "recording" && recCtrlRef.current?.canPauseActiveRecording && (
+            <button
+              type="button"
+              className={`ctrl-btn${recPaused ? " is-active" : ""}`}
+              data-testid="record-pause-btn"
+              onClick={handleTogglePauseRecording}
+            >
+              {recPaused ? t("recResumeBtn") : t("recPauseBtn")}
+            </button>
+          )}
           <button
             type="button"
-            className={`ctrl-btn${recordingPhase === "recording" ? " is-recording" : ""}`}
-            data-testid="record-btn"
-            disabled={recordingPhase === "starting" || recordingPhase === "stopping" || (recordingPhase === "idle" && !activeShare && switchingDevices)}
-            onClick={toggleRecording}
+            className={`ctrl-btn${whiteboardOpen ? " is-active" : ""}`}
+            data-testid="whiteboard-btn"
+            onClick={() => setWhiteboardOpen((v) => !v)}
           >
-            <RecordIcon size={17} />
-            {recordingPhase === "recording" ? t("recStop") : t("recStart")}
+            {t("whiteboardBtn")}
+          </button>
+          {hasAnyScreen && (
+            <button
+              type="button"
+              className={`ctrl-btn${annotatingScreen ? " is-active" : ""}`}
+              data-testid="annotate-screen-btn"
+              onClick={() => setAnnotatingScreen((v) => !v)}
+            >
+              {t("annotateBtn")}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`ctrl-btn${presenterMode ? " is-active" : ""}`}
+            data-testid="presenter-mode-btn"
+            onClick={() => setPresenterMode((v) => !v)}
+          >
+            {t("presenterModeBtn")}
+          </button>
+          <button
+            type="button"
+            className={`ctrl-btn${autoSpeakerSpotlight ? " is-active" : ""}`}
+            data-testid="auto-speaker-btn"
+            onClick={() => setAutoSpeakerSpotlight((v) => !v)}
+          >
+            {t("autoSpeakerBtn")}
           </button>
           <button
             type="button"

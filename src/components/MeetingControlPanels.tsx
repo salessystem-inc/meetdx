@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { MessageKey } from "../i18n/messages";
 import type {
+  AnnotationPermissionScope,
   ChatPermissionScope,
   MeetingControlPolicy,
   MeetingControlSnapshot,
@@ -271,6 +272,42 @@ export const SecurityMenuModal: React.FC<SecurityMenuModalProps> = ({
               <option value="all">{t("permScopeAll")}</option>
               <option value="host_cohost">{t("permScopeHostCohost")}</option>
               <option value="host_only">{t("permScopeHostOnly")}</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span>{t("allowRecordingLabel")}</span>
+            <select
+              data-testid="security-recording-select"
+              value={policy.recording_permission ?? "all"}
+              disabled={saving}
+              onChange={(e) =>
+                void onUpdatePolicy({ recording_permission: e.target.value as TriPermissionScope })
+              }
+            >
+              <option value="all">{t("permScopeAll")}</option>
+              <option value="host_cohost">{t("permScopeHostCohost")}</option>
+              <option value="host_only">{t("permScopeHostOnly")}</option>
+            </select>
+          </label>
+
+          <label className="field">
+            <span>{t("allowAnnotationLabel")}</span>
+            <select
+              data-testid="security-annotation-select"
+              value={policy.annotation_permission ?? "all"}
+              disabled={saving}
+              onChange={(e) =>
+                void onUpdatePolicy({
+                  annotation_permission: e.target.value as AnnotationPermissionScope,
+                })
+              }
+            >
+              <option value="all">{t("permScopeAll")}</option>
+              <option value="presenter_only">{t("permScopePresenterOnly")}</option>
+              <option value="host_cohost">{t("permScopeHostCohost")}</option>
+              <option value="host_only">{t("permScopeHostOnly")}</option>
+              <option value="disabled">{t("permScopeDisabled")}</option>
             </select>
           </label>
         </div>

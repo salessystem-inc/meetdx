@@ -67,6 +67,7 @@ export function claimedSenderOf(msg: DataChannelMessage): string {
     case "reaction":
     case "signal_wake":
     case "control_sync":
+    case "collab_op":
       return msg.peer_id;
   }
 }

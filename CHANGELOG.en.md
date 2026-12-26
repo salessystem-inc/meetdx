@@ -4,6 +4,21 @@
 
 # Changelog
 
+## v0.7.0 (2026-12-27)
+Implemented **MeetDX v0.7.0 Collaboration (26 integrated requirements)** including full-meeting local composite recording, live screen annotations, laser pointer, collaborative whiteboard, pinning, active-speaker spotlight, and presenter mode — after resolving all **1 P1 and 3 P2 findings** from the v0.6.9 review.
+
+### v0.6.9 Review Fixes (1 P1 + 3 P2)
+- **P1-01 Atomic legacy peer revocation on mid-call security tightening (`server-php/api/SignalingService.php`)**: Expanded `roomRequiresMeetingControlProtocol()` to cover co-hosts, per-peer restrictions, and recording/annotation rules; atomically removes incompatible legacy peers (`client_mc_version < 2`) from SQLite and honest peers' lists while returning `426 CLIENT_UPGRADE_REQUIRED` before touching `last_seen_at` or servicing `sendSignal` / `refreshIceCredentials`.
+- **P2-01 Stable host-recovery idempotency key across retries (`src/App.tsx`)**: Persisted `hostRecoveryKeyRef` keyed by `(roomId, hostSecret)` across retries so dropped HTTP responses recover seamlessly without duplicate hosts.
+- **P2-02 Separate screen-share system audio enforcement (`src/rtc/meetClient.ts`)**: Disabled both screen video and screen system audio on receivers when screen sharing is restricted while preserving allowed microphone audio.
+- **P2-03 Verify network `policy_revision` before lifting `authLeaseSuspended` (`SignalingService.php`, `meetClient.ts`)**: Included `policy_revision` on `getMeetingPolicy` and `roomControl` responses and required network policy verification prior to restoring an expired authorization lease.
+
+### v0.7.0 Collaboration Features (26 Items)
+- **Full-Meeting Local Composite Recording (`meetingCompositeRecorder.ts`, `RecordingControlModal.tsx`, `platformMedia.ts`, `recordingController.ts`)**: Local Canvas 2D compositor (participants, shared screen + annotations, whiteboard) + echo-free Web Audio mixer, quality presets (Low/Standard/High), runtime MIME check + matching extension, pause/resume/elapsed timer, `recording_permission` RBAC, and `active-recorders-banner` disclosure for all peers including late joiners.
+- **Screen Annotations, Laser Pointer & Collaborative Whiteboard (`collabBoardEngine.ts`, `CollaborationOverlay.tsx`, `crates/meetdx-core/src/protocol.rs`)**: Normalized letterbox-aware coordinates, 8 drawing tools + throttled ephemeral laser pointer, per-user Undo/Redo, epoch-stamped Clear All, multi-page boards, PNG & schema-validated JSON export/import, `annotation_permission` enforcement, and authenticated DataChannel `CollabOp` (64 KiB cap, sender validation, 120 ops/s flood guard).
+- **Local Pinning, Auto Active-Speaker & Presenter Mode (`layoutController.ts`, `App.tsx`, `styles.css`)**: Deterministic priority (`Local Pin > Presenter Mode > Auto Active-Speaker with hysteresis/hold > Grid`).
+- **Automated Tests & Reports (389 Representative-OS Tests / +24)**: PHP 73 (+4), Vitest 252 (+17), Rust Core 7 (+1), Tauri 40, Playwright E2E 17 (+2); added `docs/en/07_COLLABORATION_SPECIFICATION.md`, `IMPLEMENTATION_REPORT.md`, and `TEST_REPORT.md`.
+
 ## v0.6.9 (2026-12-26)
 - **Stabilize Forced-TURN Meeting Control E2E (#14) and Dropped-Redeem / Host Recovery E2E (#15) (`e2e/meeting.spec.ts`, `server-php/api/index.php`)**:
   - Switched Host's sidebar back to `sidebar-tab-chat` before verifying Forced-TURN chat receipt in E2E #14 and sent `X-MeetDX-Admin-Secret` first to avoid wasting a `save_network_config` rate-limit slot.

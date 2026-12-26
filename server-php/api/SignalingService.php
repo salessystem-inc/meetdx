@@ -166,6 +166,8 @@ final class SignalingService
             'camera_permission'               => "TEXT NOT NULL DEFAULT 'all'",
             'self_unmute_allowed'             => 'INTEGER NOT NULL DEFAULT 1',
             'mute_on_entry'                   => 'INTEGER NOT NULL DEFAULT 0',
+            'recording_permission'            => "TEXT NOT NULL DEFAULT 'all'",
+            'annotation_permission'           => "TEXT NOT NULL DEFAULT 'all'",
             'require_meeting_control_protocol' => 'INTEGER NOT NULL DEFAULT 0',
             'host_recovery_token_hash'        => 'TEXT',
             'host_recovery_for_peer_id'       => 'TEXT',
@@ -193,6 +195,9 @@ final class SignalingService
             'camera_enable_requested'      => 'INTEGER NOT NULL DEFAULT 0',
             'screen_share_allowed'         => 'INTEGER',
             'chat_allowed'                 => 'INTEGER',
+            'recording_allowed'            => 'INTEGER',
+            'annotation_allowed'           => 'INTEGER',
+            'is_recording'                 => 'INTEGER NOT NULL DEFAULT 0',
             'unmute_request_pending'       => 'INTEGER NOT NULL DEFAULT 0',
             'screen_share_request_pending' => 'INTEGER NOT NULL DEFAULT 0',
             'pending_host_recovery_token'  => 'TEXT',
@@ -313,10 +318,12 @@ final class SignalingService
         $cameraPerm = $this->normalizeTriPermission((string) ($opts['camera_permission'] ?? 'all'), 'camera_permission');
         $selfUnmuteAllowed = array_key_exists('self_unmute_allowed', $opts) ? (!empty($opts['self_unmute_allowed']) ? 1 : 0) : 1;
         $requireMcProto = !empty($opts['require_meeting_control_protocol']) ? 1 : 0;
+        $recordingPerm = $this->normalizeTriPermission((string) ($opts['recording_permission'] ?? 'all'), 'recording_permission');
+        $annotationPerm = $this->normalizeAnnotationPermission((string) ($opts['annotation_permission'] ?? 'all'));
 
         $this->runImmediateTransaction(function () use (
             $roomId, $title, $passcodeHash, $hostSecretHash, $maxPeers, $mode,
-            $waitingRoomEnabled, $muteOnEntry, $screenSharePerm, $chatPerm, $cameraPerm, $selfUnmuteAllowed, $requireMcProto, $now
+            $waitingRoomEnabled, $muteOnEntry, $screenSharePerm, $chatPerm, $cameraPerm, $selfUnmuteAllowed, $requireMcProto, $recordingPerm, $annotationPerm, $now
         ): void {
             $exists = $this->pdo->prepare('SELECT 1 FROM rooms WHERE room_id = :room_id');
             $exists->execute([':room_id' => $roomId]);
@@ -333,6 +340,7 @@ final class SignalingService
                     waiting_room_enabled, meeting_status, meeting_policy_revision,
                     screen_share_permission, chat_permission, camera_permission,
                     self_unmute_allowed, mute_on_entry, require_meeting_control_protocol,
+                    recording_permission, annotation_permission,
                     created_at, last_activity_at
                 ) VALUES (
                     :room_id, :title, :passcode_hash, :host_secret_hash,
@@ -340,6 +348,7 @@ final class SignalingService
                     :waiting_room_enabled, 'active', 1,
                     :screen_share_permission, :chat_permission, :camera_permission,
                     :self_unmute_allowed, :mute_on_entry, :require_mc_proto,
+                    :recording_permission, :annotation_permission,
                     :created_at, :last_activity_at
                 )
             SQL);
@@ -357,6 +366,8 @@ final class SignalingService
                 ':self_unmute_allowed'     => $selfUnmuteAllowed,
                 ':mute_on_entry'           => $muteOnEntry,
                 ':require_mc_proto'        => $requireMcProto,
+                ':recording_permission'    => $recordingPerm,
+                ':annotation_permission'   => $annotationPerm,
                 ':created_at'              => $now,
                 ':last_activity_at'        => $now,
             ]);
@@ -380,6 +391,8 @@ final class SignalingService
                 'camera_permission'       => $cameraPerm,
                 'self_unmute_allowed'     => $selfUnmuteAllowed === 1,
                 'mute_on_entry'           => $muteOnEntry === 1,
+                'recording_permission'    => $recordingPerm,
+                'annotation_permission'   => $annotationPerm,
                 'meeting_status'          => 'active',
                 'meeting_policy_revision' => 1,
             ],
@@ -870,6 +883,7 @@ final class SignalingService
             $this->assertExistingPeerProtocolCompatible($room, $peer);
             return [
                 'ok'                      => true,
+                'policy_revision'         => $this->getActivePolicyRevision(),
                 'meeting_policy_revision' => (int) ($room['meeting_policy_revision'] ?? 1),
                 'meeting_control'         => $this->buildMeetingControlSnapshot($room, $peer, $now),
                 'peers'                   => $this->listPeersWithPermissions($roomId, $room),
@@ -919,6 +933,21 @@ final class SignalingService
                 )->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
                 $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
                 $this->recordControlEvent($roomId, $peerId, $peerId, 'request_self_screen_share', 'ok', $now);
+                return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+            }
+
+            if ($command === 'set_recording_status') {
+                $recordingNow = !empty($params['is_recording']);
+                $eff = $this->computeEffectivePeerPermissions($room, $actor);
+                if ($recordingNow && !$eff['can_record']) {
+                    $this->recordControlEvent($roomId, $peerId, $peerId, 'set_recording_status', 'denied_restricted', $now);
+                    throw new ApiException('Recording is restricted by the host', 403, 'RECORDING_RESTRICTED');
+                }
+                $this->pdo->prepare(
+                    'UPDATE peers SET is_recording = :rec, peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :peer_id'
+                )->execute([':rec' => $recordingNow ? 1 : 0, ':room_id' => $roomId, ':peer_id' => $peerId]);
+                $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                $this->recordControlEvent($roomId, $peerId, $peerId, $recordingNow ? 'recording_started' : 'recording_stopped', 'ok', $now);
                 return $this->buildControlResponse($roomId, $peerId, $rev, $now);
             }
 
@@ -1002,6 +1031,14 @@ final class SignalingService
                         $updates[] = 'require_meeting_control_protocol = :rmcp';
                         $bind[':rmcp'] = !empty($params['require_meeting_control_protocol']) ? 1 : 0;
                     }
+                    if (array_key_exists('recording_permission', $params)) {
+                        $updates[] = 'recording_permission = :recp';
+                        $bind[':recp'] = $this->normalizeTriPermission((string) $params['recording_permission'], 'recording_permission');
+                    }
+                    if (array_key_exists('annotation_permission', $params)) {
+                        $updates[] = 'annotation_permission = :annp';
+                        $bind[':annp'] = $this->normalizeAnnotationPermission((string) $params['annotation_permission']);
+                    }
 
                     if ($updates === []) {
                         throw new ApiException('No policy fields provided', 400, 'INVALID_PAYLOAD');
@@ -1010,6 +1047,7 @@ final class SignalingService
                     $updates[] = 'last_activity_at = :now';
                     $sql = 'UPDATE rooms SET ' . implode(', ', $updates) . ' WHERE room_id = :room_id';
                     $this->pdo->prepare($sql)->execute($bind);
+                    $this->revokeIncompatibleLegacyPeersIfRequiredLocked($roomId, $now);
                     $this->recordControlEvent($roomId, $peerId, null, 'update_meeting_policy', 'ok', $now);
                     $freshRoom = $this->fetchRoomOrFail($roomId);
                     return array_merge(
@@ -1180,6 +1218,7 @@ final class SignalingService
                             WHERE room_id = :room_id AND role = 'participant'
                         SQL)->execute([':room_id' => $roomId]);
                     }
+                    $this->revokeIncompatibleLegacyPeersIfRequiredLocked($roomId, $now);
                     $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
                     $this->recordControlEvent($roomId, $peerId, null, 'mute_all', 'ok', $now);
                     return $this->buildControlResponse($roomId, $peerId, $rev, $now);
@@ -1195,6 +1234,7 @@ final class SignalingService
                             peer_policy_revision = peer_policy_revision + 1
                         WHERE room_id = :room_id AND peer_id = :target
                     SQL)->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $this->revokeIncompatibleLegacyPeersIfRequiredLocked($roomId, $now);
                     $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
                     $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'mute_peer', 'ok', $now);
                     return $this->buildControlResponse($roomId, $peerId, $rev, $now);
@@ -1250,6 +1290,14 @@ final class SignalingService
                         $sets[] = 'chat_allowed = :chat';
                         $bind[':chat'] = $params['chat_allowed'] === null ? null : (!empty($params['chat_allowed']) ? 1 : 0);
                     }
+                    if (array_key_exists('recording_allowed', $params)) {
+                        $sets[] = 'recording_allowed = :reca';
+                        $bind[':reca'] = $params['recording_allowed'] === null ? null : (!empty($params['recording_allowed']) ? 1 : 0);
+                    }
+                    if (array_key_exists('annotation_allowed', $params)) {
+                        $sets[] = 'annotation_allowed = :anna';
+                        $bind[':anna'] = $params['annotation_allowed'] === null ? null : (!empty($params['annotation_allowed']) ? 1 : 0);
+                    }
                     if (array_key_exists('audio_moderation_state', $params)) {
                         $st = (string) $params['audio_moderation_state'];
                         if (!in_array($st, ['normal', 'muted_by_host', 'unmute_requested'], true)) {
@@ -1265,6 +1313,7 @@ final class SignalingService
                     $sets[] = 'peer_policy_revision = peer_policy_revision + 1';
                     $sql = 'UPDATE peers SET ' . implode(', ', $sets) . ' WHERE room_id = :room_id AND peer_id = :target';
                     $this->pdo->prepare($sql)->execute($bind);
+                    $this->revokeIncompatibleLegacyPeersIfRequiredLocked($roomId, $now);
                     $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
                     $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'update_peer_permissions', 'ok', $now);
                     return $this->buildControlResponse($roomId, $peerId, $rev, $now);
@@ -1278,6 +1327,7 @@ final class SignalingService
                     $this->pdo->prepare(
                         "UPDATE peers SET role = 'cohost', peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :target"
                     )->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $this->revokeIncompatibleLegacyPeersIfRequiredLocked($roomId, $now);
                     $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
                     $this->recordControlEvent($roomId, $peerId, (string) $target['peer_id'], 'assign_cohost', 'ok', $now);
                     return $this->buildControlResponse($roomId, $peerId, $rev, $now);
@@ -1455,8 +1505,9 @@ final class SignalingService
             $dedupeId = $trimmedId;
         }
 
-        // Authenticate before dedupe/rate-limit so forged tokens cannot probe or DoS valid peers
-        $this->authenticatePeer($roomId, $fromPeerId, $token, $now);
+        // Authenticate & verify protocol compatibility BEFORE dedupe/rate-limit (P1-01 v0.7.0)
+        $senderPeer = $this->authenticatePeer($roomId, $fromPeerId, $token, $now);
+        $this->assertExistingPeerProtocolCompatible($this->fetchRoomOrFail($roomId), $senderPeer);
 
         // P2-04: Fast-path idempotency check before consuming rate-limit or queue quota
         if ($dedupeId !== null) {
@@ -1630,7 +1681,8 @@ final class SignalingService
         $ackId   = max(0, $ackId);
 
         $this->runImmediateTransaction(function () use ($roomId, $peerId, $token, $ackId, $now): void {
-            $this->authenticatePeer($roomId, $peerId, $token, $now);
+            $peer = $this->authenticatePeer($roomId, $peerId, $token, $now);
+            $this->assertExistingPeerProtocolCompatible($this->fetchRoomOrFail($roomId), $peer);
 
             if ($ackId > 0) {
                 $del = $this->pdo->prepare(<<<'SQL'
@@ -1716,7 +1768,8 @@ final class SignalingService
         $afterId = max(0, $afterId);
 
         $this->runImmediateTransaction(function () use ($roomId, $peerId, $token, $now): void {
-            $this->authenticatePeer($roomId, $peerId, $token, $now);
+            $peer = $this->authenticatePeer($roomId, $peerId, $token, $now);
+            $this->assertExistingPeerProtocolCompatible($this->fetchRoomOrFail($roomId), $peer);
             $this->touchPeerAndRoom($roomId, $peerId, $now);
         });
 
@@ -1976,7 +2029,8 @@ final class SignalingService
     ): array {
         $now ??= time();
         $roomId = $this->validateRoomId($roomId);
-        $this->authenticatePeer($roomId, $peerId, $token, $now);
+        $icePeer = $this->authenticatePeer($roomId, $peerId, $token, $now);
+        $this->assertExistingPeerProtocolCompatible($this->fetchRoomOrFail($roomId), $icePeer);
         // P2-04 (v0.4.5): Authenticated per-peer rate limit (20 per 5 min) so enterprise shared-NAT/VPN IPs
         // do not starve legitimate peers while still preventing single-peer abuse.
         $this->rateLimiter->enforce('refresh_ice_peer', 20, 300, $roomId . ':' . $peerId, $now);
@@ -3087,6 +3141,7 @@ final class SignalingService
                    audio_moderation_state, audio_mute_epoch, unmute_request_epoch, camera_request_epoch,
                    camera_allowed, camera_enable_requested,
                    screen_share_allowed, chat_allowed,
+                   recording_allowed, annotation_allowed, is_recording,
                    unmute_request_pending, screen_share_request_pending,
                    pending_host_recovery_token, client_mc_version,
                    peer_policy_revision, joined_at, last_seen_at
@@ -3132,6 +3187,14 @@ final class SignalingService
                             'request_id'    => (string) $revRow['waiting_request_id'],
                             'waiting_token' => (string) $revRow['waiting_token_plain'],
                         ]
+                    );
+                }
+                if (((string) $revRow['reason']) === 'CLIENT_UPGRADE_REQUIRED') {
+                    throw new ApiException(
+                        'Meeting security settings were tightened and require MeetDX v0.7.0 or newer. Please upgrade and rejoin.',
+                        426,
+                        'CLIENT_UPGRADE_REQUIRED',
+                        ['required_meeting_control_version' => self::MEETING_CONTROL_PROTOCOL_VERSION]
                     );
                 }
             }
@@ -3267,6 +3330,15 @@ final class SignalingService
         $clean = strtolower(trim($val));
         if (!in_array($clean, ['all', 'host_cohost', 'host_only', 'disabled'], true)) {
             throw new ApiException('Invalid chat_permission value', 400, 'INVALID_PAYLOAD');
+        }
+        return $clean;
+    }
+
+    private function normalizeAnnotationPermission(string $val): string
+    {
+        $clean = strtolower(trim($val));
+        if (!in_array($clean, ['all', 'presenter_only', 'host_cohost', 'host_only', 'disabled'], true)) {
+            throw new ApiException('Invalid annotation_permission value', 400, 'INVALID_PAYLOAD');
         }
         return $clean;
     }
@@ -3590,6 +3662,9 @@ final class SignalingService
                 'can_screen_share'             => false,
                 'can_camera'                   => false,
                 'can_self_unmute'              => false,
+                'can_record'                   => false,
+                'can_annotate'                 => false,
+                'is_recording'                 => false,
                 'audio_moderation_state'       => 'muted_by_host',
                 'audio_mute_epoch'             => (int) ($peer['audio_mute_epoch'] ?? 0),
                 'unmute_request_epoch'         => (int) ($peer['unmute_request_epoch'] ?? 0),
@@ -3600,12 +3675,16 @@ final class SignalingService
                 'camera_allowed'               => false,
                 'screen_share_allowed'         => false,
                 'chat_allowed'                 => false,
+                'recording_allowed'            => false,
+                'annotation_allowed'           => false,
             ];
         }
 
         $ssPolicy = (string) ($room['screen_share_permission'] ?? 'all');
         $chatPolicy = (string) ($room['chat_permission'] ?? 'all');
         $camPolicy = (string) ($room['camera_permission'] ?? 'all');
+        $recPolicy = (string) ($room['recording_permission'] ?? 'all');
+        $annPolicy = (string) ($room['annotation_permission'] ?? 'all');
         $selfUnmuteRoom = ((int) ($room['self_unmute_allowed'] ?? 1)) === 1;
         $audioMod = (string) ($peer['audio_moderation_state'] ?? 'normal');
 
@@ -3614,6 +3693,8 @@ final class SignalingService
             $canShare = true;
             $canCam = true;
             $canUnmute = true;
+            $canRecord = true;
+            $canAnnotate = $annPolicy !== 'disabled';
         } elseif ($role === 'cohost') {
             $canChat = $chatPolicy === 'disabled'
                 ? false
@@ -3624,6 +3705,14 @@ final class SignalingService
             $canCam = $peer['camera_allowed'] !== null
                 ? ((int) $peer['camera_allowed']) === 1
                 : ($camPolicy === 'all' || $camPolicy === 'host_cohost');
+            $canRecord = ($peer['recording_allowed'] ?? null) !== null
+                ? ((int) $peer['recording_allowed']) === 1
+                : ($recPolicy === 'all' || $recPolicy === 'host_cohost');
+            $canAnnotate = $annPolicy === 'disabled'
+                ? false
+                : (($peer['annotation_allowed'] ?? null) !== null
+                    ? ((int) $peer['annotation_allowed']) === 1
+                    : ($annPolicy === 'all' || $annPolicy === 'host_cohost' || $annPolicy === 'presenter_only'));
             $canUnmute = true;
         } else {
             $canChat = $chatPolicy === 'disabled'
@@ -3635,6 +3724,14 @@ final class SignalingService
             $canCam = $peer['camera_allowed'] !== null
                 ? ((int) $peer['camera_allowed']) === 1
                 : ($camPolicy === 'all');
+            $canRecord = ($peer['recording_allowed'] ?? null) !== null
+                ? ((int) $peer['recording_allowed']) === 1
+                : ($recPolicy === 'all');
+            $canAnnotate = $annPolicy === 'disabled'
+                ? false
+                : (($peer['annotation_allowed'] ?? null) !== null
+                    ? ((int) $peer['annotation_allowed']) === 1
+                    : ($annPolicy === 'all'));
             $canUnmute = $selfUnmuteRoom || $audioMod === 'unmute_requested';
         }
 
@@ -3643,6 +3740,9 @@ final class SignalingService
             'can_screen_share'             => $canShare,
             'can_camera'                   => $canCam,
             'can_self_unmute'              => $canUnmute,
+            'can_record'                   => $canRecord,
+            'can_annotate'                 => $canAnnotate,
+            'is_recording'                 => ((int) ($peer['is_recording'] ?? 0)) === 1,
             'audio_moderation_state'       => $audioMod,
             'audio_mute_epoch'             => (int) ($peer['audio_mute_epoch'] ?? 0),
             'unmute_request_epoch'         => (int) ($peer['unmute_request_epoch'] ?? 0),
@@ -3653,6 +3753,8 @@ final class SignalingService
             'camera_allowed'               => $peer['camera_allowed'] === null ? null : (((int) $peer['camera_allowed']) === 1),
             'screen_share_allowed'         => $peer['screen_share_allowed'] === null ? null : (((int) $peer['screen_share_allowed']) === 1),
             'chat_allowed'                 => $peer['chat_allowed'] === null ? null : (((int) $peer['chat_allowed']) === 1),
+            'recording_allowed'            => ($peer['recording_allowed'] ?? null) === null ? null : (((int) $peer['recording_allowed']) === 1),
+            'annotation_allowed'           => ($peer['annotation_allowed'] ?? null) === null ? null : (((int) $peer['annotation_allowed']) === 1),
         ];
     }
 
@@ -3667,6 +3769,7 @@ final class SignalingService
                    audio_moderation_state, audio_mute_epoch, unmute_request_epoch, camera_request_epoch,
                    camera_allowed, camera_enable_requested,
                    screen_share_allowed, chat_allowed,
+                   recording_allowed, annotation_allowed, is_recording,
                    unmute_request_pending, screen_share_request_pending,
                    peer_policy_revision
             FROM peers
@@ -3730,14 +3833,27 @@ final class SignalingService
         $waitingRequests = $isHostOrCohost ? $this->listWaitingRequests($roomId, $now) : [];
         $waitingCount = $isHostOrCohost ? count($waitingRequests) : 0;
 
+        $recStmt = $this->pdo->prepare('SELECT peer_id, display_name FROM peers WHERE room_id = :room_id AND is_recording = 1 ORDER BY joined_at ASC');
+        $recStmt->execute([':room_id' => $roomId]);
+        $activeRecorders = [];
+        foreach ($recStmt->fetchAll() as $rrow) {
+            $activeRecorders[] = [
+                'peer_id'      => (string) $rrow['peer_id'],
+                'display_name' => (string) $rrow['display_name'],
+            ];
+        }
+        $recStmt->closeCursor();
+
         return [
             'policy' => [
-                'waiting_room_enabled'    => ((int) ($room['waiting_room_enabled'] ?? 0)) === 1,
-                'room_locked'             => ((int) ($room['locked'] ?? 0)) === 1,
-                'screen_share_permission' => (string) ($room['screen_share_permission'] ?? 'all'),
-                'chat_permission'         => (string) ($room['chat_permission'] ?? 'all'),
-                'camera_permission'       => (string) ($room['camera_permission'] ?? 'all'),
-                'self_unmute_allowed'     => ((int) ($room['self_unmute_allowed'] ?? 1)) === 1,
+                'waiting_room_enabled'             => ((int) ($room['waiting_room_enabled'] ?? 0)) === 1,
+                'room_locked'                      => ((int) ($room['locked'] ?? 0)) === 1,
+                'screen_share_permission'          => (string) ($room['screen_share_permission'] ?? 'all'),
+                'chat_permission'                  => (string) ($room['chat_permission'] ?? 'all'),
+                'camera_permission'                => (string) ($room['camera_permission'] ?? 'all'),
+                'recording_permission'             => (string) ($room['recording_permission'] ?? 'all'),
+                'annotation_permission'            => (string) ($room['annotation_permission'] ?? 'all'),
+                'self_unmute_allowed'              => ((int) ($room['self_unmute_allowed'] ?? 1)) === 1,
                 'mute_on_entry'                    => ((int) ($room['mute_on_entry'] ?? 0)) === 1,
                 'require_meeting_control_protocol' => ((int) ($room['require_meeting_control_protocol'] ?? 0)) === 1,
                 'meeting_status'                   => (string) ($room['meeting_status'] ?? 'active'),
@@ -3747,6 +3863,7 @@ final class SignalingService
             'self_permissions' => $this->computeEffectivePeerPermissions($room, $selfPeer),
             'waiting_count'    => $waitingCount,
             'waiting_requests' => $waitingRequests,
+            'active_recorders' => $activeRecorders,
             'auth_lease_ttl_sec' => $this->getAuthLeaseTtlSec(),
             ...(
                 $role === 'host' && is_string($selfPeer['pending_host_recovery_token'] ?? null) && $selfPeer['pending_host_recovery_token'] !== ''
@@ -3767,8 +3884,9 @@ final class SignalingService
                    audio_moderation_state, audio_mute_epoch, unmute_request_epoch, camera_request_epoch,
                    camera_allowed, camera_enable_requested,
                    screen_share_allowed, chat_allowed,
+                   recording_allowed, annotation_allowed, is_recording,
                    unmute_request_pending, screen_share_request_pending,
-                   pending_host_recovery_token,
+                   pending_host_recovery_token, client_mc_version,
                    peer_policy_revision, joined_at, last_seen_at
             FROM peers WHERE room_id = :room_id AND peer_id = :pid
         SQL);
@@ -3778,6 +3896,7 @@ final class SignalingService
 
         return [
             'ok'                      => true,
+            'policy_revision'         => $this->getActivePolicyRevision(),
             'meeting_policy_revision' => $rev,
             'meeting_control'         => $this->buildMeetingControlSnapshot($room, $selfPeer, $now),
             'peers'                   => $this->listPeersWithPermissions($roomId, $room),
@@ -3803,13 +3922,85 @@ final class SignalingService
      */
     private function roomRequiresMeetingControlProtocol(array $room): bool
     {
-        return ((int) ($room['require_meeting_control_protocol'] ?? 0)) === 1
+        if (
+            ((int) ($room['require_meeting_control_protocol'] ?? 0)) === 1
             || ((int) ($room['waiting_room_enabled'] ?? 0)) === 1
             || ((int) ($room['self_unmute_allowed'] ?? 1)) === 0
             || ((int) ($room['mute_on_entry'] ?? 0)) === 1
             || ((string) ($room['screen_share_permission'] ?? 'all')) !== 'all'
             || ((string) ($room['chat_permission'] ?? 'all')) !== 'all'
-            || ((string) ($room['camera_permission'] ?? 'all')) !== 'all';
+            || ((string) ($room['camera_permission'] ?? 'all')) !== 'all'
+            || ((string) ($room['recording_permission'] ?? 'all')) !== 'all'
+            || ((string) ($room['annotation_permission'] ?? 'all')) !== 'all'
+        ) {
+            return true;
+        }
+        $roomId = (string) ($room['room_id'] ?? '');
+        if ($roomId === '') {
+            return false;
+        }
+        $stmt = $this->pdo->prepare(<<<'SQL'
+            SELECT 1 FROM peers
+            WHERE room_id = :room_id
+              AND (
+                role = 'cohost'
+                OR camera_allowed = 0
+                OR screen_share_allowed = 0
+                OR chat_allowed = 0
+                OR recording_allowed = 0
+                OR annotation_allowed = 0
+                OR audio_moderation_state != 'normal'
+              )
+            LIMIT 1
+        SQL);
+        $stmt->execute([':room_id' => $roomId]);
+        $hasPeerMod = $stmt->fetchColumn() !== false;
+        $stmt->closeCursor();
+        return $hasPeerMod;
+    }
+
+    private function revokeIncompatibleLegacyPeersIfRequiredLocked(string $roomId, int $now): int
+    {
+        $room = $this->fetchRoomOrFail($roomId);
+        if (!$this->roomRequiresMeetingControlProtocol($room)) {
+            return 0;
+        }
+        $stmt = $this->pdo->prepare(<<<'SQL'
+            SELECT peer_id, token_hash
+            FROM peers
+            WHERE room_id = :room_id
+              AND role != 'host'
+              AND COALESCE(client_mc_version, 0) < :min_ver
+        SQL);
+        $stmt->execute([':room_id' => $roomId, ':min_ver' => self::MEETING_CONTROL_PROTOCOL_VERSION]);
+        $legacyPeers = $stmt->fetchAll();
+        $stmt->closeCursor();
+        if ($legacyPeers === []) {
+            return 0;
+        }
+        $revInsert = $this->pdo->prepare(<<<'SQL'
+            INSERT OR REPLACE INTO peer_revocations (
+                token_hash, room_id, peer_id, reason,
+                waiting_request_id, waiting_token_plain, created_at, expires_at
+            ) VALUES (
+                :th, :room_id, :pid, 'CLIENT_UPGRADE_REQUIRED',
+                NULL, NULL, :now, :exp
+            )
+        SQL);
+        foreach ($legacyPeers as $lp) {
+            $lpId = (string) $lp['peer_id'];
+            $revInsert->execute([
+                ':th'      => (string) $lp['token_hash'],
+                ':room_id' => $roomId,
+                ':pid'     => $lpId,
+                ':now'     => $now,
+                ':exp'     => $now + 300,
+            ]);
+            $this->deletePeerAndSignals($roomId, $lpId);
+            $this->recordControlEvent($roomId, null, $lpId, 'legacy_peer_revoked_upgrade_required', 'ok', $now);
+        }
+        $this->bumpMeetingPolicyRevision($roomId, $now);
+        return count($legacyPeers);
     }
 
     /**

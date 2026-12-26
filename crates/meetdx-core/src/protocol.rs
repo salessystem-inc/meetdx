@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_CHAT_CHARS: usize = 2000;
-pub const MAX_DC_PAYLOAD_BYTES: usize = 16 * 1024;
+pub const MAX_DC_PAYLOAD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CoreError {
@@ -112,6 +112,10 @@ pub enum DataChannelMessage {
         peer_id: String,
         meeting_policy_revision: u64,
     },
+    CollabOp {
+        peer_id: String,
+        payload: String,
+    },
 }
 
 impl DataChannelMessage {
@@ -124,7 +128,8 @@ impl DataChannelMessage {
             | DataChannelMessage::HandRaise { peer_id, .. }
             | DataChannelMessage::Reaction { peer_id, .. }
             | DataChannelMessage::SignalWake { peer_id, .. }
-            | DataChannelMessage::ControlSync { peer_id, .. } => peer_id,
+            | DataChannelMessage::ControlSync { peer_id, .. }
+            | DataChannelMessage::CollabOp { peer_id, .. } => peer_id,
             DataChannelMessage::SyncRequest { requester_id } => requester_id,
         }
     }

@@ -3292,5 +3292,120 @@ run_test('v0.6.8 P2-05: host_recovery_token rejoin with recovery_idempotency_key
     );
 }, $passed, $failed);
 
+
+// ============================================================================
+// v0.7.0 Hardening (v0.6.9 P1-01, P2-03) & Collaboration Permission Tests (+4 -> 73 total)
+// ============================================================================
+
+run_test('v0.7.0 P1-01: tightening strict mode or per-peer moderation mid-call atomically revokes legacy peers from DB/peers list and blocks signaling & TURN refresh', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $room = $svc->createRoom('Legacy Revoke Room', null, 8, null, 21000);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 21001, $v2);
+    $v2Guest = $svc->joinRoom($room['room_id'], 'V2Guest', null, null, 21002, $v2);
+    // Legacy client joins while room is unmoderated (client_mc_version = 0)
+    $legacy = $svc->joinRoom($room['room_id'], 'LegacyPeer', null, null, 21003, null);
+
+    // Host enables strict mode -> legacy peer is ATOMICALLY removed from `peers`!
+    $ctrlRes = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'update_meeting_policy', null, 21004, [
+        'require_meeting_control_protocol' => true,
+    ]);
+    $remainingIds = array_map(fn($p) => $p['peer_id'], $ctrlRes['peers']);
+    assert_true(!in_array($legacy['peer_id'], $remainingIds, true), 'legacy peer immediately removed from honest peers list');
+    assert_true(in_array($v2Guest['peer_id'], $remainingIds, true), 'v2 guest stays admitted');
+
+    // Legacy peer receives 426 CLIENT_UPGRADE_REQUIRED on heartbeat, sendSignal, AND refreshIceCredentials!
+    assert_api_error(
+        fn() => $svc->heartbeat($room['room_id'], $legacy['peer_id'], $legacy['token'], 0, 21005),
+        'CLIENT_UPGRADE_REQUIRED',
+        426,
+        'revoked legacy peer gets 426 on heartbeat'
+    );
+    assert_api_error(
+        fn() => $svc->sendSignal($room['room_id'], $legacy['peer_id'], $legacy['token'], $host['peer_id'], 'ice', ['candidate' => 'x'], 21006),
+        'CLIENT_UPGRADE_REQUIRED',
+        426,
+        'revoked legacy peer blocked from sendSignal'
+    );
+    assert_api_error(
+        fn() => $svc->refreshIceCredentials($room['room_id'], $legacy['peer_id'], $legacy['token'], 21007),
+        'CLIENT_UPGRADE_REQUIRED',
+        426,
+        'revoked legacy peer blocked from TURN refresh'
+    );
+}, $passed, $failed);
+
+run_test('v0.7.0 P2-03: getMeetingPolicy and roomControl always include authoritative network policy_revision', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $room = $svc->createRoom('NetPol Rev Room', null, 8, null, 22000);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 22001, $v2);
+
+    $pol = $svc->getMeetingPolicy($room['room_id'], $host['peer_id'], $host['token'], 22002);
+    assert_true(!empty($pol['policy_revision']) && is_string($pol['policy_revision']), 'getMeetingPolicy returns network policy_revision');
+    assert_same($host['policy_revision'], $pol['policy_revision'], 'getMeetingPolicy policy_revision matches joinRoom');
+
+    $ctrl = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'lock', null, 22003);
+    assert_true(!empty($ctrl['policy_revision']) && is_string($ctrl['policy_revision']), 'roomControl returns network policy_revision');
+    assert_same($host['policy_revision'], $ctrl['policy_revision'], 'roomControl policy_revision matches joinRoom');
+}, $passed, $failed);
+
+run_test('v0.7.0 Item 08: recording_permission blocks restricted peers (403 RECORDING_RESTRICTED) and active_recorders notifies all peers including late joiners', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $room = $svc->createRoom('Rec Perm Room', null, 8, null, 23000, [
+        'recording_permission' => 'host_only',
+    ]);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 23001, $v2);
+    $guest = $svc->joinRoom($room['room_id'], 'Guest', null, null, 23002, $v2);
+
+    assert_same(true, $host['meeting_control']['self_permissions']['can_record'], 'host can record');
+    assert_same(false, $guest['meeting_control']['self_permissions']['can_record'], 'guest cannot record under host_only');
+
+    assert_api_error(
+        fn() => $svc->roomControl($room['room_id'], $guest['peer_id'], $guest['token'], 'set_recording_status', null, 23003, ['is_recording' => true]),
+        'RECORDING_RESTRICTED',
+        403,
+        'restricted guest rejected when starting recording'
+    );
+
+    // Host starts recording -> visible in active_recorders for existing guest AND late joiner!
+    $recOn = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'set_recording_status', null, 23004, ['is_recording' => true]);
+    assert_same(1, count($recOn['meeting_control']['active_recorders']), '1 active recorder reported');
+    assert_same('Host', $recOn['meeting_control']['active_recorders'][0]['display_name'], 'recorder display_name reported');
+
+    $late = $svc->joinRoom($room['room_id'], 'LateGuest', null, null, 23005, $v2);
+    assert_same(1, count($late['meeting_control']['active_recorders']), 'late joiner immediately sees active recorder');
+
+    // Host stops recording -> active_recorders clears
+    $recOff = $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'set_recording_status', null, 23006, ['is_recording' => false]);
+    assert_same(0, count($recOff['meeting_control']['active_recorders']), 'active_recorders cleared on stop');
+}, $passed, $failed);
+
+run_test('v0.7.0 Item 19: annotation_permission and per-peer recording/annotation overrides enforce RBAC cleanly', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $room = $svc->createRoom('Collab Perm Room', null, 8, null, 24000, [
+        'annotation_permission' => 'host_only',
+    ]);
+    $host = $svc->joinRoom($room['room_id'], 'Host', null, $room['host_secret'], 24001, $v2);
+    $p1 = $svc->joinRoom($room['room_id'], 'Guest1', null, null, 24002, $v2);
+
+    assert_same(true, $host['meeting_control']['self_permissions']['can_annotate'], 'host can annotate');
+    assert_same(false, $p1['meeting_control']['self_permissions']['can_annotate'], 'participant blocked under host_only');
+
+    // Grant per-peer annotation override to Guest1
+    $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'update_peer_permissions', $p1['peer_id'], 24003, [
+        'annotation_allowed' => true,
+        'recording_allowed'  => false,
+    ]);
+    $pol = $svc->getMeetingPolicy($room['room_id'], $p1['peer_id'], $p1['token'], 24004);
+    assert_same(true, $pol['meeting_control']['self_permissions']['can_annotate'], 'per-peer annotation grant works');
+    assert_same(false, $pol['meeting_control']['self_permissions']['can_record'], 'per-peer recording revoke works');
+
+    // Room-wide disabled overrides even individual grant
+    $svc->roomControl($room['room_id'], $host['peer_id'], $host['token'], 'update_meeting_policy', null, 24005, [
+        'annotation_permission' => 'disabled',
+    ]);
+    $pol2 = $svc->getMeetingPolicy($room['room_id'], $p1['peer_id'], $p1['token'], 24006);
+    assert_same(false, $pol2['meeting_control']['self_permissions']['can_annotate'], 'room-wide disabled blocks annotation');
+}, $passed, $failed);
+
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);
 exit($failed > 0 ? 1 : 0);

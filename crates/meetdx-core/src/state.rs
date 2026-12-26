@@ -171,7 +171,8 @@ impl RoomState {
             | DataChannelMessage::Reaction { .. }
             | DataChannelMessage::SyncRequest { .. }
             | DataChannelMessage::SignalWake { .. }
-            | DataChannelMessage::ControlSync { .. } => {}
+            | DataChannelMessage::ControlSync { .. }
+            | DataChannelMessage::CollabOp { .. } => {}
         }
     }
 
@@ -439,5 +440,19 @@ mod tests {
         assert_eq!(decoded, sync_msg);
         assert!(room.apply_dc_message_from("peer_co", &decoded).is_ok());
         assert!(room.apply_dc_message_from("peer_other", &decoded).is_err());
+    }
+
+    #[test]
+    fn collab_op_roundtrip_and_sender_impersonation_guard() {
+        let mut room = RoomState::new("room_v07".to_string(), "peer_a".to_string());
+        let msg = DataChannelMessage::CollabOp {
+            peer_id: "peer_a".into(),
+            payload: r#"{"v":1,"kind":"laser","x":0.5,"y":0.25}"#.into(),
+        };
+        let encoded = serialize_dc_message(&msg).unwrap();
+        let decoded = parse_dc_message(&encoded).unwrap();
+        assert_eq!(decoded, msg);
+        assert!(room.apply_dc_message_from("peer_a", &decoded).is_ok());
+        assert!(room.apply_dc_message_from("peer_spoof", &decoded).is_err());
     }
 }

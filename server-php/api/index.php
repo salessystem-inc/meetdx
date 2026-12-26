@@ -37,7 +37,7 @@ try {
             $limiter->enforce('create_room', 20, 600);
             $body = meetdx_read_json_body();
             $meetingOpts = is_array($body['meeting_options'] ?? null) ? $body['meeting_options'] : [];
-            foreach (['waiting_room_enabled', 'mute_on_entry', 'screen_share_permission', 'chat_permission', 'camera_permission', 'self_unmute_allowed', 'require_meeting_control_protocol'] as $optKey) {
+            foreach (['waiting_room_enabled', 'mute_on_entry', 'screen_share_permission', 'chat_permission', 'camera_permission', 'self_unmute_allowed', 'require_meeting_control_protocol', 'recording_permission', 'annotation_permission'] as $optKey) {
                 if (array_key_exists($optKey, $body) && !array_key_exists($optKey, $meetingOpts)) {
                     $meetingOpts[$optKey] = $body[$optKey];
                 }

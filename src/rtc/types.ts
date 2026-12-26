@@ -79,6 +79,7 @@ export interface ClientCapabilities {
 }
 export type TriPermissionScope = "all" | "host_cohost" | "host_only";
 export type ChatPermissionScope = "all" | "host_cohost" | "host_only" | "disabled";
+export type AnnotationPermissionScope = "all" | "presenter_only" | "host_cohost" | "host_only" | "disabled";
 export type AudioModerationState = "normal" | "muted_by_host" | "unmute_requested";
 export type MeetingStatus = "active" | "ended";
 export type WaitingAdmissionStatus = "waiting" | "approved" | "redeemed" | "rejected" | "expired" | "cancelled" | "ended" | "admitted";
@@ -99,6 +100,9 @@ export interface PeerEffectivePermissions {
   can_screen_share: boolean;
   can_camera: boolean;
   can_self_unmute: boolean;
+  can_record?: boolean;
+  can_annotate?: boolean;
+  is_recording?: boolean;
   audio_moderation_state: AudioModerationState;
   audio_mute_epoch?: number;
   unmute_request_epoch?: number;
@@ -109,6 +113,8 @@ export interface PeerEffectivePermissions {
   camera_allowed: boolean | null;
   screen_share_allowed: boolean | null;
   chat_allowed: boolean | null;
+  recording_allowed?: boolean | null;
+  annotation_allowed?: boolean | null;
 }
 
 export interface MeetingControlPolicy {
@@ -117,6 +123,8 @@ export interface MeetingControlPolicy {
   screen_share_permission: TriPermissionScope;
   chat_permission: ChatPermissionScope;
   camera_permission: TriPermissionScope;
+  recording_permission?: TriPermissionScope;
+  annotation_permission?: AnnotationPermissionScope;
   self_unmute_allowed: boolean;
   mute_on_entry: boolean;
   require_meeting_control_protocol?: boolean;
@@ -138,6 +146,7 @@ export interface MeetingControlSnapshot {
   self_permissions: PeerEffectivePermissions;
   waiting_count: number;
   waiting_requests: WaitingRoomRequest[];
+  active_recorders?: Array<{ peer_id: string; display_name: string }>;
   auth_lease_ttl_sec?: number;
   host_recovery_token?: string;
 }
@@ -160,6 +169,11 @@ export interface PeerSnapshot {
   can_screen_share?: boolean;
   can_camera?: boolean;
   can_self_unmute?: boolean;
+  can_record?: boolean;
+  can_annotate?: boolean;
+  is_recording?: boolean;
+  recording_allowed?: boolean | null;
+  annotation_allowed?: boolean | null;
   audio_moderation_state?: AudioModerationState;
   audio_mute_epoch?: number;
   unmute_request_epoch?: number;
@@ -281,6 +295,11 @@ export type DataChannelMessage =
       type: "control_sync";
       peer_id: string;
       meeting_policy_revision: number;
+    }
+  | {
+      type: "collab_op";
+      peer_id: string;
+      payload: string;
     };
 
 export interface PreflightResponse {
@@ -309,6 +328,8 @@ export interface CreateRoomMeetingOptions {
   screen_share_permission?: TriPermissionScope;
   chat_permission?: ChatPermissionScope;
   camera_permission?: TriPermissionScope;
+  recording_permission?: TriPermissionScope;
+  annotation_permission?: AnnotationPermissionScope;
   self_unmute_allowed?: boolean;
   require_meeting_control_protocol?: boolean;
 }
@@ -357,6 +378,7 @@ export interface RoomControlResponse {
   ok: true;
   locked?: boolean;
   meeting_status?: MeetingStatus;
+  policy_revision?: string;
   meeting_policy_revision?: number;
   meeting_control?: MeetingControlSnapshot;
   auth_lease_ttl_sec?: number;

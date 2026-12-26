@@ -290,7 +290,7 @@ export class SignalingClient {
     token: string;
     signal?: AbortSignal;
     timeoutMs?: number;
-  }): Promise<{ ok: true; meeting_policy_revision?: number; meeting_control: MeetingControlSnapshot; peers: PeerSnapshot[]; auth_lease_ttl_sec?: number; server_time: number }> {
+  }): Promise<{ ok: true; policy_revision?: string; meeting_policy_revision?: number; meeting_control: MeetingControlSnapshot; peers: PeerSnapshot[]; auth_lease_ttl_sec?: number; server_time: number }> {
     const q = new URLSearchParams({
       action: "get_meeting_policy",
       room_id: params.roomId,

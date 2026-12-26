@@ -1,0 +1,53 @@
+# MeetDX v0.7.0 Collaboration（共同作業・ローカル合成録画）仕様書
+
+**対象バージョン:** MeetDX v0.7.0
+**アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
+
+---
+
+## 1. 会議全体のローカル合成録画（項目 01, 08〜12, 18, 24）
+
+* **ローカル完結・非破壊トラック所有権 (`src/media/meetingCompositeRecorder.ts`):**
+  * `MeetingCompositeSource` が Canvas 2D で参加者全員映像（アスペクト比維持・名前・ミュート状態・発言者枠）・共有画面＋注釈・共同ホワイトボードを合成し、`AudioContext` → `MediaStreamAudioDestinationNode` で自分・他参加者・共有システム音声をミックスします（スピーカー出力 `audioCtx.destination` へは一切接続しないためエコー・二重入力が発生しません）。
+  * 会議本体のカメラ／マイク／共有トラックは一切停止・変更せず、録画停止時は自モジュールが生成した Canvas 映像トラック・AudioContext・隠し `<video>`・タイマーのみを解放します。録画 OFF 時は合成タイマーを起動しないため平常時の CPU 負荷増はゼロです。
+* **録画権限・参加者告知 (`server-php/api/SignalingService.php`, `src/App.tsx`):**
+  * ホスト／共同ホストはセキュリティモーダルから `recording_permission`（`all` / `host_cohost` / `host_only`）および個別 `recording_allowed` を設定できます。禁止された参加者の `set_recording_status` は `403 RECORDING_RESTRICTED` で拒否されます。
+  * 録画開始時に全参加者（途中参加者含む）へ `active_recorders` バナーで録画中であることと録画者名を表示します。※OS 独自録画や外部撮影の技術的防止は保証しません。
+* **品質プリセット・実行時 MIME 検査・一時停止／再開 (`src/components/RecordingControlModal.tsx`, `src/media/platformMedia.ts`):**
+  * 軽量（`960x540 @ 15fps / 1.2Mbps`）・標準（`1280x720 @ 24fps / 2.5Mbps`）・高画質（`1920x1080 @ 30fps / 4.5Mbps`）の 3 プリセットと、`MediaRecorder.isTypeSupported()` で実行時確認済みの形式（WebM / MP4）のみを提示し、拡張子と実データ形式を一致させます。
+  * 2 秒チャンク逐次収集（Tauri デスクトップ版は逐次 Rust ディスク書き出し＋クラッシュ復旧、Web 版は 512 MiB ハード上限）および対応環境での一時停止／再開・経過時間表示を備えます。
+
+---
+
+## 2. 画面共有注釈・レーザーポインター・共同ホワイトボード（項目 02〜04, 13〜21）
+
+* **正規化座標と表示領域変換 (`src/collab/collabBoardEngine.ts`):**
+  * すべての座標はコンテンツ表示矩形（`computeContainedContentRect` によるレターボックス／ピラーボックス補正済み）内の正規化座標 `[0, 1]` で送受信するため、異なる解像度・画面比率・DPI・ズーム環境でも同じ位置に描画されます。
+* **描画ツール・色／太さ／透明度・個人別 Undo/Redo・全消去世代管理:**
+  * 8 ツール（ペン・蛍光ペン・直線・矢印・矩形・楕円・テキスト・消しゴム）＋一時表示のレーザーポインター（約 1.6 秒で自動フェード、32ms 間引き、履歴非混入、切断時即時消去）を提供します。
+  * `undoSelf()` / `redoSelf()` は `authorPeerId === localPeerId` の操作のみを対象とし、他参加者の同時描画を巻き戻しません。全消去（`board_clear`）は `clearEpoch` を単調増加させ、遅延到着した旧世代ストロークの復活を拒否します。
+* **保存・検証済みインポート:**
+  * PNG 画像のローカル保存およびバージョン付き JSON（`format: "meetdx-board-json"`, `version: 1`）の入出力に対応します。JSON 読込時はサイズ上限（2 MiB）・スキーマ・座標範囲・ツール種別・Prototype Pollution キーを厳格検証し、テキスト描画は Canvas `fillText` のみを使用して XSS を防止します。
+* **通信プロトコルと権限検証 (`crates/meetdx-core/src/protocol.rs`, `src/rtc/meetClient.ts`):**
+  * 既存認証済み WebRTC DataChannel の `DataChannelMessage::CollabOp`（上限 64 KiB、`validate_dc_sender` で送信者なりすまし防止）を再利用します。受信側でも `roomId`・`targetId`・`boardEpoch`・`opId` 重複・120 ops/秒洪水制限・`annotation_permission`（`all` / `presenter_only` / `host_cohost` / `host_only` / `disabled`）を強制し、`authorPeerId` を認証済みトランスポート ID に束縛します。
+
+---
+
+## 3. ピン留め・発言者自動拡大・プレゼンターモード（項目 05〜07, 22, 23）
+
+* **表示優先順位の固定 (`src/collab/layoutController.ts`):**
+  1. **ローカルピン留め（最優先）:** 自分の画面のみに適用し他参加者の表示を変えません。対象参加者の退室時は自動解除します。
+  2. **プレゼンターモード:** 共有画面またはホワイトボード表示時に、コンテンツ領域と発表者映像を見やすく配置します。
+  3. **発言者自動拡大:** ON 閾値 `0.14`・OFF 閾値 `0.06`（ヒステリシス）・最低保持時間 `1800ms` により雑音や短い間でのちらつきを抑止し、ミュート中・退室済み参加者を除外します。
+  4. **通常グリッド:** 上記非該当時の均等表示。
+* **アクセシビリティ・タッチ対応 (`src/components/CollaborationOverlay.tsx`, `src/styles.css`):**
+  * キーボードショートカット（`P`/`H`/`L`/`A`/`R`/`O`/`T`/`E`/`K`、`Ctrl+Z`/`Ctrl+Y`）は入力欄フォーカス時には奪いません。キャンバスは描画時に `touch-action: none` を設定し意図しないページスクロールを防止します。
+
+---
+
+## 4. v0.6.9 レビュー反映（P1-01 / P2-01〜P2-03）
+
+* **P1-01（旧版参加者の原子的失効）:** 会議中に厳格モードや管理制限を強化した際、非対応旧版クライアント（`client_mc_version < 2`）を DB から即時失効させて正常参加者の一覧から除外し、`heartbeat` / `pollSignals` / `sendSignal` / `refreshIceCredentials` で `last_seen_at` を更新せず `426 CLIENT_UPGRADE_REQUIRED` を返します。
+* **P2-01（ホスト復帰冪等キー固定）:** `App.tsx` で `(roomId, hostSecret)` に紐づく `hostRecoveryKeyRef` を再試行間で保持し、HTTP 応答消失後の再クリックでも重複ホストなく復帰します。
+* **P2-02（画面共有システム音声の受信側遮断）:** `MeetClient.enforceReceiverMediaForPeer()` でマイク音声と画面共有システム音声を分離し、画面共有禁止時は映像・システム音声の両方を無効化します。
+* **P2-03（認可リース復旧時のネットワークポリシー確認）:** `getMeetingPolicy` / `roomControl` に `policy_revision` を含め、`MeetClient` はネットワークポリシー確認完了前には認可停止状態を解除しません。

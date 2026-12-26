@@ -65,6 +65,8 @@ export function createDefaultMeetingPolicy(): MeetingControlPolicy {
     screen_share_permission: "all",
     chat_permission: "all",
     camera_permission: "all",
+    recording_permission: "all",
+    annotation_permission: "all",
     self_unmute_allowed: true,
     mute_on_entry: false,
     require_meeting_control_protocol: false,
@@ -79,6 +81,9 @@ export function createDefaultSelfPermissions(): PeerEffectivePermissions {
     can_screen_share: true,
     can_camera: true,
     can_self_unmute: true,
+    can_record: true,
+    can_annotate: true,
+    is_recording: false,
     audio_moderation_state: "normal",
     audio_mute_epoch: 0,
     unmute_request_epoch: 0,
@@ -99,6 +104,7 @@ export function createDefaultMeetingControlSnapshot(role: PeerRole = "participan
     self_permissions: createDefaultSelfPermissions(),
     waiting_count: 0,
     waiting_requests: [],
+    active_recorders: [],
   };
 }
 
@@ -167,6 +173,18 @@ export class MeetingControlController {
     return this.snapshot.policy.meeting_status === "active" && this.snapshot.self_permissions.can_self_unmute;
   }
 
+  public get canRecord(): boolean {
+    return this.snapshot.policy.meeting_status === "active" && (this.snapshot.self_permissions.can_record ?? true);
+  }
+
+  public get canAnnotate(): boolean {
+    return this.snapshot.policy.meeting_status === "active" && (this.snapshot.self_permissions.can_annotate ?? true);
+  }
+
+  public get activeRecorders(): Array<{ peer_id: string; display_name: string }> {
+    return this.snapshot.active_recorders ?? [];
+  }
+
   public getPeerSnapshot(peerId: string): PeerSnapshot | undefined {
     return this.peerSnapshotsById.get(peerId);
   }
@@ -199,6 +217,38 @@ export class MeetingControlController {
     return peer.chat_allowed !== null && peer.chat_allowed !== undefined
       ? peer.chat_allowed
       : policy.chat_permission === "all";
+  }
+
+  public isPeerAllowedToAnnotate(peerId: string, activePresenterPeerId?: string | null): boolean {
+    const policy = this.snapshot.policy;
+    if (policy.meeting_status !== "active") return false;
+    const annPolicy = policy.annotation_permission ?? "all";
+    if (annPolicy === "disabled") return false;
+    const peer = this.peerSnapshotsById.get(peerId);
+    if (!peer) return false;
+    if (peer.role === "host") return true;
+    if (annPolicy === "presenter_only") {
+      if (peer.annotation_allowed !== null && peer.annotation_allowed !== undefined) return peer.annotation_allowed;
+      return peer.role === "cohost" || (Boolean(activePresenterPeerId) && activePresenterPeerId === peerId);
+    }
+    if (typeof peer.can_annotate === "boolean") return peer.can_annotate;
+    if (peer.role === "cohost") {
+      return peer.annotation_allowed !== null && peer.annotation_allowed !== undefined
+        ? peer.annotation_allowed
+        : annPolicy === "all" || annPolicy === "host_cohost";
+    }
+    return peer.annotation_allowed !== null && peer.annotation_allowed !== undefined
+      ? peer.annotation_allowed
+      : annPolicy === "all";
+  }
+
+  public isPeerAllowedToClearBoard(peerId: string, activePresenterPeerId?: string | null): boolean {
+    const policy = this.snapshot.policy;
+    if (policy.meeting_status !== "active") return false;
+    const peer = this.peerSnapshotsById.get(peerId);
+    if (!peer) return false;
+    if (peer.role === "host" || peer.role === "cohost") return true;
+    return Boolean(activePresenterPeerId && activePresenterPeerId === peerId && this.isPeerAllowedToAnnotate(peerId, activePresenterPeerId));
   }
 
   /** P2-03 (v0.6.4): Receiver-side camera permission check for a remote peer. */
