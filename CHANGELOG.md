@@ -4,6 +4,24 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.10 (2026-12-27)
+**v0.7.10 Collaboration Reliability** — v0.7.9 再レビューで特定された **P1 全 2 件・P2 全 6 件（計 8 件）** を一括で根本修正し、共同編集エンジンを 4 モジュール（`authz.ts` / `state.ts` / `transfer.ts` / `collabBoardEngine.ts`）へ責務分離しました。
+
+### P1（重大）修正
+- **P1-01 一般参加者による他人の描画の不正削除を全経路で遮断 (`src/collab/authz.ts`, `src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `shape_add` の事前削除／上書き禁止に加え、`snapshot_state` / `snapshot_chunk` マージ時でも作成者本人または管理権限者（`canPeerClearAll`）以外の他者図形 `deleted: true` 変更を拒否。
+- **P1-02 録画認可中・開始中（`starting`）・録画中の強制停止に対応 (`src/media/recordingController.ts`, `src/App.tsx`)**: `RecordingController.forceCancelOrStopForPolicy()` と `recordingPolicyRevRef` / `recordingAuthInFlightRef` を導入し、サーバー認可待機中および `starting` 中の権限取り消し・認可リース失効でも確実にキャンセル・安全停止。
+
+### P2（重要）修正
+- **P2-01 2 MiB 超の高密度ボード完全同期 (`src/collab/transfer.ts`, `src/collab/types.ts`)**: ライブ同期に量子化コンパクト符号化（`compact_v1`）と 16 MiB / 1,024 チャンク上限（各フレーム 64 KiB 未満）を導入し、100 本×512 点（生 JSON 約 2.37 MiB）のボードもゼロ欠損で同期（JSON ファイル読込の 2 MiB 上限は維持）。
+- **P2-02 削除済みページ・描画の復活防止 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `deletedPages` トゥームストーンを永続同期し、オフライン端末からの遅延操作や古いスナップショットによるページ／図形復活を遮断。
+- **P2-03 ページ上限（20 件）付近での同時追加競合の決定的収束 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `reconcilePagesDeterministic()` の `(createdAtMs, id)` 全順序ソートと超過分淘汰により、19 ページからの同時追加でも全端末が同一の 20 ページへ収束。
+- **P2-04 複数参加者へのブロードキャストチャンク再送対応 (`src/collab/transfer.ts`)**: `ackedPeers` による参加者別 ACK 管理を導入し、1 人目の完了 ACK でキャッシュを破棄せず他参加者の欠落チャンク再送を完遂。
+- **P2-05 複数参加者からの正当な同期応答の全件受理 (`src/collab/transfer.ts`)**: `pendingSyncRequests` を `respondedPeers` 付きで維持し、3 人以上の全員からの同期応答を受理。
+- **P2-06 スナップショット反映のトランザクション原子性保証 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `validateAndStageSnapshot()` が全フィールド・ページ・図形を事前検証して一時領域で構築し、成功時のみ一括コミット（`null` ページ等の不正データ受信時も既存状態ゼロ変更）。
+
+### 自動テスト拡充（代表 OS 計 411 件 / +9 件）
+- **Vitest ユニットテスト 273 件（+9 件）**: 上記 P1-01・P1-02・P2-01〜P2-06 の個別再現回帰テストに加え、固定シード PRNG による **3〜8 人ランダム化同期ファズテスト**（パケット損失 25%・順序逆転・Undo/Redo・同時全消去・ページ追加/削除後の完全収束検証）を追加。既存 264 件および E2E 18 件をすべて維持。
+
 ## v0.7.9 (2026-12-27)
 - **発言者自動拡大（`spotlight` モード）とホワイトボード／共有画面のグリッド重なりを修正 (`src/styles.css`)**:
   - P2-06 の実リモート音声計測により発言者が自動拡大された際、`.stage-grid[data-layout-mode="spotlight"] .video-tile--featured` の `grid-row: 1 / span 2` がホワイトボード（`.collab-surface--whiteboard`）の前面へ重なって描画入力を遮っていた不具合（E2E #16 で検出）を修正。

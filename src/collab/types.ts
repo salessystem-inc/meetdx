@@ -1,9 +1,12 @@
 export const COLLAB_PROTOCOL_VERSION = 1;
 export const BOARD_EXPORT_FORMAT = "meetdx-board-json";
 export const BOARD_EXPORT_VERSION = 1;
+/** Ceiling for user-uploaded JSON file imports (item 17) */
 export const MAX_BOARD_IMPORT_BYTES = 2 * 1024 * 1024; // 2 MiB
+/** Ceiling for live P2P chunked snapshot sync (P2-01 v0.7.10: handles >2 MiB raw high-density boards) */
+export const MAX_SNAPSHOT_TRANSFER_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_SNAPSHOT_CHUNK_BYTES = 24 * 1024; // 24 KiB UTF-8 per chunk (< 64 KiB DC cap after envelope)
-export const MAX_SNAPSHOT_CHUNKS = 96;
+export const MAX_SNAPSHOT_CHUNKS = 1024;
 export const SNAPSHOT_TRANSFER_TIMEOUT_MS = 15_000;
 export const MAX_OPS_PER_BOARD = 2000;
 export const MAX_POINTS_PER_STROKE = 512;
@@ -73,6 +76,14 @@ export interface ClearWatermark {
   clearId: string;
 }
 
+/** P2-02 (v0.7.10): Persistent tombstone preventing resurrection of deleted pages & their shapes */
+export interface PageDeletionTombstone {
+  pageId: string;
+  deletedByPeerId: string;
+  deleteId: string;
+  deletedAtMs: number;
+}
+
 export interface CollabBoardSnapshot {
   version: typeof BOARD_EXPORT_VERSION;
   format: typeof BOARD_EXPORT_FORMAT;
@@ -80,6 +91,7 @@ export interface CollabBoardSnapshot {
   clearEpoch: number;
   clearId?: string;
   pageClearWatermarks?: Record<string, ClearWatermark>;
+  deletedPages?: Record<string, PageDeletionTombstone>;
   pages: WhiteboardPageMeta[];
   activePageId: string;
   sharedActivePageRev?: number;
@@ -172,6 +184,7 @@ export type CollabWireMessage =
       seq: number;
       kind: "page_delete";
       pageId: string;
+      deleteId?: string;
       nextActivePageId: string;
       pageNavRev?: number;
       pageNavClock?: string;
@@ -223,6 +236,7 @@ export type CollabWireMessage =
       transferId: string;
       inReplyToRequestId?: string;
       isBoardReplace?: boolean;
+      encoding?: "json" | "compact_v1";
       chunkIndex: number;
       totalChunks: number;
       totalBytes: number;

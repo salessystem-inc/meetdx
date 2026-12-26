@@ -4,6 +4,24 @@
 
 # Changelog
 
+## v0.7.10 (2026-12-27)
+**v0.7.10 Collaboration Reliability** — Resolved all **2 P1 and 6 P2 findings (8 total)** from the v0.7.9 re-review and modularized the collaboration core into `authz.ts`, `state.ts`, `transfer.ts`, and `collabBoardEngine.ts`.
+
+### P1 Fixes
+- **P1-01 Block unauthorized foreign-shape deletion across all live & snapshot paths (`authz.ts`, `state.ts`, `collabBoardEngine.ts`)**.
+- **P1-02 Enforce recording cancellation/stop across `authorizing`, `starting`, `recording`, and `stopping` phases (`recordingController.ts`, `App.tsx`)**.
+
+### P2 Fixes
+- **P2-01 Compact chunked sync (`compact_v1`, 16 MiB / 1024-chunk budget, `< 64 KiB` per frame) for >2 MiB high-density boards (`transfer.ts`, `types.ts`)**.
+- **P2-02 Permanent `deletedPages` tombstones preventing resurrection of deleted pages and shapes (`state.ts`, `collabBoardEngine.ts`)**.
+- **P2-03 Deterministic `(createdAtMs, id)` page cap reconciliation converging concurrent 19→20 page additions (`state.ts`, `collabBoardEngine.ts`)**.
+- **P2-04 Per-recipient broadcast chunk ACK tracking (`ackedPeers`) preserving chunks for missing-chunk retransmits (`transfer.ts`)**.
+- **P2-05 Multi-responder `pendingSyncRequests` (`respondedPeers`) accepting legitimate replies from all peers (`transfer.ts`)**.
+- **P2-06 Transactional `validateAndStageSnapshot()` ensuring malformed snapshots never mutate existing board state (`state.ts`, `collabBoardEngine.ts`)**.
+
+### Automated Tests (411 Representative-OS Tests / +9)
+- **Vitest 273 (+9)** covering all 8 findings plus a deterministic **3–8 peer randomized fuzz convergence test** (25% packet drops, reordering, Undo/Redo, page add/delete, concurrent clears). All existing 264 unit tests and 18 E2E tests preserved.
+
 ## v0.7.9 (2026-12-27)
 - **Prevent active-speaker spotlight tile from overlapping Whiteboard or Screen Share (`src/styles.css`)**: Scoped `.video-tile--featured` `grid-row: 1 / span 2` placement to non-whiteboard / non-screen-share spotlight states so live remote speaker detection (P2-06) never covers the interactive Whiteboard canvas (caught by E2E #16).
 - **Tune per-IP `create_room` rate limit (`server-php/api/index.php`)**: Adjusted `create_room` quota from `20/600s` to `60/600s` to support shared corporate NAT environments and full 18-test sequential E2E runs without hitting 429.

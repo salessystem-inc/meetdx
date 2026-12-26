@@ -1465,4 +1465,52 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.currentPhase).toBe("idle");
     ctrl.dispose();
   });
+  it("P1-02 (v0.7.10): forceCancelOrStopForPolicy cancels an in-flight 'starting' recording and stops the late handle cleanly", async () => {
+    let resolveStart!: (rec: { id: string; stop: () => Promise<{ outcome: "saved"; recordingId: string; location: string; totalBytes: number }> }) => void;
+    const stopSpy = vi.fn(async () => ({
+      outcome: "saved" as const,
+      recordingId: "rec-policy-start-1",
+      location: "/tmp/rec-policy-start-1.webm",
+      totalBytes: 512,
+    }));
+
+    const ctrl = new RecordingController(
+      {},
+      {
+        isNativeRuntime: () => true,
+        startRecording: () =>
+          new Promise((resolve) => {
+            resolveStart = resolve;
+          }),
+      }
+    );
+
+    const dummyStream = { id: "s-pol", getTracks: () => [] } as unknown as MediaStream;
+    const startP = ctrl.toggle({
+      roomId: "room-pol",
+      targetStream: dummyStream,
+      sourceKind: "composite",
+      getCallEpoch: () => 1,
+    });
+
+    expect(ctrl.currentPhase).toBe("starting");
+
+    // Host revokes recording permission WHILE recording is still in 'starting' phase!
+    const cancelP = ctrl.forceCancelOrStopForPolicy({
+      roomId: "room-pol",
+      reason: "recording_permission_revoked",
+      getCallEpoch: () => 1,
+    });
+
+    // Now underlying start resolves late -> MUST be immediately stopped and NEVER enter 'recording'!
+    resolveStart({ id: "rec-policy-start-1", stop: stopSpy });
+
+    const [startRes, cancelRes] = await Promise.all([startP, cancelP]);
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(startRes.kind).not.toBe("started");
+    expect(cancelRes.status).toBe("start_cancelled");
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.isRecording).toBe(false);
+    ctrl.dispose();
+  });
 });

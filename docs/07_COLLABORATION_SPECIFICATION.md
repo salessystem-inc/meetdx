@@ -1,6 +1,6 @@
-# MeetDX v0.7.9 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.7.10 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.7.9
+**対象バージョン:** MeetDX v0.7.10
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 5. v0.7.9 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
+## 5. v0.7.10 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
 
 * **P1-01（ボード同期・置換の厳格な権限分離）:** `board_replace`（`importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、ボード置換・JSON 読込には管理権限（`canPeerClearAll`）を必須化。描画禁止ピアからのスナップショットや未要求スナップショットは受信側で完全に拒否します。
 * **P1-02（サーバー先行録画認可＆権限取り消し時自動停止）:** `toggleRecording()` はローカル録画開始前にサーバーの `setRecordingStatus(true)` で認可と告知を取得し、403 拒否や通信失敗時は録画を開始しません。録画中に権限が取り消された場合・認可リースが失効した場合は安全に自動停止して録画済みデータを保存し、告知バナーを更新します。
@@ -67,3 +67,17 @@
 * **P2-06（リモート発言者の実音声レベル計測）:** `RemoteAudioLevelMonitor`（Web Audio `AnalyserNode`）および WebRTC `getStats()` `inbound-rtp` `audioLevel` の併用により、画面共有システム音声を除外した実リモート音声で発言者自動拡大を動作させます。
 * **P2-07（実映像アスペクト比追従＆複数共有画面の完全分離）:** `VideoTile` から `videoWidth` / `videoHeight` を動的取得して注釈レイヤーへ渡し、共有ストリーム ID ごとに独立した `CollabBoardEngine` を管理します。
 * **P2-08（ホワイトボードのページ同期＆個別閲覧モード）:** 衝突しないページ ID、ページ追加／選択／削除の LWW 同期、および「ページ同期 ON / 個別閲覧中」切替トグルを追加しました。
+
+
+---
+
+## 6. v0.7.10 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
+
+* **4 モジュール分離アーキテクチャ:** `src/collab/authz.ts`（権限制御）・`src/collab/state.ts`（トランザクション状態検証＆収束）・`src/collab/transfer.ts`（コンパクト符号化・チャンク・参加者別 ACK・複数応答管理）・`src/collab/collabBoardEngine.ts`（統合オーケストレータ）へ責務分離しました。
+* **P1-01（他者図形の権限外削除を全経路で遮断）:** `shape_add` の事前削除／上書き禁止に加え、`snapshot_state` / `snapshot_chunk` マージ時でも作成者本人または管理権限者（`canPeerClearAll`）以外の他者図形 `deleted: true` 変更を完全に拒否します。
+* **P1-02（録画認可中・開始中・録画中の全フェーズ強制停止）:** `RecordingController.forceCancelOrStopForPolicy()` と `App.tsx` の `recordingPolicyRevRef` / `recordingAuthInFlightRef` により、サーバー認可待機中・`starting` 中・`recording` 中のどのタイミングで権限取り消しや認可リース失効が発生しても確実にキャンセル／安全停止します。
+* **P2-01（2 MiB 超高密度ボードの完全同期）:** ライブ同期スナップショットを量子化コンパクト表現（`compact_v1`・1/10,000 精度）で 24 KiB UTF-8 チャンク分割し、転送上限 16 MiB・最大 1,024 チャンクへ拡張（JSON ファイル読込の 2 MiB 上限は維持）。100 本×512 点（生 JSON 約 2.37 MiB）のボードも 64 KiB DataChannel 上限内でゼロ欠損同期します。
+* **P2-02（削除済みページ・描画の復活防止）:** `deletedPages` トゥームストーンをスナップショットと `page_delete` で永続同期し、オフライン端末からの遅延操作や古いスナップショットによる削除済みページの復活を完全に防止します。
+* **P2-03（ページ上限 20 件付近の同時追加収束）:** `reconcilePagesDeterministic()` により全ページを `(createdAtMs, id)` で決定論的ソート・上限超過分の同一淘汰を行い、19 ページからの同時追加でも全端末が同一の 20 ページへ収束します。
+* **P2-04 / P2-05（参加者別 ACK・再送＆複数参加者同期応答管理）:** ブロードキャストチャンク転送は `ackedPeers` で管理し他参加者の完了 ACK で早期削除せず、同期要求も `respondedPeers` 付きで全参加者からの正当な応答をすべて受理します。
+* **P2-06（スナップショット反映のトランザクション原子性）:** `validateAndStageSnapshot()` が全フィールド・全ページ・全図形を事前検証して一時領域へ構築し、100% 検証成功時のみ既存状態へ一括コミットします（`null` ページ等の不正データ受信時も既存状態を一切破壊しません）。

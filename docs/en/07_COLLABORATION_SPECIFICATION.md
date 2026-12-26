@@ -1,6 +1,6 @@
-# MeetDX v0.7.9 Collaboration & Local Composite Recording Specification
+# MeetDX v0.7.10 Collaboration & Local Composite Recording Specification
 
-**Target Version:** MeetDX v0.7.9
+**Target Version:** MeetDX v0.7.10
 **Architecture:** Preserves MeetDX's zero-cloud, self-hosted PHP/SQLite signaling + WebRTC P2P design across all 26 Collaboration requirements without adding any external sync service or Node.js daemon.
 
 ---
@@ -38,7 +38,7 @@
 
 ---
 
-## 5. v0.7.9 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
+## 5. v0.7.10 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
 
 * **P1-01 (Strict Board Authorization):** Separated `board_replace` (`importJsonString`, requiring `canPeerClearAll`) from `snapshot_state` / `snapshot_chunk`; receivers reject unsolicited snapshots and all state updates from drawing-restricted peers.
 * **P1-02 (Server-First Recording Auth & Mid-Call Revocation Stop):** `toggleRecording()` awaits server `setRecordingStatus(true)` before starting local recording, auto-stops & saves safely on permission revocation or auth-lease suspension, and clears `active-recorders-banner` on all stop paths.
@@ -50,3 +50,15 @@
 * **P2-06 (Real Remote Active-Speaker Audio):** Combines `RemoteAudioLevelMonitor` (`AnalyserNode`) and WebRTC `inbound-rtp` `audioLevel` while excluding screen-share system audio.
 * **P2-07 (Dynamic Video Aspect & Multi-Screen Isolation):** Tracks live `<video>` `videoWidth`/`videoHeight` and binds a dedicated `CollabBoardEngine` per `screen:${stream.id}`.
 * **P2-08 (Synchronized Multi-Page Navigation):** Collision-free page IDs, Follow Shared Page vs. Free View toggle, and LWW `page_add`/`page_select`/`page_delete` sync.
+
+
+---
+
+## 6. v0.7.10 Collaboration Reliability Architecture & Hardening (2 P1 + 6 P2)
+
+* **Modularized Collaboration Core:** Split responsibilities into `src/collab/authz.ts` (authorization), `src/collab/state.ts` (transactional validation & deterministic convergence), `src/collab/transfer.ts` (compact wire encoding, per-peer ACK chunk transfers & multi-responder sync), and `src/collab/collabBoardEngine.ts` (orchestrator).
+* **P1-01:** Blocked unauthorized foreign-shape deletions across every live op and snapshot/chunk path.
+* **P1-02:** Added `RecordingController.forceCancelOrStopForPolicy()` and `recordingPolicyRevRef` so recording revocation or auth-lease suspension cancels/stops cleanly across `authorizing`, `starting`, `recording`, and `stopping` phases.
+* **P2-01:** Added `compact_v1` quantized point encoding + 16 MiB / 1024-chunk live transfer budget (`< 64 KiB` per frame) while preserving the 2 MiB JSON file import limit.
+* **P2-02 / P2-03:** Added `deletedPages` tombstones preventing deleted page/shape resurrection and deterministic `(createdAtMs, id)` page reconciliation converging concurrent 19→20 page additions.
+* **P2-04 / P2-05 / P2-06:** Added per-recipient broadcast chunk ACK caching, multi-responder `pendingSyncRequests`, and atomic `validateAndStageSnapshot()` commit preventing partial mutation on malformed snapshots.

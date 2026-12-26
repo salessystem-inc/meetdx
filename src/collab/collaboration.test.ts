@@ -767,4 +767,438 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     flush();
     expect(engB.currentPages).toHaveLength(3);
   });
+  it("P1-01 (v0.7.10): normal participant CANNOT delete another peer's drawing via solicited snapshot_state, snapshot_chunk, or shape_add", () => {
+    const { engA, engB, wireFromA, wireFromB, flush } = makePair({
+      canAnnotateA: true,
+      canClearA: true,
+      canAnnotateB: true,
+      canClearB: false,
+    });
+    const aliceShape = engA.addLocalShape({
+      tool: "rect",
+      color: "#ef4444",
+      width: 0.008,
+      opacity: 1,
+      points: [{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.4 }],
+    })!;
+    flush();
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+    expect(engB.getVisibleShapes()).toHaveLength(1);
+
+    // Alice broadcasts a sync request; normal participant Bob replies with a FORGED snapshot marking Alice's shape deleted!
+    wireFromA.length = 0;
+    wireFromB.length = 0;
+    engA.requestSnapshotSync();
+    const reqMsg = JSON.parse(wireFromA.shift()!) as { syncRequestId: string };
+
+    const forgedSnap = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "room-collab",
+      targetId: "whiteboard",
+      boardEpoch: 1,
+      opId: "bob-forged-delete-snap",
+      seq: 50,
+      kind: "snapshot_state",
+      inReplyToRequestId: reqMsg.syncRequestId,
+      snapshot: {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: "whiteboard",
+        clearEpoch: 1,
+        clearId: "",
+        pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+        activePageId: "page-1",
+        shapes: [
+          {
+            ...aliceShape,
+            rev: 99,
+            deleted: true,
+            deletedByPeerId: "peer-b",
+          },
+        ],
+      },
+    });
+    engA.applyRemotePayload("peer-b", forgedSnap);
+    // Alice's drawing MUST remain completely intact!
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+    expect(engA.getVisibleShapes()[0].id).toBe(aliceShape.id);
+
+    // Bob also tries overwriting Alice's shape via shape_add with deleted=true -> REJECTED!
+    const forgedAdd = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "room-collab",
+      targetId: "whiteboard",
+      boardEpoch: 1,
+      opId: "bob-forged-add-del",
+      seq: 51,
+      kind: "shape_add",
+      shape: { ...aliceShape, deleted: true, rev: 100 },
+    });
+    expect(engA.applyRemotePayload("peer-b", forgedAdd)).toBe(false);
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+  });
+
+  it("P2-01 (v0.7.10): >2.3 MiB raw high-density board (100x 512-point strokes) syncs cleanly via compact chunks (<64 KiB each) with zero loss", () => {
+    const { engA, engB, wireFromA, wireFromB } = makePair();
+    const densePts = Array.from({ length: 512 }, (_, idx) => ({
+      x: (idx % 64) / 63,
+      y: Math.floor(idx / 64) / 7,
+    }));
+    for (let s = 0; s < 100; s += 1) {
+      engA.addLocalShape({
+        tool: "pen",
+        color: "#2563eb",
+        width: 0.006,
+        opacity: 1,
+        points: densePts,
+      });
+    }
+    const rawBytes = utf8ByteLength(JSON.stringify(engA.exportSnapshot()));
+    expect(rawBytes).toBeGreaterThan(2 * 1024 * 1024);
+
+    wireFromA.length = 0;
+    wireFromB.length = 0;
+    engB.requestSnapshotSync();
+    const req = wireFromB.shift()!;
+    engA.applyRemotePayload("peer-b", req);
+
+    // MUST transmit chunks (NOT silently drop 0 frames!) and EVERY frame MUST be < 64 KiB!
+    expect(wireFromA.length).toBeGreaterThan(10);
+    for (const frame of wireFromA) {
+      expect(utf8ByteLength(frame)).toBeLessThan(64 * 1024);
+    }
+
+    for (const frame of wireFromA.splice(0)) {
+      engB.applyRemotePayload("peer-a", frame);
+    }
+    expect(engB.getVisibleShapes()).toHaveLength(100);
+    expect(engB.isSynced).toBe(true);
+  });
+
+  it("P2-02 (v0.7.10): deleted page & its drawings NEVER resurrect from offline peer snapshot or delayed shape_add", () => {
+    const { engA, engB, wireFromA, wireFromB, flush } = makePair({ canClearA: true, canClearB: false });
+    const page2 = engA.addPage()!;
+    engA.addLocalShape({
+      tool: "line",
+      color: "#16a34a",
+      width: 0.008,
+      opacity: 1,
+      points: [{ x: 0.1, y: 0.1 }, { x: 0.8, y: 0.8 }],
+      pageId: page2.id,
+    });
+    flush();
+    expect(engB.currentPages).toHaveLength(2);
+
+    // Bob goes offline before seeing Alice delete page2
+    expect(engA.deletePage(page2.id)).toBe(true);
+    wireFromA.length = 0; // dropped while Bob offline
+    expect(engA.currentPages).toHaveLength(1);
+    expect(engA.getVisibleShapes(page2.id)).toHaveLength(0);
+
+    // Offline Bob draws a delayed stroke on page2 & also sends a snapshot containing stale page2
+    engB.addLocalShape({
+      tool: "rect",
+      color: "#ef4444",
+      width: 0.008,
+      opacity: 1,
+      points: [{ x: 0.2, y: 0.2 }, { x: 0.5, y: 0.5 }],
+      pageId: page2.id,
+    });
+    const delayedBobOp = wireFromB.shift()!;
+    expect(engA.applyRemotePayload("peer-b", delayedBobOp)).toBe(false);
+    expect(engA.currentPages).toHaveLength(1);
+
+    // Alice requests sync & Bob replies with stale page2 -> Alice MUST NOT resurrect page2!
+    engA.requestSnapshotSync();
+    flush();
+    expect(engA.currentPages).toHaveLength(1);
+    expect(engA.getVisibleShapes(page2.id)).toHaveLength(0);
+
+    // Bob requests sync from Alice -> Bob receives deletedPages tombstone and drops page2 cleanly!
+    engB.requestSnapshotSync();
+    flush();
+    expect(engB.currentPages).toHaveLength(1);
+    expect(engB.getVisibleShapes(page2.id)).toHaveLength(0);
+  });
+
+  it("P2-03 (v0.7.10): concurrent 20th page creation from 19 pages converges deterministically to identical 20 page IDs on all peers", () => {
+    const { engA, engB, wireFromA, wireFromB, flush } = makePair();
+    for (let i = 0; i < 18; i += 1) {
+      expect(engA.addPage()).not.toBeNull();
+    }
+    flush();
+    expect(engA.currentPages).toHaveLength(19);
+    expect(engB.currentPages).toHaveLength(19);
+
+    // A and B CONCURRENTLY add a 20th page!
+    const pA = engA.addPage()!;
+    const pB = engB.addPage()!;
+    expect(pA.id).not.toBe(pB.id);
+    expect(wireFromA.length).toBeGreaterThan(0);
+    expect(wireFromB.length).toBeGreaterThan(0);
+
+    // Deliver in opposite orders
+    flush();
+    expect(engA.currentPages).toHaveLength(20);
+    expect(engB.currentPages).toHaveLength(20);
+    expect(engA.currentPages.map((p) => p.id)).toEqual(engB.currentPages.map((p) => p.id));
+  });
+
+  it("P2-04 (v0.7.10): broadcast chunked board_replace keeps chunks cached for Peer C retransmit even after Peer B ACKs complete", () => {
+    const outbox: Array<{ from: string; target?: string; raw: string }> = [];
+    const mkPeer = (id: string) =>
+      new CollabBoardEngine({
+        roomId: "r-bcast",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: (pid) => pid === "a",
+        onBroadcast: (raw, target) => {
+          outbox.push({ from: id, target, raw });
+          return true;
+        },
+      });
+    const engA = mkPeer("a");
+    const engB = mkPeer("b");
+    const engC = mkPeer("c");
+
+    // Build a >40 KiB board JSON and import via Alice (broadcasts chunked board_replace!)
+    const bigPts = Array.from({ length: 400 }, (_, idx) => ({ x: (idx % 50) / 49, y: Math.floor(idx / 50) / 7 }));
+    const shapes = Array.from({ length: 12 }, (_, s) => ({
+      id: `imp_${s}`,
+      pageId: "page-1",
+      authorPeerId: "a",
+      authorName: "a",
+      tool: "pen" as const,
+      color: "#2563eb",
+      width: 0.006,
+      opacity: 1,
+      points: bigPts,
+      createdAtMs: 1000 + s,
+    }));
+    const importJson = JSON.stringify({
+      version: BOARD_EXPORT_VERSION,
+      format: BOARD_EXPORT_FORMAT,
+      targetId: "whiteboard",
+      clearEpoch: 1,
+      pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+      activePageId: "page-1",
+      shapes,
+    });
+    expect(engA.importJsonString(importJson).ok).toBe(true);
+    const bcastChunks = outbox.splice(0);
+    expect(bcastChunks.length).toBeGreaterThan(1);
+
+    // Deliver ALL chunks to Peer B first -> Peer B completes and sends complete ACK to Alice!
+    for (const msg of bcastChunks) {
+      engB.applyRemotePayload("a", msg.raw);
+    }
+    expect(engB.getVisibleShapes()).toHaveLength(12);
+    for (const ack of outbox.splice(0)) {
+      if (ack.from === "b") engA.applyRemotePayload("b", ack.raw);
+    }
+
+    // Deliver all chunks EXCEPT chunk #1 to Peer C -> Peer C requests retransmit AFTER Peer B's complete ACK!
+    for (let i = 0; i < bcastChunks.length; i += 1) {
+      if (i === 1) continue;
+      engC.applyRemotePayload("a", bcastChunks[i].raw);
+    }
+    expect(engC.getVisibleShapes()).toHaveLength(0);
+
+    expect(engC.requestMissingSnapshotChunks()).toBe(1);
+    while (outbox.length > 0) {
+      const m = outbox.shift()!;
+      if (m.from === "c") engA.applyRemotePayload("c", m.raw);
+      else if (m.from === "a") engC.applyRemotePayload("a", m.raw);
+    }
+    expect(engC.getVisibleShapes()).toHaveLength(12);
+  });
+
+  it("P2-05 (v0.7.10): broadcast requestSnapshotSync accepts legitimate responses from ALL peers (not just the first responder)", () => {
+    const outbox: Array<{ from: string; target?: string; raw: string }> = [];
+    const mk = (id: string) =>
+      new CollabBoardEngine({
+        roomId: "r-multi-sync",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: (pid) => pid === "a",
+        onBroadcast: (raw, target) => {
+          outbox.push({ from: id, target, raw });
+          return true;
+        },
+      });
+    const engA = mk("a");
+    const engB = mk("b");
+    const engC = mk("c");
+
+    // A and B each draw independently while C is offline (normal participant B has !canClearAll)
+    engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.3, y: 0.3 }] });
+    engB.addLocalShape({ tool: "rect", color: "#2563eb", width: 0.008, opacity: 1, points: [{ x: 0.5, y: 0.5 }, { x: 0.8, y: 0.8 }] });
+    outbox.length = 0;
+
+    // C reconnects & broadcasts a single snapshot sync request to both A and B!
+    engC.requestSnapshotSync();
+    const reqMsg = outbox.shift()!;
+    engA.applyRemotePayload("c", reqMsg.raw);
+    engB.applyRemotePayload("c", reqMsg.raw);
+
+    // Deliver A's reply first, THEN B's reply -> C MUST accept BOTH and hold 2 shapes!
+    for (const reply of outbox.splice(0)) {
+      engC.applyRemotePayload(reply.from, reply.raw);
+    }
+    expect(engC.getVisibleShapes()).toHaveLength(2);
+  });
+
+  it("P2-06 (v0.7.10): malformed board_replace or snapshot_state (e.g. null page entry) is atomically rejected without losing existing shapes or mutating clearEpoch", () => {
+    const { engA, flush } = makePair({ canClearA: true, canClearB: true });
+    const orig = engA.addLocalShape({
+      tool: "ellipse",
+      color: "#16a34a",
+      width: 0.008,
+      opacity: 1,
+      points: [{ x: 0.2, y: 0.2 }, { x: 0.6, y: 0.6 }],
+    })!;
+    flush();
+
+    const malformedReplace = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "room-collab",
+      targetId: "whiteboard",
+      boardEpoch: 2,
+      clearId: "2:peer-b:bad",
+      opId: "bad-replace-null-page",
+      seq: 1,
+      kind: "board_replace",
+      snapshot: {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: "whiteboard",
+        clearEpoch: 2,
+        clearId: "2:peer-b:bad",
+        pages: [null, { id: "page-1", title: "Page 1", createdAtMs: 0 }],
+        activePageId: "page-1",
+        shapes: [],
+      },
+    });
+
+    // Must NOT throw AND must return false leaving clearEpoch=1 & original shape intact!
+    expect(() => engA.applyRemotePayload("peer-b", malformedReplace)).not.toThrow();
+    expect(engA.applyRemotePayload("peer-b", malformedReplace.replace("bad-replace-null-page", "bad-replace-2"))).toBe(false);
+    expect(engA.currentClearEpoch).toBe(1);
+    expect(engA.getVisibleShapes().map((s) => s.id)).toEqual([orig.id]);
+  });
+
+  it("Checklist #9 (v0.7.10): deterministic randomized 3-to-8 peer sync fuzz test (draws, Undo/Redo, page adds/deletes, concurrent clears, packet drops & reorder) converges identically across all peers", () => {
+    // Mulberry32 deterministic PRNG so CI is 100% reproducible
+    let seed = 0x20260710;
+    const rand = () => {
+      seed |= 0;
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+
+    for (const peerCount of [3, 5, 8]) {
+      const peerIds = Array.from({ length: peerCount }, (_, i) => `p${i}`);
+      const queue: Array<{ from: string; to: string; raw: string }> = [];
+      const engines = new Map<string, CollabBoardEngine>();
+
+      for (const pid of peerIds) {
+        engines.set(
+          pid,
+          new CollabBoardEngine({
+            roomId: `fuzz-${peerCount}`,
+            targetId: "whiteboard",
+            localPeerId: pid,
+            localDisplayName: pid,
+            canPeerAnnotate: () => true,
+            canPeerClearAll: (actor) => actor === "p0" || actor === "p1",
+            onBroadcast: (raw, target) => {
+              if (target) {
+                queue.push({ from: pid, to: target, raw });
+              } else {
+                for (const other of peerIds) {
+                  if (other !== pid) queue.push({ from: pid, to: other, raw });
+                }
+              }
+              return true;
+            },
+          })
+        );
+      }
+
+      // Run 60 randomized operations with 25% packet drops & shuffled delivery order
+      for (let step = 0; step < 60; step += 1) {
+        const actor = peerIds[Math.floor(rand() * peerCount)];
+        const eng = engines.get(actor)!;
+        const r = rand();
+        if (r < 0.50) {
+          eng.addLocalShape({
+            tool: "pen",
+            color: "#2563eb",
+            width: 0.006,
+            opacity: 1,
+            points: [{ x: rand(), y: rand() }, { x: rand(), y: rand() }],
+          });
+        } else if (r < 0.65) {
+          eng.undoSelf();
+        } else if (r < 0.75) {
+          eng.redoSelf();
+        } else if (r < 0.86) {
+          eng.addPage();
+        } else if (r < 0.93 && (actor === "p0" || actor === "p1")) {
+          const pages = eng.currentPages;
+          if (pages.length > 1) eng.deletePage(pages[pages.length - 1].id);
+        } else if (actor === "p0" || actor === "p1") {
+          eng.clearBoard();
+        }
+
+        // Shuffle & deliver 75% of queued messages (simulating reordering + 25% packet loss!)
+        const batch = queue.splice(0);
+        for (let i = batch.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(rand() * (i + 1));
+          [batch[i], batch[j]] = [batch[j], batch[i]];
+        }
+        for (const msg of batch) {
+          if (rand() < 0.25) continue; // simulated drop
+          engines.get(msg.to)!.applyRemotePayload(msg.from, msg.raw);
+        }
+      }
+
+      // Final full-mesh sync round (2 passes for full transitive convergence across all peers)
+      for (let pass = 0; pass < 2; pass += 1) {
+        for (const pid of peerIds) {
+          engines.get(pid)!.requestSnapshotSync();
+        }
+        while (queue.length > 0) {
+          const msg = queue.shift()!;
+          engines.get(msg.to)!.applyRemotePayload(msg.from, msg.raw);
+        }
+      }
+
+      // Assert ALL peers converged to IDENTICAL clearEpoch, clearId, page IDs, and visible shape IDs!
+      const ref = engines.get("p0")!;
+      const refPageIds = ref.currentPages.map((p) => p.id);
+      const refShapesByPage = refPageIds.map((pid) => ({
+        pid,
+        ids: ref.getVisibleShapes(pid).map((s) => s.id).sort(),
+      }));
+
+      for (const pid of peerIds.slice(1)) {
+        const cur = engines.get(pid)!;
+        expect(cur.currentClearEpoch).toBe(ref.currentClearEpoch);
+        expect(cur.currentClearId).toBe(ref.currentClearId);
+        expect(cur.currentPages.map((p) => p.id)).toEqual(refPageIds);
+        const curShapesByPage = refPageIds.map((pgId) => ({
+          pid: pgId,
+          ids: cur.getVisibleShapes(pgId).map((s) => s.id).sort(),
+        }));
+        expect(curShapesByPage).toEqual(refShapesByPage);
+      }
+    }
+  });
 });

@@ -1231,6 +1231,22 @@ export class RecordingController {
     };
   }
 
+  /**
+   * P1-02 (v0.7.10): Authoritative policy/lease-revocation recording halt across ALL phases:
+   *  - `idle`: returns `"no_recording"`
+   *  - `starting`: marks `cancelledStartEpoch`, awaits start settlement, immediately stops & saves any late handle
+   *  - `recording`: stops cleanly and saves captured data
+   *  - `stopping`: awaits existing finalization
+   */
+  public async forceCancelOrStopForPolicy(params: {
+    roomId: string;
+    reason: string;
+    getCallEpoch: () => number;
+    timeoutMs?: number;
+  }): Promise<DeviceSwitchRecordingGuardResult> {
+    return this.abortOrStopForDeviceSwitch(params);
+  }
+
   public forceStopDetached(timeoutMs = 10_000): void {
     const prevEpoch = this.recordingEpoch;
     const prevHoldKey = this.holdKeyForEpoch(prevEpoch);

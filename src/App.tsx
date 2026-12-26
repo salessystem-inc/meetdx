@@ -403,6 +403,8 @@ export const App: React.FC = () => {
   const whiteboardEngineRef = useRef<CollabBoardEngine | null>(null);
   const screenAnnotEnginesByTargetRef = useRef<Map<string, CollabBoardEngine>>(new Map());
   const compositeSourceRef = useRef<MeetingCompositeSource | null>(null);
+  const recordingPolicyRevRef = useRef(0);
+  const recordingAuthInFlightRef = useRef(false);
   const remoteAudioMonitorRef = useRef<RemoteAudioLevelMonitor | null>(null);
   const collabSyncRetryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const remoteStreamsRef = useRef<Record<string, MediaStream[]>>({});
@@ -868,6 +870,8 @@ export const App: React.FC = () => {
     }
     remoteAudioMonitorRef.current?.dispose();
     remoteAudioMonitorRef.current = null;
+    recordingPolicyRevRef.current += 1;
+    recordingAuthInFlightRef.current = false;
     compositeSourceRef.current?.dispose();
     compositeSourceRef.current = null;
     whiteboardEngineRef.current = null;
@@ -1862,24 +1866,24 @@ export const App: React.FC = () => {
               snap.self_permissions.can_screen_share,
               clientRef.current
             );
-            // P1-02 (v0.7.6): Automatically stop active recording safely if host revokes recording permission!
+            // P1-02 (v0.7.10): Cancel in-flight auth AND force-cancel/stop `starting` or `recording` safely!
             if (snap.self_permissions.can_record === false) {
+              recordingPolicyRevRef.current += 1;
               const recCtrl = recCtrlRef.current;
-              if (recCtrl && (recCtrl.isRecording || recCtrl.currentPhase === "starting")) {
+              if (recCtrl && recCtrl.currentPhase !== "idle") {
                 void recCtrl
-                  .toggle({
+                  .forceCancelOrStopForPolicy({
                     roomId: joined.room_id,
-                    targetStream: null,
-                    sourceKind: recCtrl.currentSourceKind ?? "camera",
+                    reason: "recording_permission_revoked",
                     getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
                   })
-                  .then((res) => {
+                  .then((guard) => {
                     compositeSourceRef.current?.dispose();
                     compositeSourceRef.current = null;
                     setRecPaused(false);
                     void clientRef.current?.setRecordingStatus(false).catch(() => {});
-                    if (res.kind === "stopped" && !res.detachedNotified) {
-                      presentRecordingOutcome(res, translate(detectInitialLocale(), "recRevokedAutoStopped"));
+                    if (guard.output) {
+                      presentRecordingOutcome(guard.output, translate(detectInitialLocale(), "recRevokedAutoStopped"));
                     } else {
                       setNotice(translate(detectInitialLocale(), "recRevokedAutoStopped"));
                     }
@@ -1922,22 +1926,22 @@ export const App: React.FC = () => {
             setAuthLeaseSuspended(suspended);
             if (suspended) {
               setRemoteStreams({});
-              // P1-02 (v0.7.6): Fail-closed stop local recording when control-plane authorization lease expires!
+              // P1-02 (v0.7.10): Cancel in-flight auth AND force-cancel/stop `starting` or `recording` on lease expiry!
+              recordingPolicyRevRef.current += 1;
               const recCtrl = recCtrlRef.current;
-              if (recCtrl && (recCtrl.isRecording || recCtrl.currentPhase === "starting")) {
+              if (recCtrl && recCtrl.currentPhase !== "idle") {
                 void recCtrl
-                  .toggle({
+                  .forceCancelOrStopForPolicy({
                     roomId: joined.room_id,
-                    targetStream: null,
-                    sourceKind: recCtrl.currentSourceKind ?? "camera",
+                    reason: "auth_lease_suspended",
                     getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
                   })
-                  .then((res) => {
+                  .then((guard) => {
                     compositeSourceRef.current?.dispose();
                     compositeSourceRef.current = null;
                     setRecPaused(false);
-                    if (res.kind === "stopped" && !res.detachedNotified) {
-                      presentRecordingOutcome(res, translate(detectInitialLocale(), "recLeaseSuspendedStopped"));
+                    if (guard.output) {
+                      presentRecordingOutcome(guard.output, translate(detectInitialLocale(), "recLeaseSuspendedStopped"));
                     } else {
                       setNotice(translate(detectInitialLocale(), "recLeaseSuspendedStopped"));
                     }
@@ -2652,6 +2656,9 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (recordingAuthInFlightRef.current || recCtrl.currentPhase !== "idle") {
+      return;
+    }
     const cli = clientRef.current;
     if (!cli || cli.isAuthLeaseSuspended) {
       setError(t("authLeaseSuspendedBanner"));
@@ -2662,10 +2669,20 @@ export const App: React.FC = () => {
       return;
     }
 
-    // P1-02 (v0.7.6): Obtain server recording authorization STRICTLY BEFORE starting local recording!
+    // P1-02 (v0.7.10): Obtain server recording authorization BEFORE local start,
+    // guarded by `recordingPolicyRevRef` so mid-auth revocation aborts cleanly!
+    const myPolicyRev = recordingPolicyRevRef.current;
+    recordingAuthInFlightRef.current = true;
     try {
       const authRes = await cli.setRecordingStatus(true);
-      if (!authRes || (mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch) {
+      if (
+        !authRes ||
+        (mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch ||
+        recordingPolicyRevRef.current !== myPolicyRev ||
+        clientRef.current !== cli ||
+        cli.isAuthLeaseSuspended
+      ) {
+        void cli.setRecordingStatus(false).catch(() => {});
         return;
       }
       if (authRes.meeting_control?.self_permissions.can_record === false) {
@@ -2682,6 +2699,16 @@ export const App: React.FC = () => {
               : String(authErr)
         );
       }
+      return;
+    } finally {
+      recordingAuthInFlightRef.current = false;
+    }
+
+    if (
+      recordingPolicyRevRef.current !== myPolicyRev ||
+      (mediaCtrlRef.current?.currentEpoch ?? 0) !== myEpoch
+    ) {
+      void cli.setRecordingStatus(false).catch(() => {});
       return;
     }
 
@@ -2727,6 +2754,20 @@ export const App: React.FC = () => {
         options: recOptions,
       });
       if (res.kind === "started") {
+        if (recordingPolicyRevRef.current !== myPolicyRev) {
+          void recCtrl
+            .forceCancelOrStopForPolicy({
+              roomId: roomId || "room",
+              reason: "policy_revoked_during_start",
+              getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
+            })
+            .finally(() => {
+              compositeSourceRef.current?.dispose();
+              compositeSourceRef.current = null;
+              void clientRef.current?.setRecordingStatus(false).catch(() => {});
+            });
+          return;
+        }
         setRecPaused(false);
         setRecElapsedSec(0);
       } else {
