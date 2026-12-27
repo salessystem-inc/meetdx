@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.20 (2026-12-28)
+- **Fix Playwright E2E #19 participant tab testid & add direct real-PHP 403 checks (`e2e/meeting.spec.ts`)**: Corrected `tab-participants-btn` to `sidebar-tab-participants` (eliminating the 150s timeout) and added direct real-PHP assertions confirming HTTP 403 for both revoked Co-host whiteboard `authorize_collab_op` and forged foreign screen-share `authorize_collab_op`.
+
 ## v0.7.19 (2026-12-27)
 **v0.7.19 Collaboration Authorization Stability** — Resolved all **2 P1 and 5 P2 findings (7 total)** from the v0.7.18 thorough review and added a real-PHP-server authorization E2E test (**443 representative-OS tests total**).
 

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.20)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.7.19 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.7.20 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.7.19): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.7.20): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.7.19): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.7.20): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.7.19): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.7.20): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.7.19 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.7.20 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       });
     }
   });
-  test("v0.7.19 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.7.20 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       });
     }
   });
-  test("v0.7.19 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.7.20 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,7 +1202,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       });
     }
   });
-  test("v0.7.19 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
+  test("v0.7.20 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1385,7 +1385,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctx2.close();
     }
   });
-  test("v0.7.19 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
+  test("v0.7.20 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
     browser,
   }) => {
     test.setTimeout(90_000);
@@ -1462,7 +1462,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctx2.close();
     }
   });
-  test("v0.7.19 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
+  test("v0.7.20 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1590,7 +1590,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
         expect(s.avgB).toBeGreaterThan(95);
       }).toPass({ timeout: 15_000 });
 
-      // 4. P2-01 & P2-03 (v0.7.19): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
+      // 4. P2-01 & P2-03 (v0.7.20): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
       await expect(async () => {
@@ -1599,7 +1599,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
         expect(s.avgR).toBeLessThan(75);
       }).toPass({ timeout: 15_000 });
 
-      // 4b. P2-03 (v0.7.19): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
+      // 4b. P2-03 (v0.7.20): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
       await hostPage.getByTestId("call-camera-menu-btn").click();
       await hostPage.getByTestId("call-menu-effects-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toBeVisible();
@@ -1608,7 +1608,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
 
-      // 5. P2-03 (v0.7.19): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
+      // 5. P2-03 (v0.7.20): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
       //    with the NEW Blue Gradient background (dominant Blue channel over Red)!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
@@ -1660,7 +1660,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctx2.close();
     }
   });
-  test("v0.7.19 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
+  test("v0.7.20 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -1759,7 +1759,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
     }
   });
 
-  test("v0.7.19 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
+  test("v0.7.20 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1852,7 +1852,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.7.19 Real coturn Forced-TURN + Meeting Control E2E: Waiting Room admission, P2-02 Mute All self-unmute persistence & Host Transfer over forced TURN relay", async ({
+  test("v0.7.20 Real coturn Forced-TURN + Meeting Control E2E: Waiting Room admission, P2-02 Mute All self-unmute persistence & Host Transfer over forced TURN relay", async ({
     browser,
     request,
   }) => {
@@ -1959,7 +1959,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       }).catch(() => {});
     }
   });
-  test("v0.7.19 P2-04 & P2-05 E2E: Waiting Room recovers automatically from dropped redeem_admission HTTP response (zero duplicate peers), New Host copies recovery code & reclaims Host after page reload, and demoted former Host rejoins as participant", async ({
+  test("v0.7.20 P2-04 & P2-05 E2E: Waiting Room recovers automatically from dropped redeem_admission HTTP response (zero duplicate peers), New Host copies recovery code & reclaims Host after page reload, and demoted former Host rejoins as participant", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2054,7 +2054,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.7.19 Collaboration E2E (1/2): Whiteboard sync across 2 browsers, per-user Undo/Redo, Clear All, Pin & Presenter mode, and Full Meeting Composite Recording with active-recorders banner", async ({
+  test("v0.7.20 Collaboration E2E (1/2): Whiteboard sync across 2 browsers, per-user Undo/Redo, Clear All, Pin & Presenter mode, and Full Meeting Composite Recording with active-recorders banner", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2171,7 +2171,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
     }
   });
 
-  test("v0.7.19 P2-01 E2E (2/2): Host Recovery Code rejoin recovers automatically from dropped request_join HTTP response using stable idempotency key (zero duplicate hosts)", async ({
+  test("v0.7.20 P2-01 E2E (2/2): Host Recovery Code rejoin recovers automatically from dropped request_join HTTP response using stable idempotency key (zero duplicate hosts)", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2254,7 +2254,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.7.19 P1-02 E2E (3/3): Host recording revocation automatically stops Guest recording & saves file, and server 403 blocks restricted recording start", async ({
+  test("v0.7.20 P1-02 E2E (3/3): Host recording revocation automatically stops Guest recording & saves file, and server 403 blocks restricted recording start", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2307,7 +2307,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.7.19 P1-01 & P1-02 Real PHP Server E2E: Co-host server-authorized Clear All succeeds, revoked Co-host receives 403 & cannot mutate board, and foreign screen-share authorization is rejected with 403", async ({
+  test("v0.7.20 P1-01 & P1-02 Real PHP Server E2E: Co-host server-authorized Clear All succeeds, revoked Co-host receives 403 & cannot mutate board, and foreign screen-share authorization is rejected with 403", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2318,15 +2318,27 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
     hostPage.on("dialog", (d) => void d.accept());
     guestPage.on("dialog", (d) => void d.accept());
 
-    // Capture real PHP server responses for authorize_collab_op & room credentials
+    let hostCreds: { peer_id: string; token: string } | null = null;
+    let guestCreds: { peer_id: string; token: string } | null = null;
     let guestAuthSuccessCount = 0;
-    let guestAuth403Count = 0;
+
+    hostPage.on("response", (res) => {
+      if (res.url().includes("action=request_join") && res.status() === 200) {
+        void res.json().then((body: { peer_id?: string; token?: string }) => {
+          if (body.peer_id && body.token) hostCreds = { peer_id: body.peer_id, token: body.token };
+        }).catch(() => {});
+      }
+    });
     guestPage.on("response", (res) => {
+      if (res.url().includes("action=request_join") && res.status() === 200) {
+        void res.json().then((body: { peer_id?: string; token?: string }) => {
+          if (body.peer_id && body.token) guestCreds = { peer_id: body.peer_id, token: body.token };
+        }).catch(() => {});
+      }
       if (res.url().includes("action=room_control")) {
         const post = res.request().postData() ?? "";
-        if (post.includes('"authorize_collab_op"')) {
-          if (res.status() === 200) guestAuthSuccessCount += 1;
-          if (res.status() === 403) guestAuth403Count += 1;
+        if (post.includes('"authorize_collab_op"') && res.status() === 200) {
+          guestAuthSuccessCount += 1;
         }
       }
     });
@@ -2349,12 +2361,11 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await expect(hostPage.getByTestId("participants-chip")).toContainText("2", { timeout: 20_000 });
       await expect(hostPage.getByTestId("cadence-chip")).toHaveAttribute("data-cadence", "idle_heartbeat", { timeout: 20_000 });
 
-      // 1. Host promotes Guest to Co-host via Participants Panel
-      await hostPage.getByTestId("tab-participants-btn").click();
-      const guestRow = hostPage.locator('[data-testid^="participant-row-"]', { hasText: "AuthzCoHost" }).first();
-      await expect(guestRow).toBeVisible({ timeout: 10_000 });
-      await guestRow.locator('[data-testid^="peer-menu-btn-"]').click();
-      await guestRow.locator('[data-testid^="peer-make-cohost-"]').click();
+      // 1. Host promotes Guest to Co-host via Participants Panel (exact testid `sidebar-tab-participants`!)
+      await hostPage.getByTestId("sidebar-tab-participants").click();
+      await expect(hostPage.getByTestId("participant-row-AuthzCoHost")).toBeVisible({ timeout: 15_000 });
+      await hostPage.getByTestId("peer-menu-btn-AuthzCoHost").click();
+      await hostPage.getByTestId("peer-make-cohost-AuthzCoHost").click();
 
       // 2. Both open Whiteboard -> Guest sees Clear All button once promoted!
       await hostPage.getByTestId("whiteboard-btn").click();
@@ -2377,30 +2388,85 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.7.19)", () => {
       await expect(hostPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "0", { timeout: 15_000 });
       expect(guestAuthSuccessCount).toBeGreaterThanOrEqual(1);
 
-      // 4. Host draws again, then intercepts & revokes Co-host -> verify 403 block on Clear All!
+      // 4. Host draws again (1 shape), then revokes Co-host -> Clear All disappears AND real PHP rejects revoked Co-host with 403!
       await hostPage.mouse.move(hBox!.x + 50, hBox!.y + 50);
       await hostPage.mouse.down();
       await hostPage.mouse.move(hBox!.x + 180, hBox!.y + 140);
       await hostPage.mouse.up();
       await expect(guestPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "1", { timeout: 10_000 });
 
-      // Simulate race where Host revokes Co-host on PHP server BEFORE Guest's UI has polled the demotion!
-      await guestRow.locator('[data-testid^="peer-menu-btn-"]').click();
-      const revokeBtn = guestRow.locator('[data-testid^="peer-remove-cohost-"]').first();
-      await revokeBtn.click();
-
-      // Wait briefly so PHP DB commits revocation, then if Clear All button is still visible click it (expecting 403),
-      // OR verify Guest cannot clear board and Host's shape remains intact (1)!
-      await hostPage.waitForTimeout(300);
-      const clearBtnStillVisible = await guestPage.getByTestId("collab-clear-btn").isVisible().catch(() => false);
-      if (clearBtnStillVisible) {
-        await guestPage.getByTestId("collab-clear-btn").click();
-        await hostPage.waitForTimeout(800);
-        expect(guestAuth403Count).toBeGreaterThanOrEqual(1);
-      }
+      await hostPage.getByTestId("peer-menu-btn-AuthzCoHost").click();
+      await hostPage.getByTestId("peer-remove-cohost-AuthzCoHost").click();
+      await expect(guestPage.getByTestId("collab-clear-btn")).toHaveCount(0, { timeout: 15_000 });
       await expect(hostPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "1");
       await expect(guestPage.getByTestId("whiteboard-panel")).toHaveAttribute("data-shape-count", "1");
-      await expect(guestPage.getByTestId("collab-clear-btn")).toHaveCount(0, { timeout: 15_000 });
+
+      // 5. Directly verify real PHP server rejects:
+      //    (a) Revoked Co-host attempting `authorize_collab_op` on whiteboard -> 403 COLLAB_OP_FORBIDDEN
+      //    (b) Guest attempting `authorize_collab_op` on Host's registered `screen:e2e-host-stream` (even with forged `is_screen_presenter: true`) -> 403 COLLAB_OP_FORBIDDEN
+      expect(hostCreds).not.toBeNull();
+      expect(guestCreds).not.toBeNull();
+
+      const hostRegScreenStatus = await hostPage.evaluate(
+        async ({ rId, creds }) => {
+          const res = await fetch("/api/index.php?action=room_control", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${creds.token}` },
+            body: JSON.stringify({
+              room_id: rId,
+              peer_id: creds.peer_id,
+              command: "register_screen_share",
+              target_id: "screen:e2e-host-stream",
+            }),
+          });
+          return res.status;
+        },
+        { rId: roomId, creds: hostCreds! }
+      );
+      expect(hostRegScreenStatus).toBe(200);
+
+      const revokedWbStatus = await guestPage.evaluate(
+        async ({ rId, creds }) => {
+          const res = await fetch("/api/index.php?action=room_control", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${creds.token}` },
+            body: JSON.stringify({
+              room_id: rId,
+              peer_id: creds.peer_id,
+              command: "authorize_collab_op",
+              target_id: "whiteboard",
+              action: "board_clear",
+              board_epoch: 3,
+              detail: "3:revoked:evil",
+            }),
+          });
+          return { status: res.status, body: await res.json() };
+        },
+        { rId: roomId, creds: guestCreds! }
+      );
+      expect(revokedWbStatus.status).toBe(403);
+
+      const foreignScreenStatus = await guestPage.evaluate(
+        async ({ rId, creds }) => {
+          const res = await fetch("/api/index.php?action=room_control", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${creds.token}` },
+            body: JSON.stringify({
+              room_id: rId,
+              peer_id: creds.peer_id,
+              command: "authorize_collab_op",
+              target_id: "screen:e2e-host-stream",
+              action: "board_clear",
+              board_epoch: 2,
+              detail: "2:foreign:evil",
+              is_screen_presenter: true,
+            }),
+          });
+          return { status: res.status, body: await res.json() };
+        },
+        { rId: roomId, creds: guestCreds! }
+      );
+      expect(foreignScreenStatus.status).toBe(403);
     } finally {
       await ctxHost.close();
       await ctxGuest.close();

@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.20 (2026-12-28)
+- **Playwright E2E #19 の参加者タブセレクタ修正＆実 PHP 403 直接検証の追加 (`e2e/meeting.spec.ts`)**:
+  - 誤った `tab-participants-btn` を実 UI の `sidebar-tab-participants`（および `participant-row-AuthzCoHost` / `peer-menu-btn-AuthzCoHost` / `peer-make-cohost-AuthzCoHost` / `peer-remove-cohost-AuthzCoHost`）へ修正し、150 秒タイムアウトを解消。
+  - さらに実 PHP サーバーへ `register_screen_share`・剥奪後共同管理者の `authorize_collab_op`（HTTP 403）・他者共有画面への `is_screen_presenter: true` 偽装 `authorize_collab_op`（HTTP 403）を直接送信して検証するアサーションを追加。
+
 ## v0.7.19 (2026-12-27)
 **v0.7.19 Collaboration Authorization Stability** — v0.7.18 徹底レビューで特定された **P1 全 2 件・P2 全 5 件（計 7 件）** を一括で根本修正し、実 PHP サーバー認可 E2E テストを含む **代表 OS 計 443 テスト** へ拡充しました。
 
