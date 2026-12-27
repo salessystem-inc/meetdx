@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.15 (2026-12-27)
+- **Set explicit 60s timeout for 100-seed Schnorr fuzz suite & clear step-1 ACK queue in P2-04 test (`src/collab/collaboration.test.ts`)**: Added `60_000` ms test timeout to the 100-seed 2–32 peer randomized sync suite and cleared `wireB` before step 2's `requestSnapshotSync` in the P2-04 NACK test.
+
 ## v0.7.14 (2026-12-27)
 **v0.7.14 Collaboration Trust** — Resolved all **2 P1 and 5 P2 findings (7 total)** from the v0.7.13 thorough review with server-certified Schnorr cryptographic origin proofs, protected 2,000-shape / 20-page convergence, pure LWW page navigation, bounded NACK recovery, leave-safe recording holds, and a 100-seed 2–32 peer deterministic fuzz suite.
 

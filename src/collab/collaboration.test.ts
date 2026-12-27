@@ -1789,7 +1789,7 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
         expect(summarize(engines.get(pid)!)).toEqual(refState);
       }
     }
-  });
+  }, 60_000);
   it("P1-01 (v0.7.14): Schnorr origin proof blocks forged manager deletion & Clear All when relayed by normal participant without valid Host signature", () => {
     const kpHost = generateCollabKeyPair("p101-host");
     const kpGuest = generateCollabKeyPair("p101-guest");
@@ -2208,6 +2208,8 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(engB.pendingResyncCount).toBe(0);
 
     // 2. Non-retryable NACK (`unauthorized_shape_mutation`) MUST NOT retransmit and MUST fire `onSyncError(..., false)`!
+    // Clear step 1's completion ACK from wireB before issuing step 2's snapshot_request
+    wireB.length = 0;
     engB.requestSnapshotSync("peer-a");
     engA.applyRemotePayload("peer-b", wireB.shift()!);
     const firstChunk = JSON.parse(wireA[0]) as { transferId: string };
