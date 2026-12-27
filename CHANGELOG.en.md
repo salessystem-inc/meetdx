@@ -4,6 +4,24 @@
 
 # Changelog
 
+## v0.7.14 (2026-12-27)
+**v0.7.14 Collaboration Trust** — Resolved all **2 P1 and 5 P2 findings (7 total)** from the v0.7.13 thorough review with server-certified Schnorr cryptographic origin proofs, protected 2,000-shape / 20-page convergence, pure LWW page navigation, bounded NACK recovery, leave-safe recording holds, and a 100-seed 2–32 peer deterministic fuzz suite.
+
+### P1 Fixes
+- **P1-01 Cryptographic origin proof verification (`proof.ts`, `authz.ts`, `SignalingService.php`, `App.tsx`)**: Added zero-dependency RFC 5114 2048-256 Schnorr proofs backed by server-certified `room_collab_keys` (`register_collab_key`); eliminated unverified relayed fallbacks.
+- **P1-02 Protect existing drawings at the 2,000-shape cap (`state.ts`, `collabBoardEngine.ts`)**: Blocked live `shape_add` eviction and decoupled competing frontier ordering from `createdAtMs`.
+
+### P2 Fixes
+- **P2-01 Converge simultaneous 20th-page creation + drawing with safe draft migration (`state.ts`, `collabBoardEngine.ts`)**.
+- **P2-02 Pure LWW page navigation register `(rev, clock, targetPageId)` with deterministic projection (`state.ts`, `collabBoardEngine.ts`)**.
+- **P2-03 Unified `compareShapeVersions` tie-breaking across live ops & snapshots (`state.ts`, `collabBoardEngine.ts`)**.
+- **P2-04 Retryable vs. permanent NACK classification, bounded auto-retransmit & continuous backoff re-sync (`transfer.ts`, `collabBoardEngine.ts`, `App.tsx`)**.
+- **P2-05 Preserve deferred composite recording streams across call leave, waiting-room handoff & rejoin (`recordingController.ts`, `App.tsx`)**.
+
+### Automated Tests (428 Representative-OS Tests / +8)
+- **PHP 74 (+1)** testing `register_collab_key` certification and post-departure retention.
+- **Vitest 289 (+7)** covering P1-01, P1-02, P2-01, P2-02 fixed failing seeds `[38, 47, 52, 56, 92]`, P2-03, P2-04, P2-05, plus **100-seed (2–32 peers, 0/5/25/50% loss) Schnorr-verified deterministic randomized convergence**. All existing 282 unit tests, 73 PHP tests, and 18 E2E tests preserved.
+
 ## v0.7.13 (2026-12-27)
 - **Canonical post-selection page ordering (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: Applied `sortPagesCanonical()` after protected page selection and in `addPage()` with zero-padded sequence IDs so page array order converges identically across all peers even under same-millisecond bursts and multi-seed concurrent edits.
 - **Drain full reply wave in P2-01 relay test (`src/collab/collaboration.test.ts`)**: Changed `deliver()` from single-pass `outbox.splice(0)` to `while (outbox.length > 0)` so `peer-b`'s `snapshot_state` reply is delivered back to `engC`.

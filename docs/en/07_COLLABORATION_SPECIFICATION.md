@@ -1,6 +1,6 @@
-# MeetDX v0.7.13 Collaboration & Local Composite Recording Specification
+# MeetDX v0.7.14 Collaboration & Local Composite Recording Specification
 
-**Target Version:** MeetDX v0.7.13
+**Target Version:** MeetDX v0.7.14
 **Architecture:** Preserves MeetDX's zero-cloud, self-hosted PHP/SQLite signaling + WebRTC P2P design across all 26 Collaboration requirements without adding any external sync service or Node.js daemon.
 
 ---
@@ -38,7 +38,7 @@
 
 ---
 
-## 5. v0.7.13 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
+## 5. v0.7.14 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
 
 * **P1-01 (Strict Board Authorization):** Separated `board_replace` (`importJsonString`, requiring `canPeerClearAll`) from `snapshot_state` / `snapshot_chunk`; receivers reject unsolicited snapshots and all state updates from drawing-restricted peers.
 * **P1-02 (Server-First Recording Auth & Mid-Call Revocation Stop):** `toggleRecording()` awaits server `setRecordingStatus(true)` before starting local recording, auto-stops & saves safely on permission revocation or auth-lease suspension, and clears `active-recorders-banner` on all stop paths.
@@ -54,7 +54,7 @@
 
 ---
 
-## 6. v0.7.13 Collaboration Reliability Architecture & Hardening (2 P1 + 6 P2)
+## 6. v0.7.14 Collaboration Reliability Architecture & Hardening (2 P1 + 6 P2)
 
 * **Modularized Collaboration Core:** Split responsibilities into `src/collab/authz.ts` (authorization), `src/collab/state.ts` (transactional validation & deterministic convergence), `src/collab/transfer.ts` (compact wire encoding, per-peer ACK chunk transfers & multi-responder sync), and `src/collab/collabBoardEngine.ts` (orchestrator).
 * **P1-01:** Blocked unauthorized foreign-shape deletions across every live op and snapshot/chunk path.
@@ -66,7 +66,7 @@
 
 ---
 
-## 7. v0.7.13 Collaboration Integrity (2 P1 + 6 P2 Fixes & Multi-Seed Deterministic Convergence)
+## 7. v0.7.14 Collaboration Integrity (2 P1 + 6 P2 Fixes & Multi-Seed Deterministic Convergence)
 
 * **P1-01:** Enforced immutable `authorPeerId`, self-impersonation guards, and full-field (`rev`/`deleted`/`deletedByPeerId`) authorization across live ops and snapshots.
 * **P1-02:** Protected confirmed and occupied existing pages in `reconcilePagesProtected()` so non-managers cannot evict existing pages/drawings via backdated `createdAtMs`.
@@ -76,3 +76,16 @@
 * **P2-04:** Added `collab_hello` / `snapshot_request` capability negotiation falling back to standard JSON chunks for legacy v0.7.9 peers (`<= 2 MiB`) and emitting an explicit upgrade notice when `> 2 MiB`.
 * **P2-05:** Enforced exact reassembled `totalBytes` verification and separated success ACK (`complete: true`) from explicit failure NACK (`complete: false, rejected: true`).
 * **P2-06:** Deferred `MeetingCompositeSource` disposal via `deferredCompositeSourcesRef` + `onRecordingHoldReleased(holdKey)` with strict session matching whenever `allowImmediateTrackDisposal === false`.
+
+
+---
+
+## 8. v0.7.14 Collaboration Trust (Cryptographic Origin Proofs, Protected Convergence & 100-Seed Suite)
+
+* **P1-01:** Added zero-dependency RFC 5114 2048-256 Schnorr proofs (`src/collab/proof.ts`), server-certified `room_collab_keys` (`SignalingService.php`), and fail-closed relayed verification (`src/collab/authz.ts`).
+* **P1-02:** Protected existing confirmed shapes at the 2,000-shape cap across live `shape_add` and `reconcileShapesProtected()`.
+* **P2-01:** Prevented local drawing from prematurely locking an unconfirmed 20th page and safely migrated shapes to the winning 20th page on reconciliation.
+* **P2-02:** Separated shared page selection into a pure LWW register `(rev, clock, targetPageId)` with deterministic projection `projectEffectivePageId()`, passing all 5 previously failing seeds (38, 47, 52, 56, 92) and 100+ randomized seeds (2–32 peers).
+* **P2-03:** Unified same-revision shape tie-breaking via `compareShapeVersions(rev, deleted, originOpId, lastModifiedByPeerId)` across live ops and snapshots.
+* **P2-04:** Added retryable vs. non-retryable NACK classification, bounded auto-retransmit, continuous exponential-backoff re-sync, and `collabSyncFailedNotice`.
+* **P2-05:** Decoupled `deferredCompositeSourcesRef` from `cleanupCallResources()` so active/detached recording streams stay intact across leave, waiting room handoff, or rejoin until `onRecordingHoldReleased(holdKey)`.

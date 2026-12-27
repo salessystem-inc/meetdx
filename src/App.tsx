@@ -31,6 +31,7 @@ import {
   XIcon,
 } from "./components/Icons";
 import { CollabBoardEngine } from "./collab/collabBoardEngine";
+import { generateCollabKeyPair, type CollabKeyPair } from "./collab/proof";
 import {
   createInitialActiveSpeakerState,
   evaluateActiveSpeaker,
@@ -404,6 +405,7 @@ export const App: React.FC = () => {
   const screenAnnotEnginesByTargetRef = useRef<Map<string, CollabBoardEngine>>(new Map());
   const compositeSourceRef = useRef<MeetingCompositeSource | null>(null);
   const deferredCompositeSourcesRef = useRef<Map<string, MeetingCompositeSource>>(new Map());
+  const localCollabKeyPairRef = useRef<CollabKeyPair | null>(null);
   const recordingPolicyRevRef = useRef(0);
   const recordingAuthInFlightRef = useRef(false);
   const remoteAudioMonitorRef = useRef<RemoteAudioLevelMonitor | null>(null);
@@ -853,6 +855,16 @@ export const App: React.FC = () => {
     streamKindsRef.current = streamKinds;
   }, [streamKinds]);
 
+  // P2-05 (v0.7.14): Release remaining detached recording composite sources ONLY on full App unmount
+  useEffect(() => {
+    return () => {
+      for (const comp of deferredCompositeSourcesRef.current.values()) {
+        comp.dispose();
+      }
+      deferredCompositeSourcesRef.current.clear();
+    };
+  }, []);
+
   /**
    * Shared full cleanup for normal leave AND forced session termination (P1-04 / P2-04).
    */
@@ -868,8 +880,8 @@ export const App: React.FC = () => {
     setProcessedCameraStream(null);
     mediaCtrlRef.current?.leaveCall();
 
-    // 2. Detach & finalize recording asynchronously (also cancels any in-flight 'starting' recording)
-    recCtrlRef.current?.forceStopDetached(10_000);
+    // 2. Detach & finalize recording asynchronously (returns active holdKey so composite tracks stay protected until save finishes!)
+    const detachedRecHoldKey = recCtrlRef.current?.forceStopDetached(10_000) ?? null;
 
     // 3. Synchronously stop all screen-share tracks & cancel any in-flight share permission
     screenShareCtrlRef.current?.forceStop();
@@ -905,12 +917,20 @@ export const App: React.FC = () => {
     remoteAudioMonitorRef.current = null;
     recordingPolicyRevRef.current += 1;
     recordingAuthInFlightRef.current = false;
-    compositeSourceRef.current?.dispose();
-    compositeSourceRef.current = null;
-    for (const comp of deferredCompositeSourcesRef.current.values()) {
-      comp.dispose();
+    // P2-05 (v0.7.14): Decouple recording finalization lifecycle from meeting teardown!
+    // Transfer active composite source into `deferredCompositeSourcesRef` under `detachedRecHoldKey`,
+    // and NEVER dispose already-deferred recording sources until `onRecordingHoldReleased(holdKey)` fires!
+    if (compositeSourceRef.current) {
+      if (detachedRecHoldKey) {
+        releaseCompositeSourceSafely(compositeSourceRef.current, {
+          allowImmediateDisposal: false,
+          holdKey: detachedRecHoldKey,
+        });
+      } else {
+        releaseCompositeSourceSafely(compositeSourceRef.current);
+      }
     }
-    deferredCompositeSourcesRef.current.clear();
+    localCollabKeyPairRef.current = null;
     whiteboardEngineRef.current = null;
     screenAnnotEnginesByTargetRef.current.clear();
     setSidebarTab("chat");
@@ -1892,6 +1912,18 @@ export const App: React.FC = () => {
             setRoomLocked(snap.policy.room_locked);
             const snaps = client.getMeetingControlPeerSnapshots();
             if (snaps.length > 0) setPeerSnapshots(snaps);
+            if (snap.collab_keys && snap.collab_keys.length > 0) {
+              const certKeys = snap.collab_keys.map((k) => ({
+                peerId: k.peer_id,
+                publicKeyHex: k.public_key,
+                role: k.role,
+                canManage: k.can_manage,
+              }));
+              whiteboardEngineRef.current?.syncCertifiedPeerKeys(certKeys);
+              for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+                saEng.syncCertifiedPeerKeys(certKeys);
+              }
+            }
             mediaCtrlRef.current?.applyModerationPolicy({
               selfUnmuteAllowed: snap.self_permissions.can_self_unmute,
               cameraAllowed: snap.self_permissions.can_camera,
@@ -2113,6 +2145,14 @@ export const App: React.FC = () => {
         },
       });
 
+      const collabKeyPair = generateCollabKeyPair();
+      localCollabKeyPairRef.current = collabKeyPair;
+      const initialCertKeys = (joined.meeting_control?.collab_keys ?? []).map((k) => ({
+        peerId: k.peer_id,
+        publicKeyHex: k.public_key,
+        role: k.role,
+        canManage: k.can_manage,
+      }));
       whiteboardEngineRef.current = new CollabBoardEngine({
         roomId: joined.room_id,
         targetId: "whiteboard",
@@ -2120,13 +2160,15 @@ export const App: React.FC = () => {
         localDisplayName: displayName.trim(),
         canPeerAnnotate: (pid) => client.isPeerAllowedToAnnotate(pid),
         canPeerClearAll: (pid) => client.isPeerAllowedToClearBoard(pid),
-        wasPeerEverManager: (pid) => client.wasPeerEverBoardManager(pid),
+        localKeyPair: collabKeyPair,
+        initialCertifiedKeys: initialCertKeys,
         onBroadcast: (wire, targetPeerId) => client.sendCollabPayload(wire, targetPeerId),
         onChange: () => setCollabRevision((r) => r + 1),
         onCompatibilityWarning: () => setNotice(translate(detectInitialLocale(), "collabLegacyUpgradeRequired")),
         onBoardLimitReached: (kind) => {
           if (kind === "shapes") setNotice(translate(detectInitialLocale(), "collabShapeLimitReached"));
         },
+        onSyncError: () => setNotice(translate(detectInitialLocale(), "collabSyncFailedNotice")),
       });
       await client.joinWithSession(joined, {
         initialStreams: outboundJoinStream ? { camera: outboundJoinStream } : undefined,
@@ -2149,6 +2191,9 @@ export const App: React.FC = () => {
 
       clientRef.current = client;
       hostRecoveryKeyRef.current = null;
+      if (localCollabKeyPairRef.current) {
+        void client.registerCollabKey(localCollabKeyPairRef.current.publicKeyHex).catch(() => {});
+      }
       if (collabSyncRetryTimerRef.current !== null) {
         clearInterval(collabSyncRetryTimerRef.current);
       }
@@ -2164,12 +2209,14 @@ export const App: React.FC = () => {
         const wb = whiteboardEngineRef.current;
         if (wb) {
           wb.requestMissingSnapshotChunks();
+          wb.processPendingSyncRecoveries();
           if (!wb.isSynced && syncAttempts < 5) {
             wb.requestSnapshotSync();
           }
         }
         for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
           saEng.requestMissingSnapshotChunks();
+          saEng.processPendingSyncRecoveries();
         }
         syncAttempts += 1;
       }, 1500);
@@ -3808,13 +3855,20 @@ export const App: React.FC = () => {
                 localDisplayName: displayName.trim(),
                 canPeerAnnotate: (pid) => cli.isPeerAllowedToAnnotate(pid, presId),
                 canPeerClearAll: (pid) => cli.isPeerAllowedToClearBoard(pid, presId),
-                wasPeerEverManager: (pid) => cli.wasPeerEverBoardManager(pid),
+                localKeyPair: localCollabKeyPairRef.current ?? undefined,
+                initialCertifiedKeys: (meetingControl.collab_keys ?? []).map((k) => ({
+                  peerId: k.peer_id,
+                  publicKeyHex: k.public_key,
+                  role: k.role,
+                  canManage: k.can_manage,
+                })),
                 onBroadcast: (wire, targetPeerId) => cli.sendCollabPayload(wire, targetPeerId),
                 onChange: () => setCollabRevision((r) => r + 1),
                 onCompatibilityWarning: () => setNotice(translate(detectInitialLocale(), "collabLegacyUpgradeRequired")),
                 onBoardLimitReached: (kind) => {
                   if (kind === "shapes") setNotice(translate(detectInitialLocale(), "collabShapeLimitReached"));
                 },
+                onSyncError: () => setNotice(translate(detectInitialLocale(), "collabSyncFailedNotice")),
               });
               engMap.set(tid, newEng);
               newEng.requestSnapshotSync();

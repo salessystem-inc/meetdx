@@ -4,6 +4,24 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.14 (2026-12-27)
+**v0.7.14 Collaboration Trust** — v0.7.13 徹底レビューで特定された **P1 全 2 件・P2 全 5 件（計 7 件）** をすべて根本修正し、自社管理サーバー認定の暗号学的操作出所証明と 100 シード（2〜32 人）完全収束を実装しました。
+
+### P1（重大）修正
+- **P1-01 管理者・作成者の操作出所を暗号学的に検証 (`src/collab/proof.ts`, `src/collab/authz.ts`, `server-php/api/SignalingService.php`, `src/App.tsx`)**: 外部クラウド非依存・同期実行可能な RFC 5114 2048-256 Schnorr 署名と自社サーバー認定 `room_collab_keys`（`register_collab_key`・昇格時自動認定・ホスト退室後も保持）を導入。第三者リレー操作の未検証フォールバックを撤廃し、正当な署名がない偽装削除・偽装全消去を全経路で拒否。
+- **P1-02 2,000 図形上限で既存描画が消失しない設計 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: ライブ `shape_add` の上限到達時押し出しを全面禁止し、スナップショット統合も `reconcileShapesProtected()` で確定済み図形を保護しつつ未確定競合から `createdAtMs` 依存を排除。
+
+### P2（重要）修正
+- **P2-01 20 ページ目の同時追加＋即描画の状態収束＆描画退避 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: ローカル描画で未確定 20 ページ目を誤ロックしないよう修正し、同時追加競合で淘汰された未確定ページ上のローカル描画を勝者 20 ページ目へ安全に移行。
+- **P2-02 共有ページ選択状態の完全同期 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: 共有ページ選択を純粋な LWW レジスタ `(rev, clock, targetPageId)` と決定論的射影 `projectEffectivePageId()` に分離し、ページ削除・全消去の競合でも全端末が一致。
+- **P2-03 同一リビジョンの競合解決統一 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: ライブ操作とスナップショット統合で共通の `compareShapeVersions(rev, deleted, originOpId, lastModifiedByPeerId)` を採用し、同時削除時の `deletedByPeerId`・`originOpId` を全端末で統一。
+- **P2-04 NACK 受信後の自動再同期・指数バックオフ復旧 (`src/collab/transfer.ts`, `src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: 再試行可能エラーと権限エラーを分類し、一時障害時は有界再送（最大 3 回）と会議全体の継続的な指数バックオフ再同期を実行、永続失敗時は `collabSyncFailedNotice` で通知。
+- **P2-05 退室・会議終了・待機室移動後も録画保存用トラックを保護 (`src/media/recordingController.ts`, `src/App.tsx`)**: `forceStopDetached()` がアクティブな `holdKey` を返すよう拡張し、`cleanupCallResources()` で保護中の `deferredCompositeSourcesRef` を破棄せず `onRecordingHoldReleased(holdKey)` まで維持。
+
+### 自動テスト拡充（代表 OS 計 428 件 / +8 件）
+- **PHP / SQLite 結合テスト 74 件（+1 件）**: `register_collab_key` の形式検証・鍵上書き拒否・ホスト退室後の認定鍵保持を検証。
+- **Vitest ユニットテスト 289 件（+7 件）**: P1-01 偽装署名拒否、P1-02 2,000 図形保護、P2-01 20 ページ同時追加＋描画移行、**P2-02 失敗シード 38・47・52・56・92 固定回帰テスト**、P2-03 同一リビジョン同時削除収束、P2-04 NACK 自動再送＆永続失敗通知、P2-05 退室後 `forceStopDetached` ホールド保護を追加。さらに多シードランダム化同期テストを **標準 100 シード（2〜32 人・損失率 0/5/25/50%・Schnorr 証明付き・共有ページ選択リビジョン／クロック一致検証）** へ強化。既存 282 件・PHP 73 件・E2E 18 件をすべて維持。
+
 ## v0.7.13 (2026-12-27)
 - **ページ確定後の正規表示順統一 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `reconcilePagesProtected()` の保持ページ選定後および `addPage()` で同一の正規ソート `sortPagesCanonical()`（`page-1` 先頭・`(createdAtMs ASC, id ASC)`）と 4 桁ゼロ埋め連番を適用し、同一ミリ秒連続追加や多シード同時追加でも全端末のページ配列順を完全一致。
 - **ホスト退室後リレーテストの応答配信ループ修正 (`src/collab/collaboration.test.ts`)**: `P2-01 (v0.7.12)` のテストヘルパー `deliver()` を 1 回のキュー取り出しから `while (outbox.length > 0)` へ修正し、`snapshot_request` に対する `snapshot_state` 応答まで確実に配送して検証するよう修正。

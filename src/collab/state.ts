@@ -9,6 +9,7 @@ import {
   BOARD_EXPORT_FORMAT,
   BOARD_EXPORT_VERSION,
   MAX_OPS_PER_BOARD,
+  MAX_ORIGIN_PROOF_CHARS,
   MAX_PAGES_PER_WHITEBOARD,
   MAX_POINTS_PER_STROKE,
   MAX_TEXT_ITEM_CHARS,
@@ -52,10 +53,45 @@ export function compareWatermarks(a: ClearWatermark, b: ClearWatermark): number 
   return a.clearId > b.clearId ? 1 : -1;
 }
 
-/**
- * Simple deterministic 32-bit FNV-1a hex hash (synchronous, zero dependencies)
- * used to derive an identical non-tombstoned recovery page ID across peers when all pages are deleted (P2-03).
- */
+export interface ShapeVersionTuple {
+  rev: number;
+  deleted: boolean;
+  originOpId: string;
+  lastModifiedByPeerId: string;
+}
+
+export function compareShapeVersions(a: ShapeVersionTuple, b: ShapeVersionTuple): number {
+  if (a.rev !== b.rev) return a.rev > b.rev ? 1 : -1;
+  const aDel = a.deleted ? 1 : 0;
+  const bDel = b.deleted ? 1 : 0;
+  if (aDel !== bDel) return aDel > bDel ? 1 : -1;
+  if (a.originOpId !== b.originOpId) return a.originOpId > b.originOpId ? 1 : -1;
+  if (a.lastModifiedByPeerId !== b.lastModifiedByPeerId) {
+    return a.lastModifiedByPeerId > b.lastModifiedByPeerId ? 1 : -1;
+  }
+  return 0;
+}
+
+export interface PageNavRegister {
+  rev: number;
+  clock: string;
+  targetPageId: string;
+}
+
+export function comparePageNavRegister(a: PageNavRegister, b: PageNavRegister): number {
+  if (a.rev !== b.rev) return a.rev > b.rev ? 1 : -1;
+  if (a.clock !== b.clock) return a.clock > b.clock ? 1 : -1;
+  if (a.targetPageId !== b.targetPageId) return a.targetPageId > b.targetPageId ? 1 : -1;
+  return 0;
+}
+
+export function projectEffectivePageId(targetPageId: string, pages: WhiteboardPageMeta[]): string {
+  if (targetPageId && pages.some((p) => p.id === targetPageId)) {
+    return targetPageId;
+  }
+  return pages[0]?.id ?? "page-1";
+}
+
 export function deterministicShortHash(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
@@ -69,11 +105,6 @@ export function deterministicShortHash(input: string): string {
   return ((h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")).slice(0, 12);
 }
 
-/**
- * P2-03 (v0.7.12): Creates a deterministic, fresh, non-tombstoned recovery page ID
- * derived strictly from the set of tombstoned page IDs so all peers generate the EXACT SAME
- * drawable page when concurrent deletions remove every existing page!
- */
 export function makeDeterministicRecoveryPage(
   deletedPages: Map<string, PageDeletionTombstone>
 ): WhiteboardPageMeta {
@@ -153,7 +184,7 @@ export function sanitizeShape(raw: unknown, authoritativeAuthorId: string): Boar
   const originOpId =
     typeof obj.originOpId === "string" ? sanitizeLabel(obj.originOpId, 128) : undefined;
   const originProof =
-    typeof obj.originProof === "string" ? sanitizeLabel(obj.originProof, 256) : undefined;
+    typeof obj.originProof === "string" ? sanitizeLabel(obj.originProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
 
   return {
     id,
@@ -203,40 +234,6 @@ export function sanitizePageMetaStrict(raw: unknown): WhiteboardPageMeta | null 
   };
 }
 
-/**
- * P2-02 (v0.7.12): Join-semilattice deterministic shape cap reconciliation.
- * Under total order `(createdAtMs ASC, id ASC)`, keeping the earliest `MAX_OPS_PER_BOARD` shapes
- * satisfies `K(K(A) U K(B)) = K(A U B)` — guaranteeing 100% identical convergence across all peers
- * even when every peer holds 2,000 completely different shapes!
- */
-export function reconcileShapesDeterministic(
-  shapesMap: Map<string, BoardShapeItem>,
-  maxOps = MAX_OPS_PER_BOARD
-): { shapesById: Map<string, BoardShapeItem>; shapeOrder: string[] } {
-  const all = Array.from(shapesMap.values());
-  all.sort((a, b) => {
-    if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
-  const kept = all.length > maxOps ? all.slice(0, maxOps) : all;
-  const outMap = new Map<string, BoardShapeItem>();
-  const outOrder: string[] = [];
-  for (const sh of kept) {
-    outMap.set(sh.id, sh);
-    outOrder.push(sh.id);
-  }
-  return { shapesById: outMap, shapeOrder: outOrder };
-}
-
-/**
- * P1-02 + P2-03 (v0.7.12): Confirmed-page-safe deterministic page reconciliation!
- *  - Protected/confirmed pages (existing pages that have drawings, were synced/confirmed,
- *    or are NOT unconfirmed frontier candidates) are NEVER evicted by a non-manager's backdated page!
- *  - Unconfirmed concurrent frontier candidates (e.g. two peers simultaneously adding a 20th page
- *    on top of 19 confirmed pages) compete deterministically by `(isManager DESC, id ASC)` —
- *    NEVER trusting an attacker-controlled `createdAtMs`!
- *  - If all pages are deleted, generates a deterministic non-tombstoned recovery page (P2-03).
- */
 export function sortPagesCanonical(pages: WhiteboardPageMeta[]): WhiteboardPageMeta[] {
   return [...pages].sort((a, b) => {
     if (a.id === "page-1" && b.id !== "page-1") return -1;
@@ -246,17 +243,79 @@ export function sortPagesCanonical(pages: WhiteboardPageMeta[]): WhiteboardPageM
   });
 }
 
+export function reconcileShapesProtected(params: {
+  shapesMap: Map<string, BoardShapeItem>;
+  confirmedShapeIds: Set<string>;
+  isManagerPeer: (peerId: string) => boolean;
+  senderIsManager: boolean;
+  maxOps?: number;
+}): { shapesById: Map<string, BoardShapeItem>; shapeOrder: string[] } {
+  const maxOps = params.maxOps ?? MAX_OPS_PER_BOARD;
+  const all = Array.from(params.shapesMap.values());
+
+  const sortOrderDisplay = (list: BoardShapeItem[]) =>
+    list.sort((a, b) => {
+      if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+
+  if (all.length <= maxOps) {
+    const ordered = sortOrderDisplay(all);
+    const outMap = new Map<string, BoardShapeItem>();
+    const outOrder: string[] = [];
+    for (const sh of ordered) {
+      outMap.set(sh.id, sh);
+      outOrder.push(sh.id);
+    }
+    return { shapesById: outMap, shapeOrder: outOrder };
+  }
+
+  const locked: BoardShapeItem[] = [];
+  const frontier: BoardShapeItem[] = [];
+  for (const sh of all) {
+    const isLocked = !params.senderIsManager && params.confirmedShapeIds.has(sh.id);
+    if (isLocked) {
+      locked.push(sh);
+    } else {
+      frontier.push(sh);
+    }
+  }
+
+  sortOrderDisplay(locked);
+  frontier.sort((a, b) => {
+    const aMgr = params.isManagerPeer(a.authorPeerId) ? 1 : 0;
+    const bMgr = params.isManagerPeer(b.authorPeerId) ? 1 : 0;
+    if (aMgr !== bMgr) return bMgr - aMgr;
+    const aHash = deterministicShortHash(a.id);
+    const bHash = deterministicShortHash(b.id);
+    if (aHash !== bHash) return aHash < bHash ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  const kept = sortOrderDisplay([...locked, ...frontier].slice(0, maxOps));
+  const outMap = new Map<string, BoardShapeItem>();
+  const outOrder: string[] = [];
+  for (const sh of kept) {
+    outMap.set(sh.id, sh);
+    outOrder.push(sh.id);
+  }
+  return { shapesById: outMap, shapeOrder: outOrder };
+}
+
 export function reconcilePagesProtected(params: {
   existingPages: WhiteboardPageMeta[];
   incomingPages: WhiteboardPageMeta[];
   confirmedPageIds: Set<string>;
-  occupiedPageIds: Set<string>;
   deletedPages: Map<string, PageDeletionTombstone>;
   canPeerClearAll: (peerId: string) => boolean;
   isManagerReplace?: boolean;
   senderIsManager?: boolean;
   maxPages?: number;
-}): { pages: WhiteboardPageMeta[]; evictedPageIds: string[] } {
+}): {
+  pages: WhiteboardPageMeta[];
+  evictedPageIds: string[];
+  winningFrontierPageId: string | null;
+} {
   const maxPages = params.maxPages ?? MAX_PAGES_PER_WHITEBOARD;
 
   if (params.isManagerReplace) {
@@ -265,24 +324,25 @@ export function reconcilePagesProtected(params: {
       if (!p.id || params.deletedPages.has(p.id)) continue;
       if (!byId.has(p.id)) byId.set(p.id, { ...p });
     }
-    const list = Array.from(byId.values()).slice(0, maxPages);
+    const list = sortPagesCanonical(Array.from(byId.values()).slice(0, maxPages));
     if (list.length === 0) {
-      return { pages: [makeDeterministicRecoveryPage(params.deletedPages)], evictedPageIds: [] };
+      return {
+        pages: [makeDeterministicRecoveryPage(params.deletedPages)],
+        evictedPageIds: [],
+        winningFrontierPageId: null,
+      };
     }
-    return { pages: list, evictedPageIds: [] };
+    return { pages: list, evictedPageIds: [], winningFrontierPageId: null };
   }
 
-  // Partition into locked (confirmed or occupied) vs frontier candidates
   const lockedById = new Map<string, WhiteboardPageMeta>();
   const frontierById = new Map<string, WhiteboardPageMeta>();
 
   for (const p of params.existingPages) {
     if (!p.id || params.deletedPages.has(p.id)) continue;
-    // Non-managers can NEVER evict confirmed or occupied existing pages (P1-02);
-    // Manager-to-manager snapshot reconciliation resolves partitioned 20-page races deterministically!
     const isLocked =
       p.id === "page-1" ||
-      (!params.senderIsManager && (params.confirmedPageIds.has(p.id) || params.occupiedPageIds.has(p.id)));
+      (!params.senderIsManager && params.confirmedPageIds.has(p.id));
     if (isLocked) {
       lockedById.set(p.id, { ...p });
     } else {
@@ -298,16 +358,7 @@ export function reconcilePagesProtected(params: {
     }
   }
 
-  // Sort locked pages deterministically
-  const lockedSorted = Array.from(lockedById.values()).sort((a, b) => {
-    if (a.id === "page-1" && b.id !== "page-1") return -1;
-    if (b.id === "page-1" && a.id !== "page-1") return 1;
-    if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
-
-  // Sort frontier candidates deterministically WITHOUT trusting backdated createdAtMs:
-  // manager-created frontier pages win first, then lexicographic `id`!
+  const lockedSorted = sortPagesCanonical(Array.from(lockedById.values()));
   const frontierSorted = Array.from(frontierById.values()).sort((a, b) => {
     const aMgr = a.createdByPeerId ? (params.canPeerClearAll(a.createdByPeerId) ? 1 : 0) : 0;
     const bMgr = b.createdByPeerId ? (params.canPeerClearAll(b.createdByPeerId) ? 1 : 0) : 0;
@@ -320,12 +371,15 @@ export function reconcilePagesProtected(params: {
     return {
       pages: [makeDeterministicRecoveryPage(params.deletedPages)],
       evictedPageIds: [],
+      winningFrontierPageId: null,
     };
   }
 
   const kept = sortPagesCanonical(combined.slice(0, maxPages));
   const evictedPageIds = combined.slice(maxPages).map((p) => p.id);
-  return { pages: kept, evictedPageIds };
+  const winningFrontierPageId =
+    evictedPageIds.length > 0 ? (frontierSorted[0]?.id ?? kept[kept.length - 1]?.id ?? null) : null;
+  return { pages: kept, evictedPageIds, winningFrontierPageId };
 }
 
 export interface StagedBoardState {
@@ -333,9 +387,11 @@ export interface StagedBoardState {
   pageClearWatermarks: Map<string, ClearWatermark>;
   deletedPages: Map<string, PageDeletionTombstone>;
   confirmedPageIds: Set<string>;
+  confirmedShapeIds: Set<string>;
   pages: WhiteboardPageMeta[];
   activePageId: string;
   sharedActivePageId: string;
+  sharedActivePageTargetId: string;
   sharedActivePageRev: number;
   sharedActivePageClock: string;
   shapesById: Map<string, BoardShapeItem>;
@@ -368,12 +424,6 @@ export function isShapeSuperseded(
   return false;
 }
 
-/**
- * Transactional Snapshot Validator & Stager (v0.7.12).
- * Enforces P1-01 (immutable ownership + rev/delete authz), P1-02 (confirmed page protection),
- * P2-01 (relayed manager provenance), P2-02 (deterministic 2,000-shape cap),
- * P2-03 (non-tombstoned recovery page), and P2-06 (100% atomic staging before commit).
- */
 export function validateAndStageSnapshot(params: {
   current: StagedBoardState;
   localPeerId: string;
@@ -388,7 +438,7 @@ export function validateAndStageSnapshot(params: {
   localIssuedShapeRevs: Map<string, number>;
   localIssuedClearIds: Set<string>;
   localIssuedPageDeleteIds: Set<string>;
-}): { ok: true; next: StagedBoardState } | { ok: false; reason: string } {
+}): { ok: true; next: StagedBoardState; migratedLocalShapes: BoardShapeItem[] } | { ok: false; reason: string } {
   const { current, localPeerId, rawSnap, fromPeerId, isBoardReplace, authz, originCallbacks } = params;
 
   if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
@@ -408,7 +458,6 @@ export function validateAndStageSnapshot(params: {
     return { ok: false, reason: "invalid_snapshot_header" };
   }
 
-  // 1. Validate EVERY page entry strictly before any mutation (P2-06)
   const parsedPages: WhiteboardPageMeta[] = [];
   for (const rawPage of snap.pages) {
     const cleanPage = sanitizePageMetaStrict(rawPage);
@@ -418,7 +467,6 @@ export function validateAndStageSnapshot(params: {
     parsedPages.push(cleanPage);
   }
 
-  // 2. Validate clearEpoch & clearWatermark provenance (P2-01)
   if (typeof snap.clearEpoch !== "number" || !Number.isFinite(snap.clearEpoch) || snap.clearEpoch < 1) {
     return { ok: false, reason: "invalid_clear_epoch" };
   }
@@ -428,7 +476,7 @@ export function validateAndStageSnapshot(params: {
     extractActorFromClearId(clearId) ||
     (authz.canClearAll ? fromPeerId : "");
   const clearOriginProof =
-    typeof snap.clearOriginProof === "string" ? sanitizeLabel(snap.clearOriginProof, 256) : undefined;
+    typeof snap.clearOriginProof === "string" ? sanitizeLabel(snap.clearOriginProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
 
   const incWm: ClearWatermark = {
     epoch: Math.floor(snap.clearEpoch),
@@ -450,7 +498,9 @@ export function validateAndStageSnapshot(params: {
         fromPeerId,
         fromAuthz: authz,
         originActorId: clearByPeerId,
-        canonicalPayload: `clear:${incWm.epoch}:${incWm.clearId}`,
+        epoch: incWm.epoch,
+        action: "board_clear",
+        detail: incWm.clearId,
         originProof: clearOriginProof,
         localIssuedCheck: () => Boolean(incWm.clearId && params.localIssuedClearIds.has(incWm.clearId)),
         callbacks: originCallbacks,
@@ -460,7 +510,6 @@ export function validateAndStageSnapshot(params: {
     }
   }
 
-  // 3. Validate pageClearWatermarks strictly
   const parsedPageClears = new Map<string, ClearWatermark>();
   if (snap.pageClearWatermarks !== undefined) {
     if (!snap.pageClearWatermarks || typeof snap.pageClearWatermarks !== "object" || Array.isArray(snap.pageClearWatermarks)) {
@@ -481,7 +530,7 @@ export function validateAndStageSnapshot(params: {
         extractActorFromClearId(pClearId) ||
         (authz.canClearAll ? fromPeerId : "");
       const pProof =
-        typeof wmObj.originProof === "string" ? sanitizeLabel(wmObj.originProof, 256) : undefined;
+        typeof wmObj.originProof === "string" ? sanitizeLabel(wmObj.originProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
       parsedPageClears.set(cleanPid, {
         epoch: Math.floor(wmObj.epoch),
         clearId: pClearId,
@@ -491,7 +540,6 @@ export function validateAndStageSnapshot(params: {
     }
   }
 
-  // 4. Validate deletedPages tombstones strictly
   const parsedDeletedPages = new Map<string, PageDeletionTombstone>();
   if (snap.deletedPages !== undefined) {
     if (!snap.deletedPages || typeof snap.deletedPages !== "object" || Array.isArray(snap.deletedPages)) {
@@ -506,7 +554,12 @@ export function validateAndStageSnapshot(params: {
       const delId = sanitizeLabel(tObj.deleteId, 128);
       const delBy = sanitizeLabel(tObj.deletedByPeerId, 64);
       const delAt = typeof tObj.deletedAtMs === "number" && Number.isFinite(tObj.deletedAtMs) ? tObj.deletedAtMs : 0;
-      const delProof = typeof tObj.originProof === "string" ? sanitizeLabel(tObj.originProof, 256) : undefined;
+      const delEpoch =
+        typeof tObj.boardEpoch === "number" && Number.isFinite(tObj.boardEpoch) && tObj.boardEpoch >= 1
+          ? Math.floor(tObj.boardEpoch)
+          : undefined;
+      const delProof =
+        typeof tObj.originProof === "string" ? sanitizeLabel(tObj.originProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
       if (!delId || !delBy) {
         return { ok: false, reason: "malformed_deleted_page_fields" };
       }
@@ -515,12 +568,12 @@ export function validateAndStageSnapshot(params: {
         deletedByPeerId: delBy,
         deleteId: delId,
         deletedAtMs: delAt,
+        ...(delEpoch !== undefined ? { boardEpoch: delEpoch } : {}),
         ...(delProof ? { originProof: delProof } : {}),
       });
     }
   }
 
-  // 5. Validate EVERY shape entry strictly (including immutable ownership check!) BEFORE mutating anything (P1-01 + P2-06)
   const parsedShapes: BoardShapeItem[] = [];
   for (const rawSh of snap.shapes) {
     if (!rawSh || typeof rawSh !== "object" || Array.isArray(rawSh)) {
@@ -534,7 +587,6 @@ export function validateAndStageSnapshot(params: {
     if (!cleanSh) {
       return { ok: false, reason: "invalid_shape_fields" };
     }
-    // P1-01 (v0.7.12): Existing shape's `authorPeerId` is STRICTLY IMMUTABLE!
     if (!isBoardReplace && wmCmp === 0) {
       const curExisting = current.shapesById.get(cleanSh.id);
       if (curExisting && curExisting.authorPeerId !== cleanSh.authorPeerId) {
@@ -544,7 +596,6 @@ export function validateAndStageSnapshot(params: {
     parsedShapes.push(cleanSh);
   }
 
-  // --- Construct staged next state in temporary copies ---
   const nextClearWatermark: ClearWatermark = wmCmp > 0 ? incWm : { ...current.clearWatermark };
   const nextPageClearWatermarks = new Map<string, ClearWatermark>(
     isBoardReplace || wmCmp > 0
@@ -561,7 +612,9 @@ export function validateAndStageSnapshot(params: {
         fromPeerId,
         fromAuthz: authz,
         originActorId: pWm.clearByPeerId ?? "",
-        canonicalPayload: `page_clear:${pid}:${pWm.epoch}:${pWm.clearId}`,
+        epoch: pWm.epoch,
+        action: "page_clear",
+        detail: `${pid}:${pWm.clearId}`,
         originProof: pWm.originProof,
         localIssuedCheck: () => Boolean(pWm.clearId && params.localIssuedClearIds.has(pWm.clearId)),
         callbacks: originCallbacks,
@@ -571,7 +624,6 @@ export function validateAndStageSnapshot(params: {
     }
   }
 
-  // Merge deletedPages tombstones with relayed manager provenance check (P2-01 + P2-02)
   const nextDeletedPages = new Map<string, PageDeletionTombstone>(
     isBoardReplace ? [] : Array.from(current.deletedPages.entries()).map(([k, v]) => [k, { ...v }])
   );
@@ -584,7 +636,9 @@ export function validateAndStageSnapshot(params: {
         fromPeerId,
         fromAuthz: authz,
         originActorId: tomb.deletedByPeerId,
-        canonicalPayload: `page_delete:${pid}:${tomb.deleteId}`,
+        epoch: tomb.boardEpoch ?? nextClearWatermark.epoch,
+        action: "page_delete",
+        detail: `${pid}:${tomb.deleteId}`,
         originProof: tomb.originProof,
         localIssuedCheck: () => params.localIssuedPageDeleteIds.has(tomb.deleteId),
         callbacks: originCallbacks,
@@ -594,167 +648,218 @@ export function validateAndStageSnapshot(params: {
     }
   }
 
-  // Determine which existing pages have active drawings (P1-02 protection)
-  const occupiedPageIds = new Set<string>();
-  if (!isBoardReplace && wmCmp === 0) {
-    for (const sh of current.shapesById.values()) {
-      if (!sh.deleted && !nextDeletedPages.has(sh.pageId)) {
-        occupiedPageIds.add(sh.pageId);
-      }
-    }
-  }
-
-  // Reconcile pages protecting confirmed/occupied pages (P1-02 + P2-03)
   const nextConfirmedPageIds = new Set<string>(isBoardReplace ? [] : current.confirmedPageIds);
-  const { pages: nextPages } = reconcilePagesProtected({
+  const pageRec = reconcilePagesProtected({
     existingPages: isBoardReplace || wmCmp > 0 || isFreshEmptyReceiver ? [] : current.pages,
     incomingPages: parsedPages,
     confirmedPageIds: nextConfirmedPageIds,
-    occupiedPageIds,
     deletedPages: nextDeletedPages,
-    canPeerClearAll: (pid) => originCallbacks.canPeerClearAll(pid) || originCallbacks.isKnownManager(pid),
+    canPeerClearAll: (pid) => originCallbacks.canPeerClearAll(pid) || originCallbacks.isCertifiedManager(pid),
     isManagerReplace: isBoardReplace,
     senderIsManager: authz.canClearAll,
     maxPages: MAX_PAGES_PER_WHITEBOARD,
   });
+  const nextPages = pageRec.pages;
   const validPageIds = new Set(nextPages.map((p) => p.id));
-  // Mark all pages present in the reconciled synced board as confirmed!
+  const evictedSet = new Set(pageRec.evictedPageIds);
+  const incomingPageIdSet = new Set(parsedPages.map((p) => p.id));
   for (const p of nextPages) {
-    nextConfirmedPageIds.add(p.id);
+    if (
+      nextPages.length < MAX_PAGES_PER_WHITEBOARD ||
+      isBoardReplace ||
+      authz.canClearAll ||
+      (current.pages.some((cp) => cp.id === p.id) && incomingPageIdSet.has(p.id))
+    ) {
+      nextConfirmedPageIds.add(p.id);
+    }
   }
 
-  // Reconcile shared active page navigation
-  let nextSharedActivePageRev = isBoardReplace ? 0 : current.sharedActivePageRev;
-  let nextSharedActivePageClock = isBoardReplace ? "" : current.sharedActivePageClock;
-  let nextSharedActivePageId = validPageIds.has(current.sharedActivePageId)
-    ? current.sharedActivePageId
-    : nextPages[0].id;
-  let nextActivePageId = validPageIds.has(current.activePageId)
-    ? current.activePageId
-    : nextPages[0].id;
+  let navReg: PageNavRegister = isBoardReplace
+    ? { rev: 0, clock: "", targetPageId: nextPages[0].id }
+    : {
+        rev: current.sharedActivePageRev,
+        clock: current.sharedActivePageClock,
+        targetPageId: current.sharedActivePageTargetId || current.sharedActivePageId,
+      };
 
-  const snapActivePageId = typeof snap.activePageId === "string" ? sanitizeLabel(snap.activePageId, 80) : "";
+  const snapRawTarget =
+    (typeof snap.sharedActivePageTargetId === "string" ? sanitizeLabel(snap.sharedActivePageTargetId, 80) : "") ||
+    (typeof snap.activePageId === "string" ? sanitizeLabel(snap.activePageId, 80) : "");
   const snapNavRev =
     typeof snap.sharedActivePageRev === "number" && Number.isFinite(snap.sharedActivePageRev)
       ? Math.floor(snap.sharedActivePageRev)
       : 0;
   const snapNavClock =
     typeof snap.sharedActivePageClock === "string" ? sanitizeLabel(snap.sharedActivePageClock, 128) : "";
-  const shouldUpdateNav =
-    isBoardReplace ||
-    isFreshEmptyReceiver ||
-    snapNavRev > nextSharedActivePageRev ||
-    (snapNavRev === nextSharedActivePageRev && snapNavClock > nextSharedActivePageClock);
 
-  if (shouldUpdateNav && snapActivePageId && validPageIds.has(snapActivePageId)) {
-    nextSharedActivePageRev = Math.max(nextSharedActivePageRev, snapNavRev);
-    nextSharedActivePageClock = snapNavClock || nextSharedActivePageClock;
-    nextSharedActivePageId = snapActivePageId;
-    if (params.followSharedPage || isFreshEmptyReceiver || isBoardReplace) {
-      nextActivePageId = snapActivePageId;
+  if (snapRawTarget) {
+    const incNavReg: PageNavRegister = {
+      rev: snapNavRev,
+      clock: snapNavClock,
+      targetPageId: snapRawTarget,
+    };
+    if (isBoardReplace || isFreshEmptyReceiver || comparePageNavRegister(incNavReg, navReg) > 0) {
+      navReg = incNavReg;
     }
   }
 
-  // Stage shapes with strict ownership & mutation provenance checks (P1-01 + P2-01 + P2-02)
+  const nextSharedActivePageId = projectEffectivePageId(navReg.targetPageId, nextPages);
+  const nextActivePageId =
+    params.followSharedPage || isFreshEmptyReceiver || isBoardReplace
+      ? nextSharedActivePageId
+      : projectEffectivePageId(current.activePageId, nextPages);
+
   const workingShapes = new Map<string, BoardShapeItem>();
+  const nextConfirmedShapeIds = new Set<string>(isBoardReplace || wmCmp > 0 ? [] : current.confirmedShapeIds);
+  const migratedLocalShapes: BoardShapeItem[] = [];
+
   if (!isBoardReplace && wmCmp === 0) {
     for (const id of current.shapeOrder) {
       const existing = current.shapesById.get(id);
+      if (!existing) continue;
       if (
-        existing &&
-        !isShapeSuperseded(existing, nextClearWatermark, nextPageClearWatermarks, nextDeletedPages, validPageIds)
+        evictedSet.has(existing.pageId) &&
+        !nextDeletedPages.has(existing.pageId) &&
+        pageRec.winningFrontierPageId &&
+        validPageIds.has(pageRec.winningFrontierPageId)
       ) {
+        const migrated: BoardShapeItem = {
+          ...existing,
+          pageId: pageRec.winningFrontierPageId,
+          points: existing.points.map((p) => ({ ...p })),
+        };
+        if (existing.authorPeerId === localPeerId && !existing.deleted) {
+          migratedLocalShapes.push(migrated);
+        }
+        workingShapes.set(id, migrated);
+        continue;
+      }
+      if (!isShapeSuperseded(existing, nextClearWatermark, nextPageClearWatermarks, nextDeletedPages, validPageIds)) {
         workingShapes.set(id, { ...existing, points: existing.points.map((p) => ({ ...p })) });
       }
     }
   }
 
   for (const sh of parsedShapes) {
-    if (isShapeSuperseded(sh, nextClearWatermark, nextPageClearWatermarks, nextDeletedPages, validPageIds)) {
+    const effectiveSh: BoardShapeItem =
+      evictedSet.has(sh.pageId) &&
+      !nextDeletedPages.has(sh.pageId) &&
+      pageRec.winningFrontierPageId &&
+      validPageIds.has(pageRec.winningFrontierPageId)
+        ? { ...sh, pageId: pageRec.winningFrontierPageId }
+        : sh;
+
+    if (isShapeSuperseded(effectiveSh, nextClearWatermark, nextPageClearWatermarks, nextDeletedPages, validPageIds)) {
       continue;
     }
-    const existing = workingShapes.get(sh.id);
-    const modifierId = sh.lastModifiedByPeerId || (sh.deleted ? sh.deletedByPeerId : sh.authorPeerId) || fromPeerId;
+    const existing = workingShapes.get(effectiveSh.id);
+    const modifierId =
+      effectiveSh.lastModifiedByPeerId ||
+      (effectiveSh.deleted ? effectiveSh.deletedByPeerId : effectiveSh.authorPeerId) ||
+      fromPeerId;
 
     if (!existing) {
-      if (sh.deleted) {
+      if (effectiveSh.deleted) {
         const canInsertDeleted = isAuthorizedShapeMutationInSnapshot({
           localPeerId,
           fromPeerId,
           fromAuthz: authz,
-          existingAuthorId: sh.authorPeerId,
-          modifierPeerId: sh.deletedByPeerId || modifierId,
-          shapeId: sh.id,
-          nextRev: sh.rev ?? 1,
+          existingAuthorId: effectiveSh.authorPeerId,
+          modifierPeerId: effectiveSh.deletedByPeerId || modifierId,
+          shapeId: effectiveSh.id,
+          epoch: nextClearWatermark.epoch,
+          nextRev: effectiveSh.rev ?? 1,
           nextDeleted: true,
-          originProof: sh.originProof,
-          localIssuedShapeRev: params.localIssuedShapeRevs.get(sh.id) ?? 0,
+          originProof: effectiveSh.originProof,
+          localIssuedShapeRev: params.localIssuedShapeRevs.get(effectiveSh.id) ?? 0,
           callbacks: originCallbacks,
         });
-        if (!canInsertDeleted) continue;
+        if (!canInsertDeleted) {
+          return { ok: false, reason: "unauthorized_shape_mutation" };
+        }
       }
-      workingShapes.set(sh.id, sh);
+      workingShapes.set(effectiveSh.id, effectiveSh);
+      if (authz.canClearAll || workingShapes.size < MAX_OPS_PER_BOARD) {
+        nextConfirmedShapeIds.add(effectiveSh.id);
+      }
     } else {
-      // Double-check immutable author
-      if (existing.authorPeerId !== sh.authorPeerId) {
+      if (existing.authorPeerId !== effectiveSh.authorPeerId) {
         return { ok: false, reason: "shape_author_spoofed" };
       }
-      const curRev = existing.rev ?? 1;
-      const incRev = sh.rev ?? 1;
-      const hasMutation =
-        incRev > curRev ||
-        (incRev === curRev && Boolean(sh.deleted) !== Boolean(existing.deleted));
 
-      if (!hasMutation) continue;
+      const curTuple: ShapeVersionTuple = {
+        rev: existing.rev ?? 1,
+        deleted: Boolean(existing.deleted),
+        originOpId: existing.originOpId ?? "",
+        lastModifiedByPeerId: existing.lastModifiedByPeerId ?? existing.authorPeerId,
+      };
+      const incTuple: ShapeVersionTuple = {
+        rev: effectiveSh.rev ?? 1,
+        deleted: Boolean(effectiveSh.deleted),
+        originOpId: effectiveSh.originOpId ?? "",
+        lastModifiedByPeerId: modifierId,
+      };
+      const cmp = compareShapeVersions(incTuple, curTuple);
+      if (cmp <= 0) {
+        nextConfirmedShapeIds.add(existing.id);
+        continue;
+      }
 
-      // P1-01 + P2-01: Verify authorization for EVERY rev/deletion update against `existing.authorPeerId`!
       const mutationAuthorized = isAuthorizedShapeMutationInSnapshot({
         localPeerId,
         fromPeerId,
         fromAuthz: authz,
         existingAuthorId: existing.authorPeerId,
-        modifierPeerId: sh.deleted ? (sh.deletedByPeerId || modifierId) : modifierId,
+        modifierPeerId: effectiveSh.deleted ? (effectiveSh.deletedByPeerId || modifierId) : modifierId,
         shapeId: existing.id,
-        nextRev: incRev,
-        nextDeleted: Boolean(sh.deleted),
-        originProof: sh.originProof,
+        epoch: nextClearWatermark.epoch,
+        nextRev: effectiveSh.rev ?? 1,
+        nextDeleted: Boolean(effectiveSh.deleted),
+        originProof: effectiveSh.originProof,
         localIssuedShapeRev: params.localIssuedShapeRevs.get(existing.id) ?? 0,
         callbacks: originCallbacks,
       });
       if (!mutationAuthorized) {
-        // Reject snapshot atomically if a peer attempted unauthorized tampering on an existing shape!
         return { ok: false, reason: "unauthorized_shape_mutation" };
       }
 
-      if (incRev > curRev || (incRev === curRev && Boolean(sh.deleted) && !Boolean(existing.deleted))) {
-        existing.deleted = Boolean(sh.deleted);
-        existing.deletedByPeerId = sh.deletedByPeerId;
-        existing.lastModifiedByPeerId = modifierId;
-        existing.rev = incRev;
-        if (sh.originOpId) existing.originOpId = sh.originOpId;
-        if (sh.originProof) existing.originProof = sh.originProof;
-      }
+      existing.deleted = Boolean(effectiveSh.deleted);
+      existing.deletedByPeerId = effectiveSh.deletedByPeerId;
+      existing.lastModifiedByPeerId = modifierId;
+      existing.rev = effectiveSh.rev ?? 1;
+      existing.originOpId = effectiveSh.originOpId;
+      existing.originProof = effectiveSh.originProof;
+      nextConfirmedShapeIds.add(existing.id);
     }
   }
 
-  // P2-02: Apply deterministic join-semilattice shape cap (2,000 shapes converge identically!)
-  const { shapesById: finalShapesById, shapeOrder: finalShapeOrder } = reconcileShapesDeterministic(
-    workingShapes,
-    MAX_OPS_PER_BOARD
-  );
+  const { shapesById: finalShapesById, shapeOrder: finalShapeOrder } = reconcileShapesProtected({
+    shapesMap: workingShapes,
+    confirmedShapeIds: nextConfirmedShapeIds,
+    isManagerPeer: (pid) => originCallbacks.canPeerClearAll(pid) || originCallbacks.isCertifiedManager(pid),
+    senderIsManager: authz.canClearAll,
+    maxOps: MAX_OPS_PER_BOARD,
+  });
+
+  for (const id of finalShapeOrder) {
+    nextConfirmedShapeIds.add(id);
+  }
 
   return {
     ok: true,
+    migratedLocalShapes,
     next: {
       clearWatermark: nextClearWatermark,
       pageClearWatermarks: nextPageClearWatermarks,
       deletedPages: nextDeletedPages,
       confirmedPageIds: nextConfirmedPageIds,
+      confirmedShapeIds: nextConfirmedShapeIds,
       pages: nextPages,
       activePageId: nextActivePageId,
       sharedActivePageId: nextSharedActivePageId,
-      sharedActivePageRev: nextSharedActivePageRev,
-      sharedActivePageClock: nextSharedActivePageClock,
+      sharedActivePageTargetId: navReg.targetPageId,
+      sharedActivePageRev: navReg.rev,
+      sharedActivePageClock: navReg.clock,
       shapesById: finalShapesById,
       shapeOrder: finalShapeOrder,
       clearUndoRedo: isBoardReplace || wmCmp > 0,

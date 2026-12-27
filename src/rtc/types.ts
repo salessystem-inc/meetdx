@@ -147,6 +147,7 @@ export interface MeetingControlSnapshot {
   waiting_count: number;
   waiting_requests: WaitingRoomRequest[];
   active_recorders?: Array<{ peer_id: string; display_name: string }>;
+  collab_keys?: Array<{ peer_id: string; public_key: string; role: string; can_manage: boolean; issued_at: number }>;
   auth_lease_ttl_sec?: number;
   host_recovery_token?: string;
 }

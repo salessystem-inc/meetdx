@@ -5,24 +5,37 @@ import {
   type OriginVerificationCallbacks,
 } from "./authz";
 import {
+  buildCanonicalCollabProofPayload,
+  signCollabProof,
+  verifyCollabProof,
+  type CertifiedPeerKey,
+  type CollabKeyPair,
+} from "./proof";
+import {
   clamp01,
+  comparePageNavRegister,
+  compareShapeVersions,
   compareWatermarks,
   isShapeSuperseded,
   isValidColor,
   makeDeterministicRecoveryPage,
+  projectEffectivePageId,
   reconcilePagesProtected,
-  reconcileShapesDeterministic,
+  reconcileShapesProtected,
   sanitizeLabel,
   sanitizePageMetaStrict,
   sanitizeShape,
   sortPagesCanonical,
   validateAndStageSnapshot,
+  type PageNavRegister,
+  type ShapeVersionTuple,
   type StagedBoardState,
 } from "./state";
 import {
   CollabTransferManager,
   decodeSnapshotWire,
   encodeSnapshotCompact,
+  isRetryableSyncRejectionReason,
   splitStringByUtf8Bytes,
   utf8ByteLength,
 } from "./transfer";
@@ -33,6 +46,7 @@ import {
   COLLAB_PROTOCOL_VERSION,
   MAX_BOARD_IMPORT_BYTES,
   MAX_OPS_PER_BOARD,
+  MAX_ORIGIN_PROOF_CHARS,
   MAX_PAGES_PER_WHITEBOARD,
   MAX_SNAPSHOT_CHUNKS,
   MAX_SNAPSHOT_CHUNK_BYTES,
@@ -262,28 +276,18 @@ export interface CollabBoardEngineOptions {
   localDisplayName: string;
   canPeerAnnotate: (peerId: string) => boolean;
   canPeerClearAll: (peerId: string) => boolean;
-  /** Optional historical manager lookup (e.g. Host who departed before a non-manager relayed their op) */
-  wasPeerEverManager?: (peerId: string) => boolean;
-  /** Optional cryptographic proof signer/verifier for relayed operations */
-  signOriginOp?: (canonicalPayload: string) => string | undefined;
-  verifyOriginProof?: (actorPeerId: string, canonicalPayload: string, proof?: string) => boolean;
+  localKeyPair?: CollabKeyPair;
+  initialCertifiedKeys?: CertifiedPeerKey[];
   onBroadcast: (wireJson: string, targetPeerId?: string) => boolean | void;
   onChange?: () => void;
   onSyncCompleted?: () => void;
-  /** P2-04: Invoked when a legacy peer cannot receive an oversized (>2 MiB raw) board without upgrading */
   onCompatibilityWarning?: (peerId: string, reason: string) => void;
-  /** P2-02: Invoked when shape (2,000) or page (20) limit prevents adding new items */
   onBoardLimitReached?: (kind: "shapes" | "pages") => void;
-  /** Injectable deterministic clock & token generator for reproducible fuzz testing */
+  onSyncError?: (peerId: string, reason: string, retryable: boolean) => void;
   now?: () => number;
   randomToken?: () => string;
 }
 
-/**
- * Collaboration Board Engine (v0.7.12 Collaboration Integrity).
- * Orchestrates Authorization & Provenance (`authz.ts`), Transactional State (`state.ts`),
- * and Adaptive Chunked Transfer/Sync (`transfer.ts`).
- */
 export class CollabBoardEngine {
   private readonly roomId: string;
   private readonly targetId: string;
@@ -291,19 +295,18 @@ export class CollabBoardEngine {
   private readonly localDisplayName: string;
   private readonly canPeerAnnotateFn: (peerId: string) => boolean;
   private readonly canPeerClearAllFn: (peerId: string) => boolean;
-  private readonly wasPeerEverManagerFn?: (peerId: string) => boolean;
-  private readonly signOriginOpFn?: (canonicalPayload: string) => string | undefined;
-  private readonly verifyOriginProofFn?: (actorPeerId: string, canonicalPayload: string, proof?: string) => boolean;
+  private readonly localKeyPair?: CollabKeyPair;
   private readonly onBroadcastFn: (wireJson: string, targetPeerId?: string) => boolean | void;
   private readonly onChangeFn?: () => void;
   private readonly onSyncCompletedFn?: () => void;
   private readonly onCompatibilityWarningFn?: (peerId: string, reason: string) => void;
   private readonly onBoardLimitReachedFn?: (kind: "shapes" | "pages") => void;
+  private readonly onSyncErrorFn?: (peerId: string, reason: string, retryable: boolean) => void;
   private readonly nowFn: () => number;
   private readonly randomTokenFn: () => string;
 
   private readonly transfer = new CollabTransferManager();
-  private knownManagerPeerIds = new Set<string>();
+  private certifiedKeysByPeer = new Map<string, CertifiedPeerKey>();
   private localIssuedShapeRevs = new Map<string, number>();
   private localIssuedClearIds = new Set<string>();
   private localIssuedPageDeleteIds = new Set<string>();
@@ -313,9 +316,11 @@ export class CollabBoardEngine {
     pageClearWatermarks: new Map(),
     deletedPages: new Map(),
     confirmedPageIds: new Set(["page-1"]),
+    confirmedShapeIds: new Set(),
     pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
     activePageId: "page-1",
     sharedActivePageId: "page-1",
+    sharedActivePageTargetId: "page-1",
     sharedActivePageRev: 0,
     sharedActivePageClock: "",
     shapesById: new Map(),
@@ -342,19 +347,27 @@ export class CollabBoardEngine {
     this.localDisplayName = options.localDisplayName;
     this.canPeerAnnotateFn = options.canPeerAnnotate;
     this.canPeerClearAllFn = options.canPeerClearAll;
-    this.wasPeerEverManagerFn = options.wasPeerEverManager;
-    this.signOriginOpFn = options.signOriginOp;
-    this.verifyOriginProofFn = options.verifyOriginProof;
+    this.localKeyPair = options.localKeyPair;
     this.onBroadcastFn = options.onBroadcast;
     this.onChangeFn = options.onChange;
     this.onSyncCompletedFn = options.onSyncCompleted;
     this.onCompatibilityWarningFn = options.onCompatibilityWarning;
     this.onBoardLimitReachedFn = options.onBoardLimitReached;
+    this.onSyncErrorFn = options.onSyncError;
     this.nowFn = options.now ?? (() => Date.now());
     this.randomTokenFn = options.randomToken ?? (() => Math.random().toString(36).slice(2, 6));
 
-    if (this.canPeerClearAllFn(this.localPeerId)) {
-      this.knownManagerPeerIds.add(this.localPeerId);
+    if (options.initialCertifiedKeys) {
+      this.syncCertifiedPeerKeys(options.initialCertifiedKeys);
+    }
+    if (this.localKeyPair) {
+      const localCanManage = this.canPeerClearAllFn(this.localPeerId);
+      this.registerCertifiedPeerKey({
+        peerId: this.localPeerId,
+        publicKeyHex: this.localKeyPair.publicKeyHex,
+        role: localCanManage ? "host" : "participant",
+        canManage: localCanManage,
+      });
     }
   }
 
@@ -364,48 +377,80 @@ export class CollabBoardEngine {
   public get currentPages(): WhiteboardPageMeta[] { return [...this.state.pages]; }
   public get currentActivePageId(): string { return this.state.activePageId; }
   public get currentSharedActivePageId(): string { return this.state.sharedActivePageId; }
+  public get currentSharedActivePageRev(): number { return this.state.sharedActivePageRev; }
+  public get currentSharedActivePageClock(): string { return this.state.sharedActivePageClock; }
   public get deletedPageIds(): string[] { return Array.from(this.state.deletedPages.keys()).sort(); }
   public get isFollowingSharedPage(): boolean { return this.followSharedPage; }
   public get isSynced(): boolean { return this.hasReceivedInitialSync; }
   public get isAtShapeLimit(): boolean { return this.state.shapeOrder.length >= MAX_OPS_PER_BOARD; }
   public get isAtPageLimit(): boolean { return this.state.pages.length >= MAX_PAGES_PER_WHITEBOARD; }
+  public get pendingResyncCount(): number { return this.transfer.getPendingResyncCount(); }
   public get canUndo(): boolean { return this.undoStack.length > 0; }
   public get canRedo(): boolean { return this.redoStack.length > 0; }
 
-  private getPeerAuthz(peerId: string): CollabAuthzContext {
-    const canClearAll = this.canPeerClearAllFn(peerId);
-    if (canClearAll) {
-      this.knownManagerPeerIds.add(peerId);
+  public registerCertifiedPeerKey(entry: CertifiedPeerKey): void {
+    if (!entry.peerId || !entry.publicKeyHex) return;
+    const prev = this.certifiedKeysByPeer.get(entry.peerId);
+    this.certifiedKeysByPeer.set(entry.peerId, {
+      peerId: entry.peerId,
+      publicKeyHex: entry.publicKeyHex.toLowerCase(),
+      role: entry.role,
+      canManage: Boolean(entry.canManage || prev?.canManage),
+    });
+  }
+
+  public syncCertifiedPeerKeys(keys: CertifiedPeerKey[]): void {
+    for (const k of keys) {
+      this.registerCertifiedPeerKey(k);
     }
+  }
+
+  private getPeerAuthz(peerId: string): CollabAuthzContext {
     return {
       canAnnotate: this.canPeerAnnotateFn(peerId),
-      canClearAll,
+      canClearAll: this.canPeerClearAllFn(peerId),
     };
   }
 
   private getOriginCallbacks(): OriginVerificationCallbacks {
     return {
+      roomId: this.roomId,
+      targetId: this.targetId,
       canPeerAnnotate: (pid) => this.canPeerAnnotateFn(pid),
-      canPeerClearAll: (pid) => {
-        const res = this.canPeerClearAllFn(pid);
-        if (res) this.knownManagerPeerIds.add(pid);
-        return res;
+      canPeerClearAll: (pid) => this.canPeerClearAllFn(pid),
+      isCertifiedManager: (pid) => Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
+      verifyOriginProof: (actorPeerId, roleRequired, canonicalPayload, proof) => {
+        const cert = this.certifiedKeysByPeer.get(actorPeerId);
+        if (!cert) return false;
+        if (roleRequired === "manager" && !cert.canManage) return false;
+        return verifyCollabProof(cert.publicKeyHex, canonicalPayload, proof);
       },
-      isKnownManager: (pid) =>
-        this.knownManagerPeerIds.has(pid) || Boolean(this.wasPeerEverManagerFn?.(pid)),
-      verifyOriginProof: this.verifyOriginProofFn,
     };
   }
 
-  /** Allows host/meeting-control layer to inform the engine of known managers before they depart (P2-01). */
-  public registerKnownManager(peerId: string): void {
-    if (peerId) this.knownManagerPeerIds.add(peerId);
+  private signLocalOperation(params: {
+    roleAtOp: "manager" | "author";
+    epoch: number;
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    detail: string;
+  }): string | undefined {
+    if (!this.localKeyPair) return undefined;
+    const canonical = buildCanonicalCollabProofPayload({
+      roomId: this.roomId,
+      targetId: this.targetId,
+      actorPeerId: this.localPeerId,
+      roleAtOp: params.roleAtOp,
+      epoch: params.epoch,
+      action: params.action,
+      detail: params.detail,
+    });
+    return signCollabProof(this.localKeyPair, canonical);
   }
 
   public setFollowSharedPage(follow: boolean): void {
     this.followSharedPage = follow;
-    if (follow && this.state.pages.some((p) => p.id === this.state.sharedActivePageId)) {
-      this.state.activePageId = this.state.sharedActivePageId;
+    if (follow) {
+      this.state.activePageId = projectEffectivePageId(this.state.sharedActivePageTargetId, this.state.pages);
     }
     this.onChangeFn?.();
   }
@@ -485,6 +530,19 @@ export class CollabBoardEngine {
     return requestedCount;
   }
 
+  public processPendingSyncRecoveries(nowMs?: number): number {
+    const now = nowMs ?? this.nowFn();
+    this.transfer.pruneExpired(now);
+    const duePeers = this.transfer.takeDueResyncPeers(now);
+    let sent = 0;
+    for (const entry of duePeers) {
+      if (this.requestSnapshotSync(entry.peerId)) {
+        sent += 1;
+      }
+    }
+    return sent;
+  }
+
   private nextOpId(): string {
     this.seq += 1;
     return `${this.localPeerId}_${this.state.clearWatermark.epoch}_${this.seq}_${this.randomTokenFn()}`;
@@ -513,12 +571,6 @@ export class CollabBoardEngine {
     return rec.count <= limit;
   }
 
-  private applyDeterministicShapeCap(): void {
-    const { shapesById, shapeOrder } = reconcileShapesDeterministic(this.state.shapesById, MAX_OPS_PER_BOARD);
-    this.state.shapesById = shapesById;
-    this.state.shapeOrder = shapeOrder;
-  }
-
   private pruneSupersededShapes(): void {
     const validPageIds = new Set(this.state.pages.map((p) => p.id));
     for (const [id, sh] of Array.from(this.state.shapesById.entries())) {
@@ -542,7 +594,6 @@ export class CollabBoardEngine {
     return res !== false;
   }
 
-  /** P2-04 (v0.7.12): Advertises supported collaboration protocol capability & encodings upon DC connect. */
   public sendCapabilitiesHello(targetPeerId?: string): boolean {
     const opId = this.nextOpId();
     this.rememberOpId(opId);
@@ -572,7 +623,6 @@ export class CollabBoardEngine {
     pageId?: string;
   }): BoardShapeItem | null {
     if (!this.canPeerAnnotateFn(this.localPeerId)) return null;
-    // P2-02 (v0.7.12): Refuse silently dropping confirmed shapes at the 2,000 cap; guide user instead!
     if (this.state.shapeOrder.length >= MAX_OPS_PER_BOARD) {
       this.onBoardLimitReachedFn?.("shapes");
       return null;
@@ -611,9 +661,16 @@ export class CollabBoardEngine {
     if (!shape) return null;
 
     this.state.shapesById.set(shape.id, shape);
-    this.applyDeterministicShapeCap();
+    const ordered = reconcileShapesProtected({
+      shapesMap: this.state.shapesById,
+      confirmedShapeIds: this.state.confirmedShapeIds,
+      isManagerPeer: (pid) => this.canPeerClearAllFn(pid) || Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
+      senderIsManager: this.canPeerClearAllFn(this.localPeerId),
+      maxOps: MAX_OPS_PER_BOARD,
+    });
+    this.state.shapesById = ordered.shapesById;
+    this.state.shapeOrder = ordered.shapeOrder;
     this.localIssuedShapeRevs.set(shape.id, 1);
-    this.state.confirmedPageIds.add(pageId);
     this.undoStack.push({ shapeId: shape.id, prevDeleted: true, nextDeleted: false });
     this.redoStack = [];
 
@@ -645,7 +702,13 @@ export class CollabBoardEngine {
     const isOwn = sh.authorPeerId === this.localPeerId;
     const nextRev = (sh.rev ?? 1) + 1;
     const opId = this.nextOpId();
-    const proof = this.signOriginOpFn?.(`shape:${shapeId}:${nextRev}:1`);
+    const roleAtOp: "manager" | "author" = !isOwn && authz.canClearAll ? "manager" : "author";
+    const proof = this.signLocalOperation({
+      roleAtOp,
+      epoch: this.state.clearWatermark.epoch,
+      action: "shape_mutate",
+      detail: `${shapeId}:${nextRev}:1`,
+    });
 
     sh.deleted = true;
     sh.deletedByPeerId = this.localPeerId;
@@ -714,7 +777,12 @@ export class CollabBoardEngine {
       if (!sh || sh.authorPeerId !== this.localPeerId) continue;
       const nextRev = (sh.rev ?? 1) + 1;
       const opId = this.nextOpId();
-      const proof = this.signOriginOpFn?.(`shape:${entry.shapeId}:${nextRev}:${entry.prevDeleted ? 1 : 0}`);
+      const proof = this.signLocalOperation({
+        roleAtOp: "author",
+        epoch: this.state.clearWatermark.epoch,
+        action: "shape_mutate",
+        detail: `${entry.shapeId}:${nextRev}:${entry.prevDeleted ? 1 : 0}`,
+      });
 
       sh.deleted = entry.prevDeleted;
       sh.deletedByPeerId = entry.prevDeleted ? this.localPeerId : undefined;
@@ -754,7 +822,12 @@ export class CollabBoardEngine {
       if (!sh || sh.authorPeerId !== this.localPeerId) continue;
       const nextRev = (sh.rev ?? 1) + 1;
       const opId = this.nextOpId();
-      const proof = this.signOriginOpFn?.(`shape:${entry.shapeId}:${nextRev}:${entry.nextDeleted ? 1 : 0}`);
+      const proof = this.signLocalOperation({
+        roleAtOp: "author",
+        epoch: this.state.clearWatermark.epoch,
+        action: "shape_mutate",
+        detail: `${entry.shapeId}:${nextRev}:${entry.nextDeleted ? 1 : 0}`,
+      });
 
       sh.deleted = entry.nextDeleted;
       sh.deletedByPeerId = entry.nextDeleted ? this.localPeerId : undefined;
@@ -788,7 +861,6 @@ export class CollabBoardEngine {
 
   public clearBoard(pageId?: string): boolean {
     if (!this.canPeerClearAllFn(this.localPeerId)) return false;
-    this.knownManagerPeerIds.add(this.localPeerId);
     const opId = this.nextOpId();
     this.rememberOpId(opId);
 
@@ -796,7 +868,12 @@ export class CollabBoardEngine {
       const cur = this.getPageClearWatermark(pageId);
       const nextPageEpoch = cur.epoch + 1;
       const nextPageClearId = `${nextPageEpoch}:${this.localPeerId}:${opId}`;
-      const proof = this.signOriginOpFn?.(`page_clear:${pageId}:${nextPageEpoch}:${nextPageClearId}`);
+      const proof = this.signLocalOperation({
+        roleAtOp: "manager",
+        epoch: nextPageEpoch,
+        action: "page_clear",
+        detail: `${pageId}:${nextPageClearId}`,
+      });
       this.localIssuedClearIds.add(nextPageClearId);
       this.state.pageClearWatermarks.set(pageId, {
         epoch: nextPageEpoch,
@@ -827,7 +904,12 @@ export class CollabBoardEngine {
 
     const nextEpoch = this.state.clearWatermark.epoch + 1;
     const nextClearId = `${nextEpoch}:${this.localPeerId}:${opId}`;
-    const proof = this.signOriginOpFn?.(`clear:${nextEpoch}:${nextClearId}`);
+    const proof = this.signLocalOperation({
+      roleAtOp: "manager",
+      epoch: nextEpoch,
+      action: "board_clear",
+      detail: nextClearId,
+    });
     this.localIssuedClearIds.add(nextClearId);
     this.state.clearWatermark = {
       epoch: nextEpoch,
@@ -837,6 +919,7 @@ export class CollabBoardEngine {
     };
     this.state.pageClearWatermarks.clear();
     this.state.shapesById.clear();
+    this.state.confirmedShapeIds.clear();
     this.state.shapeOrder = [];
     this.undoStack = [];
     this.redoStack = [];
@@ -876,19 +959,17 @@ export class CollabBoardEngine {
       parentLastPageId,
     };
 
-    // Mark all previously existing pages as confirmed BEFORE adding this new frontier page
-    // (so if we are adding the 20th page on top of 19 confirmed pages, ONLY this new 20th page is an unconfirmed frontier candidate!)
     for (const prev of this.state.pages) {
       this.state.confirmedPageIds.add(prev.id);
     }
     this.state.pages = sortPagesCanonical([...this.state.pages, page]);
-    // If still strictly under the cap (< 20), immediately confirm it as well
-    if (this.state.pages.length < MAX_PAGES_PER_WHITEBOARD) {
+    if (this.state.pages.length < MAX_PAGES_PER_WHITEBOARD || this.canPeerClearAllFn(this.localPeerId)) {
       this.state.confirmedPageIds.add(page.id);
     }
 
     this.state.sharedActivePageRev += 1;
     this.state.sharedActivePageClock = `${this.state.sharedActivePageRev}:${this.localPeerId}:${opId}`;
+    this.state.sharedActivePageTargetId = page.id;
     this.state.sharedActivePageId = page.id;
     this.state.activePageId = page.id;
 
@@ -919,6 +1000,7 @@ export class CollabBoardEngine {
       this.rememberOpId(opId);
       this.state.sharedActivePageRev += 1;
       this.state.sharedActivePageClock = `${this.state.sharedActivePageRev}:${this.localPeerId}:${opId}`;
+      this.state.sharedActivePageTargetId = pageId;
       this.state.sharedActivePageId = pageId;
       this.emitWire({
         v: COLLAB_PROTOCOL_VERSION,
@@ -939,7 +1021,6 @@ export class CollabBoardEngine {
 
   public deletePage(pageId: string): boolean {
     if (!this.canPeerClearAllFn(this.localPeerId)) return false;
-    this.knownManagerPeerIds.add(this.localPeerId);
     if (this.state.pages.length <= 1) return false;
     const idx = this.state.pages.findIndex((p) => p.id === pageId);
     if (idx < 0) return false;
@@ -947,7 +1028,12 @@ export class CollabBoardEngine {
     const opId = this.nextOpId();
     this.rememberOpId(opId);
     const deleteId = `del_${this.localPeerId}_${opId}`;
-    const proof = this.signOriginOpFn?.(`page_delete:${pageId}:${deleteId}`);
+    const proof = this.signLocalOperation({
+      roleAtOp: "manager",
+      epoch: this.state.clearWatermark.epoch,
+      action: "page_delete",
+      detail: `${pageId}:${deleteId}`,
+    });
     this.localIssuedPageDeleteIds.add(deleteId);
 
     this.state.deletedPages.set(pageId, {
@@ -955,6 +1041,7 @@ export class CollabBoardEngine {
       deletedByPeerId: this.localPeerId,
       deleteId,
       deletedAtMs: this.nowFn(),
+      boardEpoch: this.state.clearWatermark.epoch,
       ...(proof ? { originProof: proof } : {}),
     });
     this.state.pages.splice(idx, 1);
@@ -967,9 +1054,10 @@ export class CollabBoardEngine {
     const nextActive = this.state.pages[Math.max(0, idx - 1)].id;
     this.state.sharedActivePageRev += 1;
     this.state.sharedActivePageClock = `${this.state.sharedActivePageRev}:${this.localPeerId}:${opId}`;
-    this.state.sharedActivePageId = nextActive;
+    this.state.sharedActivePageTargetId = nextActive;
+    this.state.sharedActivePageId = projectEffectivePageId(nextActive, this.state.pages);
     if (this.state.activePageId === pageId || this.followSharedPage) {
-      this.state.activePageId = nextActive;
+      this.state.activePageId = this.state.sharedActivePageId;
     }
 
     this.emitWire({
@@ -1076,6 +1164,7 @@ export class CollabBoardEngine {
       deletedPages: deletedPagesObj,
       pages: this.state.pages.map((p) => ({ ...p })),
       activePageId: this.state.sharedActivePageId,
+      sharedActivePageTargetId: this.state.sharedActivePageTargetId,
       sharedActivePageRev: this.state.sharedActivePageRev,
       sharedActivePageClock: this.state.sharedActivePageClock,
       shapes: this.getAllShapes().map((s) => ({ ...s, points: s.points.map((p) => ({ ...p })) })),
@@ -1097,7 +1186,6 @@ export class CollabBoardEngine {
     const serializedStandard = JSON.stringify(snapshot);
     const stdBytes = utf8ByteLength(serializedStandard);
 
-    // Small snapshots fit safely in a single inline wire message (< 20 KiB) — universally compatible!
     if (stdBytes <= INLINE_SNAPSHOT_MAX_BYTES) {
       const opId = this.nextOpId();
       this.rememberOpId(opId);
@@ -1135,7 +1223,6 @@ export class CollabBoardEngine {
       return;
     }
 
-    // P2-04 (v0.7.12): Negotiate wire encoding based on recipient's advertised capabilities!
     const peerSupportsCompact = this.transfer.peerSupportsCompactEncoding(options.targetPeerId);
     let encoding: SnapshotWireEncoding;
     let payloadStr: string;
@@ -1147,13 +1234,10 @@ export class CollabBoardEngine {
       totalBytes = utf8ByteLength(payloadStr);
       if (totalBytes > MAX_SNAPSHOT_TRANSFER_BYTES) return;
     } else if (stdBytes <= MAX_BOARD_IMPORT_BYTES) {
-      // Legacy v0.7.9-compatible standard JSON chunking (<= 2 MiB)!
       encoding = "json";
       payloadStr = serializedStandard;
       totalBytes = stdBytes;
     } else {
-      // Board > 2 MiB raw JSON AND target peer is legacy (does not advertise compact_v1):
-      // Do NOT silently send unreadable compact_v1 chunks; surface explicit compatibility warning!
       this.onCompatibilityWarningFn?.(
         options.targetPeerId ?? "*",
         "legacy_peer_upgrade_required_for_large_board"
@@ -1247,7 +1331,12 @@ export class CollabBoardEngine {
     const opId = this.nextOpId();
     const nextEpoch = this.state.clearWatermark.epoch + 1;
     const nextClearId = `${nextEpoch}:${this.localPeerId}:${opId}`;
-    const proof = this.signOriginOpFn?.(`clear:${nextEpoch}:${nextClearId}`);
+    const proof = this.signLocalOperation({
+      roleAtOp: "manager",
+      epoch: nextEpoch,
+      action: "board_clear",
+      detail: nextClearId,
+    });
 
     const importedShapes: BoardShapeItem[] = [];
     for (const rawSh of obj.shapes) {
@@ -1271,9 +1360,16 @@ export class CollabBoardEngine {
     for (const sh of importedShapes) {
       nextShapesMap.set(sh.id, sh);
     }
-    const { shapesById: orderedMap, shapeOrder } = reconcileShapesDeterministic(nextShapesMap, MAX_OPS_PER_BOARD);
+    const { shapesById: orderedMap, shapeOrder } = reconcileShapesProtected({
+      shapesMap: nextShapesMap,
+      confirmedShapeIds: new Set(importedShapes.map((s) => s.id)),
+      isManagerPeer: () => true,
+      senderIsManager: true,
+      maxOps: MAX_OPS_PER_BOARD,
+    });
 
     this.localIssuedClearIds.add(nextClearId);
+    const nextNavRev = this.state.sharedActivePageRev + 1;
     this.state = {
       clearWatermark: {
         epoch: nextEpoch,
@@ -1284,11 +1380,13 @@ export class CollabBoardEngine {
       pageClearWatermarks: new Map(),
       deletedPages: new Map(),
       confirmedPageIds: new Set(validPages.map((p) => p.id)),
-      pages: validPages,
+      confirmedShapeIds: new Set(shapeOrder),
+      pages: sortPagesCanonical(validPages),
       activePageId: targetActive,
       sharedActivePageId: targetActive,
-      sharedActivePageRev: this.state.sharedActivePageRev + 1,
-      sharedActivePageClock: `${this.state.sharedActivePageRev + 1}:${this.localPeerId}:${opId}`,
+      sharedActivePageTargetId: targetActive,
+      sharedActivePageRev: nextNavRev,
+      sharedActivePageClock: `${nextNavRev}:${this.localPeerId}:${opId}`,
       shapesById: orderedMap,
       shapeOrder,
       clearUndoRedo: true,
@@ -1339,6 +1437,7 @@ export class CollabBoardEngine {
     if (!options.isBoardReplace && options.inReplyToRequestId) {
       this.transfer.markPeerRespondedToSyncRequest(options.inReplyToRequestId, fromPeerId);
     }
+    this.transfer.clearPeerResync(fromPeerId);
     this.hasReceivedInitialSync = true;
     this.onSyncCompletedFn?.();
     this.onChangeFn?.();
@@ -1349,24 +1448,28 @@ export class CollabBoardEngine {
     targetPageId: string,
     rev: number | undefined,
     clock: string | undefined,
-    forceSwitch = false
+    forceProjectCurrent = false
   ): void {
-    if (this.state.deletedPages.has(targetPageId) || !this.state.pages.some((p) => p.id === targetPageId)) {
-      return;
+    const incReg: PageNavRegister = {
+      rev: typeof rev === "number" && Number.isFinite(rev) ? Math.floor(rev) : this.state.sharedActivePageRev + 1,
+      clock: typeof clock === "string" ? sanitizeLabel(clock, 128) : `${this.state.sharedActivePageRev + 1}:${targetPageId}`,
+      targetPageId,
+    };
+    const curReg: PageNavRegister = {
+      rev: this.state.sharedActivePageRev,
+      clock: this.state.sharedActivePageClock,
+      targetPageId: this.state.sharedActivePageTargetId || this.state.sharedActivePageId,
+    };
+    if (comparePageNavRegister(incReg, curReg) > 0) {
+      this.state.sharedActivePageRev = incReg.rev;
+      this.state.sharedActivePageClock = incReg.clock;
+      this.state.sharedActivePageTargetId = incReg.targetPageId;
     }
-    const incRev = typeof rev === "number" && Number.isFinite(rev) ? rev : this.state.sharedActivePageRev + 1;
-    const incClock = typeof clock === "string" ? clock : `${incRev}:${targetPageId}`;
-    const wins =
-      forceSwitch ||
-      incRev > this.state.sharedActivePageRev ||
-      (incRev === this.state.sharedActivePageRev && incClock >= this.state.sharedActivePageClock);
-    if (wins) {
-      this.state.sharedActivePageRev = Math.max(this.state.sharedActivePageRev, incRev);
-      this.state.sharedActivePageClock = incClock;
-      this.state.sharedActivePageId = targetPageId;
-      if (this.followSharedPage) {
-        this.state.activePageId = targetPageId;
-      }
+    this.state.sharedActivePageId = projectEffectivePageId(this.state.sharedActivePageTargetId, this.state.pages);
+    if (this.followSharedPage || forceProjectCurrent) {
+      this.state.activePageId = this.state.sharedActivePageId;
+    } else {
+      this.state.activePageId = projectEffectivePageId(this.state.activePageId, this.state.pages);
     }
   }
 
@@ -1399,7 +1502,6 @@ export class CollabBoardEngine {
 
     const authz = this.getPeerAuthz(fromPeerId);
 
-    // P2-04: Capability handshake message
     if (msg.kind === "collab_hello") {
       if (typeof msg.capVersion === "number" && Array.isArray(msg.encodings)) {
         this.transfer.recordPeerCapabilities(fromPeerId, msg.capVersion, msg.encodings);
@@ -1407,7 +1509,6 @@ export class CollabBoardEngine {
       return true;
     }
 
-    // Ephemeral laser pointer
     if (msg.kind === "laser") {
       if (!authz.canAnnotate) return false;
       if (!msg.active) {
@@ -1428,12 +1529,10 @@ export class CollabBoardEngine {
       return true;
     }
 
-    // Snapshot request (also records peer's advertised capabilities for P2-04!)
     if (msg.kind === "snapshot_request") {
       if (typeof msg.capVersion === "number" && Array.isArray(msg.encodings)) {
         this.transfer.recordPeerCapabilities(fromPeerId, msg.capVersion, msg.encodings);
       } else {
-        // Legacy peer (e.g. v0.7.9) without `encodings` -> explicitly record JSON-only!
         this.transfer.recordPeerCapabilities(fromPeerId, 1, ["json"]);
       }
       if (!this.canPeerAnnotateFn(this.localPeerId) && !this.canPeerClearAllFn(this.localPeerId)) {
@@ -1444,7 +1543,8 @@ export class CollabBoardEngine {
         this.state.clearWatermark.epoch > 1 ||
         this.state.pages.length > 1 ||
         this.state.pageClearWatermarks.size > 0 ||
-        this.state.deletedPages.size > 0
+        this.state.deletedPages.size > 0 ||
+        this.state.sharedActivePageRev > 0
       ) {
         this.transmitSnapshot(this.exportSnapshot(), {
           inReplyToRequestId: msg.syncRequestId,
@@ -1454,7 +1554,6 @@ export class CollabBoardEngine {
       return true;
     }
 
-    // Snapshot ACK / NACK / missing-chunk retransmit (P2-04 & P2-05)
     if (msg.kind === "snapshot_ack") {
       const outTx = this.transfer.getOutboundTransfer(msg.transferId);
       if (!outTx) return true;
@@ -1463,7 +1562,17 @@ export class CollabBoardEngine {
         return true;
       }
       if (msg.rejected) {
-        this.transfer.recordOutboundNack(msg.transferId, fromPeerId, msg.reason ?? "rejected");
+        const reason = msg.reason ?? "rejected";
+        const nackRes = this.transfer.recordOutboundNack(msg.transferId, fromPeerId, reason);
+        if (nackRes.shouldRetransmit) {
+          this.transmitSnapshot(this.exportSnapshot(), {
+            inReplyToRequestId: outTx.inReplyToRequestId,
+            isBoardReplace: outTx.isBoardReplace,
+            targetPeerId: fromPeerId,
+          });
+        } else {
+          this.onSyncErrorFn?.(fromPeerId, reason, nackRes.retryable);
+        }
         return true;
       }
       if (Array.isArray(msg.missingIndices)) {
@@ -1500,7 +1609,6 @@ export class CollabBoardEngine {
 
     if (!this.rememberOpId(msg.opId)) return false;
 
-    // Chunked snapshot transfer (P1-01 + P2-01 + P2-04 + P2-05 + P2-06)
     if (msg.kind === "snapshot_chunk") {
       const isSolicited = this.transfer.canPeerReplyToSyncRequest(msg.inReplyToRequestId, fromPeerId);
       if (!canPeerAcceptSnapshotEnvelope({ isBoardReplace: Boolean(msg.isBoardReplace), isSolicited, authz })) {
@@ -1521,7 +1629,7 @@ export class CollabBoardEngine {
       if (res.status === "buffered") return true;
 
       if (res.status === "invalid") {
-        // P2-05: Send explicit failure NACK if a transfer completed with mismatched totalBytes!
+        const reason = res.reason ?? "invalid_transfer";
         if (res.transfer) {
           const nackOpId = this.nextOpId();
           this.rememberOpId(nackOpId);
@@ -1538,10 +1646,18 @@ export class CollabBoardEngine {
               inReplyToRequestId: res.transfer.inReplyToRequestId,
               complete: false,
               rejected: true,
-              reason: res.reason ?? "invalid_transfer",
+              reason,
             },
             fromPeerId
           );
+          if (isRetryableSyncRejectionReason(reason)) {
+            const sched = this.transfer.schedulePeerResync(fromPeerId, reason, now);
+            if (sched.exhausted) {
+              this.onSyncErrorFn?.(fromPeerId, reason, true);
+            }
+          } else {
+            this.onSyncErrorFn?.(fromPeerId, reason, false);
+          }
         }
         return false;
       }
@@ -1555,8 +1671,6 @@ export class CollabBoardEngine {
             })
           : ({ ok: false, reason: "decode_failed" } as const);
 
-      // P2-05 (v0.7.12): Send `complete: true` ACK ONLY when decode, authz, AND state commit ALL succeeded;
-      // otherwise send explicit failure NACK (`complete: false, rejected: true`)!
       const ackOpId = this.nextOpId();
       this.rememberOpId(ackOpId);
       this.emitWire(
@@ -1575,6 +1689,16 @@ export class CollabBoardEngine {
         },
         fromPeerId
       );
+      if (!commitRes.ok) {
+        if (isRetryableSyncRejectionReason(commitRes.reason)) {
+          const sched = this.transfer.schedulePeerResync(fromPeerId, commitRes.reason, now);
+          if (sched.exhausted) {
+            this.onSyncErrorFn?.(fromPeerId, commitRes.reason, true);
+          }
+        } else {
+          this.onSyncErrorFn?.(fromPeerId, commitRes.reason, false);
+        }
+      }
       return commitRes.ok;
     }
 
@@ -1603,7 +1727,9 @@ export class CollabBoardEngine {
               ? sanitizeLabel(msg.pageClearId, 128)
               : `${msg.pageClearEpoch ?? 1}:${fromPeerId}:${msg.opId}`,
           clearByPeerId: fromPeerId,
-          ...(typeof msg.originProof === "string" ? { originProof: sanitizeLabel(msg.originProof, 256) } : {}),
+          ...(typeof msg.originProof === "string"
+            ? { originProof: sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS) }
+            : {}),
         };
         const curPageWm = this.getPageClearWatermark(msg.pageId);
         if (compareWatermarks(incPageWm, curPageWm) <= 0) return false;
@@ -1622,11 +1748,14 @@ export class CollabBoardEngine {
             ? sanitizeLabel(msg.clearId, 128)
             : `${msg.boardEpoch}:${fromPeerId}:${msg.opId}`,
         clearByPeerId: fromPeerId,
-        ...(typeof msg.originProof === "string" ? { originProof: sanitizeLabel(msg.originProof, 256) } : {}),
+        ...(typeof msg.originProof === "string"
+          ? { originProof: sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS) }
+          : {}),
       };
       if (compareWatermarks(incWm, this.state.clearWatermark) <= 0) return false;
       this.state.clearWatermark = incWm;
       this.state.pageClearWatermarks.clear();
+      this.state.confirmedShapeIds.clear();
       this.pruneSupersededShapes();
       this.undoStack = this.undoStack.filter((e) => this.state.shapesById.has(e.shapeId));
       this.redoStack = this.redoStack.filter((e) => this.state.shapesById.has(e.shapeId));
@@ -1637,6 +1766,9 @@ export class CollabBoardEngine {
     if (!authz.canAnnotate) return false;
 
     if (msg.kind === "shape_add") {
+      if (this.state.shapeOrder.length >= MAX_OPS_PER_BOARD) {
+        return false;
+      }
       const sh = sanitizeShape(msg.shape, fromPeerId);
       if (!sh) return false;
       sh.deleted = false;
@@ -1665,11 +1797,16 @@ export class CollabBoardEngine {
         return false;
       }
       this.state.shapesById.set(sh.id, sh);
-      this.applyDeterministicShapeCap();
-      if (!this.state.shapesById.has(sh.id)) {
-        return false;
-      }
-      this.state.confirmedPageIds.add(sh.pageId);
+      this.state.confirmedShapeIds.add(sh.id);
+      const ordered = reconcileShapesProtected({
+        shapesMap: this.state.shapesById,
+        confirmedShapeIds: this.state.confirmedShapeIds,
+        isManagerPeer: (pid) => this.canPeerClearAllFn(pid) || Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
+        senderIsManager: authz.canClearAll,
+        maxOps: MAX_OPS_PER_BOARD,
+      });
+      this.state.shapesById = ordered.shapesById;
+      this.state.shapeOrder = ordered.shapeOrder;
       this.onChangeFn?.();
       return true;
     }
@@ -1680,14 +1817,30 @@ export class CollabBoardEngine {
       if (!canPeerMutateShapeDeletion(fromPeerId, sh.authorPeerId, authz)) {
         return false;
       }
-      const curRev = sh.rev ?? 1;
-      const incRev = typeof msg.shapeRev === "number" ? Math.floor(msg.shapeRev) : curRev + 1;
-      if (incRev < curRev) return false;
-      sh.deleted = Boolean(msg.deleted);
-      sh.rev = incRev;
+      const curTuple: ShapeVersionTuple = {
+        rev: sh.rev ?? 1,
+        deleted: Boolean(sh.deleted),
+        originOpId: sh.originOpId ?? "",
+        lastModifiedByPeerId: sh.lastModifiedByPeerId ?? sh.authorPeerId,
+      };
+      const incRev = typeof msg.shapeRev === "number" ? Math.floor(msg.shapeRev) : curTuple.rev + 1;
+      const incTuple: ShapeVersionTuple = {
+        rev: incRev,
+        deleted: Boolean(msg.deleted),
+        originOpId: msg.opId,
+        lastModifiedByPeerId: fromPeerId,
+      };
+      if (compareShapeVersions(incTuple, curTuple) <= 0) {
+        return false;
+      }
+      sh.deleted = incTuple.deleted;
+      sh.rev = incTuple.rev;
       sh.lastModifiedByPeerId = fromPeerId;
       sh.originOpId = msg.opId;
-      if (typeof msg.originProof === "string") sh.originProof = sanitizeLabel(msg.originProof, 256);
+      sh.originProof =
+        typeof msg.originProof === "string"
+          ? sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS)
+          : undefined;
       sh.deletedByPeerId = sh.deleted ? fromPeerId : undefined;
       this.onChangeFn?.();
       return true;
@@ -1700,20 +1853,12 @@ export class CollabBoardEngine {
       if (this.state.deletedPages.has(cleanPage.id)) return false;
       if (this.state.pages.some((p) => p.id === cleanPage.id)) return false;
 
-      // P1-02 (v0.7.12): Protect all confirmed & occupied existing pages from non-manager eviction!
-      const occupiedPageIds = new Set<string>();
-      for (const sh of this.state.shapesById.values()) {
-        if (!sh.deleted && !this.state.deletedPages.has(sh.pageId)) {
-          occupiedPageIds.add(sh.pageId);
-        }
-      }
       const reconciled = reconcilePagesProtected({
         existingPages: this.state.pages,
         incomingPages: [cleanPage],
         confirmedPageIds: this.state.confirmedPageIds,
-        occupiedPageIds,
         deletedPages: this.state.deletedPages,
-        canPeerClearAll: (pid) => this.canPeerClearAllFn(pid) || this.knownManagerPeerIds.has(pid),
+        canPeerClearAll: (pid) => this.canPeerClearAllFn(pid) || Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
         senderIsManager: false,
         maxPages: MAX_PAGES_PER_WHITEBOARD,
       });
@@ -1724,36 +1869,39 @@ export class CollabBoardEngine {
       }
 
       this.state.pages = reconciled.pages;
-      // Confirm pages that are now known across peers
-      if (this.state.pages.length < MAX_PAGES_PER_WHITEBOARD) {
+      if (this.state.pages.length < MAX_PAGES_PER_WHITEBOARD || authz.canClearAll) {
         this.state.confirmedPageIds.add(cleanPage.id);
       }
       if (reconciled.evictedPageIds.length > 0) {
+        const evictedSet = new Set(reconciled.evictedPageIds);
         for (const evId of reconciled.evictedPageIds) {
           this.state.confirmedPageIds.delete(evId);
         }
+        if (reconciled.winningFrontierPageId) {
+          for (const sh of this.state.shapesById.values()) {
+            if (evictedSet.has(sh.pageId) && !this.state.deletedPages.has(sh.pageId)) {
+              sh.pageId = reconciled.winningFrontierPageId;
+            }
+          }
+        }
         this.pruneSupersededShapes();
-        if (!this.state.pages.some((p) => p.id === this.state.activePageId)) {
-          this.state.activePageId = this.state.pages[this.state.pages.length - 1].id;
-        }
-        if (!this.state.pages.some((p) => p.id === this.state.sharedActivePageId)) {
-          this.state.sharedActivePageId = this.state.pages[this.state.pages.length - 1].id;
-        }
       }
       if (msg.switchToPage !== false) {
         this.applyPageNavUpdate(cleanPage.id, msg.pageNavRev, msg.pageNavClock);
+      } else {
+        this.state.sharedActivePageId = projectEffectivePageId(this.state.sharedActivePageTargetId, this.state.pages);
+        this.state.activePageId = projectEffectivePageId(this.state.activePageId, this.state.pages);
       }
       this.onChangeFn?.();
       return true;
     }
 
     if (msg.kind === "page_select") {
-      if (!this.state.deletedPages.has(msg.pageId) && this.state.pages.some((p) => p.id === msg.pageId)) {
-        this.applyPageNavUpdate(msg.pageId, msg.pageNavRev, msg.pageNavClock);
-        this.onChangeFn?.();
-        return true;
-      }
-      return false;
+      const targetPid = sanitizeLabel(msg.pageId, 80);
+      if (!targetPid) return false;
+      this.applyPageNavUpdate(targetPid, msg.pageNavRev, msg.pageNavClock);
+      this.onChangeFn?.();
+      return true;
     }
 
     if (msg.kind === "page_delete") {
@@ -1767,15 +1915,16 @@ export class CollabBoardEngine {
         deletedByPeerId: fromPeerId,
         deleteId,
         deletedAtMs: now,
-        ...(typeof msg.originProof === "string" ? { originProof: sanitizeLabel(msg.originProof, 256) } : {}),
+        boardEpoch: Math.floor(msg.boardEpoch),
+        ...(typeof msg.originProof === "string"
+          ? { originProof: sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS) }
+          : {}),
       });
       const idx = this.state.pages.findIndex((p) => p.id === msg.pageId);
       if (idx >= 0) {
         this.state.pages.splice(idx, 1);
       }
       this.state.confirmedPageIds.delete(msg.pageId);
-      // P2-03 (v0.7.12): If concurrent deletes removed the last remaining page, synthesize a deterministic
-      // NON-tombstoned recovery page so every peer stays immediately drawable and converges identically!
       if (this.state.pages.length === 0) {
         const recoveryPage = makeDeterministicRecoveryPage(this.state.deletedPages);
         this.state.pages.push(recoveryPage);
@@ -1790,9 +1939,6 @@ export class CollabBoardEngine {
         ? msg.nextActivePageId
         : this.state.pages[0].id;
       this.applyPageNavUpdate(fallback, msg.pageNavRev, msg.pageNavClock, this.state.activePageId === msg.pageId);
-      if (!this.state.pages.some((p) => p.id === this.state.activePageId)) {
-        this.state.activePageId = fallback;
-      }
       this.onChangeFn?.();
       return true;
     }

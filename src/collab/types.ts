@@ -2,9 +2,7 @@ export const COLLAB_PROTOCOL_VERSION = 1;
 export const COLLAB_CAPABILITY_VERSION = 2;
 export const BOARD_EXPORT_FORMAT = "meetdx-board-json";
 export const BOARD_EXPORT_VERSION = 1;
-/** Ceiling for user-uploaded JSON file imports and legacy v0.7.9 JSON sync */
 export const MAX_BOARD_IMPORT_BYTES = 2 * 1024 * 1024; // 2 MiB
-/** Ceiling for live P2P chunked snapshot sync (compact_v1) */
 export const MAX_SNAPSHOT_TRANSFER_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_SNAPSHOT_CHUNK_BYTES = 24 * 1024; // 24 KiB UTF-8 per chunk (< 64 KiB DC cap after envelope)
 export const MAX_SNAPSHOT_CHUNKS = 1024;
@@ -13,6 +11,7 @@ export const MAX_OPS_PER_BOARD = 2000;
 export const MAX_POINTS_PER_STROKE = 512;
 export const MAX_TEXT_ITEM_CHARS = 300;
 export const MAX_PAGES_PER_WHITEBOARD = 20;
+export const MAX_ORIGIN_PROOF_CHARS = 768;
 
 export type SnapshotWireEncoding = "json" | "compact_v1";
 
@@ -46,14 +45,10 @@ export interface BoardShapeItem {
   points: NormalizedPoint[];
   text?: string;
   createdAtMs: number;
-  /** Monotonic per-shape revision for deterministic Undo/Redo/Tombstone convergence */
   rev?: number;
-  /** P1-01 / P2-01 (v0.7.12): Actor who performed the latest rev/delete mutation */
   lastModifiedByPeerId?: string;
-  /** P1-01 / P2-01 (v0.7.12): Origin opId & optional cryptographic proof for relayed provenance */
   originOpId?: string;
   originProof?: string;
-  /** Clear generation tuple under which this shape was created */
   boardEpoch?: number;
   boardClearId?: string;
   pageClearEpoch?: number;
@@ -77,7 +72,6 @@ export interface WhiteboardPageMeta {
   id: string;
   title: string;
   createdAtMs: number;
-  /** P1-02 (v0.7.12): Creator & frontier metadata protecting confirmed existing pages */
   createdByPeerId?: string;
   parentLastPageId?: string;
 }
@@ -85,17 +79,16 @@ export interface WhiteboardPageMeta {
 export interface ClearWatermark {
   epoch: number;
   clearId: string;
-  /** P2-01 (v0.7.12): Original manager who issued this clear */
   clearByPeerId?: string;
   originProof?: string;
 }
 
-/** Persistent tombstone preventing resurrection of deleted pages & their shapes */
 export interface PageDeletionTombstone {
   pageId: string;
   deletedByPeerId: string;
   deleteId: string;
   deletedAtMs: number;
+  boardEpoch?: number;
   originProof?: string;
 }
 
@@ -111,6 +104,7 @@ export interface CollabBoardSnapshot {
   deletedPages?: Record<string, PageDeletionTombstone>;
   pages: WhiteboardPageMeta[];
   activePageId: string;
+  sharedActivePageTargetId?: string;
   sharedActivePageRev?: number;
   sharedActivePageClock?: string;
   shapes: BoardShapeItem[];

@@ -1566,4 +1566,52 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.isHoldResolved(guard.holdKey!)).toBe(true);
     ctrl.dispose();
   });
+  it("P2-05 (v0.7.14): forceStopDetached returns active holdKey on call leave and defers onRecordingHoldReleased until async save finishes", async () => {
+    let resolveStop!: (out: { outcome: "saved"; recordingId: string; location: string; totalBytes: number }) => void;
+    const releasedHolds: string[] = [];
+
+    const ctrl = new RecordingController(
+      {
+        onRecordingHoldReleased: (holdKey) => releasedHolds.push(holdKey),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-p205-leave-1",
+          stop: () =>
+            new Promise((resolve) => {
+              resolveStop = resolve;
+            }),
+        }),
+      }
+    );
+
+    const dummyStream = { id: "s-comp-leave", getTracks: () => [] } as unknown as MediaStream;
+    const started = await ctrl.toggle({
+      roomId: "room-p205",
+      targetStream: dummyStream,
+      sourceKind: "composite",
+      getCallEpoch: () => 1,
+    });
+    expect(started.kind).toBe("started");
+
+    // User leaves call while recording is active -> forceStopDetached returns holdKey & hold stays unresolved!
+    const holdKey = ctrl.forceStopDetached(10_000);
+    expect(holdKey).toBeTruthy();
+    expect(ctrl.currentPhase).toBe("idle");
+    expect(ctrl.isHoldResolved(holdKey!)).toBe(false);
+    expect(releasedHolds).toEqual([]);
+
+    // Save completes asynchronously AFTER call leave -> hold is now safely released!
+    resolveStop({
+      outcome: "saved",
+      recordingId: "rec-p205-leave-1",
+      location: "/tmp/rec-p205-leave-1.webm",
+      totalBytes: 8192,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(releasedHolds).toContain(holdKey);
+    expect(ctrl.isHoldResolved(holdKey!)).toBe(true);
+    ctrl.dispose();
+  });
 });

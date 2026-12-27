@@ -59,6 +59,19 @@ export function splitStringByUtf8Bytes(input: string, maxChunkBytes: number): st
   return chunks;
 }
 
+const RETRYABLE_REJECTION_REASONS = new Set<string>([
+  "total_bytes_mismatch",
+  "decode_failed",
+  "invalid_chunk_metadata",
+  "chunk_header_mismatch",
+  "missing_chunk_index",
+  "transfer_byte_limit_exceeded",
+]);
+
+export function isRetryableSyncRejectionReason(reason: string | undefined): boolean {
+  return Boolean(reason && RETRYABLE_REJECTION_REASONS.has(reason));
+}
+
 interface CompactWireShape {
   id: string;
   pg: string;
@@ -95,6 +108,7 @@ interface CompactWireSnapshot {
   dp?: CollabBoardSnapshot["deletedPages"];
   pages: CollabBoardSnapshot["pages"];
   ap: string;
+  apt?: string;
   apr?: number;
   apc?: string;
   sh: CompactWireShape[];
@@ -150,6 +164,7 @@ export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
       : {}),
     pages: snapshot.pages,
     ap: snapshot.activePageId,
+    ...(snapshot.sharedActivePageTargetId ? { apt: snapshot.sharedActivePageTargetId } : {}),
     ...(snapshot.sharedActivePageRev ? { apr: snapshot.sharedActivePageRev } : {}),
     ...(snapshot.sharedActivePageClock ? { apc: snapshot.sharedActivePageClock } : {}),
     sh,
@@ -240,6 +255,7 @@ export function decodeSnapshotWire(
     deletedPages: c.dp,
     pages: c.pages,
     activePageId: c.ap,
+    sharedActivePageTargetId: c.apt,
     sharedActivePageRev: c.apr,
     sharedActivePageClock: c.apc,
     shapes,
@@ -269,7 +285,7 @@ export interface OutboundChunkTransfer {
   totalBytes: number;
   chunks: string[];
   ackedPeers: Set<string>;
-  rejectedPeers: Map<string, string>;
+  rejectedPeers: Map<string, { reason: string; attempts: number }>;
   createdAtMs: number;
 }
 
@@ -280,14 +296,23 @@ export interface PendingSyncRequest {
   respondedPeers: Set<string>;
 }
 
+export interface PendingResyncSchedule {
+  peerId: string;
+  attempts: number;
+  nextAttemptAtMs: number;
+  lastReason: string;
+}
+
 const MAX_PENDING_INCOMING_TRANSFERS = 16;
 const MAX_CACHED_OUTBOUND_TRANSFERS = 16;
+export const MAX_NACK_RECOVERY_ATTEMPTS = 3;
 
 export class CollabTransferManager {
   private pendingSyncRequests = new Map<string, PendingSyncRequest>();
   private incomingTransfers = new Map<string, IncomingChunkTransfer>();
   private outboundTransfers = new Map<string, OutboundChunkTransfer>();
   private peerCapabilities = new Map<string, CollabPeerCapabilities>();
+  private pendingResyncByPeer = new Map<string, PendingResyncSchedule>();
 
   public recordPeerCapabilities(peerId: string, capVersion: number, encodings: SnapshotWireEncoding[]): void {
     const cleanEncodings: SnapshotWireEncoding[] = encodings.filter(
@@ -302,7 +327,6 @@ export class CollabTransferManager {
 
   public peerSupportsCompactEncoding(peerId: string | undefined): boolean {
     if (!peerId) {
-      // For broadcast: use compact_v1 ONLY if we have seen at least one peer and ALL known peers support it!
       if (this.peerCapabilities.size === 0) return false;
       for (const caps of this.peerCapabilities.values()) {
         if (!caps.encodings.includes("compact_v1")) return false;
@@ -339,6 +363,7 @@ export class CollabTransferManager {
   }
 
   public markPeerRespondedToSyncRequest(syncRequestId: string | undefined, fromPeerId: string): void {
+    this.pendingResyncByPeer.delete(fromPeerId);
     if (!syncRequestId) return;
     const req = this.pendingSyncRequests.get(syncRequestId);
     if (!req) return;
@@ -346,6 +371,51 @@ export class CollabTransferManager {
     if (req.targetPeerId && req.targetPeerId === fromPeerId) {
       this.pendingSyncRequests.delete(syncRequestId);
     }
+  }
+
+  public schedulePeerResync(
+    peerId: string,
+    reason: string,
+    nowMs: number
+  ): { scheduled: boolean; exhausted: boolean; attempts: number } {
+    const prev = this.pendingResyncByPeer.get(peerId);
+    const nextAttempts = (prev?.attempts ?? 0) + 1;
+    if (nextAttempts > MAX_NACK_RECOVERY_ATTEMPTS) {
+      this.pendingResyncByPeer.delete(peerId);
+      return { scheduled: false, exhausted: true, attempts: nextAttempts };
+    }
+    const backoffMs = 1500 * Math.pow(2, nextAttempts - 1);
+    this.pendingResyncByPeer.set(peerId, {
+      peerId,
+      attempts: nextAttempts,
+      nextAttemptAtMs: nowMs + backoffMs,
+      lastReason: reason,
+    });
+    return { scheduled: true, exhausted: false, attempts: nextAttempts };
+  }
+
+  public clearPeerResync(peerId: string): void {
+    this.pendingResyncByPeer.delete(peerId);
+  }
+
+  public takeDueResyncPeers(nowMs: number): PendingResyncSchedule[] {
+    const due: PendingResyncSchedule[] = [];
+    for (const entry of Array.from(this.pendingResyncByPeer.values())) {
+      if (nowMs >= entry.nextAttemptAtMs) {
+        due.push({ ...entry });
+        if (entry.attempts >= MAX_NACK_RECOVERY_ATTEMPTS) {
+          this.pendingResyncByPeer.delete(entry.peerId);
+        } else {
+          entry.attempts += 1;
+          entry.nextAttemptAtMs = nowMs + 1500 * Math.pow(2, entry.attempts - 1);
+        }
+      }
+    }
+    return due;
+  }
+
+  public getPendingResyncCount(): number {
+    return this.pendingResyncByPeer.size;
   }
 
   public storeOutboundTransfer(tx: OutboundChunkTransfer): void {
@@ -370,10 +440,27 @@ export class CollabTransferManager {
     }
   }
 
-  public recordOutboundNack(transferId: string, fromPeerId: string, reason: string): void {
+  public recordOutboundNack(
+    transferId: string,
+    fromPeerId: string,
+    reason: string
+  ): { retryable: boolean; shouldRetransmit: boolean; attempts: number } {
     const tx = this.outboundTransfers.get(transferId);
-    if (!tx) return;
-    tx.rejectedPeers.set(fromPeerId, reason || "rejected");
+    const retryable = isRetryableSyncRejectionReason(reason);
+    if (!tx) {
+      return { retryable, shouldRetransmit: false, attempts: 0 };
+    }
+    const prev = tx.rejectedPeers.get(fromPeerId);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    tx.rejectedPeers.set(fromPeerId, { reason: reason || "rejected", attempts });
+
+    if (!retryable || attempts > MAX_NACK_RECOVERY_ATTEMPTS) {
+      if (tx.targetPeerId && tx.targetPeerId === fromPeerId) {
+        this.outboundTransfers.delete(transferId);
+      }
+      return { retryable, shouldRetransmit: false, attempts };
+    }
+    return { retryable: true, shouldRetransmit: true, attempts };
   }
 
   public receiveChunk(params: {
@@ -463,7 +550,6 @@ export class CollabTransferManager {
       const fullJson = ordered.join("");
       this.incomingTransfers.delete(key);
 
-      // P2-05 (v0.7.12): Strictly verify actual reassembled UTF-8 byte length against declared `totalBytes`!
       const actualBytes = utf8ByteLength(fullJson);
       if (actualBytes !== tr.totalBytes || tr.receivedBytes !== tr.totalBytes) {
         return { status: "invalid", reason: "total_bytes_mismatch", transfer: tr };
@@ -490,6 +576,7 @@ export class CollabTransferManager {
 
   public handlePeerDisconnected(peerId: string): void {
     this.peerCapabilities.delete(peerId);
+    this.pendingResyncByPeer.delete(peerId);
     for (const [key, tr] of Array.from(this.incomingTransfers.entries())) {
       if (tr.fromPeerId === peerId) {
         this.incomingTransfers.delete(key);

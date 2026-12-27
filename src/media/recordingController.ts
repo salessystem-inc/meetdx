@@ -1247,7 +1247,9 @@ export class RecordingController {
     return this.abortOrStopForDeviceSwitch(params);
   }
 
-  public forceStopDetached(timeoutMs = 10_000): void {
+  /** P2-05 (v0.7.14): Returns the detached holdKey while async stop is finalizing (or null if idle). */
+  public forceStopDetached(timeoutMs = 10_000): string | null {
+    const wasBusyOrActive = this.getPhase() !== "idle" || this.activeRec !== null || this.activeStartPromise !== null;
     const prevEpoch = this.recordingEpoch;
     const prevHoldKey = this.holdKeyForEpoch(prevEpoch);
     this.recordingEpoch += 1;
@@ -1305,11 +1307,16 @@ export class RecordingController {
         stopPromise,
         new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
       ]);
+      return prevHoldKey;
     } else {
       if (detachedReservationKey) {
         this.reservedWebBudgets.delete(detachedReservationKey);
       }
+      if (wasBusyOrActive && this.activeStartPromise !== null) {
+        return prevHoldKey;
+      }
       this.markHoldReleased(prevHoldKey);
+      return null;
     }
   }
 

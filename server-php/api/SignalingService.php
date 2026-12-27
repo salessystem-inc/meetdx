@@ -149,6 +149,17 @@ final class SignalingService
 
             CREATE INDEX IF NOT EXISTS idx_mc_events_room_time
                 ON meeting_control_events(room_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS room_collab_keys (
+                room_id TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                role TEXT NOT NULL,
+                can_manage INTEGER NOT NULL DEFAULT 0,
+                issued_at INTEGER NOT NULL,
+                PRIMARY KEY (room_id, peer_id),
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
         SQL);
 
         $this->migrateMeetingControlColumns();
@@ -951,6 +962,43 @@ final class SignalingService
                 return $this->buildControlResponse($roomId, $peerId, $rev, $now);
             }
 
+            if ($command === 'register_collab_key') {
+                $pubKey = strtolower(trim((string) ($params['public_key'] ?? '')));
+                if (!preg_match('/^[0-9a-f]{64,600}$/', $pubKey)) {
+                    throw new ApiException('Invalid collaboration public key format', 400, 'INVALID_COLLAB_KEY');
+                }
+                $actorRole = (string) ($actor['role'] ?? 'participant');
+                $canManage = ($actorRole === 'host' || $actorRole === 'cohost') ? 1 : 0;
+                $existingKeyStmt = $this->pdo->prepare(
+                    'SELECT public_key, can_manage FROM room_collab_keys WHERE room_id = :room_id AND peer_id = :peer_id'
+                );
+                $existingKeyStmt->execute([':room_id' => $roomId, ':peer_id' => $peerId]);
+                $existingKey = $existingKeyStmt->fetch();
+                $existingKeyStmt->closeCursor();
+                if ($existingKey !== false) {
+                    if ((string) $existingKey['public_key'] !== $pubKey) {
+                        throw new ApiException('Collaboration key is already registered for this peer', 409, 'COLLAB_KEY_ALREADY_REGISTERED');
+                    }
+                    $mergedManage = ($canManage === 1 || ((int) $existingKey['can_manage']) === 1) ? 1 : 0;
+                    $this->pdo->prepare(
+                        'UPDATE room_collab_keys SET role = :role, can_manage = :cm WHERE room_id = :room_id AND peer_id = :peer_id'
+                    )->execute([':role' => $actorRole, ':cm' => $mergedManage, ':room_id' => $roomId, ':peer_id' => $peerId]);
+                } else {
+                    $this->pdo->prepare(
+                        'INSERT INTO room_collab_keys (room_id, peer_id, public_key, role, can_manage, issued_at) VALUES (:room_id, :peer_id, :pk, :role, :cm, :ts)'
+                    )->execute([
+                        ':room_id' => $roomId,
+                        ':peer_id' => $peerId,
+                        ':pk'      => $pubKey,
+                        ':role'    => $actorRole,
+                        ':cm'      => $canManage,
+                        ':ts'      => $now,
+                    ]);
+                }
+                $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+            }
+
             if ($command === 'clear_host_prompts') {
                 $clearAudio = !empty($params['clear_unmute_prompt']);
                 $clearCamera = !empty($params['clear_camera_prompt']);
@@ -1326,6 +1374,9 @@ final class SignalingService
                     }
                     $this->pdo->prepare(
                         "UPDATE peers SET role = 'cohost', peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :target"
+                    )->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
+                    $this->pdo->prepare(
+                        "UPDATE room_collab_keys SET role = 'cohost', can_manage = 1 WHERE room_id = :room_id AND peer_id = :target"
                     )->execute([':room_id' => $roomId, ':target' => $target['peer_id']]);
                     $this->revokeIncompatibleLegacyPeersIfRequiredLocked($roomId, $now);
                     $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
@@ -3568,6 +3619,9 @@ final class SignalingService
         $this->pdo->prepare(
             "UPDATE peers SET role = 'host', audio_moderation_state = 'normal', camera_allowed = NULL, screen_share_allowed = NULL, chat_allowed = NULL, peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :new_pid"
         )->execute([':room_id' => $roomId, ':new_pid' => $newHostPeerId]);
+        $this->pdo->prepare(
+            "UPDATE room_collab_keys SET role = 'host', can_manage = 1 WHERE room_id = :room_id AND peer_id = :new_pid"
+        )->execute([':room_id' => $roomId, ':new_pid' => $newHostPeerId]);
 
         // P2-06 (v0.6.4): Issue dedicated expiring host recovery token ONLY for the new host
         $this->issueHostRecoveryTokenLocked($roomId, $newHostPeerId, $now);
@@ -3604,6 +3658,9 @@ final class SignalingService
         ]);
         $this->pdo->prepare(
             "UPDATE peers SET role = 'host', peer_policy_revision = peer_policy_revision + 1 WHERE room_id = :room_id AND peer_id = :pid"
+        )->execute([':room_id' => $roomId, ':pid' => $cohostId]);
+        $this->pdo->prepare(
+            "UPDATE room_collab_keys SET role = 'host', can_manage = 1 WHERE room_id = :room_id AND peer_id = :pid"
         )->execute([':room_id' => $roomId, ':pid' => $cohostId]);
         // P2-06 (v0.6.4): Issue host recovery token for auto-promoted co-host too
         $this->issueHostRecoveryTokenLocked($roomId, $cohostId, $now);
@@ -3844,6 +3901,22 @@ final class SignalingService
         }
         $recStmt->closeCursor();
 
+        $keyStmt = $this->pdo->prepare(
+            'SELECT peer_id, public_key, role, can_manage, issued_at FROM room_collab_keys WHERE room_id = :room_id ORDER BY issued_at ASC'
+        );
+        $keyStmt->execute([':room_id' => $roomId]);
+        $collabKeys = [];
+        foreach ($keyStmt->fetchAll() as $krow) {
+            $collabKeys[] = [
+                'peer_id'    => (string) $krow['peer_id'],
+                'public_key' => (string) $krow['public_key'],
+                'role'       => (string) $krow['role'],
+                'can_manage' => ((int) $krow['can_manage']) === 1,
+                'issued_at'  => (int) $krow['issued_at'],
+            ];
+        }
+        $keyStmt->closeCursor();
+
         return [
             'policy' => [
                 'waiting_room_enabled'             => ((int) ($room['waiting_room_enabled'] ?? 0)) === 1,
@@ -3864,6 +3937,7 @@ final class SignalingService
             'waiting_count'    => $waitingCount,
             'waiting_requests' => $waitingRequests,
             'active_recorders' => $activeRecorders,
+            'collab_keys' => $collabKeys,
             'auth_lease_ttl_sec' => $this->getAuthLeaseTtlSec(),
             ...(
                 $role === 'host' && is_string($selfPeer['pending_host_recovery_token'] ?? null) && $selfPeer['pending_host_recovery_token'] !== ''

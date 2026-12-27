@@ -362,6 +362,12 @@ export class MeetClient {
     });
   }
 
+  public async registerCollabKey(publicKeyHex: string): Promise<RoomControlResponse | null> {
+    return this.executeMeetingControl("register_collab_key", undefined, {
+      public_key: publicKeyHex,
+    });
+  }
+
   public get isAuthLeaseSuspended(): boolean {
     return this.authLeaseSuspended;
   }

@@ -1,6 +1,6 @@
-# MeetDX v0.7.13 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.7.14 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.7.13
+**対象バージョン:** MeetDX v0.7.14
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 5. v0.7.13 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
+## 5. v0.7.14 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
 
 * **P1-01（ボード同期・置換の厳格な権限分離）:** `board_replace`（`importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、ボード置換・JSON 読込には管理権限（`canPeerClearAll`）を必須化。描画禁止ピアからのスナップショットや未要求スナップショットは受信側で完全に拒否します。
 * **P1-02（サーバー先行録画認可＆権限取り消し時自動停止）:** `toggleRecording()` はローカル録画開始前にサーバーの `setRecordingStatus(true)` で認可と告知を取得し、403 拒否や通信失敗時は録画を開始しません。録画中に権限が取り消された場合・認可リースが失効した場合は安全に自動停止して録画済みデータを保存し、告知バナーを更新します。
@@ -71,7 +71,7 @@
 
 ---
 
-## 6. v0.7.13 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
+## 6. v0.7.14 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
 
 * **4 モジュール分離アーキテクチャ:** `src/collab/authz.ts`（権限制御）・`src/collab/state.ts`（トランザクション状態検証＆収束）・`src/collab/transfer.ts`（コンパクト符号化・チャンク・参加者別 ACK・複数応答管理）・`src/collab/collabBoardEngine.ts`（統合オーケストレータ）へ責務分離しました。
 * **P1-01（他者図形の権限外削除を全経路で遮断）:** `shape_add` の事前削除／上書き禁止に加え、`snapshot_state` / `snapshot_chunk` マージ時でも作成者本人または管理権限者（`canPeerClearAll`）以外の他者図形 `deleted: true` 変更を完全に拒否します。
@@ -85,7 +85,7 @@
 
 ---
 
-## 7. v0.7.13 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
+## 7. v0.7.14 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
 
 * **P1-01（図形所有者の不変性＆全フィールド権限検証）:** 既存図形の `authorPeerId` を不変化し、スナップショットで所有者が偽装された場合はスナップショット全体を原子拒否。さらに `deleted` だけでなく `rev`・`deletedByPeerId`・`lastModifiedByPeerId` のすべての変更に `isAuthorizedShapeMutationInSnapshot()` と自己なりすまし防止（`localIssuedShapeRevs`）を適用しました。
 * **P1-02（確定済み既存ページ・描画の保護）:** `reconcilePagesProtected()` により確定済み・描画ありの既存ページを保護し、非管理者による `createdAtMs` 偽装・上限超過時の既存ページ強制除外を完全に遮断しました。
@@ -95,3 +95,16 @@
 * **P2-04（プロトコル能力ネゴシエーション＆v0.7.9 混在互換）:** `collab_hello` と `snapshot_request` で `capVersion` / `encodings` を交換し、旧版（v0.7.9 等）へは 2 MiB 以下なら標準 JSON チャンクへ自動フォールバック、2 MiB 超は `collabLegacyUpgradeRequired` で更新必要性を明示します。
 * **P2-05（成功 ACK・失敗 NACK・総転送バイト数厳密検証）:** `receiveChunk()` で再構成後 UTF-8 バイト数と宣言 `totalBytes` の完全一致を検証し、デコード・権限・状態反映がすべて成功した場合のみ `complete: true` ACK を返却（失敗時は `complete: false, rejected: true` NACK を送信）。
 * **P2-06（合成録画ストリームのホールド連動保護）:** `App.tsx` に `releaseCompositeSourceSafely()` と `deferredCompositeSourcesRef` を導入し、`allowImmediateTrackDisposal === false` の場合は `onRecordingHoldReleased(holdKey)` まで合成ストリームの破棄を遅延し、セッション照合により新録画への誤破棄を防止しました。
+
+
+---
+
+## 8. v0.7.14 Collaboration Trust（暗号学的操作出所証明・ハイブリッド信頼モデル・100 シード検証）
+
+* **P1-01（サーバー認定 Schnorr 暗号証明によるリレー操作の厳格検証）:** 自社 PHP/SQLite 管理サーバーに `room_collab_keys` テーブルと `register_collab_key` コマンドを追加し、各参加者のエフェメラル Schnorr 公開鍵（IETF RFC 5114 2048-bit MODP / 256-bit 素数位数部分群・外部依存ゼロ）と `can_manage` 権限を会議単位で認定・永続配信します。第三者リレーの管理者操作・作成者操作は `(roomId, targetId, actor, roleAtOp, epoch, action, detail)` を束縛した暗号署名が一致しない限り Fail-Closed で拒否します。
+* **P1-02（2,000 図形上限での確定済み描画保護）:** ライブ `shape_add` で 2,000 図形到達時の押し出しを全面禁止し、スナップショット統合の `reconcileShapesProtected()` でも確定済み図形を保護しつつ未確定競合から偽装可能な `createdAtMs` 依存を排除しました。
+* **P2-01（20 ページ目同時追加＋即描画の収束＆描画退避）:** ローカル描画による未確定 20 ページ目の誤確定を廃止し、同時追加競合で淘汰された未確定ページ上のローカル描画を勝者 20 ページ目へ安全に移行します。
+* **P2-02（共有ページ選択の LWW レジスタ分離）:** 共有ページ選択状態を純粋な LWW レジスタ `(rev, clock, targetPageId)` と決定論的射影 `projectEffectivePageId()` へ分離し、v0.7.13 で失敗した全 5 シード（38・47・52・56・92）を含む 100 シード（2〜32 人）すべてで完全収束します。
+* **P2-03（同一リビジョン競合解決の完全統一）:** ライブ `shape_set_deleted` とスナップショット統合で同一の `compareShapeVersions(rev, deleted, originOpId, lastModifiedByPeerId)` を適用し、同時削除時の `deletedByPeerId`・`originOpId` を全端末で完全一致させます。
+* **P2-04（NACK 後の自動再同期＆指数バックオフ復旧）:** `isRetryableSyncRejectionReason()` で一時障害と権限不備を分類し、一時障害時は有界再送（最大 3 回）と受信側指数バックオフ再同期を会議ライフタイム全体で実行、非再試行障害時は再送せず `collabSyncFailedNotice` で通知します。
+* **P2-05（退室・待機室移動・再参加時の録画保護トラック維持）:** `RecordingController.forceStopDetached()` がアクティブな `holdKey` を返し、`cleanupCallResources()` が録画保存用 `deferredCompositeSourcesRef` を破棄せず `onRecordingHoldReleased(holdKey)` まで保護します。

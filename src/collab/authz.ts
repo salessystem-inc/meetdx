@@ -1,8 +1,14 @@
+import { buildCanonicalCollabProofPayload } from "./proof";
+
 /**
- * Collaboration Authorization & Origin Provenance Engine (v0.7.12).
- * Distinguishes the *relaying transport peer* (`fromPeerId`) from the *original operation actor*
- * (`originActorId`), enforcing immutable ownership, non-forgeable self-origin checks, and
- * manager privilege verification across live ops and relayed snapshots (P1-01 & P2-01).
+ * Collaboration Authorization & Origin Provenance Engine (v0.7.14).
+ * STRICT FAIL-CLOSED RULE (P1-01):
+ *  - Direct operations (`fromPeerId === originActorId`) are authenticated by the transport peer
+ *    and its current role/permissions.
+ *  - Relayed operations (`fromPeerId !== originActorId`) REQUIRE a cryptographically valid
+ *    Schnorr `originProof` signed by a server-certified key bound to
+ *    `(roomId, targetId, actor, role, epoch, action, detail)`.
+ *  - NEVER accepts an unverified relayed manager or author mutation!
  */
 
 export interface CollabAuthzContext {
@@ -11,11 +17,17 @@ export interface CollabAuthzContext {
 }
 
 export interface OriginVerificationCallbacks {
+  roomId: string;
+  targetId: string;
   canPeerAnnotate: (peerId: string) => boolean;
   canPeerClearAll: (peerId: string) => boolean;
-  isKnownManager: (peerId: string) => boolean;
-  /** Optional cryptographic verifier for relayed manager operations */
-  verifyOriginProof?: (actorPeerId: string, canonicalPayload: string, proof?: string) => boolean;
+  isCertifiedManager: (peerId: string) => boolean;
+  verifyOriginProof: (
+    actorPeerId: string,
+    roleRequired: "manager" | "author",
+    canonicalPayload: string,
+    proof?: string
+  ) => boolean;
 }
 
 export function canPeerMutateShapeDeletion(
@@ -42,9 +54,6 @@ export function canPeerAcceptSnapshotEnvelope(params: {
   return params.isSolicited || params.authz.canClearAll;
 }
 
-/**
- * Extracts the actor peer ID embedded in a deterministic clearId (`"<epoch>:<actorPeerId>:<opId>"`).
- */
 export function extractActorFromClearId(clearId: string): string {
   if (!clearId) return "";
   const parts = clearId.split(":");
@@ -54,52 +63,47 @@ export function extractActorFromClearId(clearId: string): string {
   return "";
 }
 
-/**
- * Verifies whether a manager-level operation (whole-board clear, page clear, page delete,
- * or foreign shape deletion) carried inside a snapshot has legitimate manager provenance,
- * EVEN when relayed by a non-manager participant after the Host departed (P2-01), while
- * blocking self-impersonation and forged claims (P1-01).
- */
 export function isAuthorizedRelayedManagerOp(params: {
   localPeerId: string;
   fromPeerId: string;
   fromAuthz: CollabAuthzContext;
   originActorId: string;
-  canonicalPayload: string;
+  epoch: number;
+  action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+  detail: string;
   originProof?: string;
   localIssuedCheck: () => boolean;
   callbacks: OriginVerificationCallbacks;
 }): boolean {
-  const { localPeerId, fromPeerId, fromAuthz, originActorId, canonicalPayload, originProof, callbacks } = params;
-  // Direct from an active manager -> authorized
+  const { localPeerId, fromPeerId, fromAuthz, originActorId, epoch, action, detail, originProof, callbacks } = params;
+
   if (fromAuthz.canClearAll && (!originActorId || originActorId === fromPeerId)) {
     return true;
   }
   if (!originActorId) {
-    return fromAuthz.canClearAll;
+    return false;
   }
-  // Self-impersonation guard: a remote peer can NEVER claim `localPeerId` issued a manager op we did not issue!
   if (originActorId === localPeerId) {
     return params.localIssuedCheck();
   }
-  // Check whether the original actor is a current OR historical manager of this meeting
-  const actorIsManager =
-    callbacks.canPeerClearAll(originActorId) || callbacks.isKnownManager(originActorId);
-  if (!actorIsManager) {
+  if (!callbacks.isCertifiedManager(originActorId)) {
     return false;
   }
-  // If cryptographic proof verifier is wired, require valid proof for relayed ops
-  if (fromPeerId !== originActorId && callbacks.verifyOriginProof) {
-    return callbacks.verifyOriginProof(originActorId, canonicalPayload, originProof);
+  if (!originProof) {
+    return false;
   }
-  return true;
+  const canonicalPayload = buildCanonicalCollabProofPayload({
+    roomId: callbacks.roomId,
+    targetId: callbacks.targetId,
+    actorPeerId: originActorId,
+    roleAtOp: "manager",
+    epoch,
+    action,
+    detail,
+  });
+  return callbacks.verifyOriginProof(originActorId, "manager", canonicalPayload, originProof);
 }
 
-/**
- * Verifies whether a shape state mutation (`rev`, `deleted`, `deletedByPeerId`) inside a
- * snapshot is authorized with respect to the **immutable existing owner** (`existingAuthorId`),
- * supporting both direct updates and legitimate relayed manager/author operations.
- */
 export function isAuthorizedShapeMutationInSnapshot(params: {
   localPeerId: string;
   fromPeerId: string;
@@ -107,6 +111,7 @@ export function isAuthorizedShapeMutationInSnapshot(params: {
   existingAuthorId: string;
   modifierPeerId: string;
   shapeId: string;
+  epoch: number;
   nextRev: number;
   nextDeleted: boolean;
   originProof?: string;
@@ -120,6 +125,7 @@ export function isAuthorizedShapeMutationInSnapshot(params: {
     existingAuthorId,
     modifierPeerId,
     shapeId,
+    epoch,
     nextRev,
     nextDeleted,
     originProof,
@@ -129,33 +135,39 @@ export function isAuthorizedShapeMutationInSnapshot(params: {
 
   const effectiveActor = modifierPeerId || fromPeerId;
 
-  // Self-impersonation guard: nobody can forge a higher revision claiming `localPeerId` modified it!
   if (effectiveActor === localPeerId) {
     return nextRev <= localIssuedShapeRev;
   }
 
-  // Case 1: Original shape author modifying/undoing/redoing their own shape
+  const detail = `${shapeId}:${nextRev}:${nextDeleted ? 1 : 0}`;
+
   if (effectiveActor === existingAuthorId) {
-    if (!callbacks.canPeerAnnotate(existingAuthorId) && !callbacks.isKnownManager(existingAuthorId)) {
+    if (fromPeerId === existingAuthorId) {
+      return fromAuthz.canAnnotate || fromAuthz.canClearAll;
+    }
+    if (!originProof) {
       return false;
     }
-    if (fromPeerId !== existingAuthorId && callbacks.verifyOriginProof) {
-      return callbacks.verifyOriginProof(
-        existingAuthorId,
-        `shape:${shapeId}:${nextRev}:${nextDeleted ? 1 : 0}`,
-        originProof
-      );
-    }
-    return true;
+    const canonicalPayload = buildCanonicalCollabProofPayload({
+      roomId: callbacks.roomId,
+      targetId: callbacks.targetId,
+      actorPeerId: existingAuthorId,
+      roleAtOp: "author",
+      epoch,
+      action: "shape_mutate",
+      detail,
+    });
+    return callbacks.verifyOriginProof(existingAuthorId, "author", canonicalPayload, originProof);
   }
 
-  // Case 2: Manager moderating/deleting another participant's shape (direct OR relayed!)
   return isAuthorizedRelayedManagerOp({
     localPeerId,
     fromPeerId,
     fromAuthz,
     originActorId: effectiveActor,
-    canonicalPayload: `shape:${shapeId}:${nextRev}:${nextDeleted ? 1 : 0}`,
+    epoch,
+    action: "shape_mutate",
+    detail,
     originProof,
     localIssuedCheck: () => nextRev <= localIssuedShapeRev,
     callbacks,
