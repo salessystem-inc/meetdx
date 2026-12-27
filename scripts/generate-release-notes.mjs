@@ -117,7 +117,7 @@ const notes = `# MeetDX ${tag}
 
 \`\`\`powershell
 # Windows (PowerShell)
-Get-FileHash .\MeetDX_${version}_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\\MeetDX_${version}_x64-setup.exe -Algorithm SHA256
 \`\`\`
 
 \`\`\`bash

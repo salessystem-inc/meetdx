@@ -90,10 +90,15 @@ export class CollabReceiptBackfillTracker {
         if (nextSeq > this.contiguousSeq) {
           this.contiguousSeq = nextSeq;
         }
-        if (!page.hasMore || nextSeq <= cursor) {
-          if (!page.hasMore && this.latestKnownServerSeq > this.contiguousSeq) {
-            this.contiguousSeq = this.latestKnownServerSeq;
+        if (!page.hasMore) {
+          // Section 6.1 (v0.7.23): NEVER jump contiguousSeq past confirmed `nextSeq`!
+          // If newer receipts arrived while this page was in flight, continue paging from `nextSeq`!
+          if (this.contiguousSeq < this.latestKnownServerSeq && nextSeq > cursor) {
+            continue;
           }
+          break;
+        }
+        if (nextSeq <= cursor) {
           break;
         }
       }
@@ -233,22 +238,104 @@ export interface DetachedOverflowArchiveEntry {
   id: string;
   targetId: string;
   count: number;
+  /** Optional inline JSON (retained whenever external storage is unavailable or quota-full) */
   json: string;
+  /** Optional per-entry sessionStorage payload key (M22-06) */
+  storageKey?: string;
+  /** True if all expected segments were intact when captured (M22-01) */
+  complete?: boolean;
+  missingCount?: number;
   createdAtMs: number;
 }
 
 const DETACHED_STORAGE_KEY = "meetdx_detached_collab_overflow_v1";
+const DETACHED_ITEM_PREFIX = "meetdx_detached_collab_item_v1_";
+
+/**
+ * M22-06 (v0.7.23): Appends a detached unsaved overflow archive WITHOUT ever truncating
+ * or silently deleting earlier unsaved entries (replaces `.slice(-7)` cap!).
+ */
+export function appendDetachedOverflowArchive(
+  prev: DetachedOverflowArchiveEntry[],
+  entry: DetachedOverflowArchiveEntry
+): DetachedOverflowArchiveEntry[] {
+  if (prev.some((item) => item.id === entry.id)) {
+    return prev;
+  }
+  return [...prev, entry];
+}
+
+export function resolveDetachedOverflowJson(entry: DetachedOverflowArchiveEntry): string {
+  if (entry.json) return entry.json;
+  if (entry.storageKey) {
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        const stored = sessionStorage.getItem(entry.storageKey);
+        if (stored) return stored;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return "";
+}
+
+export function clearDetachedOverflowStorageKeys(entries: DetachedOverflowArchiveEntry[]): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    for (const item of entries) {
+      if (item.storageKey) {
+        sessionStorage.removeItem(item.storageKey);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export function persistDetachedOverflowArchives(entries: DetachedOverflowArchiveEntry[]): void {
   try {
     if (typeof sessionStorage === "undefined") return;
     if (entries.length === 0) {
       sessionStorage.removeItem(DETACHED_STORAGE_KEY);
-    } else {
-      sessionStorage.setItem(DETACHED_STORAGE_KEY, JSON.stringify(entries));
+      return;
     }
+    // Store each entry payload under its own key so the index stays tiny and never silently truncates entries
+    const indexRecords: Array<{
+      id: string;
+      targetId: string;
+      count: number;
+      storageKey?: string;
+      json?: string;
+      complete?: boolean;
+      missingCount?: number;
+      createdAtMs: number;
+    }> = [];
+    for (const item of entries) {
+      const payload = resolveDetachedOverflowJson(item);
+      const itemKey = item.storageKey ?? `${DETACHED_ITEM_PREFIX}${item.id}`;
+      let savedSeparately = false;
+      if (payload) {
+        try {
+          sessionStorage.setItem(itemKey, payload);
+          savedSeparately = sessionStorage.getItem(itemKey) === payload;
+        } catch {
+          savedSeparately = false;
+        }
+      }
+      indexRecords.push({
+        id: item.id,
+        targetId: item.targetId,
+        count: item.count,
+        ...(savedSeparately ? { storageKey: itemKey } : { json: payload }),
+        complete: item.complete,
+        missingCount: item.missingCount,
+        createdAtMs: item.createdAtMs,
+      });
+    }
+    sessionStorage.setItem(DETACHED_STORAGE_KEY, JSON.stringify(indexRecords));
   } catch {
-    // storage quota or private mode fallback: stays safely in React/ref memory
+    // storage quota or private mode fallback: full entries stay safely in React/ref memory!
   }
 }
 
@@ -259,17 +346,35 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is DetachedOverflowArchiveEntry =>
-        Boolean(
-          item &&
-            typeof item === "object" &&
-            typeof item.id === "string" &&
-            typeof item.targetId === "string" &&
-            typeof item.count === "number" &&
-            typeof item.json === "string"
-        )
-    );
+    const out: DetachedOverflowArchiveEntry[] = [];
+    for (const item of parsed) {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        typeof item.id !== "string" ||
+        typeof item.targetId !== "string" ||
+        typeof item.count !== "number"
+      ) {
+        continue;
+      }
+      let json = typeof item.json === "string" ? item.json : "";
+      const storageKey = typeof item.storageKey === "string" ? item.storageKey : undefined;
+      if (!json && storageKey) {
+        json = sessionStorage.getItem(storageKey) ?? "";
+      }
+      if (!json) continue;
+      out.push({
+        id: item.id,
+        targetId: item.targetId,
+        count: item.count,
+        json,
+        ...(storageKey ? { storageKey } : {}),
+        complete: typeof item.complete === "boolean" ? item.complete : true,
+        missingCount: typeof item.missingCount === "number" ? item.missingCount : 0,
+        createdAtMs: typeof item.createdAtMs === "number" ? item.createdAtMs : Date.now(),
+      });
+    }
+    return out;
   } catch {
     return [];
   }

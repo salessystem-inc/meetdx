@@ -315,8 +315,13 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
   };
 
   const handleExportOverflowJson = () => {
-    const json = engine.exportOverflowJsonString();
-    const blob = new Blob([json], { type: "application/json" });
+    const pkg = engine.exportOverflowPackage();
+    // M22-01 (v0.7.23): NEVER mark saved or show success notice if any spilled segment was unreadable!
+    if (!pkg.complete) {
+      onNotice?.(t("collabExportOverflowIncomplete", { missing: pkg.missingCount }));
+      return;
+    }
+    const blob = new Blob([pkg.json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -324,7 +329,11 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     engine.markOverflowExported();
-    onNotice?.(t("collabExportedOverflow"));
+    if (pkg.exceedsImportLimit) {
+      onNotice?.(t("collabExportedOverflowLargeWarning"));
+    } else {
+      onNotice?.(t("collabExportedOverflow"));
+    }
   };
 
   const handleRestoreOverflow = () => {

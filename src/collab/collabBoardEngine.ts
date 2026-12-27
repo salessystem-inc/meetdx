@@ -62,6 +62,7 @@ import {
   type BoardShapeItem,
   type ClearWatermark,
   type CollabBoardSnapshot,
+  type CollabFeatureFlag,
   type CollabWireMessage,
   type ContentRect,
   type LaserPointerState,
@@ -81,6 +82,7 @@ const MAX_SNAPSHOT_CHUNKS_PER_PEER_PER_SEC = 240;
 const INLINE_SNAPSHOT_MAX_BYTES = 20 * 1024;
 const MAX_DEFERRED_SNAPSHOTS = 8;
 const SUPPORTED_ENCODINGS: SnapshotWireEncoding[] = ["json", "compact_v1"];
+const SUPPORTED_FEATURES: CollabFeatureFlag[] = ["shape_add_batch_v1"];
 
 export const COLLAB_COLOR_PRESETS = [
   "#ef4444",
@@ -309,7 +311,14 @@ interface OutboundRestoreBatch {
   pageClearEpoch: number;
   pageClearId: string;
   chunks: BoardShapeItem[][];
+  /** M22-03 (v0.7.23): Per-recipient completion tracking across all connected peers */
+  expectedPeers: Set<string>;
   ackedPeers: Set<string>;
+  failedPeers: Map<string, string>;
+  /** M22-07 (v0.7.23): Legacy peers synced via fallback snapshot transfer */
+  legacyFallbackPeers: Set<string>;
+  status: "pending" | "failed";
+  errorNotified: boolean;
   createdAtMs: number;
   lastSentAtMs: number;
   retries: number;
@@ -320,13 +329,25 @@ interface IncomingRestoreBatch {
   fromPeerId: string;
   totalBatches: number;
   receivedIndices: Set<number>;
+  archivedOverflowCount: number;
+  unhandledShapeCount: number;
   lastActivityAtMs: number;
 }
 
 export interface OverflowStorageAdapter {
-  writeSegment: (key: string, payload: string) => void;
+  /** M22-01 (v0.7.23): Returns `false` (or throws) when storage fails so engine retains inline backup */
+  writeSegment: (key: string, payload: string) => boolean | void;
   readSegment: (key: string) => string | null;
   deleteSegment: (key: string) => void;
+}
+
+export interface OverflowExportPackage {
+  json: string;
+  shapeCount: number;
+  expectedCount: number;
+  missingCount: number;
+  complete: boolean;
+  exceedsImportLimit: boolean;
 }
 
 export interface CollabBoardEngineOptions {
@@ -418,6 +439,7 @@ export class CollabBoardEngine {
   private unsavedOverflow = false;
   private outboundRestoreBatches = new Map<string, OutboundRestoreBatch>();
   private incomingRestoreBatches = new Map<string, IncomingRestoreBatch>();
+  private knownRemotePeers = new Set<string>();
   private managerOpInFlight = false;
 
   private localIssuedShapeIds = new Set<string>();
@@ -509,12 +531,31 @@ export class CollabBoardEngine {
   public get deferredLiveOpCount(): number { return this.deferredLiveOps.length; }
   public get hotOverflowCacheCount(): number { return this.overflowArchiveById.size; }
   public get spilledOverflowCount(): number { return this.overflowSpillSegments.reduce((acc, seg) => acc + seg.count, 0); }
-  public get pendingRestoreBatchCount(): number { return this.outboundRestoreBatches.size; }
+  public get pendingRestoreBatchCount(): number {
+    let count = 0;
+    for (const b of this.outboundRestoreBatches.values()) {
+      if (b.status === "pending") count += 1;
+    }
+    return count;
+  }
+  public get failedRestoreBatchCount(): number {
+    let count = 0;
+    for (const b of this.outboundRestoreBatches.values()) {
+      if (b.status === "failed") count += 1;
+    }
+    return count;
+  }
   public get hasUnsavedOverflow(): boolean {
     return (
       (this.unsavedOverflow && (this.overflowArchiveById.size > 0 || this.overflowSpillSegments.length > 0)) ||
       this.outboundRestoreBatches.size > 0
     );
+  }
+
+  public registerRemotePeer(peerId: string): void {
+    if (peerId && peerId !== this.localPeerId) {
+      this.knownRemotePeers.add(peerId);
+    }
   }
   public get isManagerOpPending(): boolean { return this.managerOpInFlight; }
   public get canUndo(): boolean { return this.undoStack.length > 0; }
@@ -553,8 +594,12 @@ export class CollabBoardEngine {
     let persistedExternally = false;
     if (this.overflowStorage) {
       try {
-        this.overflowStorage.writeSegment(segKey, compactPayload);
-        persistedExternally = true;
+        const writeRes = this.overflowStorage.writeSegment(segKey, compactPayload);
+        // M22-01 (v0.7.23): Treat `false`, thrown error, OR failed read-back verification as write failure!
+        if (writeRes !== false) {
+          const readBack = this.overflowStorage.readSegment(segKey);
+          persistedExternally = readBack === compactPayload;
+        }
       } catch {
         persistedExternally = false;
       }
@@ -566,12 +611,21 @@ export class CollabBoardEngine {
     });
   }
 
-  private readSpilledSegmentShapes(seg: { key: string; count: number; inlineCompact?: string }): BoardShapeItem[] {
-    const raw = seg.inlineCompact ?? this.overflowStorage?.readSegment(seg.key) ?? null;
-    if (!raw) return [];
+  private readSpilledSegmentShapes(
+    seg: { key: string; count: number; inlineCompact?: string }
+  ): { ok: boolean; shapes: BoardShapeItem[] } {
+    let raw: string | null = seg.inlineCompact ?? null;
+    if (raw === null && this.overflowStorage) {
+      try {
+        raw = this.overflowStorage.readSegment(seg.key);
+      } catch {
+        raw = null;
+      }
+    }
+    if (!raw) return { ok: false, shapes: [] };
     const decoded = decodeSnapshotWire(raw, "compact_v1");
     if (!decoded || typeof decoded !== "object" || !Array.isArray((decoded as Record<string, unknown>).shapes)) {
-      return [];
+      return { ok: false, shapes: [] };
     }
     const out: BoardShapeItem[] = [];
     for (const rawSh of (decoded as Record<string, unknown>).shapes as unknown[]) {
@@ -580,15 +634,20 @@ export class CollabBoardEngine {
       const clean = sanitizeShape(rawSh, author);
       if (clean) out.push(clean);
     }
-    return out;
+    return { ok: out.length >= seg.count, shapes: out };
   }
 
   private hydrateSpillSegmentsIntoHotCache(): void {
     while (this.overflowSpillSegments.length > 0 && this.overflowArchiveById.size < MAX_OVERFLOW_ARCHIVE_SHAPES) {
       const seg = this.overflowSpillSegments.pop()!;
-      const shapes = this.readSpilledSegmentShapes(seg);
+      const res = this.readSpilledSegmentShapes(seg);
+      if (!res.ok) {
+        // Keep unreadable segment record intact rather than silently deleting it
+        this.overflowSpillSegments.push(seg);
+        break;
+      }
       this.overflowStorage?.deleteSegment(seg.key);
-      for (const sh of shapes) {
+      for (const sh of res.shapes) {
         if (!this.overflowArchiveById.has(sh.id)) {
           this.overflowArchiveById.set(sh.id, sh);
         }
@@ -617,7 +676,7 @@ export class CollabBoardEngine {
   public getOverflowShapes(): BoardShapeItem[] {
     const byId = new Map<string, BoardShapeItem>();
     for (const seg of this.overflowSpillSegments) {
-      for (const sh of this.readSpilledSegmentShapes(seg)) {
+      for (const sh of this.readSpilledSegmentShapes(seg).shapes) {
         byId.set(sh.id, sh);
       }
     }
@@ -629,20 +688,51 @@ export class CollabBoardEngine {
 
   public markOverflowExported(): void {
     this.unsavedOverflow = false;
+    // Clear failed restore batches once explicitly saved by the user; keep still-pending batches retrying
+    for (const [bid, batch] of Array.from(this.outboundRestoreBatches.entries())) {
+      if (batch.status === "failed") {
+        this.outboundRestoreBatches.delete(bid);
+      }
+    }
     this.onChangeFn?.();
   }
 
-  public exportOverflowJsonString(): string {
-    const shapes = this.getOverflowShapes();
-    // If overflow was just restored and is still awaiting remote ACK, include those unconfirmed shapes too
-    if (shapes.length === 0 && this.outboundRestoreBatches.size > 0) {
-      for (const batch of this.outboundRestoreBatches.values()) {
-        for (const chunk of batch.chunks) {
-          shapes.push(...chunk);
+  /**
+   * M22-01 & M22-04 (v0.7.23): Builds the complete recovery JSON package combining:
+   *  1. All spilled overflow segments (verifying readability!),
+   *  2. All hot overflow cache shapes, AND
+   *  3. All unacknowledged or failed restored shapes (ALWAYS merged, even when archive > 0!).
+   * Reports `complete: false` and `missingCount > 0` if any external segment was unreadable.
+   */
+  public exportOverflowPackage(): OverflowExportPackage {
+    const byId = new Map<string, BoardShapeItem>();
+    let missingCount = 0;
+
+    for (const seg of this.overflowSpillSegments) {
+      const readRes = this.readSpilledSegmentShapes(seg);
+      if (!readRes.ok) {
+        missingCount += Math.max(0, seg.count - readRes.shapes.length);
+      }
+      for (const sh of readRes.shapes) {
+        byId.set(sh.id, sh);
+      }
+    }
+    for (const [id, sh] of this.overflowArchiveById.entries()) {
+      byId.set(id, sh);
+    }
+    // M22-04 (v0.7.23): ALWAYS include pending/failed restore batch shapes (never gated on shapes.length === 0!)
+    for (const batch of this.outboundRestoreBatches.values()) {
+      for (const chunk of batch.chunks) {
+        for (const sh of chunk) {
+          if (!byId.has(sh.id)) {
+            byId.set(sh.id, sh);
+          }
         }
       }
     }
-    return JSON.stringify(
+
+    const shapes = Array.from(byId.values());
+    const json = JSON.stringify(
       {
         version: BOARD_EXPORT_VERSION,
         format: BOARD_EXPORT_FORMAT,
@@ -655,6 +745,18 @@ export class CollabBoardEngine {
       null,
       2
     );
+    return {
+      json,
+      shapeCount: shapes.length,
+      expectedCount: shapes.length + missingCount,
+      missingCount,
+      complete: missingCount === 0,
+      exceedsImportLimit: utf8ByteLength(json) > MAX_BOARD_IMPORT_BYTES,
+    };
+  }
+
+  public exportOverflowJsonString(): string {
+    return this.exportOverflowPackage().json;
   }
 
   private emitRestoreBatchChunks(batch: OutboundRestoreBatch, indices?: number[], targetPeerId?: string): void {
@@ -787,8 +889,21 @@ export class CollabBoardEngine {
     }
     if (currentChunk.length > 0) chunks.push(currentChunk);
 
+    // M22-03 & M22-07 (v0.7.23): Partition connected peers by `shape_add_batch_v1` capability!
+    const batchCapablePeers: string[] = [];
+    const legacyPeers: string[] = [];
+    for (const pid of this.knownRemotePeers) {
+      if (this.transfer.peerSupportsShapeAddBatch(pid)) {
+        batchCapablePeers.push(pid);
+      } else {
+        legacyPeers.push(pid);
+      }
+    }
+
     const batchId = `rb_${this.nextOpId()}`;
     const now = this.nowFn();
+    const localCanClear = this.canPeerClearAllFn(this.localPeerId);
+
     const outBatch: OutboundRestoreBatch = {
       batchId,
       pageId: targetPage,
@@ -797,13 +912,76 @@ export class CollabBoardEngine {
       pageClearEpoch: pageWm.epoch,
       pageClearId: pageWm.clearId,
       chunks,
+      expectedPeers: new Set(batchCapablePeers),
       ackedPeers: new Set(),
+      failedPeers: new Map(),
+      legacyFallbackPeers: new Set(legacyPeers),
+      status: "pending",
+      errorNotified: false,
       createdAtMs: now,
       lastSentAtMs: now,
       retries: 0,
     };
-    this.outboundRestoreBatches.set(batchId, outBatch);
-    this.emitRestoreBatchChunks(outBatch);
+
+    // 1. Send `shape_add_batch` to capable peers (or broadcast if no remote peers have exchanged caps yet)
+    if (batchCapablePeers.length > 0 && legacyPeers.length === 0) {
+      this.outboundRestoreBatches.set(batchId, outBatch);
+      this.emitRestoreBatchChunks(outBatch);
+    } else if (batchCapablePeers.length > 0 && legacyPeers.length > 0) {
+      this.outboundRestoreBatches.set(batchId, outBatch);
+      for (const pid of batchCapablePeers) {
+        this.emitRestoreBatchChunks(outBatch, undefined, pid);
+      }
+    } else if (this.knownRemotePeers.size === 0) {
+      this.outboundRestoreBatches.set(batchId, outBatch);
+      this.emitRestoreBatchChunks(outBatch);
+    }
+
+    // 2. M22-07 (v0.7.23): Compatible fallback for legacy v0.7.20 peers that do NOT support `shape_add_batch_v1`!
+    if (legacyPeers.length > 0) {
+      const snap = this.exportSnapshot();
+      for (const legacyPid of legacyPeers) {
+        if (localCanClear) {
+          // Manager can deliver a full compatible `compact_v1` chunked snapshot directly to v0.7.20!
+          this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_shape_batch_fallback_snapshot");
+          this.transmitSnapshot(snap, { targetPeerId: legacyPid });
+        } else if (createdShapes.length <= 100) {
+          // Non-manager under 120 ops/s limit -> send compatible individual `shape_add` ops
+          this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_shape_batch_fallback_single_ops");
+          for (const sh of createdShapes) {
+            const singleOpId = this.nextOpId();
+            this.rememberOpId(singleOpId);
+            this.emitWire(
+              {
+                v: COLLAB_PROTOCOL_VERSION,
+                roomId: this.roomId,
+                targetId: this.targetId,
+                boardEpoch: this.state.clearWatermark.epoch,
+                boardClearId: this.state.clearWatermark.clearId,
+                pageClearEpoch: pageWm.epoch,
+                pageClearId: pageWm.clearId,
+                opId: singleOpId,
+                seq: this.seq,
+                kind: "shape_add",
+                shape: sh,
+              },
+              legacyPid
+            );
+          }
+        } else {
+          // Non-manager >100 shapes to legacy peer cannot be delivered without rate-limit drop -> alert explicitly!
+          outBatch.failedPeers.set(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
+          outBatch.status = "failed";
+          this.outboundRestoreBatches.set(batchId, outBatch);
+          this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
+          this.onSyncErrorFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore", false);
+        }
+      }
+      // Track legacy snapshot ACK if manager sent snapshot fallback and no capable peers are waiting
+      if (batchCapablePeers.length === 0 && localCanClear && !this.outboundRestoreBatches.has(batchId)) {
+        this.outboundRestoreBatches.set(batchId, outBatch);
+      }
+    }
 
     // Keep unsavedOverflow true if more overflow remains OR until batch ACK confirms shared restore!
     if (this.overflowArchiveById.size === 0 && this.overflowSpillSegments.length === 0) {
@@ -1047,8 +1225,27 @@ export class CollabBoardEngine {
     const laserRemoved = this.lasersByPeer.delete(peerId);
     this.peerRateWindow.delete(peerId);
     this.peerChunkRateWindow.delete(peerId);
+    this.knownRemotePeers.delete(peerId);
     this.transfer.handlePeerDisconnected(peerId);
-    if (laserRemoved) this.onChangeFn?.();
+    // M22-03 (v0.7.23): Remove departed peer from expected restore recipients; finalize if all remaining peers ACKed!
+    let batchChanged = false;
+    for (const [bid, out] of Array.from(this.outboundRestoreBatches.entries())) {
+      const removedExp = out.expectedPeers.delete(peerId);
+      const removedLeg = out.legacyFallbackPeers.delete(peerId);
+      if (removedExp || removedLeg) {
+        batchChanged = true;
+        if (
+          out.status === "pending" &&
+          out.failedPeers.size === 0 &&
+          out.legacyFallbackPeers.size === 0 &&
+          out.expectedPeers.size > 0 &&
+          Array.from(out.expectedPeers).every((pid) => out.ackedPeers.has(pid))
+        ) {
+          this.outboundRestoreBatches.delete(bid);
+        }
+      }
+    }
+    if (laserRemoved || batchChanged) this.onChangeFn?.();
   }
 
   public pruneExpiredTransfers(nowMs?: number): void {
@@ -1065,9 +1262,16 @@ export class CollabBoardEngine {
         this.incomingRestoreBatches.delete(k);
       }
     }
-    for (const [bid, out] of Array.from(this.outboundRestoreBatches.entries())) {
-      if (now - out.createdAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS * 4) {
-        this.outboundRestoreBatches.delete(bid);
+    // M22-03 (v0.7.23): NEVER silently drop an unacknowledged restore batch on timeout!
+    // Transition to `status: "failed"`, alert via `onSyncError`, and keep shapes recoverable for export!
+    for (const out of this.outboundRestoreBatches.values()) {
+      if (out.status === "pending" && now - out.createdAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS * 4) {
+        out.status = "failed";
+        if (!out.errorNotified) {
+          out.errorNotified = true;
+          this.onSyncErrorFn?.("*", "restore_batch_delivery_timeout", true);
+        }
+        this.onChangeFn?.();
       }
     }
   }
@@ -1134,13 +1338,35 @@ export class CollabBoardEngine {
         sent += 1;
       }
     }
-    // M20-04 (v0.7.21): Bounded retry for unacknowledged restore batches
+    // M20-04 & M22-03 (v0.7.23): Bounded per-peer retry for unacknowledged restore batches!
     for (const batch of Array.from(this.outboundRestoreBatches.values())) {
-      if (batch.ackedPeers.size === 0 && batch.retries < 3 && now - batch.lastSentAtMs >= 3000) {
+      if (batch.status !== "pending") continue;
+      const unackedExpected = Array.from(batch.expectedPeers).filter((pid) => !batch.ackedPeers.has(pid));
+      const needsRetry =
+        (batch.expectedPeers.size > 0 && unackedExpected.length > 0) ||
+        (batch.expectedPeers.size === 0 && batch.legacyFallbackPeers.size === 0 && batch.ackedPeers.size === 0);
+      if (!needsRetry) continue;
+      if (now - batch.lastSentAtMs < 3000) continue;
+
+      if (batch.retries < 3) {
         batch.retries += 1;
         batch.lastSentAtMs = now;
-        this.emitRestoreBatchChunks(batch);
+        if (unackedExpected.length > 0) {
+          for (const pid of unackedExpected) {
+            this.emitRestoreBatchChunks(batch, undefined, pid);
+          }
+        } else {
+          this.emitRestoreBatchChunks(batch);
+        }
         sent += 1;
+      } else {
+        // Exhausted all 3 retries without completion -> mark failed, fire onSyncError, preserve recovery shapes!
+        batch.status = "failed";
+        if (!batch.errorNotified) {
+          batch.errorNotified = true;
+          this.onSyncErrorFn?.(unackedExpected[0] ?? "*", "restore_batch_delivery_failed", true);
+        }
+        this.onChangeFn?.();
       }
     }
     return sent;
@@ -1211,6 +1437,7 @@ export class CollabBoardEngine {
         kind: "collab_hello",
         capVersion: COLLAB_CAPABILITY_VERSION,
         encodings: SUPPORTED_ENCODINGS,
+        features: SUPPORTED_FEATURES,
       },
       targetPeerId
     );
@@ -1961,6 +2188,7 @@ export class CollabBoardEngine {
         syncRequestId,
         capVersion: COLLAB_CAPABILITY_VERSION,
         encodings: SUPPORTED_ENCODINGS,
+        features: SUPPORTED_FEATURES,
       },
       targetPeerId
     );
@@ -2510,11 +2738,12 @@ export class CollabBoardEngine {
       return false;
     }
 
+    this.knownRemotePeers.add(fromPeerId);
     const authz = this.getPeerAuthz(fromPeerId);
 
     if (msg.kind === "collab_hello") {
       if (typeof msg.capVersion === "number" && Array.isArray(msg.encodings)) {
-        this.transfer.recordPeerCapabilities(fromPeerId, msg.capVersion, msg.encodings);
+        this.transfer.recordPeerCapabilities(fromPeerId, msg.capVersion, msg.encodings, msg.features);
       }
       return true;
     }
@@ -2541,9 +2770,9 @@ export class CollabBoardEngine {
 
     if (msg.kind === "snapshot_request") {
       if (typeof msg.capVersion === "number" && Array.isArray(msg.encodings)) {
-        this.transfer.recordPeerCapabilities(fromPeerId, msg.capVersion, msg.encodings);
+        this.transfer.recordPeerCapabilities(fromPeerId, msg.capVersion, msg.encodings, msg.features);
       } else {
-        this.transfer.recordPeerCapabilities(fromPeerId, 1, ["json"]);
+        this.transfer.recordPeerCapabilities(fromPeerId, 1, ["json"], []);
       }
       if (!this.canPeerAnnotateFn(this.localPeerId) && !this.canPeerClearAllFn(this.localPeerId)) {
         return true;
@@ -2567,9 +2796,33 @@ export class CollabBoardEngine {
     if (msg.kind === "shape_batch_ack") {
       const outBatch = this.outboundRestoreBatches.get(msg.batchId);
       if (!outBatch) return true;
+      if (msg.rejected) {
+        // M22-02 (v0.7.23): Receiver hit shape limit or validation failure -> do NOT mark complete; alert & resync!
+        const reason = msg.reason ?? "restore_batch_rejected";
+        outBatch.failedPeers.set(fromPeerId, reason);
+        outBatch.status = "failed";
+        if (!outBatch.errorNotified) {
+          outBatch.errorNotified = true;
+          this.onSyncErrorFn?.(fromPeerId, reason, false);
+        }
+        if (reason === "receiver_shape_limit_overflow") {
+          this.requestSnapshotSync(fromPeerId);
+        }
+        this.onChangeFn?.();
+        return true;
+      }
       if (msg.complete) {
         outBatch.ackedPeers.add(fromPeerId);
-        this.outboundRestoreBatches.delete(msg.batchId);
+        // M22-03 (v0.7.23): Only delete batch once ALL expected & legacy peers have confirmed completion!
+        const allExpectedAcked =
+          outBatch.expectedPeers.size === 0 ||
+          Array.from(outBatch.expectedPeers).every((pid) => outBatch.ackedPeers.has(pid));
+        const allLegacyAcked =
+          outBatch.legacyFallbackPeers.size === 0 ||
+          Array.from(outBatch.legacyFallbackPeers).every((pid) => outBatch.ackedPeers.has(pid));
+        if (allExpectedAcked && allLegacyAcked && outBatch.failedPeers.size === 0) {
+          this.outboundRestoreBatches.delete(msg.batchId);
+        }
         this.onChangeFn?.();
         return true;
       }
@@ -2585,6 +2838,19 @@ export class CollabBoardEngine {
       if (!outTx) return true;
       if (msg.complete) {
         this.transfer.recordOutboundAck(msg.transferId, fromPeerId);
+        for (const [bid, outBatch] of Array.from(this.outboundRestoreBatches.entries())) {
+          if (outBatch.legacyFallbackPeers.has(fromPeerId)) {
+            outBatch.ackedPeers.add(fromPeerId);
+            const allExpectedAcked =
+              outBatch.expectedPeers.size === 0 ||
+              Array.from(outBatch.expectedPeers).every((pid) => outBatch.ackedPeers.has(pid));
+            const allLegacyAcked = Array.from(outBatch.legacyFallbackPeers).every((pid) => outBatch.ackedPeers.has(pid));
+            if (allExpectedAcked && allLegacyAcked && outBatch.failedPeers.size === 0) {
+              this.outboundRestoreBatches.delete(bid);
+              this.onChangeFn?.();
+            }
+          }
+        }
         return true;
       }
       if (msg.rejected) {
@@ -2832,11 +3098,18 @@ export class CollabBoardEngine {
         return false;
       }
       const validPageIds = new Set(this.state.pages.map((p) => p.id));
+      const working = new Map<string, BoardShapeItem>(this.state.shapesById);
       let insertedAny = false;
+      let unhandledInChunk = 0;
+
+      // M22-02 (v0.7.23): NEVER truncate early at MAX_OPS_PER_BOARD!
+      // Stage ALL valid incoming shapes, run symmetric `reconcileShapesConvergent`, and archive ALL displaced/excess shapes!
       for (const rawSh of msg.shapes) {
-        if (this.state.shapeOrder.length >= MAX_OPS_PER_BOARD) break;
         const sh = sanitizeShape(rawSh, fromPeerId);
-        if (!sh) continue;
+        if (!sh) {
+          unhandledInChunk += 1;
+          continue;
+        }
         sh.deleted = false;
         sh.deletedByPeerId = undefined;
         sh.lastModifiedByPeerId = fromPeerId;
@@ -2855,22 +3128,29 @@ export class CollabBoardEngine {
             validPageIds
           )
         ) {
+          unhandledInChunk += 1;
           continue;
         }
-        if (this.state.shapesById.has(sh.id)) continue;
-        this.state.shapesById.set(sh.id, sh);
+        if (working.has(sh.id)) continue;
+        working.set(sh.id, sh);
         insertedAny = true;
       }
+
+      let archivedInChunk = 0;
       if (insertedAny) {
         const ordered = reconcileShapesConvergent({
-          shapesMap: this.state.shapesById,
+          shapesMap: working,
           maxOps: MAX_OPS_PER_BOARD,
         });
         this.state.shapesById = ordered.shapesById;
         this.state.shapeOrder = ordered.shapeOrder;
+        if (ordered.overflowShapes.length > 0) {
+          archivedInChunk = ordered.overflowShapes.length;
+          this.archiveOverflowShapes(ordered.overflowShapes);
+        }
         this.onChangeFn?.();
       }
-      // Track incoming batch indices & emit completion ACK!
+
       const bKey = `${fromPeerId}:${msg.batchId}`;
       let inc = this.incomingRestoreBatches.get(bKey);
       if (!inc) {
@@ -2879,30 +3159,74 @@ export class CollabBoardEngine {
           fromPeerId,
           totalBatches: Math.max(1, Math.floor(msg.totalBatches)),
           receivedIndices: new Set(),
+          archivedOverflowCount: 0,
+          unhandledShapeCount: 0,
           lastActivityAtMs: now,
         };
         this.incomingRestoreBatches.set(bKey, inc);
       }
       inc.receivedIndices.add(Math.floor(msg.batchIndex));
+      inc.archivedOverflowCount += archivedInChunk;
+      inc.unhandledShapeCount += unhandledInChunk;
       inc.lastActivityAtMs = now;
+
       if (inc.receivedIndices.size >= inc.totalBatches) {
         this.incomingRestoreBatches.delete(bKey);
         const ackOpId = this.nextOpId();
         this.rememberOpId(ackOpId);
-        this.emitWire(
-          {
-            v: COLLAB_PROTOCOL_VERSION,
-            roomId: this.roomId,
-            targetId: this.targetId,
-            boardEpoch: this.state.clearWatermark.epoch,
-            opId: ackOpId,
-            seq: this.seq,
-            kind: "shape_batch_ack",
-            batchId: msg.batchId,
-            complete: true,
-          },
-          fromPeerId
-        );
+        // M22-02 (v0.7.23): Only send clean `complete: true` when ALL shapes fit cleanly with zero overflow or rejections!
+        if (inc.unhandledShapeCount > 0) {
+          this.emitWire(
+            {
+              v: COLLAB_PROTOCOL_VERSION,
+              roomId: this.roomId,
+              targetId: this.targetId,
+              boardEpoch: this.state.clearWatermark.epoch,
+              opId: ackOpId,
+              seq: this.seq,
+              kind: "shape_batch_ack",
+              batchId: msg.batchId,
+              complete: false,
+              rejected: true,
+              reason: "batch_shapes_rejected",
+              archivedOverflowCount: inc.archivedOverflowCount,
+            },
+            fromPeerId
+          );
+        } else if (inc.archivedOverflowCount > 0) {
+          this.emitWire(
+            {
+              v: COLLAB_PROTOCOL_VERSION,
+              roomId: this.roomId,
+              targetId: this.targetId,
+              boardEpoch: this.state.clearWatermark.epoch,
+              opId: ackOpId,
+              seq: this.seq,
+              kind: "shape_batch_ack",
+              batchId: msg.batchId,
+              complete: false,
+              rejected: true,
+              reason: "receiver_shape_limit_overflow",
+              archivedOverflowCount: inc.archivedOverflowCount,
+            },
+            fromPeerId
+          );
+        } else {
+          this.emitWire(
+            {
+              v: COLLAB_PROTOCOL_VERSION,
+              roomId: this.roomId,
+              targetId: this.targetId,
+              boardEpoch: this.state.clearWatermark.epoch,
+              opId: ackOpId,
+              seq: this.seq,
+              kind: "shape_batch_ack",
+              batchId: msg.batchId,
+              complete: true,
+            },
+            fromPeerId
+          );
+        }
       }
       return true;
     }

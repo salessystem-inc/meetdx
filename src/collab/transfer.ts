@@ -8,6 +8,7 @@ import {
   SNAPSHOT_TRANSFER_TIMEOUT_MS,
   type BoardShapeItem,
   type CollabBoardSnapshot,
+  type CollabFeatureFlag,
   type CollabPeerCapabilities,
   type NormalizedPoint,
   type SnapshotWireEncoding,
@@ -337,15 +338,35 @@ export class CollabTransferManager {
   private peerCapabilities = new Map<string, CollabPeerCapabilities>();
   private pendingResyncByPeer = new Map<string, PendingResyncSchedule>();
 
-  public recordPeerCapabilities(peerId: string, capVersion: number, encodings: SnapshotWireEncoding[]): void {
+  public recordPeerCapabilities(
+    peerId: string,
+    capVersion: number,
+    encodings: SnapshotWireEncoding[],
+    features?: CollabFeatureFlag[]
+  ): void {
     const cleanEncodings: SnapshotWireEncoding[] = encodings.filter(
       (e): e is SnapshotWireEncoding => e === "json" || e === "compact_v1"
     );
     if (cleanEncodings.length === 0) cleanEncodings.push("json");
+    const ver = Math.max(1, Math.floor(capVersion));
+    const cleanFeatures: CollabFeatureFlag[] = Array.isArray(features)
+      ? features.filter((f): f is CollabFeatureFlag => f === "shape_add_batch_v1")
+      : [];
+    if (ver >= 3 && !cleanFeatures.includes("shape_add_batch_v1")) {
+      cleanFeatures.push("shape_add_batch_v1");
+    }
     this.peerCapabilities.set(peerId, {
-      capVersion: Math.max(1, Math.floor(capVersion)),
+      capVersion: ver,
       encodings: cleanEncodings,
+      features: cleanFeatures,
     });
+  }
+
+  /** M22-07 (v0.7.23): Checks whether `peerId` explicitly supports `shape_add_batch` (capVersion >= 3 / feature flag) */
+  public peerSupportsShapeAddBatch(peerId: string): boolean {
+    const caps = this.peerCapabilities.get(peerId);
+    if (!caps) return false;
+    return caps.capVersion >= 3 || caps.features.includes("shape_add_batch_v1");
   }
 
   public peerSupportsCompactEncoding(peerId: string | undefined): boolean {

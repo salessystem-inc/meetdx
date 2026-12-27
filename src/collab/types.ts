@@ -1,7 +1,7 @@
 import type { CertifiedManagerReceipt } from "./proof";
 
 export const COLLAB_PROTOCOL_VERSION = 1;
-export const COLLAB_CAPABILITY_VERSION = 2;
+export const COLLAB_CAPABILITY_VERSION = 3;
 export const BOARD_EXPORT_FORMAT = "meetdx-board-json";
 export const BOARD_EXPORT_VERSION = 1;
 export const MAX_BOARD_IMPORT_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -17,6 +17,7 @@ export const MAX_PAGES_PER_WHITEBOARD = 20;
 export const MAX_ORIGIN_PROOF_CHARS = 256;
 
 export type SnapshotWireEncoding = "json" | "compact_v1";
+export type CollabFeatureFlag = "shape_add_batch_v1";
 
 export type DrawingTool =
   | "pen"
@@ -126,6 +127,7 @@ export interface CollabBoardSnapshot {
 export interface CollabPeerCapabilities {
   capVersion: number;
   encodings: SnapshotWireEncoding[];
+  features: CollabFeatureFlag[];
 }
 
 export type CollabWireMessage =
@@ -139,6 +141,7 @@ export type CollabWireMessage =
       kind: "collab_hello";
       capVersion: number;
       encodings: SnapshotWireEncoding[];
+      features?: CollabFeatureFlag[];
     }
   | {
       v: typeof COLLAB_PROTOCOL_VERSION;
@@ -179,6 +182,9 @@ export type CollabWireMessage =
       kind: "shape_batch_ack";
       batchId: string;
       complete: boolean;
+      rejected?: boolean;
+      reason?: string;
+      archivedOverflowCount?: number;
       missingIndices?: number[];
     }
   | {
@@ -290,6 +296,7 @@ export type CollabWireMessage =
       syncRequestId?: string;
       capVersion?: number;
       encodings?: SnapshotWireEncoding[];
+      features?: CollabFeatureFlag[];
     }
   | {
       v: typeof COLLAB_PROTOCOL_VERSION;

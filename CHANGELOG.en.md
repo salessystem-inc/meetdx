@@ -4,6 +4,21 @@
 
 # Changelog
 
+## v0.7.23 (2026-12-28)
+**v0.7.23 Collaboration Vault & Mixed-Version Compatibility** — Resolved all **7 P2 findings (M22-01 through M22-07)** plus concurrent receipt backfill cursor safety, >2 MiB overflow export warnings, and PowerShell release-notes escaping.
+
+### P2 Fixes
+- **M22-01 Propagate storage write failures & verify overflow export integrity (`App.tsx`, `collabBoardEngine.ts`, `CollaborationOverlay.tsx`, `messages.ts`)**: `writeSegment()` returns `boolean` with read-back check so quota errors retain `inlineCompact`; `exportOverflowPackage()` blocks marking incomplete exports as saved.
+- **M22-02 Archive displaced/excess shapes on receiver cap & send honest `shape_batch_ack` (`types.ts`, `collabBoardEngine.ts`)**: Merged all incoming batch shapes via `reconcileShapesConvergent()`, archived all overflow, and returned `complete: false, rejected: true, reason: "receiver_shape_limit_overflow"` on cap overflow.
+- **M22-03 Per-recipient restore ACK tracking & explicit timeout failure state (`collabBoardEngine.ts`, `App.tsx`)**: Tracked `expectedPeers` per batch and kept failed/timed-out batches exportable with `onSyncError`.
+- **M22-04 Always merge remaining overflow + unacked/failed restored shapes in `exportOverflowPackage()` (`collabBoardEngine.ts`)**.
+- **M22-05 Preserve unsaved whiteboard & screen overflow in `cleanupCallResources()` & expose recovery banner in Lobby and Waiting Room (`App.tsx`)**.
+- **M22-06 Remove `.slice(-7)` cap on detached screen-share archives (`collabSessionHelpers.ts`, `App.tsx`)**.
+- **M22-07 Bump `COLLAB_CAPABILITY_VERSION = 3` (`shape_add_batch_v1`) with compatible snapshot fallback / upgrade notice for legacy v0.7.20 peers (`types.ts`, `transfer.ts`, `collabBoardEngine.ts`)**.
+
+### Additional Improvements & Tests (457 Representative-OS Tests / +7)
+- Fixed concurrent tail cursor jump in `CollabReceiptBackfillTracker`, added >2 MiB archived JSON export warnings, fixed PowerShell `.\` escaping in `scripts/generate-release-notes.mjs`, and added 7 dedicated Vitest regression tests (Vitest 314, PHP 77, Tauri 40, Core 7, E2E 19).
+
 ## v0.7.22 (2026-12-28)
 - **Clear step-1 completion ACK queue before Peer C sync in M20-05 test (`src/collab/collaboration.test.ts`)**: Added `wireA.length = 0` before `engA.requestSnapshotSync("peer-c")` so Peer C receives the `snapshot_request` rather than Peer B's prior `snapshot_ack`.
 

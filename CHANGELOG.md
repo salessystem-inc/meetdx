@@ -4,6 +4,23 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.23 (2026-12-28)
+**v0.7.23 Collaboration Vault & Mixed-Version Compatibility** — v0.7.22 徹底レビューで特定された **P2 全 7 件（M22-01〜M22-07）** および補足指摘（履歴同時追記カーソル・退避 JSON 2 MiB 警告・PowerShell リリースノート表記）を一括修正しました。
+
+### P2（重要）修正
+- **M22-01 保存容量不足時の退避欠損・誤保存成功を修正 (`src/App.tsx`, `src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`, `src/i18n/messages.ts`)**: `OverflowStorageAdapter.writeSegment()` が成否 `boolean` を返すよう改修し、実 App の `sessionStorage.setItem()` 例外や読戻し不一致時は `inlineCompact` を必ず保持。さらに `exportOverflowPackage()` で全セグメント可読性を検証し、欠損検出時は `markOverflowExported()` を実行せず `collabExportOverflowIncomplete` エラーを表示。
+- **M22-02 受信側図形上限時の全件退避＆正直な復元 ACK (`src/collab/types.ts`, `src/collab/collabBoardEngine.ts`)**: `shape_add_batch` 受信時の 2,000 件早期打ち切りを廃止し、全図形を `reconcileShapesConvergent()` で統合して超過・押し出し分をすべて退避アーカイブへ保全。上限超過・拒否が発生した場合は `complete: false, rejected: true, reason: "receiver_shape_limit_overflow"` を返して送信側へ再同期と保護維持を通知。
+- **M22-03 参加者別復元 ACK 管理＆タイムアウト時の保護維持 (`src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: `OutboundRestoreBatch` に接続中受信者集合 `expectedPeers` を導入し、最初の 1 人の ACK で他参加者向け再送データを削除しないよう修正。また全再送失敗・60 秒超過時も無通知削除せず `status: "failed"`・`onSyncError` 発火・回収用 JSON 保護を維持。
+- **M22-04 一部復元後の救済 JSON に未 ACK 復元分を常時合成 (`src/collab/collabBoardEngine.ts`)**: `exportOverflowPackage()` の `shapes.length === 0` 条件を撤廃し、残存退避と未 ACK／失敗復元分を常に重複排除合成。
+- **M22-05 会議終了・強制退室・待機室移動時の未保存退避引継ぎ＆ロビー／待機室回収 UI (`src/App.tsx`)**: `cleanupCallResources()` がホワイトボードおよび全画面共有エンジンの参照を破棄する前に未保存退避を同期保全し（明示破棄同意時を除く）、ロビー・待機室・通話中の全画面に回収バナーを表示。
+- **M22-06 終了画面共有の 9 件目以降による先頭未保存データの自動切捨てを廃止 (`src/collab/collabSessionHelpers.ts`, `src/App.tsx`)**: `.slice(-7)` を撤廃して `appendDetachedOverflowArchive()` による無損失追加＋個別ストレージキー保存へ変更。
+- **M22-07 v0.7.20 旧版混在時の能力交渉＆互換フォールバック (`src/collab/types.ts`, `src/collab/transfer.ts`, `src/collab/collabBoardEngine.ts`)**: `COLLAB_CAPABILITY_VERSION = 3` と `features: ["shape_add_batch_v1"]` を導入し、未対応の旧版参加者へは互換スナップショット同期（管理者の場合）または明示的な更新警告へ自動切替。
+
+### 補足改善・自動テスト拡充（代表 OS 計 457 件 / +7 件）
+- **履歴同時追記カーソル修正 (`src/collab/collabSessionHelpers.ts`)**: `CollabReceiptBackfillTracker` が遅延最終ページ受領時に確認済み `nextAfterSeq` を超えて `contiguousSeq` を進めないよう修正し、同時追記された中間履歴も欠損なく補完。
+- **退避 JSON 2 MiB 超過警告 (`src/components/CollaborationOverlay.tsx`, `src/App.tsx`)** および **PowerShell 検証コマンドのエスケープ修正 (`scripts/generate-release-notes.mjs`)** を反映。
+- **Vitest ユニットテスト 314 件（+7 件）**: M22-01〜M22-07 および履歴同時追記カーソルの固定回帰テストを追加（既存 307 単体・77 PHP・40 Tauri・7 Core・19 E2E をすべて維持）。
+
 ## v0.7.22 (2026-12-28)
 - **M20-05 テストのステップ間送信キュークリア修正 (`src/collab/collaboration.test.ts`)**: Peer B との同期完了時に `wireA` へ積まれた完了 ACK（`snapshot_ack`）を `wireA.length = 0` でクリアしてから Peer C へ `requestSnapshotSync("peer-c")` を配送するよう修正。
 

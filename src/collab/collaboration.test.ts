@@ -11,6 +11,8 @@ import {
 import {
   CollabReceiptBackfillTracker,
   ScreenShareRegistrationController,
+  appendDetachedOverflowArchive,
+  resolveDetachedOverflowJson,
 } from "./collabSessionHelpers";
 import {
   CollabBoardEngine,
@@ -3704,6 +3706,9 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
     expect(engA.getTotalOverflowCount()).toBe(300);
 
+    // Exchange capability hellos so A & B advertise v0.7.23 shape_add_batch_v1
+    engB.sendCapabilitiesHello("peer-a");
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
     // Clear both boards to free slots
     engA.clearBoard();
     for (const m of wireA.splice(0)) engB.applyRemotePayload("peer-a", m);
@@ -3859,5 +3864,521 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(okRecover).toBe(true);
     expect(failCount).toBe(4);
     expect(ctrl.registrationStatus).toBe("registered");
+  });
+  it("M22-01 (v0.7.23): QuotaExceededError in storage adapter retains inline backup so ALL 4,000 overflow shapes export intact, and unreadable external segment returns complete=false", () => {
+    let writeFailCount = 0;
+    const quotaFailingAdapter = {
+      writeSegment: () => {
+        writeFailCount += 1;
+        return false; // Mirrors App.tsx catching QuotaExceededError!
+      },
+      readSegment: () => null,
+      deleteSegment: () => {},
+    };
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const wireC: string[] = [];
+    const mk = (id: string, q: string[], withStorage = false) =>
+      new CollabBoardEngine({
+        roomId: "r-m2201",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: () => false,
+        ...(withStorage ? { overflowStorage: quotaFailingAdapter } : {}),
+        onBroadcast: (w) => { q.push(w); return true; },
+      });
+
+    const engA = mk("peer-a", wireA, true);
+    const engB = mk("peer-b", wireB);
+    const engC = mk("peer-c", wireC);
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.4, y: 0.4 }, { x: 0.5, y: 0.5 }] });
+      engC.addLocalShape({ tool: "line", color: "#16a34a", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+    wireC.length = 0;
+
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+    wireA.length = 0;
+    engA.requestSnapshotSync("peer-c");
+    engC.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireC.splice(0)) engA.applyRemotePayload("peer-c", m);
+
+    expect(writeFailCount).toBeGreaterThanOrEqual(1);
+    const pkg = engA.exportOverflowPackage();
+    expect(pkg.complete).toBe(true);
+    expect(pkg.missingCount).toBe(0);
+    expect(pkg.shapeCount).toBe(4000);
+    expect(engA.getTotalOverflowCount()).toBe(4000);
+    const parsed = JSON.parse(pkg.json) as { shapes: unknown[] };
+    expect(parsed.shapes).toHaveLength(4000);
+
+    // Part 2: If an external store succeeds on write, then later gets externally wiped -> exportOverflowPackage reports complete=false & missingCount=2000!
+    const volatileStore = new Map<string, string>();
+    const engD = new CollabBoardEngine({
+      roomId: "r-m2201-wipe",
+      targetId: "whiteboard",
+      localPeerId: "peer-d",
+      localDisplayName: "D",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false,
+      overflowStorage: {
+        writeSegment: (k, v) => { volatileStore.set(k, v); return true; },
+        readSegment: (k) => volatileStore.get(k) ?? null,
+        deleteSegment: (k) => { volatileStore.delete(k); },
+      },
+      onBroadcast: (w) => { wireA.push(w); return true; },
+    });
+    for (let i = 0; i < 2000; i += 1) {
+      engD.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    wireA.length = 0;
+    engD.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-d", wireA.shift()!);
+    for (const m of wireB.splice(0)) engD.applyRemotePayload("peer-b", m);
+    wireA.length = 0;
+    engD.requestSnapshotSync("peer-c");
+    engC.applyRemotePayload("peer-d", wireA.shift()!);
+    for (const m of wireC.splice(0)) engD.applyRemotePayload("peer-c", m);
+    expect(volatileStore.size).toBeGreaterThanOrEqual(1);
+
+    // Simulate browser externally wiping sessionStorage before user clicks Save
+    volatileStore.clear();
+    const brokenPkg = engD.exportOverflowPackage();
+    expect(brokenPkg.complete).toBe(false);
+    expect(brokenPkg.missingCount).toBe(2000);
+  });
+
+  it("M22-02 (v0.7.23): receiver at 1,990 shapes receiving 300 restored shapes archives ALL 290 excess/displaced shapes (0 lost) and rejects clean completion ACK", () => {
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const errorsA: Array<{ peerId: string; reason: string }> = [];
+
+    const engA = new CollabBoardEngine({
+      roomId: "r-m2202",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireA.push(w); return true; },
+      onSyncError: (peerId, reason) => errorsA.push({ peerId, reason }),
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-m2202",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireB.push(w); return true; },
+    });
+
+    // Build 300 overflow shapes on A, then clear A so A is at 0 active + 300 archive
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+    engA.clearBoard();
+    for (const m of wireA.splice(0)) engB.applyRemotePayload("peer-a", m);
+    engB.sendCapabilitiesHello("peer-a");
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+
+    // Now B concurrently draws 1,990 shapes locally (not yet delivered to A!)
+    const bOrigIds = new Set<string>();
+    for (let i = 0; i < 1990; i += 1) {
+      bOrigIds.add(engB.addLocalShape({ tool: "line", color: "#16a34a", width: 0.004, opacity: 1, points: [{ x: 0.3, y: 0.3 }, { x: 0.4, y: 0.4 }] })!.id);
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+
+    // A restores 300 shapes -> deliver all restore messages to B
+    const res = engA.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(res.restoredCount).toBe(300);
+    const aRestoredIds = new Set(engA.getAllShapes().map((s) => s.id));
+    expect(aRestoredIds.size).toBe(300);
+
+    for (const m of wireA.splice(0)) engB.applyRemotePayload("peer-a", m);
+
+    // B MUST hold 2,000 active + 290 archived = ALL 2,290 shapes intact (0 lost!)
+    expect(engB.getAllShapes()).toHaveLength(2000);
+    expect(engB.getTotalOverflowCount()).toBe(290);
+    expect(engB.hasUnsavedOverflow).toBe(true);
+    const allPreservedOnB = new Set<string>([
+      ...engB.getAllShapes().map((s) => s.id),
+      ...engB.getOverflowShapes().map((s) => s.id),
+    ]);
+    expect(allPreservedOnB.size).toBe(2290);
+    for (const id of bOrigIds) expect(allPreservedOnB.has(id)).toBe(true);
+    for (const id of aRestoredIds) expect(allPreservedOnB.has(id)).toBe(true);
+
+    // B's ACK MUST NOT be clean `complete: true`; it must report `rejected: true, reason: "receiver_shape_limit_overflow"`!
+    const ackObj = JSON.parse(wireB[0]) as { kind: string; complete: boolean; rejected?: boolean; reason?: string };
+    expect(ackObj.kind).toBe("shape_batch_ack");
+    expect(ackObj.complete).toBe(false);
+    expect(ackObj.rejected).toBe(true);
+    expect(ackObj.reason).toBe("receiver_shape_limit_overflow");
+
+    // When A receives B's rejection ACK -> A keeps recovery protection (`hasUnsavedOverflow === true`) & reports error!
+    engA.applyRemotePayload("peer-b", wireB.shift()!);
+    expect(engA.hasUnsavedOverflow).toBe(true);
+    expect(errorsA.some((e) => e.reason === "receiver_shape_limit_overflow")).toBe(true);
+  });
+
+  it("M22-03 (v0.7.23): 3-peer restore retains batch after Peer B ACKs so Peer C recovers missing batch #5, and 60s full-delivery failure keeps recovery data & fires onSyncError", () => {
+    const outbox: Array<{ from: string; target?: string; raw: string }> = [];
+    const errorsA: Array<{ peerId: string; reason: string }> = [];
+    let simNow = 10_000;
+
+    const mk = (id: string, isA = false) =>
+      new CollabBoardEngine({
+        roomId: "r-m2203",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: () => true,
+        onBroadcast: (raw, target) => {
+          outbox.push({ from: id, target, raw });
+          return true;
+        },
+        ...(isA ? { onSyncError: (peerId, reason) => errorsA.push({ peerId, reason }) } : {}),
+        now: () => simNow,
+      });
+
+    const engA = mk("peer-a", true);
+    const engB = mk("peer-b");
+    const engC = mk("peer-c");
+    const peers = { "peer-a": engA, "peer-b": engB, "peer-c": engC } as const;
+
+    // Exchange hellos across all 3 peers
+    for (const id of ["peer-a", "peer-b", "peer-c"] as const) peers[id].sendCapabilitiesHello();
+    while (outbox.length > 0) {
+      const m = outbox.shift()!;
+      for (const pid of ["peer-a", "peer-b", "peer-c"] as const) {
+        if (pid === m.from) continue;
+        if (m.target && m.target !== pid) continue;
+        peers[pid].applyRemotePayload(m.from, m.raw);
+      }
+    }
+
+    // Populate 300 overflow shapes on A
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    outbox.length = 0;
+    engA.requestSnapshotSync("peer-b");
+    while (outbox.length > 0) {
+      const m = outbox.shift()!;
+      if (m.from === "peer-a") engB.applyRemotePayload("peer-a", m.raw);
+      else if (m.from === "peer-b") engA.applyRemotePayload("peer-b", m.raw);
+    }
+    engA.clearBoard();
+    for (const m of outbox.splice(0)) {
+      engB.applyRemotePayload("peer-a", m.raw);
+      engC.applyRemotePayload("peer-a", m.raw);
+    }
+
+    // Restore 300 shapes: deliver ALL batches to B, omit ONLY batchIndex === 5 for C!
+    const res = engA.restoreOverflowShapesToNewPage();
+    expect(res.restoredCount).toBe(300);
+    for (const m of outbox.splice(0)) {
+      const parsed = JSON.parse(m.raw) as { kind: string; batchIndex?: number };
+      engB.applyRemotePayload("peer-a", m.raw);
+      if (!(parsed.kind === "shape_add_batch" && parsed.batchIndex === 5)) {
+        engC.applyRemotePayload("peer-a", m.raw);
+      }
+    }
+    expect(engB.getAllShapes()).toHaveLength(300);
+    expect(engC.getAllShapes()).toHaveLength(275);
+
+    // Deliver B's completion ACK to A -> A MUST keep batch alive because C has NOT ACKed yet!
+    for (const m of outbox.splice(0)) {
+      if (m.from === "peer-b") engA.applyRemotePayload("peer-b", m.raw);
+    }
+    expect(engA.pendingRestoreBatchCount).toBe(1);
+    expect(engA.hasUnsavedOverflow).toBe(true);
+
+    // Now C requests missing batch #5 -> A resends ONLY batch #5 -> C reaches 300/300 & ACKs -> A clears batch!
+    expect(engC.requestMissingSnapshotChunks()).toBe(1);
+    while (outbox.length > 0) {
+      const m = outbox.shift()!;
+      for (const pid of ["peer-a", "peer-b", "peer-c"] as const) {
+        if (pid === m.from) continue;
+        if (m.target && m.target !== pid) continue;
+        peers[pid].applyRemotePayload(m.from, m.raw);
+      }
+    }
+    expect(engC.getAllShapes()).toHaveLength(300);
+    expect(engA.pendingRestoreBatchCount).toBe(0);
+    expect(engA.hasUnsavedOverflow).toBe(false);
+
+    // Part 2: All-delivery failure + 60s expiry -> transitions to failed, keeps recovery shapes & fires onSyncError!
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    outbox.length = 0;
+    engA.requestSnapshotSync("peer-b");
+    while (outbox.length > 0) {
+      const m = outbox.shift()!;
+      if (m.from === "peer-a") engB.applyRemotePayload("peer-a", m.raw);
+      else if (m.from === "peer-b") engA.applyRemotePayload("peer-b", m.raw);
+    }
+    engA.clearBoard();
+    outbox.length = 0;
+    engA.restoreOverflowShapesToNewPage();
+    outbox.length = 0; // Drop ALL initial sends!
+
+    // Advance 3 retries + 60+ seconds
+    for (let r = 0; r < 4; r += 1) {
+      simNow += 4000;
+      engA.processPendingSyncRecoveries(simNow);
+      outbox.length = 0;
+    }
+    simNow += 70_000;
+    engA.pruneExpiredTransfers(simNow);
+
+    expect(engA.pendingRestoreBatchCount).toBe(0);
+    expect(engA.failedRestoreBatchCount).toBe(1);
+    expect(engA.hasUnsavedOverflow).toBe(true);
+    expect(errorsA.length).toBeGreaterThanOrEqual(1);
+    const expPkg = engA.exportOverflowPackage();
+    expect(expPkg.complete).toBe(true);
+    expect(expPkg.shapeCount).toBe(300);
+  });
+
+  it("M22-04 (v0.7.23): partial restore (100 of 300) still unacknowledged exports ALL 300 shapes (200 remaining + 100 unacked) in exportOverflowJsonString", () => {
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const engA = new CollabBoardEngine({
+      roomId: "r-m2204",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireA.push(w); return true; },
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-m2204",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireB.push(w); return true; },
+    });
+
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+    expect(engA.getTotalOverflowCount()).toBe(300);
+
+    // Clear board, then draw 1,900 shapes so only 100 free slots remain
+    engA.clearBoard();
+    for (let i = 0; i < 1900; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#16a34a", width: 0.004, opacity: 1, points: [{ x: 0.2, y: 0.2 }, { x: 0.3, y: 0.3 }] });
+    }
+    wireA.length = 0;
+
+    // Restore 100 shapes (200 remain in archive, 100 are unacked in outboundRestoreBatches!)
+    const res = engA.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(res.restoredCount).toBe(100);
+    expect(engA.getTotalOverflowCount()).toBe(200);
+    expect(engA.pendingRestoreBatchCount).toBe(1);
+
+    // Recovery JSON MUST include ALL 300 shapes (200 remaining + 100 unacked)!
+    const pkg = engA.exportOverflowPackage();
+    expect(pkg.complete).toBe(true);
+    expect(pkg.shapeCount).toBe(300);
+    const parsed = JSON.parse(engA.exportOverflowJsonString()) as { shapes: unknown[] };
+    expect(parsed.shapes).toHaveLength(300);
+  });
+
+  it("M22-06 (v0.7.23): appendDetachedOverflowArchive retains ALL 12 unsaved screen-share archives without ever dropping share #1", () => {
+    let list: Array<{ id: string; targetId: string; count: number; json: string; createdAtMs: number }> = [];
+    for (let i = 1; i <= 12; i += 1) {
+      list = appendDetachedOverflowArchive(list, {
+        id: `det_${i}`,
+        targetId: `screen:share-${i}`,
+        count: 100 + i,
+        json: JSON.stringify({ share: i }),
+        createdAtMs: 1000 + i,
+      });
+    }
+    expect(list).toHaveLength(12);
+    expect(list[0].targetId).toBe("screen:share-1");
+    expect(list[11].targetId).toBe("screen:share-12");
+    expect(JSON.parse(resolveDetachedOverflowJson(list[0]))).toEqual({ share: 1 });
+  });
+
+  it("M22-07 (v0.7.23): mixed-version restore detects capVersion=2 legacy peer, falls back to compatible chunked snapshot for manager, and warns explicitly for non-manager", () => {
+    const wireNew: string[] = [];
+    const wireOld: string[] = [];
+    const warnings: Array<{ peerId: string; reason: string }> = [];
+
+    const engNew = new CollabBoardEngine({
+      roomId: "r-m2207",
+      targetId: "whiteboard",
+      localPeerId: "new-host",
+      localDisplayName: "NewHost",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "new-host",
+      onBroadcast: (w) => { wireNew.push(w); return true; },
+      onCompatibilityWarning: (peerId, reason) => warnings.push({ peerId, reason }),
+    });
+    const engOld = new CollabBoardEngine({
+      roomId: "r-m2207",
+      targetId: "whiteboard",
+      localPeerId: "old-peer",
+      localDisplayName: "OldPeer",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "new-host",
+      onBroadcast: (w) => { wireOld.push(w); return true; },
+    });
+
+    // Simulate legacy v0.7.20 peer advertising capVersion=2 WITHOUT shape_add_batch_v1!
+    engNew.applyRemotePayload(
+      "old-peer",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2207",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "old-hello-1",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+
+    // Populate 300 overflow shapes on new-host, then clear both
+    for (let i = 0; i < 2000; i += 1) {
+      engNew.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engOld.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireNew.length = 0;
+    wireOld.length = 0;
+    engNew.requestSnapshotSync("old-peer");
+    engOld.applyRemotePayload("new-host", wireNew.shift()!);
+    for (const m of wireOld.splice(0)) engNew.applyRemotePayload("old-peer", m);
+    engNew.clearBoard();
+    for (const m of wireNew.splice(0)) engOld.applyRemotePayload("new-host", m);
+    wireNew.length = 0;
+    wireOld.length = 0;
+
+    // Restore 300 shapes -> new-host MUST NOT send shape_add_batch to old-peer; sends compatible snapshot_chunk fallback!
+    const res = engNew.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(res.restoredCount).toBe(300);
+    expect(warnings.some((w) => w.peerId === "old-peer" && w.reason === "legacy_peer_shape_batch_fallback_snapshot")).toBe(true);
+
+    const sentKinds = wireNew.map((raw) => (JSON.parse(raw) as { kind: string }).kind);
+    expect(sentKinds).not.toContain("shape_add_batch");
+    expect(sentKinds.some((k) => k === "snapshot_chunk" || k === "snapshot_state")).toBe(true);
+
+    // Deliver compatible fallback to old-peer -> old-peer receives ALL 300/300 shapes and sends snapshot_ack!
+    for (const m of wireNew.splice(0)) engOld.applyRemotePayload("new-host", m);
+    expect(engOld.getAllShapes()).toHaveLength(300);
+    for (const m of wireOld.splice(0)) engNew.applyRemotePayload("old-peer", m);
+    expect(engNew.pendingRestoreBatchCount).toBe(0);
+  });
+
+  it("Section 6.1 (v0.7.23): CollabReceiptBackfillTracker never jumps contiguousSeq past confirmed page end when newer receipts arrive concurrently", async () => {
+    const all800 = Array.from({ length: 800 }, (_, i) => ({
+      seq: i + 1,
+      receipt_id: `rcpt_c_${i + 1}`,
+      room_id: "r-conc",
+      target_id: "whiteboard",
+      actor_peer_id: "host",
+      role_at_op: "host" as const,
+      action: "page_clear" as const,
+      board_epoch: 1,
+      detail: `p:${i + 1}`,
+      authz_epoch: 1,
+      issued_at: 1000 + i,
+    }));
+
+    const seen = new Set<string>();
+    const tracker = new CollabReceiptBackfillTracker();
+    let releaseFirstTail!: () => void;
+    let firstTailStarted = false;
+
+    // Initial snapshot has total=300 (latest 256: seq 45..300)
+    const p1 = tracker.observeSnapshotAndBackfill({
+      snapshotReceipts: all800.slice(44, 300),
+      totalReceipts: 300,
+      latestServerSeq: 300,
+      onReceiptsBatch: (b) => { for (const r of b) seen.add(r.receipt_id); },
+      fetchPage: async (afterSeq, limit) => {
+        if (afterSeq === 250 && !firstTailStarted) {
+          firstTailStarted = true;
+          await new Promise<void>((resolve) => { releaseFirstTail = resolve; });
+          // Delayed response reflects older server state ending at seq 300 with hasMore=false!
+          const slice = all800.slice(250, 300);
+          return { receipts: slice, nextAfterSeq: 300, hasMore: false };
+        }
+        const slice = all800.filter((r) => r.seq > afterSeq).slice(0, limit);
+        const last = slice.length > 0 ? slice[slice.length - 1].seq : afterSeq;
+        return { receipts: slice, nextAfterSeq: last, hasMore: last < 800 };
+      },
+      isStillActive: () => true,
+      pageLimit: 250,
+    });
+
+    // Wait until page 2 (afterSeq=250) is paused in flight, then deliver newer snapshot at seq=800!
+    await new Promise((r) => setTimeout(r, 15));
+    const snap800 = all800.slice(544, 800);
+    for (const r of snap800) seen.add(r.receipt_id);
+    const p2 = tracker.observeSnapshotAndBackfill({
+      snapshotReceipts: snap800,
+      totalReceipts: 800,
+      latestServerSeq: 800,
+      onReceiptsBatch: (b) => { for (const r of b) seen.add(r.receipt_id); },
+      fetchPage: async () => null,
+      isStillActive: () => true,
+      pageLimit: 250,
+    });
+
+    releaseFirstTail();
+    await Promise.all([p1, p2]);
+
+    // Tracker MUST have fetched seqs 301..544 cleanly (all 800 receipts known, 0 gaps!)
+    expect(tracker.contiguousSyncedSeq).toBe(800);
+    expect(seen.size).toBe(800);
+    expect(seen.has("rcpt_c_301")).toBe(true);
+    expect(seen.has("rcpt_c_544")).toBe(true);
   });
 });

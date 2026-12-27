@@ -30,14 +30,18 @@ import {
   VolumeIcon,
   XIcon,
 } from "./components/Icons";
-import { CollabBoardEngine, type OverflowStorageAdapter } from "./collab/collabBoardEngine";
+import { CollabBoardEngine, utf8ByteLength, type OverflowStorageAdapter } from "./collab/collabBoardEngine";
 import {
   CollabReceiptBackfillTracker,
   ScreenShareRegistrationController,
+  appendDetachedOverflowArchive,
+  clearDetachedOverflowStorageKeys,
   loadDetachedOverflowArchives,
   persistDetachedOverflowArchives,
+  resolveDetachedOverflowJson,
   type DetachedOverflowArchiveEntry,
 } from "./collab/collabSessionHelpers";
+import { MAX_BOARD_IMPORT_BYTES } from "./collab/types";
 import { generateCollabKeyPair, type CertifiedManagerReceipt, type CollabKeyPair } from "./collab/proof";
 import {
   createInitialActiveSpeakerState,
@@ -427,9 +431,12 @@ export const App: React.FC = () => {
   const browserOverflowStorageRef = useRef<OverflowStorageAdapter>({
     writeSegment: (key, payload) => {
       try {
-        if (typeof sessionStorage !== "undefined") sessionStorage.setItem(key, payload);
+        if (typeof sessionStorage === "undefined") return false;
+        sessionStorage.setItem(key, payload);
+        return sessionStorage.getItem(key) === payload;
       } catch {
-        // fallback handled inside engine inlineCompact
+        // M22-01 (v0.7.23): Explicitly signal failure so engine retains `inlineCompact` backup!
+        return false;
       }
     },
     readSegment: (key) => {
@@ -457,16 +464,19 @@ export const App: React.FC = () => {
   }, []);
 
   const preserveDetachedOverflowFromEngine = useCallback((tid: string, eng: CollabBoardEngine) => {
-    const count = eng.getTotalOverflowCount();
-    if (!eng.hasUnsavedOverflow && count === 0) return;
+    const pkg = eng.exportOverflowPackage();
+    if (!eng.hasUnsavedOverflow && pkg.shapeCount === 0 && pkg.missingCount === 0) return;
     const entry: DetachedOverflowArchiveEntry = {
       id: `det_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       targetId: tid,
-      count: Math.max(count, eng.getOverflowShapes().length),
-      json: eng.exportOverflowJsonString(),
+      count: Math.max(pkg.shapeCount, pkg.expectedCount),
+      json: pkg.json,
+      complete: pkg.complete,
+      missingCount: pkg.missingCount,
       createdAtMs: Date.now(),
     };
-    setDetachedOverflowArchives((prev) => [...prev.slice(-7), entry]);
+    // M22-06 (v0.7.23): NEVER silently drop older unsaved archives!
+    setDetachedOverflowArchives((prev) => appendDetachedOverflowArchive(prev, entry));
   }, []);
   const recordingPolicyRevRef = useRef(0);
   const recordingAuthInFlightRef = useRef(false);
@@ -1016,7 +1026,7 @@ export const App: React.FC = () => {
    * Recording finalization runs detached with a bounded timeout so camera, mic, screen share,
    * and WebRTC connections stop on the exact tick the user leaves or is kicked.
    */
-  const cleanupCallResources = useCallback(() => {
+  const cleanupCallResources = useCallback((options?: { discardUnsavedOverflow?: boolean }) => {
     // 1. Invalidate call epoch, detach old device-switch queue, and synchronously stop camera/mic tracks
     effectsApplySeqRef.current += 1;
     effectsEngineRef.current?.stop();
@@ -1073,6 +1083,19 @@ export const App: React.FC = () => {
         releaseCompositeSourceSafely(compositeSourceRef.current);
       }
     }
+    // M22-05 (v0.7.23): Preserve unsaved whiteboard & screen-annotation overflow BEFORE releasing engine refs
+    // on meeting_ended, kicked, move_to_waiting_room, or host end-meeting (unless user explicitly confirmed discard)!
+    if (!options?.discardUnsavedOverflow) {
+      const wbEng = whiteboardEngineRef.current;
+      if (wbEng && (wbEng.hasUnsavedOverflow || wbEng.getTotalOverflowCount() > 0)) {
+        preserveDetachedOverflowFromEngine("whiteboard", wbEng);
+      }
+      for (const [tid, saEng] of screenAnnotEnginesByTargetRef.current.entries()) {
+        if (saEng.hasUnsavedOverflow || saEng.getTotalOverflowCount() > 0) {
+          preserveDetachedOverflowFromEngine(tid, saEng);
+        }
+      }
+    }
     localCollabKeyPairRef.current = null;
     screenShareRegRef.current.reset();
     receiptBackfillRef.current.reset();
@@ -1089,7 +1112,7 @@ export const App: React.FC = () => {
     setChatLog([]);
     setTransfers([]);
     setReactions([]);
-  }, []);
+  }, [preserveDetachedOverflowFromEngine]);
 
   const persistCurrentSettings = useCallback(
     (overrides?: {
@@ -2249,9 +2272,11 @@ export const App: React.FC = () => {
           onPeerDataChannelConnected: (peerId) => {
             // P2-04 (v0.7.12): Advertise protocol capabilities AND request sync on DataChannel open/reconnect!
             if (mediaCtrlRef.current?.currentEpoch !== joinEpoch) return;
+            whiteboardEngineRef.current?.registerRemotePeer(peerId);
             whiteboardEngineRef.current?.sendCapabilitiesHello(peerId);
             whiteboardEngineRef.current?.requestSnapshotSync(peerId);
             for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+              saEng.registerRemotePeer(peerId);
               saEng.sendCapabilitiesHello(peerId);
               saEng.requestSnapshotSync(peerId);
             }
@@ -2709,11 +2734,11 @@ export const App: React.FC = () => {
     }
   };
 
-  const executeLeaveNow = async (transferToPeerId?: string) => {
+  const executeLeaveNow = async (transferToPeerId?: string, discardUnsavedOverflow = false) => {
     setHostLeaveModalOpen(false);
     const client = clientRef.current;
     clientRef.current = null;
-    cleanupCallResources();
+    cleanupCallResources({ discardUnsavedOverflow });
     await client?.leave(transferToPeerId);
   };
 
@@ -2729,16 +2754,18 @@ export const App: React.FC = () => {
   };
 
   const handleLeave = async () => {
+    let confirmedDiscard = false;
     if (hasAnyUnsavedCollabOverflow()) {
       if (!window.confirm(t("collabLeaveUnsavedOverflowConfirm"))) {
         return;
       }
+      confirmedDiscard = true;
     }
     if (isHost && peers.length > 1) {
       setHostLeaveModalOpen(true);
       return;
     }
-    await executeLeaveNow();
+    await executeLeaveNow(undefined, confirmedDiscard);
   };
 
   /**
@@ -3259,9 +3286,73 @@ export const App: React.FC = () => {
     </>
   );
 
+  // M22-05 & M22-06 (v0.7.23): Reusable recovery banner accessible in Call, Waiting Room, AND Lobby!
+  const detachedOverflowBanner =
+    detachedOverflowArchives.length > 0 ? (
+      <div className="banner notice banner-actions" data-testid="detached-overflow-banner">
+        <span>
+          {t("collabDetachedOverflowBanner", {
+            count: detachedOverflowArchives.reduce((sum, item) => sum + item.count, 0),
+          })}
+        </span>
+        <span className="banner-retained-actions">
+          <button
+            type="button"
+            className="small-btn primary"
+            data-testid="save-detached-overflow-btn"
+            onClick={() => {
+              let anyIncomplete = false;
+              let anyLarge = false;
+              let totalMissing = 0;
+              for (const item of detachedOverflowArchives) {
+                const payload = resolveDetachedOverflowJson(item);
+                if (!payload || item.complete === false) {
+                  anyIncomplete = true;
+                  totalMissing += Math.max(1, item.missingCount ?? item.count);
+                  continue;
+                }
+                if (utf8ByteLength(payload) > MAX_BOARD_IMPORT_BYTES) {
+                  anyLarge = true;
+                }
+                const blob = new Blob([payload], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = `meetdx_archived_${item.targetId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${item.createdAtMs}.json`;
+                a.click();
+                window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+              }
+              if (anyIncomplete) {
+                setNotice(t("collabExportOverflowIncomplete", { missing: totalMissing }));
+                return;
+              }
+              clearDetachedOverflowStorageKeys(detachedOverflowArchives);
+              setDetachedOverflowArchives([]);
+              setNotice(anyLarge ? t("collabExportedOverflowLargeWarning") : t("collabExportedOverflow"));
+            }}
+          >
+            {t("collabSaveOverflowBtn")}
+          </button>
+          <button
+            type="button"
+            className="small-btn"
+            data-testid="dismiss-detached-overflow-btn"
+            onClick={() => {
+              clearDetachedOverflowStorageKeys(detachedOverflowArchives);
+              setDetachedOverflowArchives([]);
+            }}
+          >
+            {t("collabDismissOverflowBtn")}
+          </button>
+        </span>
+      </div>
+    ) : null;
+
   if (!inCall && waitingSession) {
     return (
-      <WaitingRoomScreen
+      <>
+        {detachedOverflowBanner}
+        <WaitingRoomScreen
         roomId={waitingSession.roomId}
         roomTitle={waitingSession.title}
         displayName={displayName}
@@ -3270,7 +3361,8 @@ export const App: React.FC = () => {
         terminalError={waitingSession.terminalError}
         t={t}
         onCancel={() => void handleCancelWaitingRoom()}
-      />
+        />
+      </>
     );
   }
 
@@ -3312,6 +3404,7 @@ export const App: React.FC = () => {
           </div>
         </header>
 
+        {detachedOverflowBanner}
         <div className="lobby-layout">
           <section className="lobby-preview-panel">
             <div className="panel-heading">
@@ -4015,45 +4108,7 @@ export const App: React.FC = () => {
             </span>
           </div>
         )}
-        {detachedOverflowArchives.length > 0 && (
-          <div className="banner notice banner-actions" data-testid="detached-overflow-banner">
-            <span>
-              {t("collabDetachedOverflowBanner", {
-                count: detachedOverflowArchives.reduce((sum, item) => sum + item.count, 0),
-              })}
-            </span>
-            <span className="banner-retained-actions">
-              <button
-                type="button"
-                className="small-btn primary"
-                data-testid="save-detached-overflow-btn"
-                onClick={() => {
-                  for (const item of detachedOverflowArchives) {
-                    const blob = new Blob([item.json], { type: "application/json" });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = `meetdx_screen_archived_${item.createdAtMs}.json`;
-                    a.click();
-                    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-                  }
-                  setDetachedOverflowArchives([]);
-                  setNotice(t("collabExportedOverflow"));
-                }}
-              >
-                {t("collabSaveOverflowBtn")}
-              </button>
-              <button
-                type="button"
-                className="small-btn"
-                data-testid="dismiss-detached-overflow-btn"
-                onClick={() => setDetachedOverflowArchives([])}
-              >
-                {t("collabDismissOverflowBtn")}
-              </button>
-            </span>
-          </div>
-        )}
+        {detachedOverflowBanner}
         {waitingToast && (meetingControl.self_role === "host" || meetingControl.self_role === "cohost") && (
           <div className="banner info banner-actions" data-testid="waiting-room-toast">
             <span>{t("waitingRoomToastMsg", { name: waitingToast.display_name })}</span>
