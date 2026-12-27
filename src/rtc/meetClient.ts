@@ -368,19 +368,43 @@ export class MeetClient {
     });
   }
 
+  public async registerScreenShare(targetId: string): Promise<RoomControlResponse | null> {
+    return this.executeMeetingControl("register_screen_share", undefined, {
+      target_id: targetId,
+    });
+  }
+
+  public async endScreenShare(targetId: string): Promise<RoomControlResponse | null> {
+    return this.executeMeetingControl("end_screen_share", undefined, {
+      target_id: targetId,
+    });
+  }
+
   public async authorizeCollabOp(params: {
     targetId: string;
     action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
     boardEpoch: number;
     detail: string;
-    isScreenPresenter?: boolean;
   }): Promise<RoomControlResponse | null> {
     return this.executeMeetingControl("authorize_collab_op", undefined, {
       target_id: params.targetId,
       action: params.action,
       board_epoch: params.boardEpoch,
       detail: params.detail,
-      is_screen_presenter: Boolean(params.isScreenPresenter),
+    });
+  }
+
+  public async fetchCollabReceipts(params: {
+    afterSeq?: number;
+    limit?: number;
+    receiptIds?: string[];
+    targetId?: string;
+  }): Promise<RoomControlResponse | null> {
+    return this.executeMeetingControl("get_collab_receipts", undefined, {
+      ...(params.afterSeq !== undefined ? { after_seq: params.afterSeq } : {}),
+      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      ...(params.receiptIds && params.receiptIds.length > 0 ? { receipt_ids: params.receiptIds } : {}),
+      ...(params.targetId ? { target_id: params.targetId } : {}),
     });
   }
 

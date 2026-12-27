@@ -149,7 +149,10 @@ export interface MeetingControlSnapshot {
   active_recorders?: Array<{ peer_id: string; display_name: string }>;
   collab_authz_epoch?: number;
   collab_keys?: Array<{ peer_id: string; public_key: string; issued_at: number }>;
+  collab_receipts_total?: number;
+  collab_receipts_latest_seq?: number;
   collab_receipts?: Array<{
+    seq?: number;
     receipt_id: string;
     room_id: string;
     target_id: string;
@@ -388,7 +391,26 @@ export interface WaitingStatusResponse {
   server_time: number;
 }
 
+export interface CollabReceiptWire {
+  seq?: number;
+  receipt_id: string;
+  room_id: string;
+  target_id: string;
+  actor_peer_id: string;
+  role_at_op: "host" | "cohost" | "presenter";
+  action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+  board_epoch: number;
+  detail: string;
+  authz_epoch: number;
+  issued_at: number;
+}
+
 export interface RoomControlResponse {
+  receipt?: CollabReceiptWire;
+  receipts?: CollabReceiptWire[];
+  missing_ids?: string[];
+  next_after_seq?: number;
+  has_more?: boolean;
   ok: true;
   locked?: boolean;
   meeting_status?: MeetingStatus;

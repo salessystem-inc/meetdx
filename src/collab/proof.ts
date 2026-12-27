@@ -212,7 +212,7 @@ export function generateCollabKeyPair(deterministicSeed?: string): CollabKeyPair
  */
 export function computeShapeContentDigest(sh: Pick<
   BoardShapeItem,
-  "id" | "pageId" | "authorPeerId" | "tool" | "color" | "width" | "opacity" | "points" | "text" | "boardEpoch"
+  "id" | "pageId" | "originPageId" | "authorPeerId" | "tool" | "color" | "width" | "opacity" | "points" | "text" | "boardEpoch"
 >): string {
   const qPts: number[] = new Array(sh.points.length * 2);
   for (let i = 0; i < sh.points.length; i += 1) {
@@ -221,7 +221,9 @@ export function computeShapeContentDigest(sh: Pick<
   }
   const w = Math.round(sh.width * 100000);
   const op = Math.round(sh.opacity * 100);
-  const raw = `${sh.id}|${sh.pageId}|${sh.authorPeerId}|${sh.boardEpoch ?? 1}|${sh.tool}|${sh.color}|${w}|${op}|${sh.text ?? ""}|${qPts.join(",")}`;
+  // P2-03 (v0.7.19): Bind signature strictly to immutable `originPageId ?? pageId` so frontier migration keeps proof valid!
+  const immutableOriginPageId = sh.originPageId || sh.pageId;
+  const raw = `${sh.id}|${immutableOriginPageId}|${sh.authorPeerId}|${sh.boardEpoch ?? 1}|${sh.tool}|${sh.color}|${w}|${op}|${sh.text ?? ""}|${qPts.join(",")}`;
   return sha256HexSync(raw).slice(0, 32);
 }
 

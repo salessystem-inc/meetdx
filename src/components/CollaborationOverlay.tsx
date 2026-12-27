@@ -197,7 +197,11 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
 
     if (tool === "eraser") {
       const hit = engine.findShapeAtPoint(pt);
-      if (hit) engine.eraseShapeById(hit.id);
+      if (hit) {
+        void engine.eraseShapeByIdAuthorized(hit.id).then((res) => {
+          if (!res.ok && res.error) onNotice?.(`${t("collabManagerAuthFailed")} (${res.error})`);
+        });
+      }
       return;
     }
 
@@ -227,7 +231,11 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
     }
     if (tool === "eraser") {
       const hit = engine.findShapeAtPoint(pt);
-      if (hit) engine.eraseShapeById(hit.id);
+      if (hit) {
+        void engine.eraseShapeByIdAuthorized(hit.id).then((res) => {
+          if (!res.ok && res.error) onNotice?.(`${t("collabManagerAuthFailed")} (${res.error})`);
+        });
+      }
       return;
     }
     if (tool === "pen" || tool === "highlighter") {
@@ -301,12 +309,34 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
     onNotice?.(t("collabExportedJson"));
   };
 
+  const handleExportOverflowJson = () => {
+    const json = engine.exportOverflowJsonString();
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `meetdx_whiteboard_archived_${Date.now()}.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    engine.markOverflowExported();
+    onNotice?.(t("collabExportedOverflow"));
+  };
+
+  const handleRestoreOverflow = () => {
+    const res = engine.restoreOverflowShapesToNewPage();
+    if (res.ok) {
+      onNotice?.(t("collabRestoredOverflow", { count: res.restoredCount }));
+    } else if (res.error) {
+      onNotice?.(res.error);
+    }
+  };
+
   const handleImportJsonFile = async (ev: React.ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
     ev.target.value = "";
     if (!file) return;
     const text = await file.text();
-    const res = engine.importJsonString(text);
+    const res = await engine.importJsonStringAuthorized(text);
     if (res.ok) {
       onNotice?.(t("collabImportedJson", { count: res.shapeCount }));
     } else {
@@ -314,14 +344,20 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
     }
   };
 
-  const handleClearAll = () => {
+  const handleClearAll = async () => {
     if (!canClearAll) return;
     if (!window.confirm(t("collabClearConfirm"))) return;
-    engine.clearBoard(mode === "whiteboard" ? engine.currentActivePageId : undefined);
+    const res = await engine.clearBoardAuthorized(
+      mode === "whiteboard" ? engine.currentActivePageId : undefined
+    );
+    if (!res.ok) {
+      onNotice?.(`${t("collabManagerAuthFailed")}${res.error ? ` (${res.error})` : ""}`);
+    }
   };
 
   const pages = engine.currentPages;
   const activePageId = engine.currentActivePageId;
+  const overflowCount = engine.getOverflowShapes().length;
 
   return (
     <div
@@ -420,7 +456,7 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
                 type="button"
                 className="small-btn"
                 data-testid="collab-clear-btn"
-                onClick={handleClearAll}
+                onClick={() => void handleClearAll()}
               >
                 {t("collabClearAll")}
               </button>
@@ -500,7 +536,13 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
                   type="button"
                   className="small-btn"
                   data-testid="whiteboard-delete-page-btn"
-                  onClick={() => engine.deletePage(activePageId)}
+                  onClick={() => {
+                    void engine.deletePageAuthorized(activePageId).then((res) => {
+                      if (!res.ok) {
+                        onNotice?.(`${t("collabManagerAuthFailed")}${res.error ? ` (${res.error})` : ""}`);
+                      }
+                    });
+                  }}
                 >
                   {t("collabDeletePage")}
                 </button>
@@ -517,6 +559,31 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
             </div>
           )}
 
+          {overflowCount > 0 && (
+            <div className="collab-toolbar-group" data-testid="collab-overflow-bar">
+              <span className="collab-readonly-badge" data-testid="collab-overflow-count">
+                {t("collabOverflowBanner", { count: overflowCount })}
+              </span>
+              <button
+                type="button"
+                className="small-btn primary"
+                data-testid="collab-export-overflow-btn"
+                onClick={handleExportOverflowJson}
+              >
+                {t("collabSaveOverflowBtn")}
+              </button>
+              {canAnnotate && (
+                <button
+                  type="button"
+                  className="small-btn"
+                  data-testid="collab-restore-overflow-btn"
+                  onClick={handleRestoreOverflow}
+                >
+                  {t("collabRestoreOverflowBtn")}
+                </button>
+              )}
+            </div>
+          )}
           {!canAnnotate && (
             <span className="collab-readonly-badge" data-testid="collab-readonly-badge">
               {t("collabReadOnlyNotice")}

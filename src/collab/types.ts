@@ -10,6 +10,7 @@ export const MAX_SNAPSHOT_CHUNK_BYTES = 24 * 1024; // 24 KiB UTF-8 per chunk (< 
 export const MAX_SNAPSHOT_CHUNKS = 1024;
 export const SNAPSHOT_TRANSFER_TIMEOUT_MS = 15_000;
 export const MAX_OPS_PER_BOARD = 2000;
+export const MAX_OVERFLOW_ARCHIVE_SHAPES = 2000;
 export const MAX_POINTS_PER_STROKE = 512;
 export const MAX_TEXT_ITEM_CHARS = 300;
 export const MAX_PAGES_PER_WHITEBOARD = 20;
@@ -38,6 +39,8 @@ export interface NormalizedPoint {
 export interface BoardShapeItem {
   id: string;
   pageId: string;
+  /** P2-03 (v0.7.19): Immutable creation page ID used for createProof verification even if display pageId migrates */
+  originPageId?: string;
   authorPeerId: string;
   authorName: string;
   tool: ShapeTool;

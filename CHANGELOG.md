@@ -4,6 +4,25 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.19 (2026-12-27)
+**v0.7.19 Collaboration Authorization Stability** — v0.7.18 徹底レビューで特定された **P1 全 2 件・P2 全 5 件（計 7 件）** を一括で根本修正し、実 PHP サーバー認可 E2E テストを含む **代表 OS 計 443 テスト** へ拡充しました。
+
+### P1（重大）修正
+- **P1-01 画面共有セッションのサーバー側所有者照合 (`server-php/api/SignalingService.php`, `src/rtc/meetClient.ts`, `src/App.tsx`)**: `room_screen_shares` テーブルおよび `register_screen_share` / `end_screen_share` コマンドを新設し、クライアント自己申告フラグ `is_screen_presenter` を完全撤廃。`authorize_collab_op` はサーバー上の有効な所有者レコードと一致する場合のみ `presenter` 証跡を発行（他者による共有画面の乗っ取り 409・不正認可 403 を遮断、退室・キック時自動終了）。
+- **P1-02 サーバー先行認可＆受信側厳格レシート検証 (`src/collab/collabBoardEngine.ts`, `src/collab/authz.ts`, `src/components/CollaborationOverlay.tsx`, `src/App.tsx`)**: `clearBoardAuthorized` / `deletePageAuthorized` / `eraseShapeByIdAuthorized` / `importJsonStringAuthorized` を新設し、サーバーから認可証跡を受領するまでローカル状態の破壊的変更・配信を行わない設計へ刷新。受信側も `requireReceiptForDirectOps: true` で直接・リレーともサーバー証跡を検証。
+
+### P2（重要）修正
+- **P2-01 256 件超の認可証跡に対する差分ページネーション＆ID 個別取得 (`server-php/api/SignalingService.php`, `src/rtc/meetClient.ts`, `src/App.tsx`)**: `get_collab_receipts`（`after_seq` / `limit` / `has_more` および `receipt_ids` 直接取得）と `collab_receipts_total` / `collab_receipts_latest_seq` を追加し、300 件以上の長時間会議でも全証跡を欠損なく同期。
+- **P2-02 認可証跡の未取得と不正署名の明確分離＆安全な保留再同期 (`src/collab/authz.ts`, `src/collab/state.ts`, `src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: 署名が正当で証跡のみ未到着の場合は `"missing_key_or_receipt"` として安全に保留し、`onMissingCredentialsNeeded` から PHP `get_collab_receipts` へ即時照会。サーバーに存在しない偽装証跡は `rejectMissingCredentials` で即棄却。
+- **P2-03 不変の署名対象 `originPageId` とページ移動後の表示 `pageId` の分離 (`src/collab/types.ts`, `src/collab/proof.ts`, `src/collab/transfer.ts`, `src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `computeShapeContentDigest()` を不変の `originPageId` へ束縛し、20 ページ競合解決による図形移動後も第三者再同期で `createProof` 検証が正常通過するよう修正。
+- **P2-04 上限超過で退避された図形の保存 UI・復元・メモリ上限・退室保護 (`src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`, `src/App.tsx`)**: 退避上限 2,000 件のメモリ管理、ツールバーの退避件数表示・JSON 保存・新規ページ復元 UI、および未保存退避データがある場合の退室確認ガードを実装。
+- **P2-05 変化する管理者権限に非依存な 2,000 図形保持順位 (`src/collab/state.ts`)**: `reconcileShapesConvergent()` から現在の管理者権限参照を撤廃し、不変の `(hash(id | authorPeerId), id)` のみで全端末が同一結果へ収束する結合半束を確立。
+
+### 自動テスト拡充（代表 OS 計 443 件 / +8 件）
+- **PHP / SQLite 結合テスト 77 件（+2 件）**: P1-01 画面共有所有者照合・乗っ取り 409・他者認可 403・終了後 403、P2-01 300 件証跡のカーソルページネーション＆個別 ID 取得検証を追加。
+- **Vitest ユニットテスト 300 件（+5 件＋200 シード維持）**: P1-02 403/タイムアウト/遅延認可、P2-02 証跡到着待ち保留＆リプレイ＆偽装証跡棄却、P2-03 ページ競合移動後の第三者再同期、P2-04 退避上限・保存・復元、P2-05 権限認識不一致下での 2,000 図形完全一致を追加。
+- **Playwright WebRTC E2E 19 件（+1 件）**: 新設 E2E #19（実 PHP サーバーを使用した共同管理者昇格→サーバー認可 Clear All 200→権限剥奪後の 403 拒否＆ボード保護検証）を追加。既存 295 単体・75 PHP・18 E2E をすべて維持。
+
 ## v0.7.18 (2026-12-27)
 - **TypeScript 型チェックエラー（TS2339）の修正 (`src/collab/collabBoardEngine.ts`)**: `snapshot_chunk` 受信時の `commitRes` 変数へ明示的なユニオン型注釈と `decode_failed` 分岐の `deferrable: false` を付与し、`!commitRes.deferrable` 参照時の型不整合を解消。
 

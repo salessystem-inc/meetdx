@@ -6,15 +6,13 @@ import {
 import type { BoardShapeItem } from "./types";
 
 /**
- * Collaboration Authorization & Origin Provenance Engine (v0.7.17).
- * Strictly separates:
- *  1. Peer Identity (`verifyIdentityProof` via server-certified `room_collab_keys`), AND
- *  2. Time- & Target-Scoped Manager Authorization (`verifyManagerReceipt` via server-certified
- *     `room_collab_receipts` or trusted authority Schnorr signature).
- *
- * Revoking a co-host immediately stops any NEW manager operations (both direct and relayed!),
- * while preserving recoverability of legitimate PRE-revocation operations that already hold a
- * server/authority receipt (P1-01).
+ * Collaboration Authorization & Origin Provenance Engine (v0.7.19).
+ *  - P1-01 / P1-02: Supports strict server-receipt enforcement even for direct manager ops
+ *    (`requireReceiptForDirectOps`), preventing unapproved destructive operations when a
+ *    peer's revocation has not yet propagated or server auth failed.
+ *  - P2-02: Clearly distinguishes cryptographically INVALID signatures (`"denied"`) from
+ *    valid signatures whose server receipt has not yet arrived (`"missing_key_or_receipt"`),
+ *    returning `missingPeerId` / `missingReceiptId` so the engine can query the server cleanly!
  */
 
 export interface CollabAuthzContext {
@@ -24,22 +22,28 @@ export interface CollabAuthzContext {
 
 export type AuthzCheckStatus = "ok" | "denied" | "missing_key_or_receipt";
 
+export interface AuthzCheckResult {
+  status: AuthzCheckStatus;
+  missingPeerId?: string;
+  missingReceiptId?: string;
+}
+
 export interface OriginVerificationCallbacks {
   roomId: string;
   targetId: string;
   canPeerAnnotate: (peerId: string) => boolean;
   canPeerClearAll: (peerId: string) => boolean;
+  /** P1-02 (v0.7.19): When true (production server-backed mode), direct manager ops ALSO require a verified receipt */
+  requireReceiptForDirectOps: boolean;
   hasCertifiedKey: (peerId: string) => boolean;
-  /** Cryptographic identity proof verifier (pure identity, no sticky role flag!) */
   verifyIdentityProof: (actorPeerId: string, canonicalPayload: string, proof?: string) => boolean;
-  /** Verifies that the server/authority authorized `(roomId, targetId, actorPeerId, action, epoch, detail)` */
   verifyManagerReceipt: (params: {
     actorPeerId: string;
     action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
     epoch: number;
     detail: string;
     embeddedReceipt?: CertifiedManagerReceipt;
-  }) => boolean;
+  }) => "verified" | "missing" | "invalid";
 }
 
 export function canPeerMutateShapeDeletion(
@@ -76,13 +80,7 @@ export function extractActorFromClearId(clearId: string): string {
 }
 
 /**
- * P1-01 & P1-02 (v0.7.17): Verifies a manager-level operation inside ANY snapshot (including initial sync!).
- *  - Direct from a CURRENT manager acting as themselves (`fromPeerId === originActorId && fromAuthz.canClearAll`): `"ok"`.
- *  - Otherwise (relayed OR revoked/departed actor): STRICTLY REQUIRES BOTH:
- *      (a) valid server/authority `CertifiedManagerReceipt` for this exact `(roomId, targetId, actor, action, epoch, detail)`, AND
- *      (b) valid Schnorr `originProof` signed by `originActorId`'s certified key!
- *  - If `originProof` is present but `originActorId`'s key or receipt hasn't arrived yet, returns `"missing_key_or_receipt"`
- *    so the engine can safely defer without mutating state; if `originProof` is absent or cryptographically invalid, returns `"denied"`.
+ * P1-01 + P1-02 + P2-02 (v0.7.19): Verifies a manager-level operation.
  */
 export function verifyManagerOpInSnapshot(params: {
   localPeerId: string;
@@ -96,7 +94,7 @@ export function verifyManagerOpInSnapshot(params: {
   embeddedReceipt?: CertifiedManagerReceipt;
   localIssuedCheck: () => boolean;
   callbacks: OriginVerificationCallbacks;
-}): AuthzCheckStatus {
+}): AuthzCheckResult {
   const {
     localPeerId,
     fromPeerId,
@@ -110,76 +108,113 @@ export function verifyManagerOpInSnapshot(params: {
     callbacks,
   } = params;
 
-  // Direct from a currently authorized manager acting as themselves
-  if (fromAuthz.canClearAll && (!originActorId || originActorId === fromPeerId)) {
-    return "ok";
+  const isDirectSelfManager = fromAuthz.canClearAll && (!originActorId || originActorId === fromPeerId);
+  const effectiveActor = originActorId || (fromAuthz.canClearAll ? fromPeerId : "");
+
+  // In offline/unit mode without mandatory server receipts, direct active managers pass by transport auth
+  if (isDirectSelfManager && !callbacks.requireReceiptForDirectOps) {
+    return { status: "ok" };
   }
-  if (!originActorId) {
-    return "denied";
+  if (!effectiveActor) {
+    return { status: "denied" };
   }
   // Self-impersonation guard
-  if (originActorId === localPeerId) {
-    return params.localIssuedCheck() ? "ok" : "denied";
-  }
-  // No cryptographic proof at all -> immediately denied (never deferred!)
-  if (!originProof) {
-    return "denied";
+  if (effectiveActor === localPeerId) {
+    return { status: params.localIssuedCheck() ? "ok" : "denied" };
   }
 
-  // 1. Verify peer identity signature
-  if (!callbacks.hasCertifiedKey(originActorId)) {
-    return "missing_key_or_receipt";
+  // Direct manager under mandatory server-receipt mode: verify receipt (identity already proven by transport peer,
+  // and if originProof + key exist, also verify signature)
+  if (isDirectSelfManager && callbacks.requireReceiptForDirectOps) {
+    if (originProof && callbacks.hasCertifiedKey(effectiveActor)) {
+      const canonicalPayload = buildCanonicalCollabProofPayload({
+        roomId: callbacks.roomId,
+        targetId: callbacks.targetId,
+        actorPeerId: effectiveActor,
+        roleAtOp: "manager",
+        epoch,
+        action,
+        detail,
+      });
+      if (!callbacks.verifyIdentityProof(effectiveActor, canonicalPayload, originProof)) {
+        return { status: "denied" };
+      }
+    }
+    const rcptStatus = callbacks.verifyManagerReceipt({
+      actorPeerId: effectiveActor,
+      action,
+      epoch,
+      detail,
+      embeddedReceipt,
+    });
+    if (rcptStatus === "verified") return { status: "ok" };
+    if (rcptStatus === "invalid") return { status: "denied" };
+    // Missing receipt: if an embedded receiptId was provided, defer & query server for it!
+    if (embeddedReceipt?.receiptId) {
+      return { status: "missing_key_or_receipt", missingReceiptId: embeddedReceipt.receiptId };
+    }
+    return { status: "denied" };
+  }
+
+  // Relayed or non-active-manager actor -> MUST have cryptographic identity proof!
+  if (!originProof) {
+    return { status: "denied" };
+  }
+  if (!callbacks.hasCertifiedKey(effectiveActor)) {
+    return {
+      status: "missing_key_or_receipt",
+      missingPeerId: effectiveActor,
+      ...(embeddedReceipt?.receiptId ? { missingReceiptId: embeddedReceipt.receiptId } : {}),
+    };
   }
   const canonicalPayload = buildCanonicalCollabProofPayload({
     roomId: callbacks.roomId,
     targetId: callbacks.targetId,
-    actorPeerId: originActorId,
+    actorPeerId: effectiveActor,
     roleAtOp: "manager",
     epoch,
     action,
     detail,
   });
-  if (!callbacks.verifyIdentityProof(originActorId, canonicalPayload, originProof)) {
-    return "denied";
+  if (!callbacks.verifyIdentityProof(effectiveActor, canonicalPayload, originProof)) {
+    return { status: "denied" };
   }
 
-  // 2. Verify time- and target-scoped server/authority manager receipt!
-  const receiptOk = callbacks.verifyManagerReceipt({
-    actorPeerId: originActorId,
+  // Identity signature is cryptographically VALID -> check server/authority manager receipt!
+  const rcptStatus = callbacks.verifyManagerReceipt({
+    actorPeerId: effectiveActor,
     action,
     epoch,
     detail,
     embeddedReceipt,
   });
-  if (!receiptOk) {
-    // If an embedded receipt was provided and failed verification -> hard denied!
-    if (embeddedReceipt) return "denied";
-    // Otherwise could be awaiting server `meeting_control.collab_receipts` sync OR a revoked cohost's forged op
-    // Treat as missing_key_or_receipt (deferred safely without mutating state!) if actor has a valid key sig;
-    // forged ops from revoked cohosts will NEVER obtain a server receipt and will time out without mutating state!
-    return "denied";
+  if (rcptStatus === "verified") return { status: "ok" };
+  if (rcptStatus === "invalid") return { status: "denied" };
+
+  // P2-02 (v0.7.19): Signature is valid, receipt simply hasn't arrived yet!
+  // ONLY defer when an embedded receiptId is referenced (so unreceipted forged post-revocation
+  // ops without a server receiptId are immediately rejected as `"denied"`, while legitimate
+  // in-flight server-receipted ops safely defer and fetch the receipt from PHP!).
+  if (embeddedReceipt?.receiptId) {
+    return {
+      status: "missing_key_or_receipt",
+      missingReceiptId: embeddedReceipt.receiptId,
+    };
   }
-  return "ok";
+  return { status: "denied" };
 }
 
-/**
- * P2-01 (v0.7.17): Verifies authorship & content integrity for a NEW shape (`!existing`) in a snapshot!
- *  - Direct from the author (`fromPeerId === sh.authorPeerId`): transport-authenticated (and verified if `createProof` + key present).
- *  - Relayed from another peer (`fromPeerId !== sh.authorPeerId`): STRICTLY REQUIRES a valid Schnorr `sh.createProof`
- *    signed by `sh.authorPeerId`'s certified key binding `(roomId, targetId, shapeId, pageId, authorPeerId, boardEpoch, contentDigest)`!
- */
 export function verifyNewShapeCreationInSnapshot(params: {
   localPeerId: string;
   fromPeerId: string;
   shape: BoardShapeItem;
   localIssuedShapeIds: Set<string>;
   callbacks: OriginVerificationCallbacks;
-}): AuthzCheckStatus {
+}): AuthzCheckResult {
   const { localPeerId, fromPeerId, shape, callbacks } = params;
   const authorId = shape.authorPeerId;
-  if (!authorId) return "denied";
+  if (!authorId) return { status: "denied" };
 
-  // Direct from the shape's own author -> transport peer proves authorship
   if (fromPeerId === authorId) {
     if (shape.createProof && callbacks.hasCertifiedKey(authorId)) {
       const digest = computeShapeContentDigest(shape);
@@ -192,22 +227,20 @@ export function verifyNewShapeCreationInSnapshot(params: {
         action: "shape_create",
         detail: `${shape.id}:${digest}`,
       });
-      return callbacks.verifyIdentityProof(authorId, canonical, shape.createProof) ? "ok" : "denied";
+      return { status: callbacks.verifyIdentityProof(authorId, canonical, shape.createProof) ? "ok" : "denied" };
     }
-    return "ok";
+    return { status: "ok" };
   }
 
-  // Self-impersonation guard: remote peer cannot forge a new shape claiming `localPeerId` drew it!
   if (authorId === localPeerId) {
-    return params.localIssuedShapeIds.has(shape.id) ? "ok" : "denied";
+    return { status: params.localIssuedShapeIds.has(shape.id) ? "ok" : "denied" };
   }
 
-  // Relayed new shape from a third party -> MUST carry a valid Schnorr `createProof` from `authorId`!
   if (!shape.createProof) {
-    return "denied";
+    return { status: "denied" };
   }
   if (!callbacks.hasCertifiedKey(authorId)) {
-    return "missing_key_or_receipt";
+    return { status: "missing_key_or_receipt", missingPeerId: authorId };
   }
   const digest = computeShapeContentDigest(shape);
   const canonical = buildCanonicalCollabProofPayload({
@@ -219,12 +252,9 @@ export function verifyNewShapeCreationInSnapshot(params: {
     action: "shape_create",
     detail: `${shape.id}:${digest}`,
   });
-  return callbacks.verifyIdentityProof(authorId, canonical, shape.createProof) ? "ok" : "denied";
+  return { status: callbacks.verifyIdentityProof(authorId, canonical, shape.createProof) ? "ok" : "denied" };
 }
 
-/**
- * Verifies a shape mutation (`rev`, `deleted`, `deletedByPeerId`) against the immutable `existingAuthorId`.
- */
 export function verifyShapeMutationInSnapshot(params: {
   localPeerId: string;
   fromPeerId: string;
@@ -239,7 +269,7 @@ export function verifyShapeMutationInSnapshot(params: {
   embeddedReceipt?: CertifiedManagerReceipt;
   localIssuedShapeRev: number;
   callbacks: OriginVerificationCallbacks;
-}): AuthzCheckStatus {
+}): AuthzCheckResult {
   const {
     localPeerId,
     fromPeerId,
@@ -259,21 +289,20 @@ export function verifyShapeMutationInSnapshot(params: {
   const effectiveActor = modifierPeerId || fromPeerId;
 
   if (effectiveActor === localPeerId) {
-    return nextRev <= localIssuedShapeRev ? "ok" : "denied";
+    return { status: nextRev <= localIssuedShapeRev ? "ok" : "denied" };
   }
 
   const detail = `${shapeId}:${nextRev}:${nextDeleted ? 1 : 0}`;
 
-  // Case 1: Original shape author modifying/undoing/redoing their own shape
   if (effectiveActor === existingAuthorId) {
     if (fromPeerId === existingAuthorId) {
-      return fromAuthz.canAnnotate || fromAuthz.canClearAll ? "ok" : "denied";
+      return { status: fromAuthz.canAnnotate || fromAuthz.canClearAll ? "ok" : "denied" };
     }
     if (!originProof) {
-      return "denied";
+      return { status: "denied" };
     }
     if (!callbacks.hasCertifiedKey(existingAuthorId)) {
-      return "missing_key_or_receipt";
+      return { status: "missing_key_or_receipt", missingPeerId: existingAuthorId };
     }
     const canonicalPayload = buildCanonicalCollabProofPayload({
       roomId: callbacks.roomId,
@@ -284,10 +313,9 @@ export function verifyShapeMutationInSnapshot(params: {
       action: "shape_mutate",
       detail,
     });
-    return callbacks.verifyIdentityProof(existingAuthorId, canonicalPayload, originProof) ? "ok" : "denied";
+    return { status: callbacks.verifyIdentityProof(existingAuthorId, canonicalPayload, originProof) ? "ok" : "denied" };
   }
 
-  // Case 2: Manager moderating/deleting another participant's shape
   return verifyManagerOpInSnapshot({
     localPeerId,
     fromPeerId,

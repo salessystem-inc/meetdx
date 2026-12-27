@@ -76,6 +76,7 @@ export function isRetryableSyncRejectionReason(reason: string | undefined): bool
 interface CompactWireShape {
   id: string;
   pg: string;
+  opg?: string;
   au: string;
   an: string;
   tl: BoardShapeItem["tool"];
@@ -128,6 +129,7 @@ export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
     return {
       id: s.id,
       pg: s.pageId,
+      ...(s.originPageId && s.originPageId !== s.pageId ? { opg: s.originPageId } : {}),
       au: s.authorPeerId,
       an: s.authorName,
       tl: s.tool,
@@ -228,6 +230,7 @@ export function decodeSnapshotWire(
     shapes.push({
       id: item.id,
       pageId: item.pg,
+      ...(typeof item.opg === "string" ? { originPageId: item.opg } : {}),
       authorPeerId: item.au,
       authorName: item.an,
       tool: item.tl,

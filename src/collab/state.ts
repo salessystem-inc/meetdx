@@ -170,6 +170,7 @@ export function sanitizeShape(raw: unknown, authoritativeAuthorId: string): Boar
   const obj = raw as Record<string, unknown>;
   const id = sanitizeLabel(obj.id, 80);
   const pageId = sanitizeLabel(obj.pageId, 80);
+  const originPageId = typeof obj.originPageId === "string" ? sanitizeLabel(obj.originPageId, 80) : undefined;
   const tool = obj.tool;
   if (!id || !pageId || typeof tool !== "string" || !VALID_SHAPE_TOOLS.has(tool as ShapeTool)) {
     return null;
@@ -234,6 +235,7 @@ export function sanitizeShape(raw: unknown, authoritativeAuthorId: string): Boar
   return {
     id,
     pageId,
+    ...(originPageId && originPageId !== pageId ? { originPageId } : {}),
     authorPeerId: authoritativeAuthorId,
     authorName,
     tool: tool as ShapeTool,
@@ -299,9 +301,13 @@ export function sortPagesCanonical(pages: WhiteboardPageMeta[]): WhiteboardPageM
  *  - Any shapes beyond `MAX_OPS_PER_BOARD` are returned in `overflowShapes` so they can be archived
  *    and exported safely rather than silently discarded!
  */
+/**
+ * P2-05 (v0.7.19): Strictly role-independent, immutable join-semilattice 2,000-shape cap!
+ * Depends ONLY on immutable `(id, authorPeerId)` — NEVER on mutable current manager roles
+ * or forgeable `createdAtMs` — guaranteeing identical convergence across role grants/revocations!
+ */
 export function reconcileShapesConvergent(params: {
   shapesMap: Map<string, BoardShapeItem>;
-  isManagerPeer: (peerId: string) => boolean;
   maxOps?: number;
 }): {
   shapesById: Map<string, BoardShapeItem>;
@@ -328,11 +334,7 @@ export function reconcileShapesConvergent(params: {
     return { shapesById: outMap, shapeOrder: outOrder, overflowShapes: [] };
   }
 
-  // Symmetric priority order (100% independent of local state and forgeable `createdAtMs`!)
   const ranked = [...all].sort((a, b) => {
-    const aMgr = params.isManagerPeer(a.authorPeerId) ? 1 : 0;
-    const bMgr = params.isManagerPeer(b.authorPeerId) ? 1 : 0;
-    if (aMgr !== bMgr) return bMgr - aMgr;
     const aHash = deterministicShortHash(`${a.id}|${a.authorPeerId}`);
     const bHash = deterministicShortHash(`${b.id}|${b.authorPeerId}`);
     if (aHash !== bHash) return aHash < bHash ? -1 : 1;
@@ -495,7 +497,7 @@ export function validateAndStageSnapshot(params: {
   localIssuedPageDeleteIds: Set<string>;
 }):
   | { ok: true; next: StagedBoardState; overflowShapes: BoardShapeItem[] }
-  | { ok: false; reason: string; deferrable?: boolean } {
+  | { ok: false; reason: string; deferrable?: boolean; missingPeerId?: string; missingReceiptId?: string } {
   const { current, localPeerId, rawSnap, fromPeerId, isBoardReplace, authz, originCallbacks } = params;
 
   if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
@@ -563,11 +565,13 @@ export function validateAndStageSnapshot(params: {
       localIssuedCheck: () => Boolean(incWm.clearId && params.localIssuedClearIds.has(incWm.clearId)),
       callbacks: originCallbacks,
     });
-    if (clearStatus !== "ok") {
+    if (clearStatus.status !== "ok") {
       return {
         ok: false,
-        reason: clearStatus === "missing_key_or_receipt" ? "missing_key_or_receipt" : "unauthorized_clear_epoch_advance",
-        deferrable: clearStatus === "missing_key_or_receipt",
+        reason: clearStatus.status === "missing_key_or_receipt" ? "missing_key_or_receipt" : "unauthorized_clear_epoch_advance",
+        deferrable: clearStatus.status === "missing_key_or_receipt",
+        missingPeerId: clearStatus.missingPeerId,
+        missingReceiptId: clearStatus.missingReceiptId,
       };
     }
   }
@@ -687,10 +691,16 @@ export function validateAndStageSnapshot(params: {
       localIssuedCheck: () => Boolean(pWm.clearId && params.localIssuedClearIds.has(pWm.clearId)),
       callbacks: originCallbacks,
     });
-    if (pStatus === "missing_key_or_receipt") {
-      return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+    if (pStatus.status === "missing_key_or_receipt") {
+      return {
+        ok: false,
+        reason: "missing_key_or_receipt",
+        deferrable: true,
+        missingPeerId: pStatus.missingPeerId,
+        missingReceiptId: pStatus.missingReceiptId,
+      };
     }
-    if (pStatus !== "ok") {
+    if (pStatus.status !== "ok") {
       return { ok: false, reason: "unauthorized_page_clear" };
     }
     nextPageClearWatermarks.set(pid, pWm);
@@ -715,10 +725,16 @@ export function validateAndStageSnapshot(params: {
       localIssuedCheck: () => params.localIssuedPageDeleteIds.has(tomb.deleteId),
       callbacks: originCallbacks,
     });
-    if (dStatus === "missing_key_or_receipt") {
-      return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+    if (dStatus.status === "missing_key_or_receipt") {
+      return {
+        ok: false,
+        reason: "missing_key_or_receipt",
+        deferrable: true,
+        missingPeerId: dStatus.missingPeerId,
+        missingReceiptId: dStatus.missingReceiptId,
+      };
     }
-    if (dStatus !== "ok") {
+    if (dStatus.status !== "ok") {
       return { ok: false, reason: "unauthorized_page_delete" };
     }
     nextDeletedPages.set(pid, tomb);
@@ -798,6 +814,7 @@ export function validateAndStageSnapshot(params: {
       ) {
         workingShapes.set(id, {
           ...existing,
+          originPageId: existing.originPageId ?? existing.pageId,
           pageId: pageRec.winningFrontierPageId,
           points: existing.points.map((p) => ({ ...p })),
         });
@@ -810,12 +827,16 @@ export function validateAndStageSnapshot(params: {
   }
 
   for (const sh of parsedShapes) {
+    // Reject shapes whose immutable originPageId was tombstoned/deleted!
+    if (sh.originPageId && nextDeletedPages.has(sh.originPageId)) {
+      continue;
+    }
     const effectiveSh: BoardShapeItem =
       evictedSet.has(sh.pageId) &&
       !nextDeletedPages.has(sh.pageId) &&
       pageRec.winningFrontierPageId &&
       validPageIds.has(pageRec.winningFrontierPageId)
-        ? { ...sh, pageId: pageRec.winningFrontierPageId }
+        ? { ...sh, originPageId: sh.originPageId ?? sh.pageId, pageId: pageRec.winningFrontierPageId }
         : sh;
 
     if (isShapeSuperseded(effectiveSh, nextClearWatermark, nextPageClearWatermarks, nextDeletedPages, validPageIds)) {
@@ -836,10 +857,16 @@ export function validateAndStageSnapshot(params: {
         localIssuedShapeIds: params.localIssuedShapeIds,
         callbacks: originCallbacks,
       });
-      if (createStatus === "missing_key_or_receipt") {
-        return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+      if (createStatus.status === "missing_key_or_receipt") {
+        return {
+          ok: false,
+          reason: "missing_key_or_receipt",
+          deferrable: true,
+          missingPeerId: createStatus.missingPeerId,
+          missingReceiptId: createStatus.missingReceiptId,
+        };
       }
-      if (createStatus !== "ok") {
+      if (createStatus.status !== "ok") {
         return { ok: false, reason: "unauthorized_shape_creation" };
       }
 
@@ -860,10 +887,16 @@ export function validateAndStageSnapshot(params: {
           localIssuedShapeRev: params.localIssuedShapeRevs.get(effectiveSh.id) ?? 0,
           callbacks: originCallbacks,
         });
-        if (mutStatus === "missing_key_or_receipt") {
-          return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+        if (mutStatus.status === "missing_key_or_receipt") {
+          return {
+            ok: false,
+            reason: "missing_key_or_receipt",
+            deferrable: true,
+            missingPeerId: mutStatus.missingPeerId,
+            missingReceiptId: mutStatus.missingReceiptId,
+          };
         }
-        if (mutStatus !== "ok") {
+        if (mutStatus.status !== "ok") {
           return { ok: false, reason: "unauthorized_shape_mutation" };
         }
       }
@@ -905,10 +938,16 @@ export function validateAndStageSnapshot(params: {
         localIssuedShapeRev: params.localIssuedShapeRevs.get(existing.id) ?? 0,
         callbacks: originCallbacks,
       });
-      if (mutStatus === "missing_key_or_receipt") {
-        return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+      if (mutStatus.status === "missing_key_or_receipt") {
+        return {
+          ok: false,
+          reason: "missing_key_or_receipt",
+          deferrable: true,
+          missingPeerId: mutStatus.missingPeerId,
+          missingReceiptId: mutStatus.missingReceiptId,
+        };
       }
-      if (mutStatus !== "ok") {
+      if (mutStatus.status !== "ok") {
         return { ok: false, reason: "unauthorized_shape_mutation" };
       }
 
@@ -925,7 +964,6 @@ export function validateAndStageSnapshot(params: {
   // P2-02 (v0.7.17): Symmetric join-semilattice 2,000-shape cap + safe overflow archive!
   const { shapesById: finalShapesById, shapeOrder: finalShapeOrder, overflowShapes } = reconcileShapesConvergent({
     shapesMap: workingShapes,
-    isManagerPeer: (pid) => originCallbacks.canPeerClearAll(pid),
     maxOps: MAX_OPS_PER_BOARD,
   });
 

@@ -1,6 +1,6 @@
-# MeetDX v0.7.18 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.7.19 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.7.18
+**対象バージョン:** MeetDX v0.7.19
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 5. v0.7.18 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
+## 5. v0.7.19 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
 
 * **P1-01（ボード同期・置換の厳格な権限分離）:** `board_replace`（`importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、ボード置換・JSON 読込には管理権限（`canPeerClearAll`）を必須化。描画禁止ピアからのスナップショットや未要求スナップショットは受信側で完全に拒否します。
 * **P1-02（サーバー先行録画認可＆権限取り消し時自動停止）:** `toggleRecording()` はローカル録画開始前にサーバーの `setRecordingStatus(true)` で認可と告知を取得し、403 拒否や通信失敗時は録画を開始しません。録画中に権限が取り消された場合・認可リースが失効した場合は安全に自動停止して録画済みデータを保存し、告知バナーを更新します。
@@ -71,7 +71,7 @@
 
 ---
 
-## 6. v0.7.18 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
+## 6. v0.7.19 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
 
 * **4 モジュール分離アーキテクチャ:** `src/collab/authz.ts`（権限制御）・`src/collab/state.ts`（トランザクション状態検証＆収束）・`src/collab/transfer.ts`（コンパクト符号化・チャンク・参加者別 ACK・複数応答管理）・`src/collab/collabBoardEngine.ts`（統合オーケストレータ）へ責務分離しました。
 * **P1-01（他者図形の権限外削除を全経路で遮断）:** `shape_add` の事前削除／上書き禁止に加え、`snapshot_state` / `snapshot_chunk` マージ時でも作成者本人または管理権限者（`canPeerClearAll`）以外の他者図形 `deleted: true` 変更を完全に拒否します。
@@ -85,7 +85,7 @@
 
 ---
 
-## 7. v0.7.18 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
+## 7. v0.7.19 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
 
 * **P1-01（図形所有者の不変性＆全フィールド権限検証）:** 既存図形の `authorPeerId` を不変化し、スナップショットで所有者が偽装された場合はスナップショット全体を原子拒否。さらに `deleted` だけでなく `rev`・`deletedByPeerId`・`lastModifiedByPeerId` のすべての変更に `isAuthorizedShapeMutationInSnapshot()` と自己なりすまし防止（`localIssuedShapeRevs`）を適用しました。
 * **P1-02（確定済み既存ページ・描画の保護）:** `reconcilePagesProtected()` により確定済み・描画ありの既存ページを保護し、非管理者による `createdAtMs` 偽装・上限超過時の既存ページ強制除外を完全に遮断しました。
@@ -99,7 +99,7 @@
 
 ---
 
-## 8. v0.7.18 Collaboration Trust（暗号学的操作出所証明・ハイブリッド信頼モデル・100 シード検証）
+## 8. v0.7.19 Collaboration Trust（暗号学的操作出所証明・ハイブリッド信頼モデル・100 シード検証）
 
 * **P1-01（サーバー認定 Schnorr 暗号証明によるリレー操作の厳格検証）:** 自社 PHP/SQLite 管理サーバーに `room_collab_keys` テーブルと `register_collab_key` コマンドを追加し、各参加者のエフェメラル Schnorr 公開鍵（IETF RFC 5114 2048-bit MODP / 256-bit 素数位数部分群・外部依存ゼロ）と `can_manage` 権限を会議単位で認定・永続配信します。第三者リレーの管理者操作・作成者操作は `(roomId, targetId, actor, roleAtOp, epoch, action, detail)` を束縛した暗号署名が一致しない限り Fail-Closed で拒否します。
 * **P1-02（2,000 図形上限での確定済み描画保護）:** ライブ `shape_add` で 2,000 図形到達時の押し出しを全面禁止し、スナップショット統合の `reconcileShapesProtected()` でも確定済み図形を保護しつつ未確定競合から偽装可能な `createdAtMs` 依存を排除しました。
@@ -112,7 +112,7 @@
 
 ---
 
-## 9. v0.7.18 Collaboration Authorization（本人認証と管理者認可の完全分離・200 シード検証）
+## 9. v0.7.19 Collaboration Authorization（本人認証と管理者認可の完全分離・200 シード検証）
 
 * **P1-01（本人認証と時間・対象スコープ付き管理者認可の分離）:** `room_collab_keys` を純粋な本人公開鍵（secp256k1 圧縮公開鍵 66 hex・署名 134 文字）のみへ簡素化し、永続 `canManage` フラグを撤廃しました。自社 PHP/SQLite サーバーに単調増加する `rooms.collab_authz_epoch`（共同管理者付与・剥奪・ホスト移譲で自動インクリメント）、`room_collab_receipts` テーブル、および `authorize_collab_op` コマンドを追加。権限取り消し前の正当な操作のみレシートにより再同期可能とし、取り消し後の新規署名は全経路で拒否します。
 * **P1-02（初回同期時の署名・レシート検証必須化＆保留リプレイ）:** `state.ts` の `isFreshEmptyReceiver` 認可バイパスを全面削除。署名やレシートのない `clearEpoch: 50` 等の不正スナップショットは初回同期でも即座に拒否し、公開鍵・レシート到着前の正当なスナップショットは `deferredSnapshots` へ一時保留して到着後に自動反映します。
@@ -120,3 +120,16 @@
 * **P2-02（2,000 図形上限の対称収束＋オーバーフロー保護アーカイブ）:** 対称結合半束 `reconcileShapesConvergent()`（管理者優先＋ハッシュ決定的順位・`createdAtMs` 非依存）により非管理者 2 端末の異なる 2,000 図形でも完全に同一の 2,000 図形へ収束させ、押し出された図形は `overflowArchiveById`（`getOverflowShapes()` / `exportOverflowJsonString()`）へ安全保護します。
 * **P2-03（論理同期セッション ID による NACK 再送上限保証）:** `transferId` が更新されても `logicalSessionId` で再試行回数（最大 3 回）と総バイト予算を引き継ぎ、永続障害時の無限再送を防止します。
 * **P2-04（画面共有プレゼンター限定レシート＆鍵登録リトライ通知）:** `authorize_collab_op` が画面共有者へ `screen:<streamId>` 限定の `role_at_op = 'presenter'` レシートを発行（`whiteboard` への流用不可）。`App.tsx` の `registerCollabKey` に 3 回リトライ＋失敗時通知（`collabKeyRegisterFailed`）を実装しました。
+
+
+---
+
+## 10. v0.7.19 Collaboration Authorization Stability（サーバー先行認可＆所有者照合・証跡ページネーション・退避 UI）
+
+* **P1-01（サーバー側画面共有セッション所有者照合）:** `room_screen_shares` テーブルと `register_screen_share` / `end_screen_share` コマンドを導入し、クライアント申告フラグ `is_screen_presenter` を完全撤廃。`authorize_collab_op` はサーバー上の有効な所有者レコードと一致する場合のみ `presenter` レシートを発行します。
+* **P1-02（サーバー先行認可＆受信側厳格レシート検証）:** `clearBoardAuthorized` / `deletePageAuthorized` / `eraseShapeByIdAuthorized` / `importJsonStringAuthorized` によりサーバー認可取得後にのみ破壊的状態変更・配信を実行。受信側も `requireReceiptForDirectOps: true` で直接・リレーを問わずレシートを検証します。
+* **P2-01（256 件超レシートのカーソルページネーション＆個別 ID 取得）:** `get_collab_receipts` コマンド（`after_seq` / `limit` / `has_more` および `receipt_ids` 指定取得）と `collab_receipts_total` / `collab_receipts_latest_seq` を実装し、300 件以上の長時間会議でも全レシートを欠損なく取得可能にしました。
+* **P2-02（未到着レシートと不正署名の明確分離）:** `verifyManagerOpInSnapshot` が署名の正当性を先に検証し、署名が正当でレシートのみ未到着の場合は `"missing_key_or_receipt"` として安全に保留しつつ `fetchCollabReceipts({ receiptIds })` で即時照会・再検証します。
+* **P2-03（不変 `originPageId` と可変表示 `pageId` の分離）:** 作成署名（`createProof`）を不変の `originPageId` へ束縛し、20 ページ競合解決による図形移動後も第三者再同期で検証が通るようにしました。
+* **P2-04（退避図形 UI・復元・メモリ上限・退室ガード）:** `CollaborationOverlay` に退避件数表示・JSON 保存・新規ページ復元ボタンを追加し、2,000 件メモリ上限と未保存退避図形がある場合の退室確認ダイアログを実装しました。
+* **P2-05（権限変更に非依存な 2,000 図形保持順位）:** `reconcileShapesConvergent()` から現在の管理者権限依存を撤廃し、不変の `(hash(id | authorPeerId), id)` のみで全端末が同一集合へ収束する結合半束を確立しました。

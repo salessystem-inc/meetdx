@@ -2881,4 +2881,438 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     ).toBe(false);
     expect(engViewerWb.currentClearEpoch).toBe(1);
   });
+  it("P1-02 (v0.7.19): server-first clearBoardAuthorized / deletePageAuthorized leave board untouched on 403 or timeout, and commit cleanly only after delayed server receipt", async () => {
+    const wireHost: string[] = [];
+    const wireGuest: string[] = [];
+    let authMode: "reject_403" | "timeout" | "delayed_ok" = "reject_403";
+
+    const engHost = new CollabBoardEngine({
+      roomId: "r-p102-srv",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      requireReceiptForDirectOps: true,
+      authorizeManagerOpAsync: async (op) => {
+        if (authMode === "reject_403") {
+          throw new Error("HTTP 403 COLLAB_OP_FORBIDDEN");
+        }
+        if (authMode === "timeout") {
+          throw new Error("Request timed out");
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          receiptId: `rcpt_srv_${op.epoch}`,
+          roomId: "r-p102-srv",
+          targetId: op.targetId,
+          actorPeerId: "host",
+          roleAtOp: "host",
+          action: op.action,
+          epoch: op.epoch,
+          detail: op.detail,
+          authzEpoch: 1,
+        };
+      },
+      onBroadcast: (w) => { wireHost.push(w); return true; },
+    });
+
+    const missingCalls: Array<{ peerIds: string[]; receiptIds: string[] }> = [];
+    const engGuest = new CollabBoardEngine({
+      roomId: "r-p102-srv",
+      targetId: "whiteboard",
+      localPeerId: "guest",
+      localDisplayName: "Guest",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      requireReceiptForDirectOps: true,
+      onMissingCredentialsNeeded: (m) => missingCalls.push(m),
+      onBroadcast: (w) => { wireGuest.push(w); return true; },
+    });
+
+    engHost.addLocalShape({ tool: "rect", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.4 }] });
+    for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+    expect(engGuest.getVisibleShapes()).toHaveLength(1);
+
+    // 1. Server returns 403 -> ZERO local mutation, ZERO broadcast!
+    const res403 = await engHost.clearBoardAuthorized();
+    expect(res403.ok).toBe(false);
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+    expect(engHost.currentClearEpoch).toBe(1);
+    expect(wireHost).toHaveLength(0);
+
+    // 2. Server times out -> ZERO local mutation, ZERO broadcast!
+    authMode = "timeout";
+    const resTimeout = await engHost.clearBoardAuthorized();
+    expect(resTimeout.ok).toBe(false);
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+    expect(wireHost).toHaveLength(0);
+
+    // 3. Delayed server approval -> Host commits ONLY after receipt resolves;
+    //    Guest receives live board_clear BEFORE receipt arrives -> defers cleanly -> replays once receipt syncs!
+    authMode = "delayed_ok";
+    const clearP = engHost.clearBoardAuthorized();
+    expect(engHost.getVisibleShapes()).toHaveLength(1); // Not yet cleared while awaiting server!
+    const resOk = await clearP;
+    expect(resOk.ok).toBe(true);
+    expect(engHost.getVisibleShapes()).toHaveLength(0);
+    expect(engHost.currentClearEpoch).toBe(2);
+
+    const clearWire = wireHost.shift()!;
+    const parsedWire = JSON.parse(clearWire) as { managerReceipt: { receiptId: string; detail: string; epoch: number } };
+    expect(parsedWire.managerReceipt.receiptId).toBe("rcpt_srv_2");
+
+    // Guest receives live board_clear before receipt synced -> deferred (NOT applied prematurely!)
+    expect(engGuest.applyRemotePayload("host", clearWire)).toBe(false);
+    expect(engGuest.getVisibleShapes()).toHaveLength(1);
+    expect(engGuest.deferredLiveOpCount).toBe(1);
+    expect(missingCalls).toEqual([{ peerIds: [], receiptIds: ["rcpt_srv_2"] }]);
+
+    // Server delivers receipt to Guest -> deferred live clear auto-replays and applies!
+    engGuest.syncCertifiedManagerReceipts([
+      {
+        receiptId: "rcpt_srv_2",
+        roomId: "r-p102-srv",
+        targetId: "whiteboard",
+        actorPeerId: "host",
+        roleAtOp: "host",
+        action: "board_clear",
+        epoch: 2,
+        detail: parsedWire.managerReceipt.detail,
+        authzEpoch: 1,
+      },
+    ]);
+    expect(engGuest.deferredLiveOpCount).toBe(0);
+    expect(engGuest.getVisibleShapes()).toHaveLength(0);
+    expect(engGuest.currentClearEpoch).toBe(2);
+  });
+
+  it("P2-02 (v0.7.19): valid signature with missing server receipt defers snapshot & notifies missingReceiptId, auto-applies on receipt arrival, and drops on rejectMissingCredentials", () => {
+    const kpHost = generateCollabKeyPair("v0719-p202-host");
+    const kpGuest = generateCollabKeyPair("v0719-p202-guest");
+    const certKeys: CertifiedPeerKey[] = [
+      { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+      { peerId: "guest", publicKeyHex: kpGuest.publicKeyHex },
+    ];
+
+    const missingLog: Array<{ peerIds: string[]; receiptIds: string[] }> = [];
+    const syncErrors: Array<{ peerId: string; reason: string; retryable: boolean }> = [];
+    const wireG: string[] = [];
+
+    const engGuest = new CollabBoardEngine({
+      roomId: "r-p202-wait",
+      targetId: "whiteboard",
+      localPeerId: "guest",
+      localDisplayName: "Guest",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpGuest,
+      initialCertifiedKeys: certKeys,
+      onMissingCredentialsNeeded: (m) => missingLog.push(m),
+      onSyncError: (peerId, reason, retryable) => syncErrors.push({ peerId, reason, retryable }),
+      onBroadcast: (w) => { wireG.push(w); return true; },
+    });
+
+    engGuest.requestSnapshotSync("relay");
+    const req = JSON.parse(wireG.shift()!) as { syncRequestId: string };
+    const clearId = "2:host:op_real";
+    const validSig = signCollabProof(
+      kpHost,
+      buildCanonicalCollabProofPayload({
+        roomId: "r-p202-wait",
+        targetId: "whiteboard",
+        actorPeerId: "host",
+        roleAtOp: "manager",
+        epoch: 2,
+        action: "board_clear",
+        detail: clearId,
+      })
+    );
+
+    // 1. Valid signature + referenced receiptId not yet synced -> DEFERRED (not dropped!)
+    const snapWithPendingRcpt = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "r-p202-wait",
+      targetId: "whiteboard",
+      boardEpoch: 2,
+      opId: "relayed-valid-wait-1",
+      seq: 1,
+      kind: "snapshot_state",
+      inReplyToRequestId: req.syncRequestId,
+      snapshot: {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: "whiteboard",
+        clearEpoch: 2,
+        clearId,
+        clearByPeerId: "host",
+        clearOriginProof: validSig,
+        clearManagerReceipt: {
+          receiptId: "rcpt_pending_777",
+          roomId: "r-p202-wait",
+          targetId: "whiteboard",
+          actorPeerId: "host",
+          roleAtOp: "host",
+          action: "board_clear",
+          epoch: 2,
+          detail: clearId,
+          authzEpoch: 1,
+        },
+        pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+        activePageId: "page-1",
+        shapes: [],
+      },
+    });
+    expect(engGuest.applyRemotePayload("relay", snapWithPendingRcpt)).toBe(false);
+    expect(engGuest.currentClearEpoch).toBe(1);
+    expect(engGuest.deferredSnapshotCount).toBe(1);
+    expect(missingLog).toEqual([{ peerIds: [], receiptIds: ["rcpt_pending_777"] }]);
+
+    // 2. When server confirms receipt exists -> auto-replays and applies epoch 2!
+    engGuest.syncCertifiedManagerReceipts([
+      {
+        receiptId: "rcpt_pending_777",
+        roomId: "r-p202-wait",
+        targetId: "whiteboard",
+        actorPeerId: "host",
+        roleAtOp: "host",
+        action: "board_clear",
+        epoch: 2,
+        detail: clearId,
+        authzEpoch: 1,
+      },
+    ]);
+    expect(engGuest.deferredSnapshotCount).toBe(0);
+    expect(engGuest.currentClearEpoch).toBe(2);
+
+    // 3. When server confirms a fake receiptId does NOT exist -> rejectMissingCredentials drops it & fires onSyncError!
+    engGuest.requestSnapshotSync("relay");
+    const req2 = JSON.parse(wireG.shift()!) as { syncRequestId: string };
+    const fakeClearId = "3:host:fake_rcpt";
+    const validSig3 = signCollabProof(
+      kpHost,
+      buildCanonicalCollabProofPayload({
+        roomId: "r-p202-wait",
+        targetId: "whiteboard",
+        actorPeerId: "host",
+        roleAtOp: "manager",
+        epoch: 3,
+        action: "board_clear",
+        detail: fakeClearId,
+      })
+    );
+    engGuest.applyRemotePayload(
+      "relay",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-p202-wait",
+        targetId: "whiteboard",
+        boardEpoch: 3,
+        opId: "relayed-fake-rcpt-3",
+        seq: 2,
+        kind: "snapshot_state",
+        inReplyToRequestId: req2.syncRequestId,
+        snapshot: {
+          version: BOARD_EXPORT_VERSION,
+          format: BOARD_EXPORT_FORMAT,
+          targetId: "whiteboard",
+          clearEpoch: 3,
+          clearId: fakeClearId,
+          clearByPeerId: "host",
+          clearOriginProof: validSig3,
+          clearManagerReceipt: {
+            receiptId: "rcpt_nonexistent_999",
+            roomId: "r-p202-wait",
+            targetId: "whiteboard",
+            actorPeerId: "host",
+            roleAtOp: "host",
+            action: "board_clear",
+            epoch: 3,
+            detail: fakeClearId,
+            authzEpoch: 1,
+          },
+          pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+          activePageId: "page-1",
+          shapes: [],
+        },
+      })
+    );
+    expect(engGuest.deferredSnapshotCount).toBe(1);
+    engGuest.rejectMissingCredentials({ receiptIds: ["rcpt_nonexistent_999"] });
+    expect(engGuest.deferredSnapshotCount).toBe(0);
+    expect(engGuest.currentClearEpoch).toBe(2);
+    expect(syncErrors.some((e) => e.reason === "receipt_not_found_on_server")).toBe(true);
+  });
+
+  it("P2-03 & Checklist #11 (v0.7.19): third peer C syncing AFTER 20th-page conflict migration verifies createProof via immutable originPageId and recovers BOTH shapes", () => {
+    const kpA = generateCollabKeyPair("v0719-p203-a");
+    const kpB = generateCollabKeyPair("v0719-p203-b");
+    const kpC = generateCollabKeyPair("v0719-p203-c");
+    const certKeys: CertifiedPeerKey[] = [
+      { peerId: "peer-a", publicKeyHex: kpA.publicKeyHex },
+      { peerId: "peer-b", publicKeyHex: kpB.publicKeyHex },
+      { peerId: "peer-c", publicKeyHex: kpC.publicKeyHex },
+    ];
+    const outbox: Array<{ from: string; target?: string; raw: string }> = [];
+    const mk = (id: string, kp: ReturnType<typeof generateCollabKeyPair>) =>
+      new CollabBoardEngine({
+        roomId: "r-p203-3peer",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: () => false,
+        localKeyPair: kp,
+        initialCertifiedKeys: certKeys,
+        onBroadcast: (raw, target) => {
+          outbox.push({ from: id, target, raw });
+          return true;
+        },
+      });
+    const engA = mk("peer-a", kpA);
+    const engB = mk("peer-b", kpB);
+    const engC = mk("peer-c", kpC);
+
+    const deliverAB = () => {
+      while (outbox.length > 0) {
+        const m = outbox.shift()!;
+        if (m.from === "peer-a" && (!m.target || m.target === "peer-b")) engB.applyRemotePayload("peer-a", m.raw);
+        if (m.from === "peer-b" && (!m.target || m.target === "peer-a")) engA.applyRemotePayload("peer-b", m.raw);
+      }
+    };
+
+    // Build 19 shared pages on A & B
+    for (let i = 0; i < 18; i += 1) engA.addPage();
+    deliverAB();
+    expect(engA.currentPages).toHaveLength(19);
+    expect(engB.currentPages).toHaveLength(19);
+
+    // Partition: A and B concurrently create 20th page & draw signed shapes on their own 20th page!
+    const pA = engA.addPage()!;
+    const sA = engA.addLocalShape({ tool: "rect", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.3, y: 0.3 }], pageId: pA.id })!;
+    const pB = engB.addPage()!;
+    const sB = engB.addLocalShape({ tool: "ellipse", color: "#2563eb", width: 0.008, opacity: 1, points: [{ x: 0.5, y: 0.5 }, { x: 0.8, y: 0.8 }], pageId: pB.id })!;
+    outbox.length = 0;
+
+    // A & B reconcile via snapshot sync -> B's shape migrates to winning 20th page preserving `originPageId`!
+    for (let pass = 0; pass < 2; pass += 1) {
+      engA.requestSnapshotSync();
+      engB.requestSnapshotSync();
+      deliverAB();
+    }
+    const winPage = engA.currentPages[19].id;
+    expect(engA.getVisibleShapes(winPage).map((s) => s.id).sort()).toEqual([sA.id, sB.id].sort());
+
+    // Now LATE-JOINER THIRD PEER C syncs ONLY from A (receiving B's migrated shape relayed by A)!
+    // C MUST verify B's createProof using `originPageId` and accept BOTH shapes!
+    outbox.length = 0;
+    engC.requestSnapshotSync("peer-a");
+    const reqToA = outbox.shift()!;
+    engA.applyRemotePayload("peer-c", reqToA.raw);
+    for (const msg of outbox.splice(0)) {
+      expect(engC.applyRemotePayload("peer-a", msg.raw)).toBe(true);
+    }
+    expect(engC.currentPages).toHaveLength(20);
+    expect(engC.getVisibleShapes(winPage).map((s) => s.id).sort()).toEqual([sA.id, sB.id].sort());
+  });
+
+  it("P2-04 (v0.7.19): overflow archive enforces 2,000-shape memory cap, tracks hasUnsavedOverflow, exports JSON, and restores to new page", () => {
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const engA = new CollabBoardEngine({
+      roomId: "r-p204-ovf",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireA.push(w); return true; },
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-p204-ovf",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireB.push(w); return true; },
+    });
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.8, y: 0.8 }, { x: 0.9, y: 0.9 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+
+    expect(engA.getOverflowShapes().length).toBeLessThanOrEqual(2000);
+    expect(engA.getOverflowShapes().length).toBe(2000);
+    expect(engA.hasUnsavedOverflow).toBe(true);
+
+    // Export marks overflow saved
+    const exported = JSON.parse(engA.exportOverflowJsonString()) as { shapes: unknown[] };
+    expect(exported.shapes).toHaveLength(2000);
+    engA.markOverflowExported();
+    expect(engA.hasUnsavedOverflow).toBe(false);
+
+    // Clearing board frees slots -> restoreOverflowShapesToNewPage restores archived shapes cleanly!
+    expect(engA.clearBoard()).toBe(true);
+    expect(engA.getVisibleShapes()).toHaveLength(0);
+    const restored = engA.restoreOverflowShapesToNewPage();
+    expect(restored.ok).toBe(true);
+    expect(restored.restoredCount).toBe(2000);
+    expect(engA.getOverflowShapes()).toHaveLength(0);
+    expect(engA.getAllShapes()).toHaveLength(2000);
+  });
+
+  it("P2-05 (v0.7.19): 2,000-shape retention order is 100% invariant across divergent co-host role views (revoked on Peer A, still active on Peer B)", () => {
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const engA = new CollabBoardEngine({
+      roomId: "r-p205-role",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      // Peer A already saw peer-b demoted (peer-b is NOT manager!)
+      canPeerClearAll: (pid) => pid === "peer-a",
+      onBroadcast: (w) => { wireA.push(w); return true; },
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-p205-role",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      // Peer B has NOT yet seen demotion (peer-b still thinks peer-b IS manager!)
+      canPeerClearAll: (pid) => pid === "peer-a" || pid === "peer-b",
+      onBroadcast: (w) => { wireB.push(w); return true; },
+    });
+
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.8, y: 0.8 }, { x: 0.9, y: 0.9 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      engA.requestSnapshotSync();
+      engB.requestSnapshotSync();
+      while (wireA.length > 0 || wireB.length > 0) {
+        for (const m of wireA.splice(0)) engB.applyRemotePayload("peer-a", m);
+        for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+      }
+    }
+
+    // Even though A and B disagree on whether peer-b is currently a manager, BOTH MUST converge to the EXACT SAME 2,000 shapes!
+    const idsA = engA.getVisibleShapes().map((s) => s.id).sort();
+    const idsB = engB.getVisibleShapes().map((s) => s.id).sort();
+    expect(idsA).toHaveLength(2000);
+    expect(idsA).toEqual(idsB);
+  });
 });

@@ -3488,10 +3488,12 @@ run_test('v0.7.17 P1-01 & P2-04: collab_authz_epoch bumps on co-host grant/revok
         'revoked co-host rejected for new whiteboard clear'
     );
 
-    // 4. P2-04: Regular participant acting as screen presenter gets receipt ONLY for `screen:<id>`, NEVER for `whiteboard`!
+    // 4. P1-01 & P2-04: Regular participant must register screen share on server first, and gets receipt ONLY for their own `screen:<id>`!
+    $svc->roomControl($roomId, $pres['peer_id'], $pres['token'], 'register_screen_share', null, 26008, [
+        'target_id' => 'screen:stream-1',
+    ]);
     $screenRcpt = $svc->roomControl($roomId, $pres['peer_id'], $pres['token'], 'authorize_collab_op', null, 26009, [
         'target_id' => 'screen:stream-1', 'action' => 'board_clear', 'board_epoch' => 2, 'detail' => '2:pres:op1',
-        'is_screen_presenter' => true,
     ]);
     assert_same('presenter', $screenRcpt['receipt']['role_at_op'], 'screen presenter receipt issued');
     assert_same('screen:stream-1', $screenRcpt['receipt']['target_id'], 'screen presenter receipt strictly target-scoped');
@@ -3509,6 +3511,105 @@ run_test('v0.7.17 P1-01 & P2-04: collab_authz_epoch bumps on co-host grant/revok
     // Both legitimate receipts (pre-revocation cohost + screen presenter) are returned in meeting_control.collab_receipts
     $snap = $svc->getMeetingPolicy($roomId, $host['peer_id'], $host['token'], 26011);
     assert_same(2, count($snap['meeting_control']['collab_receipts'] ?? []), '2 valid receipts retained');
+}, $passed, $failed);
+
+run_test('v0.7.19 P1-01: server verifies screen-share owner in room_screen_shares and rejects hijack or another peer authorizing foreign screen share', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $created = $svc->createRoom('Screen Owner Authz', null, 8, null, 27000, []);
+    $roomId = $created['room_id'];
+
+    $svc->joinRoom($roomId, 'Host', null, $created['host_secret'], 27001, $v2);
+    $peerA = $svc->joinRoom($roomId, 'SharerA', null, null, 27002, $v2);
+    $peerB = $svc->joinRoom($roomId, 'AttackerB', null, null, 27003, $v2);
+
+    $svc->roomControl($roomId, $peerA['peer_id'], $peerA['token'], 'register_screen_share', null, 27004, [
+        'target_id' => 'screen:s1',
+    ]);
+
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $peerB['peer_id'], $peerB['token'], 'authorize_collab_op', null, 27005, [
+            'target_id' => 'screen:s1', 'action' => 'board_clear', 'board_epoch' => 2, 'detail' => '2:b:evil',
+            'is_screen_presenter' => true,
+        ]),
+        'COLLAB_OP_FORBIDDEN',
+        403,
+        'foreign participant blocked from authorizing another peer screen share'
+    );
+
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $peerB['peer_id'], $peerB['token'], 'register_screen_share', null, 27006, [
+            'target_id' => 'screen:s1',
+        ]),
+        'SCREEN_SHARE_OWNER_CONFLICT',
+        409,
+        'screen share ownership conflict rejected'
+    );
+
+    $okRcpt = $svc->roomControl($roomId, $peerA['peer_id'], $peerA['token'], 'authorize_collab_op', null, 27007, [
+        'target_id' => 'screen:s1', 'action' => 'board_clear', 'board_epoch' => 2, 'detail' => '2:a:ok',
+    ]);
+    assert_same('presenter', $okRcpt['receipt']['role_at_op'], 'actual owner authorized while active');
+
+    $svc->roomControl($roomId, $peerA['peer_id'], $peerA['token'], 'end_screen_share', null, 27008, [
+        'target_id' => 'screen:s1',
+    ]);
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $peerA['peer_id'], $peerA['token'], 'authorize_collab_op', null, 27009, [
+            'target_id' => 'screen:s1', 'action' => 'board_clear', 'board_epoch' => 3, 'detail' => '3:a:ended',
+        ]),
+        'COLLAB_OP_FORBIDDEN',
+        403,
+        'ended screen share session rejected'
+    );
+}, $passed, $failed);
+
+run_test('v0.7.19 P2-01: 300+ manager receipts are fully retrievable via cursor pagination (after_seq) and direct receipt_ids lookup', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $created = $svc->createRoom('300 Receipts Room', null, 8, null, 28000, []);
+    $roomId = $created['room_id'];
+    $host = $svc->joinRoom($roomId, 'Host', null, $created['host_secret'], 28001, $v2);
+
+    $allIds = [];
+    for ($i = 1; $i <= 300; $i += 1) {
+        $res = $svc->roomControl($roomId, $host['peer_id'], $host['token'], 'authorize_collab_op', null, 28001 + $i, [
+            'target_id'   => 'whiteboard',
+            'action'      => 'board_clear',
+            'board_epoch' => $i + 1,
+            'detail'      => ($i + 1) . ':' . $host['peer_id'] . ':op' . $i,
+        ]);
+        $allIds[] = $res['receipt']['receipt_id'];
+    }
+
+    $late = $svc->joinRoom($roomId, 'LateJoiner', null, null, 28500, $v2);
+    assert_same(300, $late['meeting_control']['collab_receipts_total'], 'total 300 reported');
+    assert_same(256, count($late['meeting_control']['collab_receipts']), 'latest 256 returned in snapshot');
+    assert_same($allIds[299], $late['meeting_control']['collab_receipts'][255]['receipt_id'], '300th receipt included in latest window');
+
+    $pagedIds = [];
+    $afterSeq = 0;
+    $pages = 0;
+    do {
+        $page = $svc->roomControl($roomId, $late['peer_id'], $late['token'], 'get_collab_receipts', null, 28501 + $pages, [
+            'after_seq' => $afterSeq,
+            'limit'     => 120,
+        ]);
+        foreach ($page['receipts'] as $r) {
+            $pagedIds[] = $r['receipt_id'];
+        }
+        $afterSeq = (int) $page['next_after_seq'];
+        $hasMore = !empty($page['has_more']);
+        $pages += 1;
+    } while ($hasMore && $pages < 10);
+
+    assert_same(300, count($pagedIds), 'cursor pagination retrieved all 300 receipts');
+    assert_same($allIds[0], $pagedIds[0], 'first receipt preserved');
+    assert_same($allIds[299], $pagedIds[299], '300th receipt preserved');
+
+    $byId = $svc->roomControl($roomId, $late['peer_id'], $late['token'], 'get_collab_receipts', null, 28600, [
+        'receipt_ids' => [$allIds[0], $allIds[299], 'rcpt_nonexistent_fake'],
+    ]);
+    assert_same(2, count($byId['receipts']), 'exact 2 valid receipts found by ID');
+    assert_same(['rcpt_nonexistent_fake'], $byId['missing_ids'], 'missing fake receipt reported explicitly');
 }, $passed, $failed);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);

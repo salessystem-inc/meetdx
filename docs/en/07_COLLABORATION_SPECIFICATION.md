@@ -1,6 +1,6 @@
-# MeetDX v0.7.18 Collaboration & Local Composite Recording Specification
+# MeetDX v0.7.19 Collaboration & Local Composite Recording Specification
 
-**Target Version:** MeetDX v0.7.18
+**Target Version:** MeetDX v0.7.19
 **Architecture:** Preserves MeetDX's zero-cloud, self-hosted PHP/SQLite signaling + WebRTC P2P design across all 26 Collaboration requirements without adding any external sync service or Node.js daemon.
 
 ---
@@ -38,7 +38,7 @@
 
 ---
 
-## 5. v0.7.18 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
+## 5. v0.7.19 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
 
 * **P1-01 (Strict Board Authorization):** Separated `board_replace` (`importJsonString`, requiring `canPeerClearAll`) from `snapshot_state` / `snapshot_chunk`; receivers reject unsolicited snapshots and all state updates from drawing-restricted peers.
 * **P1-02 (Server-First Recording Auth & Mid-Call Revocation Stop):** `toggleRecording()` awaits server `setRecordingStatus(true)` before starting local recording, auto-stops & saves safely on permission revocation or auth-lease suspension, and clears `active-recorders-banner` on all stop paths.
@@ -54,7 +54,7 @@
 
 ---
 
-## 6. v0.7.18 Collaboration Reliability Architecture & Hardening (2 P1 + 6 P2)
+## 6. v0.7.19 Collaboration Reliability Architecture & Hardening (2 P1 + 6 P2)
 
 * **Modularized Collaboration Core:** Split responsibilities into `src/collab/authz.ts` (authorization), `src/collab/state.ts` (transactional validation & deterministic convergence), `src/collab/transfer.ts` (compact wire encoding, per-peer ACK chunk transfers & multi-responder sync), and `src/collab/collabBoardEngine.ts` (orchestrator).
 * **P1-01:** Blocked unauthorized foreign-shape deletions across every live op and snapshot/chunk path.
@@ -66,7 +66,7 @@
 
 ---
 
-## 7. v0.7.18 Collaboration Integrity (2 P1 + 6 P2 Fixes & Multi-Seed Deterministic Convergence)
+## 7. v0.7.19 Collaboration Integrity (2 P1 + 6 P2 Fixes & Multi-Seed Deterministic Convergence)
 
 * **P1-01:** Enforced immutable `authorPeerId`, self-impersonation guards, and full-field (`rev`/`deleted`/`deletedByPeerId`) authorization across live ops and snapshots.
 * **P1-02:** Protected confirmed and occupied existing pages in `reconcilePagesProtected()` so non-managers cannot evict existing pages/drawings via backdated `createdAtMs`.
@@ -80,7 +80,7 @@
 
 ---
 
-## 8. v0.7.18 Collaboration Trust (Cryptographic Origin Proofs, Protected Convergence & 100-Seed Suite)
+## 8. v0.7.19 Collaboration Trust (Cryptographic Origin Proofs, Protected Convergence & 100-Seed Suite)
 
 * **P1-01:** Added zero-dependency RFC 5114 2048-256 Schnorr proofs (`src/collab/proof.ts`), server-certified `room_collab_keys` (`SignalingService.php`), and fail-closed relayed verification (`src/collab/authz.ts`).
 * **P1-02:** Protected existing confirmed shapes at the 2,000-shape cap across live `shape_add` and `reconcileShapesProtected()`.
@@ -93,7 +93,7 @@
 
 ---
 
-## 9. v0.7.18 Collaboration Authorization (Identity vs. Time-Scoped Authority Separation & 200-Seed Suite)
+## 9. v0.7.19 Collaboration Authorization (Identity vs. Time-Scoped Authority Separation & 200-Seed Suite)
 
 * **P1-01:** Separated pure secp256k1 identity (`room_collab_keys`) from monotonic `rooms.collab_authz_epoch` and server-attested `room_collab_receipts` (`authorize_collab_op`), rejecting post-revocation manager signatures while preserving pre-revocation syncability.
 * **P1-02:** Eliminated `isFreshEmptyReceiver` authorization bypasses and added bounded `deferredSnapshots` replay on key/receipt arrival.
@@ -101,3 +101,16 @@
 * **P2-02:** Implemented symmetric join-semilattice `reconcileShapesConvergent()` at the 2,000-shape cap while preserving overflow shapes in `overflowArchiveById` (`getOverflowShapes()` / `exportOverflowJsonString()`).
 * **P2-03:** Enforced the 3-retry NACK limit and total byte budget across `logicalSessionId` even as each retry allocates a new `transferId`.
 * **P2-04:** Scoped screen-presenter receipts strictly to `screen:<streamId>` and added bounded retry + explicit failure notice for `registerCollabKey`.
+
+
+---
+
+## 10. v0.7.19 Collaboration Authorization Stability (Server-First Receipts, Screen Ownership, Pagination & Archive UI)
+
+* **P1-01:** Added server-authoritative `room_screen_shares` (`register_screen_share` / `end_screen_share`) and removed client-reported `is_screen_presenter` from `authorize_collab_op`.
+* **P1-02:** Added server-first `*Authorized` manager methods and `requireReceiptForDirectOps: true` receiver verification so destructive board changes only commit after server authorization.
+* **P2-01:** Added `get_collab_receipts` supporting cursor pagination (`after_seq`, `has_more`) and direct `receipt_ids` lookup for 300+ receipt meetings.
+* **P2-02:** Separated invalid signatures (`"denied"`) from missing server receipts (`"missing_key_or_receipt"`), deferring safely and fetching missing receipts on demand.
+* **P2-03:** Bound `createProof` to immutable `originPageId` so shapes migrated during 20-page conflict resolution verify cleanly on third-party resync.
+* **P2-04:** Wired overflow archive UI (`collab-export-overflow-btn` / `collab-restore-overflow-btn`), bounded 2,000-item archive memory cap, and unsaved-overflow leave confirmation.
+* **P2-05:** Made 2,000-shape retention strictly role-independent using immutable `(hash(id | authorPeerId), id)`.

@@ -178,6 +178,20 @@ final class SignalingService
 
             CREATE INDEX IF NOT EXISTS idx_collab_receipts_room
                 ON room_collab_receipts(room_id, issued_at);
+
+            CREATE TABLE IF NOT EXISTS room_screen_shares (
+                room_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                owner_peer_id TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                PRIMARY KEY (room_id, target_id),
+                FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_screen_shares_room_owner
+                ON room_screen_shares(room_id, owner_peer_id, active);
         SQL);
 
         $this->migrateMeetingControlColumns();
@@ -1015,12 +1029,166 @@ final class SignalingService
                 return $this->buildControlResponse($roomId, $peerId, $rev, $now);
             }
 
+            if ($command === 'register_screen_share') {
+                $targetId = trim((string) ($params['target_id'] ?? ''));
+                if (!str_starts_with($targetId, 'screen:') || strlen($targetId) < 8 || strlen($targetId) > 120) {
+                    throw new ApiException('Invalid screen share target_id', 400, 'INVALID_SCREEN_TARGET');
+                }
+                $eff = $this->computeEffectivePeerPermissions($room, $actor);
+                if (!$eff['can_screen_share']) {
+                    $this->recordControlEvent($roomId, $peerId, $targetId, 'register_screen_share', 'denied_restricted', $now);
+                    throw new ApiException('Screen sharing is restricted by the host', 403, 'SCREEN_SHARE_RESTRICTED');
+                }
+                $exStmt = $this->pdo->prepare(
+                    'SELECT owner_peer_id, active FROM room_screen_shares WHERE room_id = :room_id AND target_id = :tid'
+                );
+                $exStmt->execute([':room_id' => $roomId, ':tid' => $targetId]);
+                $exRow = $exStmt->fetch();
+                $exStmt->closeCursor();
+                if ($exRow !== false && (string) $exRow['owner_peer_id'] !== $peerId) {
+                    throw new ApiException('Screen share target is already owned by another peer', 409, 'SCREEN_SHARE_OWNER_CONFLICT');
+                }
+                if ($exRow !== false) {
+                    $this->pdo->prepare(
+                        'UPDATE room_screen_shares SET active = 1, ended_at = NULL WHERE room_id = :room_id AND target_id = :tid'
+                    )->execute([':room_id' => $roomId, ':tid' => $targetId]);
+                } else {
+                    $this->pdo->prepare(
+                        'INSERT INTO room_screen_shares (room_id, target_id, owner_peer_id, active, started_at, ended_at) VALUES (:room_id, :tid, :owner, 1, :ts, NULL)'
+                    )->execute([':room_id' => $roomId, ':tid' => $targetId, ':owner' => $peerId, ':ts' => $now]);
+                }
+                $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+            }
+
+            if ($command === 'end_screen_share') {
+                $targetId = trim((string) ($params['target_id'] ?? ''));
+                if (!str_starts_with($targetId, 'screen:') || strlen($targetId) < 8 || strlen($targetId) > 120) {
+                    throw new ApiException('Invalid screen share target_id', 400, 'INVALID_SCREEN_TARGET');
+                }
+                $actorRole = (string) ($actor['role'] ?? 'participant');
+                $exStmt = $this->pdo->prepare(
+                    'SELECT owner_peer_id FROM room_screen_shares WHERE room_id = :room_id AND target_id = :tid'
+                );
+                $exStmt->execute([':room_id' => $roomId, ':tid' => $targetId]);
+                $exRow = $exStmt->fetch();
+                $exStmt->closeCursor();
+                if ($exRow !== false) {
+                    if ((string) $exRow['owner_peer_id'] !== $peerId && $actorRole !== 'host' && $actorRole !== 'cohost') {
+                        throw new ApiException('Only the screen owner or host/co-host can end this screen share session', 403, 'COLLAB_OP_FORBIDDEN');
+                    }
+                    $this->pdo->prepare(
+                        'UPDATE room_screen_shares SET active = 0, ended_at = :now WHERE room_id = :room_id AND target_id = :tid'
+                    )->execute([':now' => $now, ':room_id' => $roomId, ':tid' => $targetId]);
+                }
+                $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
+                return $this->buildControlResponse($roomId, $peerId, $rev, $now);
+            }
+
+            if ($command === 'get_collab_receipts') {
+                $receiptIds = [];
+                if (isset($params['receipt_ids']) && is_array($params['receipt_ids'])) {
+                    foreach (array_slice($params['receipt_ids'], 0, 100) as $rid) {
+                        if (is_string($rid) && trim($rid) !== '') {
+                            $receiptIds[] = trim($rid);
+                        }
+                    }
+                }
+                $targetFilter = isset($params['target_id']) && is_string($params['target_id']) ? trim($params['target_id']) : '';
+
+                if (count($receiptIds) > 0) {
+                    $placeholders = implode(',', array_fill(0, count($receiptIds), '?'));
+                    $stmt = $this->pdo->prepare(
+                        "SELECT rowid AS seq, receipt_id, target_id, actor_peer_id, role_at_op, action, board_epoch, detail, authz_epoch, issued_at FROM room_collab_receipts WHERE room_id = ? AND receipt_id IN ($placeholders) ORDER BY rowid ASC"
+                    );
+                    $stmt->execute(array_merge([$roomId], $receiptIds));
+                    $rows = $stmt->fetchAll();
+                    $stmt->closeCursor();
+                    $receipts = [];
+                    $foundIds = [];
+                    foreach ($rows as $rrow) {
+                        $ridStr = (string) $rrow['receipt_id'];
+                        $foundIds[$ridStr] = true;
+                        $receipts[] = [
+                            'seq'           => (int) $rrow['seq'],
+                            'receipt_id'    => $ridStr,
+                            'room_id'       => $roomId,
+                            'target_id'     => (string) $rrow['target_id'],
+                            'actor_peer_id' => (string) $rrow['actor_peer_id'],
+                            'role_at_op'    => (string) $rrow['role_at_op'],
+                            'action'        => (string) $rrow['action'],
+                            'board_epoch'   => (int) $rrow['board_epoch'],
+                            'detail'        => (string) $rrow['detail'],
+                            'authz_epoch'   => (int) $rrow['authz_epoch'],
+                            'issued_at'     => (int) $rrow['issued_at'],
+                        ];
+                    }
+                    $missingIds = array_values(array_filter($receiptIds, static fn(string $id): bool => !isset($foundIds[$id])));
+                    return [
+                        'ok'             => true,
+                        'receipts'       => $receipts,
+                        'missing_ids'    => $missingIds,
+                        'next_after_seq' => 0,
+                        'has_more'       => false,
+                        'server_time'    => $now,
+                    ];
+                }
+
+                $afterSeq = max(0, (int) ($params['after_seq'] ?? 0));
+                $limit = max(1, min(500, (int) ($params['limit'] ?? 200)));
+                $fetchLimit = $limit + 1;
+
+                if ($targetFilter !== '') {
+                    $stmt = $this->pdo->prepare(
+                        "SELECT rowid AS seq, receipt_id, target_id, actor_peer_id, role_at_op, action, board_epoch, detail, authz_epoch, issued_at FROM room_collab_receipts WHERE room_id = :room_id AND target_id = :tid AND rowid > :after_seq ORDER BY rowid ASC LIMIT {$fetchLimit}"
+                    );
+                    $stmt->execute([':room_id' => $roomId, ':tid' => $targetFilter, ':after_seq' => $afterSeq]);
+                } else {
+                    $stmt = $this->pdo->prepare(
+                        "SELECT rowid AS seq, receipt_id, target_id, actor_peer_id, role_at_op, action, board_epoch, detail, authz_epoch, issued_at FROM room_collab_receipts WHERE room_id = :room_id AND rowid > :after_seq ORDER BY rowid ASC LIMIT {$fetchLimit}"
+                    );
+                    $stmt->execute([':room_id' => $roomId, ':after_seq' => $afterSeq]);
+                }
+                $rows = $stmt->fetchAll();
+                $stmt->closeCursor();
+                $hasMore = count($rows) > $limit;
+                if ($hasMore) {
+                    $rows = array_slice($rows, 0, $limit);
+                }
+                $receipts = [];
+                $nextAfterSeq = $afterSeq;
+                foreach ($rows as $rrow) {
+                    $seqVal = (int) $rrow['seq'];
+                    if ($seqVal > $nextAfterSeq) $nextAfterSeq = $seqVal;
+                    $receipts[] = [
+                        'seq'           => $seqVal,
+                        'receipt_id'    => (string) $rrow['receipt_id'],
+                        'room_id'       => $roomId,
+                        'target_id'     => (string) $rrow['target_id'],
+                        'actor_peer_id' => (string) $rrow['actor_peer_id'],
+                        'role_at_op'    => (string) $rrow['role_at_op'],
+                        'action'        => (string) $rrow['action'],
+                        'board_epoch'   => (int) $rrow['board_epoch'],
+                        'detail'        => (string) $rrow['detail'],
+                        'authz_epoch'   => (int) $rrow['authz_epoch'],
+                        'issued_at'     => (int) $rrow['issued_at'],
+                    ];
+                }
+                return [
+                    'ok'             => true,
+                    'receipts'       => $receipts,
+                    'missing_ids'    => [],
+                    'next_after_seq' => $nextAfterSeq,
+                    'has_more'       => $hasMore,
+                    'server_time'    => $now,
+                ];
+            }
+
             if ($command === 'authorize_collab_op') {
                 $targetId = trim((string) ($params['target_id'] ?? ''));
                 $opAction = trim((string) ($params['action'] ?? ''));
                 $detail = trim((string) ($params['detail'] ?? ''));
                 $boardEpoch = (int) ($params['board_epoch'] ?? 1);
-                $isScreenPresenter = !empty($params['is_screen_presenter']);
 
                 $validActions = ['board_clear', 'page_clear', 'page_delete', 'shape_mutate'];
                 if (
@@ -1041,15 +1209,23 @@ final class SignalingService
                     $roleAtOp = $actorRole;
                 } elseif (
                     str_starts_with($targetId, 'screen:') &&
-                    $isScreenPresenter &&
                     $eff['can_screen_share'] &&
                     ($annotPerm === 'all' || $annotPerm === 'presenter_only')
                 ) {
-                    // P2-04 (v0.7.17): Screen presenter is authorized ONLY for their own `screen:<streamId>` target!
-                    $roleAtOp = 'presenter';
-                } else {
+                    $ssStmt = $this->pdo->prepare(
+                        'SELECT owner_peer_id, active FROM room_screen_shares WHERE room_id = :room_id AND target_id = :tid'
+                    );
+                    $ssStmt->execute([':room_id' => $roomId, ':tid' => $targetId]);
+                    $ssRow = $ssStmt->fetch();
+                    $ssStmt->closeCursor();
+                    if ($ssRow !== false && (string) $ssRow['owner_peer_id'] === $peerId && ((int) $ssRow['active']) === 1) {
+                        $roleAtOp = 'presenter';
+                    }
+                }
+
+                if ($roleAtOp === '') {
                     $this->recordControlEvent($roomId, $peerId, $targetId, 'authorize_collab_op', 'denied_forbidden', $now);
-                    throw new ApiException('Manager or presenter authorization required for this collaboration operation', 403, 'COLLAB_OP_FORBIDDEN');
+                    throw new ApiException('Manager or verified screen-share owner authorization required', 403, 'COLLAB_OP_FORBIDDEN');
                 }
 
                 $authzEpoch = (int) ($room['collab_authz_epoch'] ?? 1);
@@ -1068,9 +1244,11 @@ final class SignalingService
                     ':aepoch'  => $authzEpoch,
                     ':ts'      => $now,
                 ]);
+                $seqId = (int) $this->pdo->lastInsertId();
                 $rev = $this->bumpMeetingPolicyRevision($roomId, $now);
                 $resp = $this->buildControlResponse($roomId, $peerId, $rev, $now);
                 $resp['receipt'] = [
+                    'seq'           => $seqId,
                     'receipt_id'    => $receiptId,
                     'room_id'       => $roomId,
                     'target_id'     => $targetId,
@@ -3414,6 +3592,7 @@ final class SignalingService
 
     private function deletePeerAndSignals(string $roomId, string $peerId): void
     {
+        $this->pdo->prepare('UPDATE room_screen_shares SET active = 0, ended_at = :now WHERE room_id = :room_id AND owner_peer_id = :peer_id AND active = 1')->execute([':now' => time(), ':room_id' => $roomId, ':peer_id' => $peerId]);
         $s = $this->pdo->prepare(
             'DELETE FROM signals WHERE room_id = :room_id AND (from_peer_id = :p1 OR to_peer_id = :p2)'
         );
@@ -4004,13 +4183,23 @@ final class SignalingService
         }
         $keyStmt->closeCursor();
 
+        $rcptStatsStmt = $this->pdo->prepare(
+            'SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_seq FROM room_collab_receipts WHERE room_id = :room_id'
+        );
+        $rcptStatsStmt->execute([':room_id' => $roomId]);
+        $rcptStats = $rcptStatsStmt->fetch();
+        $rcptStatsStmt->closeCursor();
+        $collabReceiptsTotal = (int) ($rcptStats['cnt'] ?? 0);
+        $collabReceiptsLatestSeq = (int) ($rcptStats['max_seq'] ?? 0);
+
         $rcptStmt = $this->pdo->prepare(
-            'SELECT receipt_id, target_id, actor_peer_id, role_at_op, action, board_epoch, detail, authz_epoch, issued_at FROM room_collab_receipts WHERE room_id = :room_id ORDER BY issued_at ASC LIMIT 256'
+            'SELECT rowid AS seq, receipt_id, target_id, actor_peer_id, role_at_op, action, board_epoch, detail, authz_epoch, issued_at FROM room_collab_receipts WHERE room_id = :room_id ORDER BY rowid DESC LIMIT 256'
         );
         $rcptStmt->execute([':room_id' => $roomId]);
         $collabReceipts = [];
-        foreach ($rcptStmt->fetchAll() as $rrow) {
+        foreach (array_reverse($rcptStmt->fetchAll()) as $rrow) {
             $collabReceipts[] = [
+                'seq'           => (int) $rrow['seq'],
                 'receipt_id'    => (string) $rrow['receipt_id'],
                 'room_id'       => $roomId,
                 'target_id'     => (string) $rrow['target_id'],
@@ -4048,6 +4237,8 @@ final class SignalingService
             'collab_authz_epoch' => (int) ($room['collab_authz_epoch'] ?? 1),
             'collab_keys' => $collabKeys,
             'collab_receipts' => $collabReceipts,
+            'collab_receipts_total' => $collabReceiptsTotal,
+            'collab_receipts_latest_seq' => $collabReceiptsLatestSeq,
             'auth_lease_ttl_sec' => $this->getAuthLeaseTtlSec(),
             ...(
                 $role === 'host' && is_string($selfPeer['pending_host_recovery_token'] ?? null) && $selfPeer['pending_host_recovery_token'] !== ''

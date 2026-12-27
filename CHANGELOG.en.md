@@ -4,6 +4,25 @@
 
 # Changelog
 
+## v0.7.19 (2026-12-27)
+**v0.7.19 Collaboration Authorization Stability** — Resolved all **2 P1 and 5 P2 findings (7 total)** from the v0.7.18 thorough review and added a real-PHP-server authorization E2E test (**443 representative-OS tests total**).
+
+### P1 Fixes
+- **P1-01 Server-side screen-share ownership tracking (`SignalingService.php`, `meetClient.ts`, `App.tsx`)**: Added `room_screen_shares` (`register_screen_share` / `end_screen_share`) and removed client-reported `is_screen_presenter` from `authorize_collab_op`.
+- **P1-02 Server-first manager authorization & strict receiver receipt verification (`collabBoardEngine.ts`, `authz.ts`, `CollaborationOverlay.tsx`, `App.tsx`)**: Added `*Authorized` async manager methods and `requireReceiptForDirectOps: true` receiver checks so destructive board changes only commit after server receipt issuance.
+
+### P2 Fixes
+- **P2-01 Unbounded manager receipt retrieval (`SignalingService.php`, `meetClient.ts`, `App.tsx`)**: Added `get_collab_receipts` (`after_seq`/`has_more` cursor pagination + direct `receipt_ids` lookup) for 300+ receipt sessions.
+- **P2-02 Separate missing receipts from invalid signatures (`authz.ts`, `state.ts`, `collabBoardEngine.ts`, `App.tsx`)**: Deferred valid-signature ops with pending receipts and queried `get_collab_receipts` on demand while rejecting nonexistent receipts via `rejectMissingCredentials`.
+- **P2-03 Separate immutable `originPageId` from migrated display `pageId` (`types.ts`, `proof.ts`, `transfer.ts`, `state.ts`, `collabBoardEngine.ts`)**: Kept `createProof` valid across 20th-page migration and third-party resync.
+- **P2-04 Overflow archive UI, restore, memory cap & leave guard (`collabBoardEngine.ts`, `CollaborationOverlay.tsx`, `App.tsx`)**.
+- **P2-05 Role-independent 2,000-shape retention order (`state.ts`)**: Removed mutable `isManagerPeer` from `reconcileShapesConvergent()`.
+
+### Automated Tests (443 Representative-OS Tests / +8)
+- **PHP 77 (+2)** covering P1-01 screen ownership/403/409 and P2-01 300-receipt pagination + direct ID lookup.
+- **Vitest 300 (+5, 200-seed suite preserved)** covering P1-02 403/timeout/delay, P2-02 deferred receipt wait & rejection, P2-03 3-peer migrated `createProof`, P2-04 archive save/restore/cap, and P2-05 role-change invariance.
+- **Playwright E2E 19 (+1)** adding real-PHP-server Co-host authorization & revocation 403 E2E #19.
+
 ## v0.7.18 (2026-12-27)
 - **Fix TypeScript typecheck error (TS2339) (`src/collab/collabBoardEngine.ts`)**: Explicitly typed `commitRes` in `snapshot_chunk` handling and added `deferrable: false` to the `decode_failed` fallback branch so `!commitRes.deferrable` typechecks cleanly under `strict` mode.
 

@@ -406,6 +406,8 @@ export const App: React.FC = () => {
   const compositeSourceRef = useRef<MeetingCompositeSource | null>(null);
   const deferredCompositeSourcesRef = useRef<Map<string, MeetingCompositeSource>>(new Map());
   const localCollabKeyPairRef = useRef<CollabKeyPair | null>(null);
+  const activeServerScreenTargetRef = useRef<string | null>(null);
+  const highestCollabReceiptSeqRef = useRef<number>(0);
   const recordingPolicyRevRef = useRef(0);
   const recordingAuthInFlightRef = useRef(false);
   const remoteAudioMonitorRef = useRef<RemoteAudioLevelMonitor | null>(null);
@@ -577,6 +579,70 @@ export const App: React.FC = () => {
       expectedSource.dispose();
     },
     []
+  );
+
+  const syncReceiptsToAllEngines = useCallback((wireReceipts: Array<{
+    seq?: number;
+    receipt_id: string;
+    room_id: string;
+    target_id: string;
+    actor_peer_id: string;
+    role_at_op: "host" | "cohost" | "presenter";
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    board_epoch: number;
+    detail: string;
+    authz_epoch: number;
+  }>) => {
+    if (wireReceipts.length === 0) return;
+    for (const r of wireReceipts) {
+      if (typeof r.seq === "number" && r.seq > highestCollabReceiptSeqRef.current) {
+        highestCollabReceiptSeqRef.current = r.seq;
+      }
+    }
+    const mapped: CertifiedManagerReceipt[] = wireReceipts.map((r) => ({
+      receiptId: r.receipt_id,
+      roomId: r.room_id,
+      targetId: r.target_id,
+      actorPeerId: r.actor_peer_id,
+      roleAtOp: r.role_at_op,
+      action: r.action,
+      epoch: r.board_epoch,
+      detail: r.detail,
+      authzEpoch: r.authz_epoch,
+    }));
+    whiteboardEngineRef.current?.syncCertifiedManagerReceipts(mapped);
+    for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+      saEng.syncCertifiedManagerReceipts(mapped);
+    }
+  }, []);
+
+  const fetchMissingCollabCredentials = useCallback(
+    async (cli: MeetClient, params: { peerIds: string[]; receiptIds: string[] }) => {
+      if (params.receiptIds.length > 0) {
+        try {
+          const res = await cli.fetchCollabReceipts({ receiptIds: params.receiptIds });
+          if (res?.receipts && res.receipts.length > 0) {
+            syncReceiptsToAllEngines(res.receipts);
+          }
+          if (res?.missing_ids && res.missing_ids.length > 0) {
+            whiteboardEngineRef.current?.rejectMissingCredentials({ receiptIds: res.missing_ids });
+            for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+              saEng.rejectMissingCredentials({ receiptIds: res.missing_ids });
+            }
+          }
+        } catch {
+          // transient error resolves on next poll or timeout
+        }
+      }
+      if (params.peerIds.length > 0) {
+        try {
+          await cli.refreshMeetingPolicy();
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [syncReceiptsToAllEngines]
   );
 
   const presentRecordingOutcome = useCallback(
@@ -855,6 +921,21 @@ export const App: React.FC = () => {
     streamKindsRef.current = streamKinds;
   }, [streamKinds]);
 
+  // P1-01 (v0.7.19): Register/end local screen-share ownership on PHP server
+  useEffect(() => {
+    const cli = clientRef.current;
+    const prevTarget = activeServerScreenTargetRef.current;
+    const nextTarget = inCall && activeShare ? `screen:${activeShare.stream.id}` : null;
+    if (prevTarget === nextTarget) return;
+    if (prevTarget && cli) {
+      void cli.endScreenShare(prevTarget).catch(() => {});
+    }
+    activeServerScreenTargetRef.current = nextTarget;
+    if (nextTarget && cli) {
+      void cli.registerScreenShare(nextTarget).catch(() => {});
+    }
+  }, [inCall, activeShare]);
+
   // P2-05 (v0.7.14): Release remaining detached recording composite sources ONLY on full App unmount
   useEffect(() => {
     return () => {
@@ -931,6 +1012,8 @@ export const App: React.FC = () => {
       }
     }
     localCollabKeyPairRef.current = null;
+    activeServerScreenTargetRef.current = null;
+    highestCollabReceiptSeqRef.current = 0;
     whiteboardEngineRef.current = null;
     screenAnnotEnginesByTargetRef.current.clear();
     setSidebarTab("chat");
@@ -1923,21 +2006,23 @@ export const App: React.FC = () => {
               }
             }
             if (snap.collab_receipts && snap.collab_receipts.length > 0) {
-              const certReceipts: CertifiedManagerReceipt[] = snap.collab_receipts.map((r) => ({
-                receiptId: r.receipt_id,
-                roomId: r.room_id,
-                targetId: r.target_id,
-                actorPeerId: r.actor_peer_id,
-                roleAtOp: r.role_at_op,
-                action: r.action,
-                epoch: r.board_epoch,
-                detail: r.detail,
-                authzEpoch: r.authz_epoch,
-              }));
-              whiteboardEngineRef.current?.syncCertifiedManagerReceipts(certReceipts);
-              for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
-                saEng.syncCertifiedManagerReceipts(certReceipts);
-              }
+              syncReceiptsToAllEngines(snap.collab_receipts);
+            }
+            if (
+              (snap.collab_receipts_total ?? 0) > (snap.collab_receipts?.length ?? 0) &&
+              highestCollabReceiptSeqRef.current < (snap.collab_receipts_latest_seq ?? 0)
+            ) {
+              void (async () => {
+                let cursor = highestCollabReceiptSeqRef.current;
+                for (let page = 0; page < 20; page += 1) {
+                  if (clientRef.current !== client) return;
+                  const res = await client.fetchCollabReceipts({ afterSeq: cursor, limit: 250 }).catch(() => null);
+                  if (!res || !res.receipts || res.receipts.length === 0) break;
+                  syncReceiptsToAllEngines(res.receipts);
+                  cursor = res.next_after_seq ?? cursor;
+                  if (!res.has_more) break;
+                }
+              })();
             }
             mediaCtrlRef.current?.applyModerationPolicy({
               selfUnmuteAllowed: snap.self_permissions.can_self_unmute,
@@ -2187,13 +2272,33 @@ export const App: React.FC = () => {
         localKeyPair: collabKeyPair,
         initialCertifiedKeys: initialCertKeys,
         initialCertifiedReceipts: initialCertReceipts,
-        onManagerOpExecuted: (op) => {
-          void client.authorizeCollabOp({
+        requireReceiptForDirectOps: true,
+        authorizeManagerOpAsync: async (op) => {
+          const res = await client.authorizeCollabOp({
             targetId: op.targetId,
             action: op.action,
             boardEpoch: op.epoch,
             detail: op.detail,
-          }).catch(() => {});
+          });
+          const r = res?.receipt;
+          if (!r) {
+            throw new Error("Server did not return an authorization receipt");
+          }
+          syncReceiptsToAllEngines([r]);
+          return {
+            receiptId: r.receipt_id,
+            roomId: r.room_id,
+            targetId: r.target_id,
+            actorPeerId: r.actor_peer_id,
+            roleAtOp: r.role_at_op,
+            action: r.action,
+            epoch: r.board_epoch,
+            detail: r.detail,
+            authzEpoch: r.authz_epoch,
+          };
+        },
+        onMissingCredentialsNeeded: (missing) => {
+          void fetchMissingCollabCredentials(client, missing);
         },
         onBroadcast: (wire, targetPeerId) => client.sendCollabPayload(wire, targetPeerId),
         onChange: () => setCollabRevision((r) => r + 1),
@@ -2541,6 +2646,15 @@ export const App: React.FC = () => {
   };
 
   const handleLeave = async () => {
+    const hasUnsavedWbOverflow = Boolean(whiteboardEngineRef.current?.hasUnsavedOverflow);
+    const hasUnsavedScreenOverflow = Array.from(screenAnnotEnginesByTargetRef.current.values()).some(
+      (eng) => eng.hasUnsavedOverflow
+    );
+    if (hasUnsavedWbOverflow || hasUnsavedScreenOverflow) {
+      if (!window.confirm(t("collabLeaveUnsavedOverflowConfirm"))) {
+        return;
+      }
+    }
     if (isHost && peers.length > 1) {
       setHostLeaveModalOpen(true);
       return;
@@ -3921,14 +4035,33 @@ export const App: React.FC = () => {
                   detail: r.detail,
                   authzEpoch: r.authz_epoch,
                 })),
-                onManagerOpExecuted: (op) => {
-                  void cli.authorizeCollabOp({
+                requireReceiptForDirectOps: true,
+                authorizeManagerOpAsync: async (op) => {
+                  const res = await cli.authorizeCollabOp({
                     targetId: op.targetId,
                     action: op.action,
                     boardEpoch: op.epoch,
                     detail: op.detail,
-                    isScreenPresenter: presId === localPeerId,
-                  }).catch(() => {});
+                  });
+                  const r = res?.receipt;
+                  if (!r) {
+                    throw new Error("Server did not return an authorization receipt");
+                  }
+                  syncReceiptsToAllEngines([r]);
+                  return {
+                    receiptId: r.receipt_id,
+                    roomId: r.room_id,
+                    targetId: r.target_id,
+                    actorPeerId: r.actor_peer_id,
+                    roleAtOp: r.role_at_op,
+                    action: r.action,
+                    epoch: r.board_epoch,
+                    detail: r.detail,
+                    authzEpoch: r.authz_epoch,
+                  };
+                },
+                onMissingCredentialsNeeded: (missing) => {
+                  void fetchMissingCollabCredentials(cli, missing);
                 },
                 onBroadcast: (wire, targetPeerId) => cli.sendCollabPayload(wire, targetPeerId),
                 onChange: () => setCollabRevision((r) => r + 1),
