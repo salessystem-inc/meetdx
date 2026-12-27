@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.24 (2026-12-28)
+- **M22-01 パート 2 テストの `roomId` 整合修正 (`src/collab/collaboration.test.ts`)**: 外部ストレージ消去検証用エンジン `engD` の `roomId` を同期相手 `engB` / `engC` と同じ `"r-m2201"` に揃え、ルーム隔離による `snapshot_request` 拒否を解消。
+
 ## v0.7.23 (2026-12-28)
 **v0.7.23 Collaboration Vault & Mixed-Version Compatibility** — v0.7.22 徹底レビューで特定された **P2 全 7 件（M22-01〜M22-07）** および補足指摘（履歴同時追記カーソル・退避 JSON 2 MiB 警告・PowerShell リリースノート表記）を一括修正しました。
 

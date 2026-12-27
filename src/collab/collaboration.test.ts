@@ -3922,7 +3922,7 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     // Part 2: If an external store succeeds on write, then later gets externally wiped -> exportOverflowPackage reports complete=false & missingCount=2000!
     const volatileStore = new Map<string, string>();
     const engD = new CollabBoardEngine({
-      roomId: "r-m2201-wipe",
+      roomId: "r-m2201",
       targetId: "whiteboard",
       localPeerId: "peer-d",
       localDisplayName: "D",

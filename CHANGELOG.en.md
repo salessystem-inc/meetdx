@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.24 (2026-12-28)
+- **Align `roomId` in M22-01 Part 2 external-wipe test (`src/collab/collaboration.test.ts`)**: Matched `engD`'s `roomId` (`"r-m2201"`) to `engB` and `engC` so room-isolation checks allow snapshot sync and trigger spillover verification.
+
 ## v0.7.23 (2026-12-28)
 **v0.7.23 Collaboration Vault & Mixed-Version Compatibility** — Resolved all **7 P2 findings (M22-01 through M22-07)** plus concurrent receipt backfill cursor safety, >2 MiB overflow export warnings, and PowerShell release-notes escaping.
 
