@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildCanonicalCollabProofPayload,
+  computeShapeContentDigest,
   generateCollabKeyPair,
+  issueSignedAuthorityReceipt,
   signCollabProof,
   verifyCollabProof,
   type CertifiedPeerKey,
@@ -1115,12 +1117,12 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
       const queue: Array<{ from: string; to: string; raw: string }> = [];
       const engines = new Map<string, CollabBoardEngine>();
 
+      const authorityKp = generateCollabKeyPair(`c9-auth-${peerCount}`);
+      let rcptSeq = 0;
       const keyPairs = new Map(peerIds.map((pid) => [pid, generateCollabKeyPair(`c9-${peerCount}-${pid}`)]));
       const certKeys: CertifiedPeerKey[] = peerIds.map((pid) => ({
         peerId: pid,
         publicKeyHex: keyPairs.get(pid)!.publicKeyHex,
-        role: pid === "p0" || pid === "p1" ? "host" : "participant",
-        canManage: pid === "p0" || pid === "p1",
       }));
       for (const pid of peerIds) {
         engines.set(
@@ -1134,6 +1136,21 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
             canPeerClearAll: (actor) => actor === "p0" || actor === "p1",
             localKeyPair: keyPairs.get(pid),
             initialCertifiedKeys: certKeys,
+            authorityPublicKeyHex: authorityKp.publicKeyHex,
+            issueManagerReceipt: (op) =>
+              pid === "p0" || pid === "p1"
+                ? issueSignedAuthorityReceipt(authorityKp, {
+                    receiptId: `r_${++rcptSeq}`,
+                    roomId: `fuzz-${peerCount}`,
+                    targetId: "whiteboard",
+                    actorPeerId: pid,
+                    roleAtOp: pid === "p0" ? "host" : "cohost",
+                    action: op.action,
+                    epoch: op.epoch,
+                    detail: op.detail,
+                    authzEpoch: 1,
+                  })
+                : undefined,
             onBroadcast: (raw, target) => {
               if (target) {
                 queue.push({ from: pid, to: target, raw });
@@ -1348,13 +1365,13 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
 
   it("P2-01 (v0.7.12): legitimate Host shape deletion & Clear All recover cleanly when relayed by non-manager after Host departs", () => {
     const outbox: Array<{ from: string; target?: string; raw: string }> = [];
+    const authorityKp = generateCollabKeyPair("p201-auth");
+    let rcptSeq = 0;
     const activeManagers = new Set<string>(["host"]);
     const kpMap = new Map(["host", "peer-b", "peer-c"].map((id) => [id, generateCollabKeyPair(`p201-${id}`)]));
     const certKeys: CertifiedPeerKey[] = ["host", "peer-b", "peer-c"].map((id) => ({
       peerId: id,
       publicKeyHex: kpMap.get(id)!.publicKeyHex,
-      role: id === "host" ? "host" : "participant",
-      canManage: id === "host",
     }));
     const mk = (id: string) =>
       new CollabBoardEngine({
@@ -1366,6 +1383,21 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
         canPeerClearAll: (pid) => activeManagers.has(pid),
         localKeyPair: kpMap.get(id),
         initialCertifiedKeys: certKeys,
+        authorityPublicKeyHex: authorityKp.publicKeyHex,
+        issueManagerReceipt: (op) =>
+          activeManagers.has(id)
+            ? issueSignedAuthorityReceipt(authorityKp, {
+                receiptId: `r_${++rcptSeq}`,
+                roomId: "r-host-depart",
+                targetId: "whiteboard",
+                actorPeerId: id,
+                roleAtOp: "host",
+                action: op.action,
+                epoch: op.epoch,
+                detail: op.detail,
+                authzEpoch: 1,
+              })
+            : undefined,
         onBroadcast: (raw, target) => {
           outbox.push({ from: id, target, raw });
           return true;
@@ -1642,12 +1674,12 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(nack2.rejected).toBe(true);
   });
 
-  it("Checklist #9 & #10 (v0.7.14): 100-seed 100% deterministic randomized sync suite (2-32 peers, 0/5/25/50% loss, host departure, Schnorr provenance, full semantic verification)", () => {
+  it("Checklist #10 (v0.7.17): 200-seed 100% deterministic randomized sync suite (2-32 peers, 0/5/25/50% loss, host departure, secp256k1 identity + authority receipts + createProof)", () => {
     const envSeeds = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.MEETDX_FUZZ_SEEDS;
-    const seedCount = Math.max(100, Number(envSeeds ?? "100"));
+    const seedCount = Math.max(200, Number(envSeeds ?? "200"));
     const peerConfigs = [2, 3, 5, 8, 16, 32];
     const lossRates = [0, 0.05, 0.25, 0.5];
-    // Pre-generate 32 deterministic Schnorr keypairs once for fast 100-seed cryptographic verification
+    const authorityKp = generateCollabKeyPair("fuzz-shared-authority");
     const sharedKeyPairs = Array.from({ length: 32 }, (_, i) => generateCollabKeyPair(`fuzz-shared-p${i}`));
 
     for (let sIdx = 0; sIdx < seedCount; sIdx += 1) {
@@ -1666,13 +1698,12 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
       const certKeys: CertifiedPeerKey[] = peerIds.map((pid, idx) => ({
         peerId: pid,
         publicKeyHex: sharedKeyPairs[idx].publicKeyHex,
-        role: pid === "p0" ? "host" : "participant",
-        canManage: pid === "p0",
       }));
       const queue: Array<{ from: string; to: string; raw: string }> = [];
       const engines = new Map<string, CollabBoardEngine>();
       let simClock = 10_000;
       let tokSeq = 0;
+      let rcptSeq = 0;
       const activeManagers = new Set<string>(["p0"]);
 
       for (let i = 0; i < peerIds.length; i += 1) {
@@ -1688,6 +1719,21 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
             canPeerClearAll: (actor) => activeManagers.has(actor),
             localKeyPair: sharedKeyPairs[i],
             initialCertifiedKeys: certKeys,
+            authorityPublicKeyHex: authorityKp.publicKeyHex,
+            issueManagerReceipt: (op) =>
+              activeManagers.has(pid)
+                ? issueSignedAuthorityReceipt(authorityKp, {
+                    receiptId: `r_${sIdx}_${++rcptSeq}`,
+                    roomId: `fuzz-v0712-${sIdx}`,
+                    targetId: "whiteboard",
+                    actorPeerId: pid,
+                    roleAtOp: "host",
+                    action: op.action,
+                    epoch: op.epoch,
+                    detail: op.detail,
+                    authzEpoch: 1,
+                  })
+                : undefined,
             onBroadcast: (raw, target) => {
               if (target) {
                 queue.push({ from: pid, to: target, raw });
@@ -1789,15 +1835,15 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
         expect(summarize(engines.get(pid)!)).toEqual(refState);
       }
     }
-  }, 60_000);
+  }, 120_000);
   it("P1-01 (v0.7.14): Schnorr origin proof blocks forged manager deletion & Clear All when relayed by normal participant without valid Host signature", () => {
     const kpHost = generateCollabKeyPair("p101-host");
     const kpGuest = generateCollabKeyPair("p101-guest");
     const kpVictim = generateCollabKeyPair("p101-victim");
     const certKeys: CertifiedPeerKey[] = [
-      { peerId: "host", publicKeyHex: kpHost.publicKeyHex, role: "host", canManage: true },
-      { peerId: "guest", publicKeyHex: kpGuest.publicKeyHex, role: "participant", canManage: false },
-      { peerId: "victim", publicKeyHex: kpVictim.publicKeyHex, role: "participant", canManage: false },
+      { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+      { peerId: "guest", publicKeyHex: kpGuest.publicKeyHex },
+      { peerId: "victim", publicKeyHex: kpVictim.publicKeyHex },
     ];
 
     // Verify core Schnorr primitives first
@@ -1996,6 +2042,7 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     const fixedSeeds = [38, 47, 52, 56, 92];
     const peerConfigs = [2, 3, 5, 8, 16];
     const lossRates = [0, 0.25, 0.5];
+    const authorityKp = generateCollabKeyPair("p202-reg-authority");
     const sharedKeyPairs = Array.from({ length: 16 }, (_, i) => generateCollabKeyPair(`p202-reg-p${i}`));
 
     for (const sIdx of fixedSeeds) {
@@ -2013,13 +2060,12 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
       const certKeys: CertifiedPeerKey[] = peerIds.map((pid, idx) => ({
         peerId: pid,
         publicKeyHex: sharedKeyPairs[idx].publicKeyHex,
-        role: pid === "p0" ? "host" : "participant",
-        canManage: pid === "p0",
       }));
       const queue: Array<{ from: string; to: string; raw: string }> = [];
       const engines = new Map<string, CollabBoardEngine>();
       let simClock = 10_000;
       let tokSeq = 0;
+      let rcptSeq = 0;
       const activeManagers = new Set<string>(["p0"]);
 
       for (let i = 0; i < peerIds.length; i += 1) {
@@ -2035,6 +2081,21 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
             canPeerClearAll: (actor) => activeManagers.has(actor),
             localKeyPair: sharedKeyPairs[i],
             initialCertifiedKeys: certKeys,
+            authorityPublicKeyHex: authorityKp.publicKeyHex,
+            issueManagerReceipt: (op) =>
+              activeManagers.has(pid)
+                ? issueSignedAuthorityReceipt(authorityKp, {
+                    receiptId: `r202_${sIdx}_${++rcptSeq}`,
+                    roomId: `fuzz-v0712-${sIdx}`,
+                    targetId: "whiteboard",
+                    actorPeerId: pid,
+                    roleAtOp: "host",
+                    action: op.action,
+                    epoch: op.epoch,
+                    detail: op.detail,
+                    authzEpoch: 1,
+                  })
+                : undefined,
             onBroadcast: (raw, target) => {
               if (target) queue.push({ from: pid, to: target, raw });
               else for (const other of peerIds) if (other !== pid) queue.push({ from: pid, to: other, raw });
@@ -2102,8 +2163,8 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     const kpMgr = generateCollabKeyPair("p203-mgr");
     const kpAuth = generateCollabKeyPair("p203-auth");
     const certKeys: CertifiedPeerKey[] = [
-      { peerId: "mgr", publicKeyHex: kpMgr.publicKeyHex, role: "host", canManage: true },
-      { peerId: "auth", publicKeyHex: kpAuth.publicKeyHex, role: "participant", canManage: false },
+      { peerId: "mgr", publicKeyHex: kpMgr.publicKeyHex },
+      { peerId: "auth", publicKeyHex: kpAuth.publicKeyHex },
     ];
     const wireM: string[] = [];
     const wireA: string[] = [];
@@ -2230,5 +2291,594 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     engA.applyRemotePayload("peer-b", permNack);
     expect(wireA).toHaveLength(0); // zero retransmit!
     expect(errorsA).toEqual([{ peerId: "peer-b", reason: "unauthorized_shape_mutation", retryable: false }]);
+  });
+  it("P1-01 (v0.7.17): full co-host grant -> pre-revocation clear -> revoke -> post-revocation forged clear REJECTED -> re-grant -> depart recovery lifecycle", () => {
+    const authorityKp = generateCollabKeyPair("v0717-p101-auth");
+    const kpHost = generateCollabKeyPair("v0717-p101-host");
+    const kpCo = generateCollabKeyPair("v0717-p101-co");
+    const kpGuest = generateCollabKeyPair("v0717-p101-guest");
+    const certKeys: CertifiedPeerKey[] = [
+      { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+      { peerId: "co", publicKeyHex: kpCo.publicKeyHex },
+      { peerId: "guest", publicKeyHex: kpGuest.publicKeyHex },
+    ];
+
+    const activeManagers = new Set<string>(["host"]);
+    let authzEpoch = 1;
+    let rcptSeq = 0;
+    const outbox: Array<{ from: string; target?: string; raw: string }> = [];
+
+    const mk = (id: string, kp: ReturnType<typeof generateCollabKeyPair>) =>
+      new CollabBoardEngine({
+        roomId: "r-revoke",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: (pid) => activeManagers.has(pid),
+        localKeyPair: kp,
+        initialCertifiedKeys: certKeys,
+        authorityPublicKeyHex: authorityKp.publicKeyHex,
+        issueManagerReceipt: (op) =>
+          activeManagers.has(id)
+            ? issueSignedAuthorityReceipt(authorityKp, {
+                receiptId: `rcpt_${++rcptSeq}`,
+                roomId: "r-revoke",
+                targetId: "whiteboard",
+                actorPeerId: id,
+                roleAtOp: id === "host" ? "host" : "cohost",
+                action: op.action,
+                epoch: op.epoch,
+                detail: op.detail,
+                authzEpoch,
+              })
+            : undefined,
+        onBroadcast: (raw, target) => {
+          outbox.push({ from: id, target, raw });
+          return true;
+        },
+      });
+
+    const engHost = mk("host", kpHost);
+    const engCo = mk("co", kpCo);
+    const engGuest = mk("guest", kpGuest);
+
+    const deliver = (exclude?: string) => {
+      while (outbox.length > 0) {
+        const m = outbox.shift()!;
+        for (const [pid, eng] of [["host", engHost], ["co", engCo], ["guest", engGuest]] as const) {
+          if (pid === m.from || pid === exclude) continue;
+          if (m.target && m.target !== pid) continue;
+          eng.applyRemotePayload(m.from, m.raw);
+        }
+      }
+    };
+
+    // 1. Grant co-host (authzEpoch 1 -> 2) -> Co executes legitimate Clear All (epoch 1 -> 2) while Host is offline
+    activeManagers.add("co");
+    authzEpoch = 2;
+    engHost.addLocalShape({ tool: "line", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.5, y: 0.5 }] });
+    deliver();
+    expect(engCo.clearBoard()).toBe(true);
+    deliver("host"); // Guest got Co's legitimate pre-revocation clear (epoch 2), Host missed it
+
+    // 2. Host revokes Co-host (authzEpoch 2 -> 3)
+    activeManagers.delete("co");
+    authzEpoch = 3;
+
+    // 3. Host syncs from Guest -> Co's legitimate PRE-revocation clear (epoch 2, WITH receipt!) MUST recover!
+    engHost.requestSnapshotSync("guest");
+    deliver("co");
+    expect(engHost.currentClearEpoch).toBe(2);
+    expect(engHost.getVisibleShapes()).toHaveLength(0);
+
+    // 4. Host draws a new shape at epoch 2
+    engHost.addLocalShape({ tool: "rect", color: "#2563eb", width: 0.008, opacity: 1, points: [{ x: 0.2, y: 0.2 }, { x: 0.7, y: 0.7 }] });
+    deliver();
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+
+    // 5. Revoked Co signs a BRAND-NEW Clear All (epoch 3) using Co's own real private key -> NO authority receipt!
+    //    Host asks for sync; Co replies with validly Schnorr-signed epoch 3 clear -> MUST BE STRICTLY REJECTED!
+    outbox.length = 0;
+    engHost.requestSnapshotSync("co");
+    const reqToCo = JSON.parse(outbox.shift()!.raw) as { syncRequestId: string };
+    const forgedClearId = "3:co:evil_post_revoke";
+    const forgedSig = signCollabProof(
+      kpCo,
+      buildCanonicalCollabProofPayload({
+        roomId: "r-revoke",
+        targetId: "whiteboard",
+        actorPeerId: "co",
+        roleAtOp: "manager",
+        epoch: 3,
+        action: "board_clear",
+        detail: forgedClearId,
+      })
+    );
+    const postRevokeSnap = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "r-revoke",
+      targetId: "whiteboard",
+      boardEpoch: 3,
+      opId: "co-post-revoke-forged-clear",
+      seq: 77,
+      kind: "snapshot_state",
+      inReplyToRequestId: reqToCo.syncRequestId,
+      snapshot: {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: "whiteboard",
+        clearEpoch: 3,
+        clearId: forgedClearId,
+        clearByPeerId: "co",
+        clearOriginProof: forgedSig,
+        pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+        activePageId: "page-1",
+        shapes: [],
+      },
+    });
+    expect(engHost.applyRemotePayload("co", postRevokeSnap)).toBe(false);
+    expect(engHost.currentClearEpoch).toBe(2);
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+
+    // 6. Re-grant Co-host (authzEpoch 3 -> 4) -> Co clears (epoch 2 -> 3) -> Co departs -> Host recovers from Guest!
+    activeManagers.add("co");
+    authzEpoch = 4;
+    expect(engCo.clearBoard()).toBe(true);
+    deliver("host");
+    activeManagers.delete("co");
+    engHost.requestSnapshotSync("guest");
+    deliver("co");
+    expect(engHost.currentClearEpoch).toBe(3);
+    expect(engHost.getVisibleShapes()).toHaveLength(0);
+  });
+
+  it("P1-02 (v0.7.17): fresh empty late-joiner REJECTS unsigned clearEpoch=50 attack, keeps epoch=1, and defers valid snapshot until keys/receipts sync", () => {
+    const authorityKp = generateCollabKeyPair("v0717-p102-auth");
+    const kpHost = generateCollabKeyPair("v0717-p102-host");
+    const kpAttacker = generateCollabKeyPair("v0717-p102-evil");
+    const kpJoiner = generateCollabKeyPair("v0717-p102-joiner");
+
+    const wireJoiner: string[] = [];
+    const engJoiner = new CollabBoardEngine({
+      roomId: "r-p102",
+      targetId: "whiteboard",
+      localPeerId: "joiner",
+      localDisplayName: "LateJoiner",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpJoiner,
+      authorityPublicKeyHex: authorityKp.publicKeyHex,
+      // Deliberately start with NO remote certified keys yet!
+      onBroadcast: (w) => { wireJoiner.push(w); return true; },
+    });
+
+    // 1. LateJoiner requests initial sync; Attacker sends unsigned clearEpoch=50 snapshot -> MUST BE REJECTED!
+    engJoiner.requestSnapshotSync();
+    const req1 = JSON.parse(wireJoiner.shift()!) as { syncRequestId: string };
+    const unsignedPoison = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "r-p102",
+      targetId: "whiteboard",
+      boardEpoch: 50,
+      opId: "evil-poison-epoch-50",
+      seq: 1,
+      kind: "snapshot_state",
+      inReplyToRequestId: req1.syncRequestId,
+      snapshot: {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: "whiteboard",
+        clearEpoch: 50,
+        clearId: "50:host:fake",
+        clearByPeerId: "host",
+        pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+        activePageId: "page-1",
+        shapes: [],
+      },
+    });
+    expect(engJoiner.applyRemotePayload("attacker", unsignedPoison)).toBe(false);
+    expect(engJoiner.currentClearEpoch).toBe(1);
+    expect(engJoiner.deferredSnapshotCount).toBe(0);
+
+    // 2. Legitimate Host has epoch=2 (cleared once with authority receipt) + 1 shape;
+    //    Guest relays Host's signed snapshot to Joiner BEFORE Joiner has Host's certified key -> DEFERRED cleanly!
+    const wireHost: string[] = [];
+    const engHost = new CollabBoardEngine({
+      roomId: "r-p102",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpHost,
+      authorityPublicKeyHex: authorityKp.publicKeyHex,
+      issueManagerReceipt: (op) =>
+        issueSignedAuthorityReceipt(authorityKp, {
+          receiptId: "rcpt_host_clear_2",
+          roomId: "r-p102",
+          targetId: "whiteboard",
+          actorPeerId: "host",
+          roleAtOp: "host",
+          action: op.action,
+          epoch: op.epoch,
+          detail: op.detail,
+          authzEpoch: 1,
+        }),
+      onBroadcast: (w) => { wireHost.push(w); return true; },
+    });
+    engHost.clearBoard();
+    engHost.addLocalShape({ tool: "rect", color: "#16a34a", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.4 }] });
+
+    const relayedHostSnap = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "r-p102",
+      targetId: "whiteboard",
+      boardEpoch: 2,
+      opId: "relay-host-valid-snap",
+      seq: 2,
+      kind: "snapshot_state",
+      inReplyToRequestId: req1.syncRequestId,
+      snapshot: engHost.exportSnapshot(),
+    });
+    // Arrives before Joiner has Host's key -> deferred (NOT applied prematurely, NOT lost!)
+    expect(engJoiner.applyRemotePayload("relay-peer", relayedHostSnap)).toBe(false);
+    expect(engJoiner.currentClearEpoch).toBe(1);
+    expect(engJoiner.deferredSnapshotCount).toBe(1);
+
+    // Now server delivers Host's certified public key -> deferred snapshot auto-replays and succeeds!
+    engJoiner.syncCertifiedPeerKeys([
+      { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+      { peerId: "attacker", publicKeyHex: kpAttacker.publicKeyHex },
+    ]);
+    expect(engJoiner.deferredSnapshotCount).toBe(0);
+    expect(engJoiner.currentClearEpoch).toBe(2);
+    expect(engJoiner.getVisibleShapes()).toHaveLength(1);
+    expect(engJoiner.getVisibleShapes()[0].authorPeerId).toBe("host");
+  });
+
+  it("P2-01 (v0.7.17): normal participant CANNOT forge a new shape claiming authorPeerId='host', while legitimately signed relayed shape IS accepted", () => {
+    const kpHost = generateCollabKeyPair("v0717-p201-host");
+    const kpGuest = generateCollabKeyPair("v0717-p201-guest");
+    const kpBob = generateCollabKeyPair("v0717-p201-bob");
+    const certKeys: CertifiedPeerKey[] = [
+      { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+      { peerId: "guest", publicKeyHex: kpGuest.publicKeyHex },
+      { peerId: "bob", publicKeyHex: kpBob.publicKeyHex },
+    ];
+
+    const wireBob: string[] = [];
+    const engBob = new CollabBoardEngine({
+      roomId: "r-p201",
+      targetId: "whiteboard",
+      localPeerId: "bob",
+      localDisplayName: "Bob",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpBob,
+      initialCertifiedKeys: certKeys,
+      onBroadcast: (w) => { wireBob.push(w); return true; },
+    });
+
+    engBob.requestSnapshotSync("guest");
+    const req1 = JSON.parse(wireBob.shift()!) as { syncRequestId: string };
+
+    // 1. Guest sends a snapshot with a brand-new shape claiming `authorPeerId: "host"` WITHOUT Host's createProof -> REJECTED!
+    const forgedHostShapeSnap = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "r-p201",
+      targetId: "whiteboard",
+      boardEpoch: 1,
+      opId: "guest-spoof-new-shape-1",
+      seq: 1,
+      kind: "snapshot_state",
+      inReplyToRequestId: req1.syncRequestId,
+      snapshot: {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: "whiteboard",
+        clearEpoch: 1,
+        pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+        activePageId: "page-1",
+        shapes: [
+          {
+            id: "sh_forged_host_1",
+            pageId: "page-1",
+            authorPeerId: "host",
+            authorName: "Host",
+            tool: "text",
+            color: "#ef4444",
+            width: 0.008,
+            opacity: 1,
+            points: [{ x: 0.5, y: 0.5 }],
+            text: "Forged Host Announcement",
+            createdAtMs: 1000,
+          },
+        ],
+      },
+    });
+    expect(engBob.applyRemotePayload("guest", forgedHostShapeSnap)).toBe(false);
+    expect(engBob.getVisibleShapes()).toHaveLength(0);
+
+    // 2. Real Host creates a shape (signed with Host's createProof); Guest relays it to Bob -> ACCEPTED!
+    const engHost = new CollabBoardEngine({
+      roomId: "r-p201",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpHost,
+      initialCertifiedKeys: certKeys,
+      onBroadcast: () => true,
+    });
+    const realHostShape = engHost.addLocalShape({
+      tool: "text",
+      color: "#16a34a",
+      width: 0.008,
+      opacity: 1,
+      points: [{ x: 0.2, y: 0.2 }],
+      text: "Authentic Host Note",
+    })!;
+    expect(realHostShape.createProof).toBeTruthy();
+
+    // Tampering with text while keeping Host's createProof -> REJECTED!
+    const tamperedSnap = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "r-p201",
+      targetId: "whiteboard",
+      boardEpoch: 1,
+      opId: "guest-tamper-host-shape",
+      seq: 2,
+      kind: "snapshot_state",
+      inReplyToRequestId: req1.syncRequestId,
+      snapshot: {
+        ...engHost.exportSnapshot(),
+        shapes: [{ ...realHostShape, text: "Tampered Text!" }],
+      },
+    });
+    expect(engBob.applyRemotePayload("guest", tamperedSnap)).toBe(false);
+    expect(engBob.getVisibleShapes()).toHaveLength(0);
+
+    // Untampered relayed Host shape -> ACCEPTED!
+    const validRelayedSnap = JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION,
+      roomId: "r-p201",
+      targetId: "whiteboard",
+      boardEpoch: 1,
+      opId: "guest-valid-relay-host-shape",
+      seq: 3,
+      kind: "snapshot_state",
+      inReplyToRequestId: req1.syncRequestId,
+      snapshot: engHost.exportSnapshot(),
+    });
+    expect(engBob.applyRemotePayload("guest", validRelayedSnap)).toBe(true);
+    expect(engBob.getVisibleShapes()).toHaveLength(1);
+    expect(engBob.getVisibleShapes()[0].text).toBe("Authentic Host Note");
+    expect(computeShapeContentDigest(engBob.getVisibleShapes()[0])).toBe(computeShapeContentDigest(realHostShape));
+  });
+
+  it("P2-02 (v0.7.17): two non-manager peers each holding 2,000 different shapes converge to IDENTICAL 2,000 shapes AND archive all 2,000 overflow shapes safely", () => {
+    const wireFromA: string[] = [];
+    const wireFromB: string[] = [];
+    let archivedCountA = 0;
+    let archivedCountB = 0;
+    const engA = new CollabBoardEngine({
+      roomId: "r-p202-nonmgr",
+      targetId: "whiteboard",
+      localPeerId: "guest-a",
+      localDisplayName: "GuestA",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false, // BOTH are non-managers!
+      onBroadcast: (w) => { wireFromA.push(w); return true; },
+      onShapesArchived: (c) => { archivedCountA += c; },
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-p202-nonmgr",
+      targetId: "whiteboard",
+      localPeerId: "guest-b",
+      localDisplayName: "GuestB",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false, // BOTH are non-managers!
+      onBroadcast: (w) => { wireFromB.push(w); return true; },
+      onShapesArchived: (c) => { archivedCountB += c; },
+    });
+
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.8, y: 0.8 }, { x: 0.9, y: 0.9 }] });
+    }
+    wireFromA.length = 0;
+    wireFromB.length = 0;
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      engA.requestSnapshotSync();
+      engB.requestSnapshotSync();
+      while (wireFromA.length > 0 || wireFromB.length > 0) {
+        for (const m of wireFromA.splice(0)) engB.applyRemotePayload("guest-a", m);
+        for (const m of wireFromB.splice(0)) engA.applyRemotePayload("guest-b", m);
+      }
+    }
+
+    const idsA = engA.getVisibleShapes().map((s) => s.id).sort();
+    const idsB = engB.getVisibleShapes().map((s) => s.id).sort();
+    expect(idsA).toHaveLength(2000);
+    expect(idsB).toHaveLength(2000);
+    expect(idsA).toEqual(idsB); // 2,000 / 2,000 identical common shapes!
+    expect(archivedCountA).toBeGreaterThan(0);
+    expect(archivedCountB).toBeGreaterThan(0);
+    expect(engA.getOverflowShapes().length).toBeGreaterThanOrEqual(2000);
+    expect(engB.getOverflowShapes().length).toBeGreaterThanOrEqual(2000);
+  });
+
+  it("P2-03 (v0.7.17): repeated retryable NACKs across newly generated transferIds stop strictly after 3 retries (0 transfers on 4th & 5th NACK)", () => {
+    const errorsA: Array<{ peerId: string; reason: string; retryable: boolean }> = [];
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const engA = new CollabBoardEngine({
+      roomId: "r-p203-limit",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireA.push(w); return true; },
+      onSyncError: (peerId, reason, retryable) => errorsA.push({ peerId, reason, retryable }),
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-p203-limit",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false,
+      onBroadcast: (w) => { wireB.push(w); return true; },
+    });
+
+    const pts = Array.from({ length: 400 }, (_, i) => ({ x: (i % 50) / 49, y: Math.floor(i / 50) / 7 }));
+    for (let s = 0; s < 8; s += 1) {
+      engA.addLocalShape({ tool: "pen", color: "#2563eb", width: 0.008, opacity: 1, points: pts });
+    }
+    wireA.length = 0;
+
+    engB.requestSnapshotSync("peer-a");
+    engA.applyRemotePayload("peer-b", wireB.shift()!);
+    expect(wireA.length).toBeGreaterThan(0);
+
+    let lastTransferId = (JSON.parse(wireA[0]) as { transferId: string }).transferId;
+    wireA.length = 0;
+
+    // Send 5 consecutive retryable NACKs referencing each newly generated transferId!
+    let retransmitCount = 0;
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const nack = JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-p203-limit",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: `nack-loop-${attempt}`,
+        seq: attempt,
+        kind: "snapshot_ack",
+        transferId: lastTransferId,
+        complete: false,
+        rejected: true,
+        reason: "total_bytes_mismatch",
+      });
+      engA.applyRemotePayload("peer-b", nack);
+      if (wireA.length > 0) {
+        retransmitCount += 1;
+        lastTransferId = (JSON.parse(wireA[0]) as { transferId: string }).transferId;
+        wireA.length = 0;
+      }
+    }
+
+    expect(retransmitCount).toBe(3); // Strictly capped at 3 retries!
+    expect(errorsA.length).toBeGreaterThanOrEqual(1);
+    expect(errorsA[0]).toEqual({ peerId: "peer-b", reason: "total_bytes_mismatch", retryable: true });
+  });
+
+  it("P2-04 (v0.7.17): screen presenter manager receipt recovers relayed screen:<id> clear cleanly while failing closed on whiteboard or other screen targets", () => {
+    const authorityKp = generateCollabKeyPair("v0717-p204-auth");
+    const kpPres = generateCollabKeyPair("v0717-p204-pres");
+    const kpViewer = generateCollabKeyPair("v0717-p204-viewer");
+    const certKeys: CertifiedPeerKey[] = [
+      { peerId: "pres", publicKeyHex: kpPres.publicKeyHex },
+      { peerId: "viewer", publicKeyHex: kpViewer.publicKeyHex },
+    ];
+
+    const engPresScreen = new CollabBoardEngine({
+      roomId: "r-pres",
+      targetId: "screen:stream-1",
+      localPeerId: "pres",
+      localDisplayName: "Presenter",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "pres",
+      localKeyPair: kpPres,
+      initialCertifiedKeys: certKeys,
+      authorityPublicKeyHex: authorityKp.publicKeyHex,
+      issueManagerReceipt: (op) =>
+        issueSignedAuthorityReceipt(authorityKp, {
+          receiptId: "rcpt_pres_scr1",
+          roomId: "r-pres",
+          targetId: "screen:stream-1",
+          actorPeerId: "pres",
+          roleAtOp: "presenter",
+          action: op.action,
+          epoch: op.epoch,
+          detail: op.detail,
+          authzEpoch: 1,
+        }),
+      onBroadcast: () => true,
+    });
+    expect(engPresScreen.clearBoard()).toBe(true);
+    const screenSnap = engPresScreen.exportSnapshot();
+
+    // 1. Viewer on `screen:stream-1` receives relayed clear from third party -> ACCEPTED!
+    const wireV1: string[] = [];
+    const engViewerScreen1 = new CollabBoardEngine({
+      roomId: "r-pres",
+      targetId: "screen:stream-1",
+      localPeerId: "viewer",
+      localDisplayName: "Viewer",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false,
+      localKeyPair: kpViewer,
+      initialCertifiedKeys: certKeys,
+      authorityPublicKeyHex: authorityKp.publicKeyHex,
+      onBroadcast: (w) => { wireV1.push(w); return true; },
+    });
+    engViewerScreen1.requestSnapshotSync("relay");
+    const req1 = JSON.parse(wireV1.shift()!) as { syncRequestId: string };
+    expect(
+      engViewerScreen1.applyRemotePayload(
+        "relay",
+        JSON.stringify({
+          v: COLLAB_PROTOCOL_VERSION,
+          roomId: "r-pres",
+          targetId: "screen:stream-1",
+          boardEpoch: 2,
+          opId: "relay-pres-scr1",
+          seq: 1,
+          kind: "snapshot_state",
+          inReplyToRequestId: req1.syncRequestId,
+          snapshot: screenSnap,
+        })
+      )
+    ).toBe(true);
+    expect(engViewerScreen1.currentClearEpoch).toBe(2);
+
+    // 2. Replaying that exact presenter receipt against `"whiteboard"` -> STRICTLY REJECTED!
+    const wireWb: string[] = [];
+    const engViewerWb = new CollabBoardEngine({
+      roomId: "r-pres",
+      targetId: "whiteboard",
+      localPeerId: "viewer",
+      localDisplayName: "Viewer",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false,
+      localKeyPair: kpViewer,
+      initialCertifiedKeys: certKeys,
+      authorityPublicKeyHex: authorityKp.publicKeyHex,
+      onBroadcast: (w) => { wireWb.push(w); return true; },
+    });
+    engViewerWb.requestSnapshotSync("relay");
+    const reqWb = JSON.parse(wireWb.shift()!) as { syncRequestId: string };
+    expect(
+      engViewerWb.applyRemotePayload(
+        "relay",
+        JSON.stringify({
+          v: COLLAB_PROTOCOL_VERSION,
+          roomId: "r-pres",
+          targetId: "whiteboard",
+          boardEpoch: 2,
+          opId: "relay-pres-wb-spoof",
+          seq: 1,
+          kind: "snapshot_state",
+          inReplyToRequestId: reqWb.syncRequestId,
+          snapshot: { ...screenSnap, targetId: "whiteboard" },
+        })
+      )
+    ).toBe(false);
+    expect(engViewerWb.currentClearEpoch).toBe(1);
   });
 });

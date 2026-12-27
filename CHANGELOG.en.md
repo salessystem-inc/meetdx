@@ -4,6 +4,23 @@
 
 # Changelog
 
+## v0.7.17 (2026-12-27)
+**v0.7.17 Collaboration Authorization** — Resolved all **2 P1 and 4 P2 findings (6 total)** from the v0.7.16 thorough review by separating secp256k1 identity certification from monotonic server-attested manager receipts, closing initial-sync verification gaps, authenticating new-shape creation, converging 2,000-shape merges with overflow archiving, capping logical NACK retries, and upgrading randomized sync testing to **200 seeds (2–32 peers)**.
+
+### P1 Fixes
+- **P1-01 Reject post-revocation manager signatures (`SignalingService.php`, `proof.ts`, `authz.ts`, `collabBoardEngine.ts`, `App.tsx`)**: Removed sticky `canManage` flags, added monotonic `rooms.collab_authz_epoch` and `room_collab_receipts` (`authorize_collab_op`), allowing pre-revocation ops to resync while rejecting newly signed post-revocation clears/deletions across all paths.
+- **P1-02 Enforce signature & receipt verification on initial sync (`state.ts`, `collabBoardEngine.ts`)**: Removed all `isFreshEmptyReceiver` bypasses and added bounded `deferredSnapshots` replay once keys/receipts sync.
+
+### P2 Fixes
+- **P2-01 Cryptographic `createProof` on new shapes (`proof.ts`, `authz.ts`, `state.ts`, `collabBoardEngine.ts`)**: Upgraded to fast zero-dependency 256-bit secp256k1 Schnorr v2 and bound new shape authorship + content digest to block relayed author spoofing.
+- **P2-02 Symmetric 2,000-shape convergence + safe overflow archive (`state.ts`, `collabBoardEngine.ts`)**: Implemented `reconcileShapesConvergent()` (manager-priority + hash order, no `createdAtMs` dependence) and preserved displaced shapes in `getOverflowShapes()` / `exportOverflowJsonString()`.
+- **P2-03 Logical-session NACK retry cap across new `transferId`s (`transfer.ts`, `collabBoardEngine.ts`)**: Enforced the 3-retry ceiling and byte budget per `logicalSessionId`.
+- **P2-04 Target-scoped screen presenter receipts & reliable key registration (`SignalingService.php`, `App.tsx`, `messages.ts`)**: Scoped presenter receipts strictly to `screen:<streamId>` and added 3-attempt retry + explicit failure notice for `registerCollabKey`.
+
+### Automated Tests (435 Representative-OS Tests / +7)
+- **PHP 75 (+1)** verifying `collab_authz_epoch`, co-host revocation 403, pre-revocation receipt retention, and screen-presenter target scoping.
+- **Vitest 295 (+6)** covering P1-01 full grant/revoke/re-grant/depart lifecycle, P1-02 initial-sync poison rejection & deferred replay, P2-01 new-shape spoofing/tampering rejection, P2-02 non-manager 2,000-shape convergence + archive, P2-03 5-NACK 3-retry cap, P2-04 presenter scope isolation, plus **200-seed (2–32 peers)** randomized convergence. All existing 289 unit tests, 74 PHP tests, and 18 E2E tests preserved.
+
 ## v0.7.16 (2026-12-27)
 - **Fix `createRoom()` argument signature in PHP integration test #74 (`server-php/tests/run_tests.php`)**: Passed `null` for the 4th parameter `$customRoomId` and aligned the test with the harness-injected `SignalingService $svc` and `assert_api_error()`.
 

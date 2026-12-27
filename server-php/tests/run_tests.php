@@ -3443,8 +3443,72 @@ run_test('v0.7.14 P1-01: register_collab_key certifies manager keys, blocks key 
         $byPeer[$k['peer_id']] = $k;
     }
     assert_same($hostPub, $byPeer[$host['peer_id']]['public_key'] ?? '', 'host key preserved after departure');
-    assert_same(true, $byPeer[$host['peer_id']]['can_manage'] ?? false, 'host certified as manager');
-    assert_same(false, $byPeer[$guest['peer_id']]['can_manage'] ?? true, 'guest not certified as manager');
+    assert_same($guestPub, $byPeer[$guest['peer_id']]['public_key'] ?? '', 'guest key preserved');
+}, $passed, $failed);
+
+run_test('v0.7.17 P1-01 & P2-04: collab_authz_epoch bumps on co-host grant/revoke, pre-revocation receipts persist while post-revocation ops return 403, and presenter receipts are strictly screen-scoped', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $created = $svc->createRoom('Authz Epoch Room', null, 8, null, 26000, []);
+    $roomId = $created['room_id'];
+
+    $host = $svc->joinRoom($roomId, 'Host', null, $created['host_secret'], 26001, $v2);
+    $co = $svc->joinRoom($roomId, 'CoCandidate', null, null, 26002, $v2);
+    $pres = $svc->joinRoom($roomId, 'Presenter', null, null, 26003, $v2);
+
+    // 1. Before promotion, CoCandidate CANNOT authorize a whiteboard board_clear!
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $co['peer_id'], $co['token'], 'authorize_collab_op', null, 26004, [
+            'target_id' => 'whiteboard', 'action' => 'board_clear', 'board_epoch' => 2, 'detail' => '2:co:op0',
+        ]),
+        'COLLAB_OP_FORBIDDEN',
+        403,
+        'unpromoted participant rejected for whiteboard manager op'
+    );
+
+    // 2. Host promotes CoCandidate -> collab_authz_epoch bumps (1 -> 2) -> CoCandidate authorizes board_clear (receipt issued at epoch 2!)
+    $promoted = $svc->roomControl($roomId, $host['peer_id'], $host['token'], 'assign_cohost', $co['peer_id'], 26005);
+    assert_same(2, $promoted['meeting_control']['collab_authz_epoch'], 'authz epoch bumped on assign_cohost');
+
+    $rcptRes = $svc->roomControl($roomId, $co['peer_id'], $co['token'], 'authorize_collab_op', null, 26006, [
+        'target_id' => 'whiteboard', 'action' => 'board_clear', 'board_epoch' => 2, 'detail' => '2:co:op1',
+    ]);
+    assert_same(2, $rcptRes['receipt']['authz_epoch'], 'receipt bound to authz_epoch 2');
+    assert_same('cohost', $rcptRes['receipt']['role_at_op'], 'receipt records role_at_op=cohost');
+
+    // 3. Host revokes CoCandidate -> collab_authz_epoch bumps (2 -> 3) -> NEW board_clear is REJECTED with 403, while OLD receipt persists!
+    $revoked = $svc->roomControl($roomId, $host['peer_id'], $host['token'], 'revoke_cohost', $co['peer_id'], 26007);
+    assert_same(3, $revoked['meeting_control']['collab_authz_epoch'], 'authz epoch bumped on revoke_cohost');
+
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $co['peer_id'], $co['token'], 'authorize_collab_op', null, 26008, [
+            'target_id' => 'whiteboard', 'action' => 'board_clear', 'board_epoch' => 3, 'detail' => '3:co:op2',
+        ]),
+        'COLLAB_OP_FORBIDDEN',
+        403,
+        'revoked co-host rejected for new whiteboard clear'
+    );
+
+    // 4. P2-04: Regular participant acting as screen presenter gets receipt ONLY for `screen:<id>`, NEVER for `whiteboard`!
+    $screenRcpt = $svc->roomControl($roomId, $pres['peer_id'], $pres['token'], 'authorize_collab_op', null, 26009, [
+        'target_id' => 'screen:stream-1', 'action' => 'board_clear', 'board_epoch' => 2, 'detail' => '2:pres:op1',
+        'is_screen_presenter' => true,
+    ]);
+    assert_same('presenter', $screenRcpt['receipt']['role_at_op'], 'screen presenter receipt issued');
+    assert_same('screen:stream-1', $screenRcpt['receipt']['target_id'], 'screen presenter receipt strictly target-scoped');
+
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $pres['peer_id'], $pres['token'], 'authorize_collab_op', null, 26010, [
+            'target_id' => 'whiteboard', 'action' => 'board_clear', 'board_epoch' => 3, 'detail' => '3:pres:op2',
+            'is_screen_presenter' => true,
+        ]),
+        'COLLAB_OP_FORBIDDEN',
+        403,
+        'screen presenter CANNOT authorize whiteboard clear'
+    );
+
+    // Both legitimate receipts (pre-revocation cohost + screen presenter) are returned in meeting_control.collab_receipts
+    $snap = $svc->getMeetingPolicy($roomId, $host['peer_id'], $host['token'], 26011);
+    assert_same(2, count($snap['meeting_control']['collab_receipts'] ?? []), '2 valid receipts retained');
 }, $passed, $failed);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);

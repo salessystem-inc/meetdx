@@ -4,6 +4,23 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.17 (2026-12-27)
+**v0.7.17 Collaboration Authorization** — v0.7.16 徹底レビューで特定された **P1 全 2 件・P2 全 4 件（計 6 件）** を一括で根本修正し、本人認証（secp256k1 Schnorr 鍵）と時間・対象スコープ付き管理者認可（サーバー `collab_authz_epoch` ＋ `room_collab_receipts`）の完全分離および **200 シード（2〜32 人）** ランダム化同期検証を実装しました。
+
+### P1（重大）修正
+- **P1-01 管理者権限失効後の新規署名操作を完全拒否 (`server-php/api/SignalingService.php`, `src/collab/proof.ts`, `src/collab/authz.ts`, `src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: 公開鍵テーブル `room_collab_keys` から永続 `canManage` フラグ依存を撤廃し、単調増加の `rooms.collab_authz_epoch` と `room_collab_receipts`（`authorize_collab_op`）を導入。権限取り消し前の正当な管理者操作のみ再同期可能とし、取り消し後に古い鍵で新規署名された全消去・削除は全経路で拒否。
+- **P1-02 初回同期でも署名・認可証跡の検証を必須化 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `isFreshEmptyReceiver` 認可バイパスを全箇所から撤廃。未署名の `clearEpoch: 50` 攻撃を初回同期でも拒否し、鍵・レシート到着前の正当なスナップショットは `deferredSnapshots` で一時保留して到着後に自動反映。
+
+### P2（重要）修正
+- **P2-01 新規図形の作成者と内容の出所証明 (`src/collab/proof.ts`, `src/collab/authz.ts`, `src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: 外部依存ゼロ・高速 256-bit secp256k1 Schnorr（`proof.ts` v2・66 文字公開鍵・134 文字署名）により全図形作成時に `createProof` を付与し、リレー時の新規図形作成者偽装・内容改ざんを拒否。
+- **P2-02 2,000 図形上限でのデータ保護と状態収束の両立 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: 対称結合半束 `reconcileShapesConvergent()`（管理者優先＋ハッシュ決定的順序・`createdAtMs` 非依存）により異なる 2,000 図形同士でも 2,000/2,000 完全収束し、超過図形は `getOverflowShapes()` / `exportOverflowJsonString()` でローカルアーカイブ保護。
+- **P2-03 転送 ID 変更後も NACK 再送上限（最大 3 回）とバイト予算を維持 (`src/collab/transfer.ts`, `src/collab/collabBoardEngine.ts`)**: 論理同期セッション ID（`logicalSessionId`）単位で再送回数と総バイト予算を管理し、4 回目以降の NACK を確実に停止。
+- **P2-04 プレゼンター権限のターゲット限定認可＆鍵登録リトライ通知 (`server-php/api/SignalingService.php`, `src/App.tsx`, `src/i18n/messages.ts`)**: 画面共有者には対象 `screen:<streamId>` 限定の `role_at_op = 'presenter'` レシートを発行（`whiteboard` への流用を遮断）。`registerCollabKey` に最大 3 回のリトライと失敗時通知（`collabKeyRegisterFailed`）を実装。
+
+### 自動テスト拡充（代表 OS 計 435 件 / +7 件）
+- **PHP / SQLite 結合テスト 75 件（+1 件）**: 共同管理者付与・剥奪による `collab_authz_epoch` 更新、失効前レシート保持と失効後 403 拒否、および画面共有プレゼンター限定レシートのターゲット境界検証を追加。
+- **Vitest ユニットテスト 295 件（+6 件＋200 シード化）**: P1-01（付与→失効前消去→失効→偽装拒否→再付与→退室復旧の全ライフサイクル）、P1-02（初回同期の不正世代拒否＋遅延鍵到着自動リプレイ）、P2-01（新規図形作成者偽装・内容改ざん拒否）、P2-02（非管理者 2 端末 2,000 図形収束＋オーバーフロー保護）、P2-03（5 連続 NACK の 3 回上限停止）、P2-04（プレゼンターレシートの `screen:` 境界検証）を追加し、ランダム化同期テストを **200 シード（2〜32 人・損失率 0/5/25/50%）** へ拡張。既存 289 件・PHP 74 件・E2E 18 件をすべて維持。
+
 ## v0.7.16 (2026-12-27)
 - **PHP 結合テスト #74（`register_collab_key`）の `createRoom()` 引数シグネチャ修正 (`server-php/tests/run_tests.php`)**: 第 4 引数 `$customRoomId = null` の欠落による `TypeError` を修正し、標準テストハーネスの `SignalingService $svc` および `assert_api_error()` を用いる形へ統一。
 

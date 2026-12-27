@@ -1,10 +1,12 @@
 import {
   extractActorFromClearId,
-  isAuthorizedRelayedManagerOp,
-  isAuthorizedShapeMutationInSnapshot,
+  verifyManagerOpInSnapshot,
+  verifyNewShapeCreationInSnapshot,
+  verifyShapeMutationInSnapshot,
   type CollabAuthzContext,
   type OriginVerificationCallbacks,
 } from "./authz";
+import type { CertifiedManagerReceipt } from "./proof";
 import {
   BOARD_EXPORT_FORMAT,
   BOARD_EXPORT_VERSION,
@@ -31,6 +33,8 @@ const VALID_SHAPE_TOOLS = new Set<ShapeTool>([
   "text",
 ]);
 
+const VALID_RECEIPT_ROLES = new Set(["host", "cohost", "presenter"]);
+const VALID_RECEIPT_ACTIONS = new Set(["board_clear", "page_clear", "page_delete", "shape_mutate"]);
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 export function clamp01(n: number): number {
@@ -51,6 +55,44 @@ export function compareWatermarks(a: ClearWatermark, b: ClearWatermark): number 
   if (a.epoch !== b.epoch) return a.epoch > b.epoch ? 1 : -1;
   if (a.clearId === b.clearId) return 0;
   return a.clearId > b.clearId ? 1 : -1;
+}
+
+export function sanitizeManagerReceipt(raw: unknown): CertifiedManagerReceipt | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const receiptId = sanitizeLabel(obj.receiptId, 128);
+  const roomId = sanitizeLabel(obj.roomId, 80);
+  const targetId = sanitizeLabel(obj.targetId, 120);
+  const actorPeerId = sanitizeLabel(obj.actorPeerId, 64);
+  const roleAtOp = typeof obj.roleAtOp === "string" && VALID_RECEIPT_ROLES.has(obj.roleAtOp)
+    ? (obj.roleAtOp as CertifiedManagerReceipt["roleAtOp"])
+    : null;
+  const action = typeof obj.action === "string" && VALID_RECEIPT_ACTIONS.has(obj.action)
+    ? (obj.action as CertifiedManagerReceipt["action"])
+    : null;
+  const epoch = typeof obj.epoch === "number" && Number.isFinite(obj.epoch) ? Math.floor(obj.epoch) : -1;
+  const detail = sanitizeLabel(obj.detail, 256);
+  const authzEpoch =
+    typeof obj.authzEpoch === "number" && Number.isFinite(obj.authzEpoch) && obj.authzEpoch >= 1
+      ? Math.floor(obj.authzEpoch)
+      : 1;
+  const authorityProof =
+    typeof obj.authorityProof === "string" ? sanitizeLabel(obj.authorityProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
+  if (!receiptId || !roomId || !targetId || !actorPeerId || !roleAtOp || !action || epoch < 0) {
+    return undefined;
+  }
+  return {
+    receiptId,
+    roomId,
+    targetId,
+    actorPeerId,
+    roleAtOp,
+    action,
+    epoch,
+    detail,
+    authzEpoch,
+    ...(authorityProof ? { authorityProof } : {}),
+  };
 }
 
 export interface ShapeVersionTuple {
@@ -183,8 +225,11 @@ export function sanitizeShape(raw: unknown, authoritativeAuthorId: string): Boar
       : deletedByPeerId || authoritativeAuthorId;
   const originOpId =
     typeof obj.originOpId === "string" ? sanitizeLabel(obj.originOpId, 128) : undefined;
+  const createProof =
+    typeof obj.createProof === "string" ? sanitizeLabel(obj.createProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
   const originProof =
     typeof obj.originProof === "string" ? sanitizeLabel(obj.originProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
+  const managerReceipt = sanitizeManagerReceipt(obj.managerReceipt);
 
   return {
     id,
@@ -200,7 +245,9 @@ export function sanitizeShape(raw: unknown, authoritativeAuthorId: string): Boar
     rev,
     lastModifiedByPeerId,
     ...(originOpId ? { originOpId } : {}),
+    ...(createProof ? { createProof } : {}),
     ...(originProof ? { originProof } : {}),
+    ...(managerReceipt ? { managerReceipt } : {}),
     boardEpoch,
     boardClearId,
     pageClearEpoch,
@@ -243,63 +290,64 @@ export function sortPagesCanonical(pages: WhiteboardPageMeta[]): WhiteboardPageM
   });
 }
 
-export function reconcileShapesProtected(params: {
+/**
+ * P1-02 + P2-02 (v0.7.17): Symmetric join-semilattice 2,000-shape reconciliation + overflow archive!
+ *  - Satisfies `K(K(A) U K(B)) = K(A U B)` identically across ALL peers (ZERO dependence on local
+ *    `confirmedShapeIds` or forgeable `createdAtMs`!).
+ *  - Tier 1 (manager-authored shapes) strictly outranks Tier 2 (non-manager shapes), preventing
+ *    regular participants from displacing Host/Co-host drawings.
+ *  - Any shapes beyond `MAX_OPS_PER_BOARD` are returned in `overflowShapes` so they can be archived
+ *    and exported safely rather than silently discarded!
+ */
+export function reconcileShapesConvergent(params: {
   shapesMap: Map<string, BoardShapeItem>;
-  confirmedShapeIds: Set<string>;
   isManagerPeer: (peerId: string) => boolean;
-  senderIsManager: boolean;
   maxOps?: number;
-}): { shapesById: Map<string, BoardShapeItem>; shapeOrder: string[] } {
+}): {
+  shapesById: Map<string, BoardShapeItem>;
+  shapeOrder: string[];
+  overflowShapes: BoardShapeItem[];
+} {
   const maxOps = params.maxOps ?? MAX_OPS_PER_BOARD;
   const all = Array.from(params.shapesMap.values());
 
-  const sortOrderDisplay = (list: BoardShapeItem[]) =>
+  const sortDisplay = (list: BoardShapeItem[]) =>
     list.sort((a, b) => {
       if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
 
   if (all.length <= maxOps) {
-    const ordered = sortOrderDisplay(all);
+    const ordered = sortDisplay(all);
     const outMap = new Map<string, BoardShapeItem>();
     const outOrder: string[] = [];
     for (const sh of ordered) {
       outMap.set(sh.id, sh);
       outOrder.push(sh.id);
     }
-    return { shapesById: outMap, shapeOrder: outOrder };
+    return { shapesById: outMap, shapeOrder: outOrder, overflowShapes: [] };
   }
 
-  const locked: BoardShapeItem[] = [];
-  const frontier: BoardShapeItem[] = [];
-  for (const sh of all) {
-    const isLocked = !params.senderIsManager && params.confirmedShapeIds.has(sh.id);
-    if (isLocked) {
-      locked.push(sh);
-    } else {
-      frontier.push(sh);
-    }
-  }
-
-  sortOrderDisplay(locked);
-  frontier.sort((a, b) => {
+  // Symmetric priority order (100% independent of local state and forgeable `createdAtMs`!)
+  const ranked = [...all].sort((a, b) => {
     const aMgr = params.isManagerPeer(a.authorPeerId) ? 1 : 0;
     const bMgr = params.isManagerPeer(b.authorPeerId) ? 1 : 0;
     if (aMgr !== bMgr) return bMgr - aMgr;
-    const aHash = deterministicShortHash(a.id);
-    const bHash = deterministicShortHash(b.id);
+    const aHash = deterministicShortHash(`${a.id}|${a.authorPeerId}`);
+    const bHash = deterministicShortHash(`${b.id}|${b.authorPeerId}`);
     if (aHash !== bHash) return aHash < bHash ? -1 : 1;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
-  const kept = sortOrderDisplay([...locked, ...frontier].slice(0, maxOps));
+  const kept = sortDisplay(ranked.slice(0, maxOps));
+  const overflowShapes = ranked.slice(maxOps);
   const outMap = new Map<string, BoardShapeItem>();
   const outOrder: string[] = [];
   for (const sh of kept) {
     outMap.set(sh.id, sh);
     outOrder.push(sh.id);
   }
-  return { shapesById: outMap, shapeOrder: outOrder };
+  return { shapesById: outMap, shapeOrder: outOrder, overflowShapes };
 }
 
 export function reconcilePagesProtected(params: {
@@ -387,7 +435,6 @@ export interface StagedBoardState {
   pageClearWatermarks: Map<string, ClearWatermark>;
   deletedPages: Map<string, PageDeletionTombstone>;
   confirmedPageIds: Set<string>;
-  confirmedShapeIds: Set<string>;
   pages: WhiteboardPageMeta[];
   activePageId: string;
   sharedActivePageId: string;
@@ -424,6 +471,13 @@ export function isShapeSuperseded(
   return false;
 }
 
+/**
+ * Transactional Snapshot Validator & Stager (v0.7.17).
+ *  - P1-02: NO `isFreshEmptyReceiver` authorization bypass — initial sync verifies ALL signatures & receipts!
+ *  - P1-01: Uses time- & target-scoped manager receipts + Schnorr identity proofs.
+ *  - P2-01: Verifies `createProof` on relayed new shapes.
+ *  - P2-02: Convergent join-semilattice 2,000-shape cap + safe overflow archive.
+ */
 export function validateAndStageSnapshot(params: {
   current: StagedBoardState;
   localPeerId: string;
@@ -435,10 +489,13 @@ export function validateAndStageSnapshot(params: {
   isBoardReplace: boolean;
   authz: CollabAuthzContext;
   originCallbacks: OriginVerificationCallbacks;
+  localIssuedShapeIds: Set<string>;
   localIssuedShapeRevs: Map<string, number>;
   localIssuedClearIds: Set<string>;
   localIssuedPageDeleteIds: Set<string>;
-}): { ok: true; next: StagedBoardState; migratedLocalShapes: BoardShapeItem[] } | { ok: false; reason: string } {
+}):
+  | { ok: true; next: StagedBoardState; overflowShapes: BoardShapeItem[] }
+  | { ok: false; reason: string; deferrable?: boolean } {
   const { current, localPeerId, rawSnap, fromPeerId, isBoardReplace, authz, originCallbacks } = params;
 
   if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
@@ -477,36 +534,41 @@ export function validateAndStageSnapshot(params: {
     (authz.canClearAll ? fromPeerId : "");
   const clearOriginProof =
     typeof snap.clearOriginProof === "string" ? sanitizeLabel(snap.clearOriginProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
+  const clearManagerReceipt = sanitizeManagerReceipt(snap.clearManagerReceipt);
 
   const incWm: ClearWatermark = {
     epoch: Math.floor(snap.clearEpoch),
     clearId,
     ...(clearByPeerId ? { clearByPeerId } : {}),
     ...(clearOriginProof ? { originProof: clearOriginProof } : {}),
+    ...(clearManagerReceipt ? { managerReceipt: clearManagerReceipt } : {}),
   };
   const wmCmp = compareWatermarks(incWm, current.clearWatermark);
   if (wmCmp < 0) {
     return { ok: false, reason: "stale_clear_watermark" };
   }
 
-  const isFreshEmptyReceiver = current.shapeOrder.length === 0 && !params.hasReceivedInitialSync;
+  // P1-02 (v0.7.17): ALWAYS verify clearEpoch advance — NO `isFreshEmptyReceiver` bypass!
   if (wmCmp > 0) {
-    const clearAuthorized =
-      isFreshEmptyReceiver ||
-      isAuthorizedRelayedManagerOp({
-        localPeerId,
-        fromPeerId,
-        fromAuthz: authz,
-        originActorId: clearByPeerId,
-        epoch: incWm.epoch,
-        action: "board_clear",
-        detail: incWm.clearId,
-        originProof: clearOriginProof,
-        localIssuedCheck: () => Boolean(incWm.clearId && params.localIssuedClearIds.has(incWm.clearId)),
-        callbacks: originCallbacks,
-      });
-    if (!clearAuthorized) {
-      return { ok: false, reason: "unauthorized_clear_epoch_advance" };
+    const clearStatus = verifyManagerOpInSnapshot({
+      localPeerId,
+      fromPeerId,
+      fromAuthz: authz,
+      originActorId: clearByPeerId,
+      epoch: incWm.epoch,
+      action: "board_clear",
+      detail: incWm.clearId,
+      originProof: clearOriginProof,
+      embeddedReceipt: clearManagerReceipt,
+      localIssuedCheck: () => Boolean(incWm.clearId && params.localIssuedClearIds.has(incWm.clearId)),
+      callbacks: originCallbacks,
+    });
+    if (clearStatus !== "ok") {
+      return {
+        ok: false,
+        reason: clearStatus === "missing_key_or_receipt" ? "missing_key_or_receipt" : "unauthorized_clear_epoch_advance",
+        deferrable: clearStatus === "missing_key_or_receipt",
+      };
     }
   }
 
@@ -531,11 +593,13 @@ export function validateAndStageSnapshot(params: {
         (authz.canClearAll ? fromPeerId : "");
       const pProof =
         typeof wmObj.originProof === "string" ? sanitizeLabel(wmObj.originProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
+      const pReceipt = sanitizeManagerReceipt(wmObj.managerReceipt);
       parsedPageClears.set(cleanPid, {
         epoch: Math.floor(wmObj.epoch),
         clearId: pClearId,
         ...(pActor ? { clearByPeerId: pActor } : {}),
         ...(pProof ? { originProof: pProof } : {}),
+        ...(pReceipt ? { managerReceipt: pReceipt } : {}),
       });
     }
   }
@@ -560,6 +624,7 @@ export function validateAndStageSnapshot(params: {
           : undefined;
       const delProof =
         typeof tObj.originProof === "string" ? sanitizeLabel(tObj.originProof, MAX_ORIGIN_PROOF_CHARS) : undefined;
+      const delReceipt = sanitizeManagerReceipt(tObj.managerReceipt);
       if (!delId || !delBy) {
         return { ok: false, reason: "malformed_deleted_page_fields" };
       }
@@ -570,6 +635,7 @@ export function validateAndStageSnapshot(params: {
         deletedAtMs: delAt,
         ...(delEpoch !== undefined ? { boardEpoch: delEpoch } : {}),
         ...(delProof ? { originProof: delProof } : {}),
+        ...(delReceipt ? { managerReceipt: delReceipt } : {}),
       });
     }
   }
@@ -596,6 +662,9 @@ export function validateAndStageSnapshot(params: {
     parsedShapes.push(cleanSh);
   }
 
+  const isFreshEmptyReceiver = current.shapeOrder.length === 0 && !params.hasReceivedInitialSync;
+
+  // Verify pageClearWatermarks strictly (NO isFreshEmptyReceiver bypass!)
   const nextClearWatermark: ClearWatermark = wmCmp > 0 ? incWm : { ...current.clearWatermark };
   const nextPageClearWatermarks = new Map<string, ClearWatermark>(
     isBoardReplace || wmCmp > 0
@@ -605,47 +674,54 @@ export function validateAndStageSnapshot(params: {
   for (const [pid, pWm] of parsedPageClears.entries()) {
     const cur = nextPageClearWatermarks.get(pid) ?? { epoch: 0, clearId: "" };
     if (compareWatermarks(pWm, cur) <= 0) continue;
-    const allowed =
-      isFreshEmptyReceiver ||
-      isAuthorizedRelayedManagerOp({
-        localPeerId,
-        fromPeerId,
-        fromAuthz: authz,
-        originActorId: pWm.clearByPeerId ?? "",
-        epoch: pWm.epoch,
-        action: "page_clear",
-        detail: `${pid}:${pWm.clearId}`,
-        originProof: pWm.originProof,
-        localIssuedCheck: () => Boolean(pWm.clearId && params.localIssuedClearIds.has(pWm.clearId)),
-        callbacks: originCallbacks,
-      });
-    if (allowed) {
-      nextPageClearWatermarks.set(pid, pWm);
+    const pStatus = verifyManagerOpInSnapshot({
+      localPeerId,
+      fromPeerId,
+      fromAuthz: authz,
+      originActorId: pWm.clearByPeerId ?? "",
+      epoch: pWm.epoch,
+      action: "page_clear",
+      detail: `${pid}:${pWm.clearId}`,
+      originProof: pWm.originProof,
+      embeddedReceipt: pWm.managerReceipt,
+      localIssuedCheck: () => Boolean(pWm.clearId && params.localIssuedClearIds.has(pWm.clearId)),
+      callbacks: originCallbacks,
+    });
+    if (pStatus === "missing_key_or_receipt") {
+      return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
     }
+    if (pStatus !== "ok") {
+      return { ok: false, reason: "unauthorized_page_clear" };
+    }
+    nextPageClearWatermarks.set(pid, pWm);
   }
 
+  // Verify deletedPages tombstones strictly (NO isFreshEmptyReceiver bypass!)
   const nextDeletedPages = new Map<string, PageDeletionTombstone>(
     isBoardReplace ? [] : Array.from(current.deletedPages.entries()).map(([k, v]) => [k, { ...v }])
   );
   for (const [pid, tomb] of parsedDeletedPages.entries()) {
     if (nextDeletedPages.has(pid)) continue;
-    const allowed =
-      isFreshEmptyReceiver ||
-      isAuthorizedRelayedManagerOp({
-        localPeerId,
-        fromPeerId,
-        fromAuthz: authz,
-        originActorId: tomb.deletedByPeerId,
-        epoch: tomb.boardEpoch ?? nextClearWatermark.epoch,
-        action: "page_delete",
-        detail: `${pid}:${tomb.deleteId}`,
-        originProof: tomb.originProof,
-        localIssuedCheck: () => params.localIssuedPageDeleteIds.has(tomb.deleteId),
-        callbacks: originCallbacks,
-      });
-    if (allowed) {
-      nextDeletedPages.set(pid, tomb);
+    const dStatus = verifyManagerOpInSnapshot({
+      localPeerId,
+      fromPeerId,
+      fromAuthz: authz,
+      originActorId: tomb.deletedByPeerId,
+      epoch: tomb.boardEpoch ?? nextClearWatermark.epoch,
+      action: "page_delete",
+      detail: `${pid}:${tomb.deleteId}`,
+      originProof: tomb.originProof,
+      embeddedReceipt: tomb.managerReceipt,
+      localIssuedCheck: () => params.localIssuedPageDeleteIds.has(tomb.deleteId),
+      callbacks: originCallbacks,
+    });
+    if (dStatus === "missing_key_or_receipt") {
+      return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
     }
+    if (dStatus !== "ok") {
+      return { ok: false, reason: "unauthorized_page_delete" };
+    }
+    nextDeletedPages.set(pid, tomb);
   }
 
   const nextConfirmedPageIds = new Set<string>(isBoardReplace ? [] : current.confirmedPageIds);
@@ -654,7 +730,7 @@ export function validateAndStageSnapshot(params: {
     incomingPages: parsedPages,
     confirmedPageIds: nextConfirmedPageIds,
     deletedPages: nextDeletedPages,
-    canPeerClearAll: (pid) => originCallbacks.canPeerClearAll(pid) || originCallbacks.isCertifiedManager(pid),
+    canPeerClearAll: (pid) => originCallbacks.canPeerClearAll(pid),
     isManagerReplace: isBoardReplace,
     senderIsManager: authz.canClearAll,
     maxPages: MAX_PAGES_PER_WHITEBOARD,
@@ -710,9 +786,6 @@ export function validateAndStageSnapshot(params: {
       : projectEffectivePageId(current.activePageId, nextPages);
 
   const workingShapes = new Map<string, BoardShapeItem>();
-  const nextConfirmedShapeIds = new Set<string>(isBoardReplace || wmCmp > 0 ? [] : current.confirmedShapeIds);
-  const migratedLocalShapes: BoardShapeItem[] = [];
-
   if (!isBoardReplace && wmCmp === 0) {
     for (const id of current.shapeOrder) {
       const existing = current.shapesById.get(id);
@@ -723,15 +796,11 @@ export function validateAndStageSnapshot(params: {
         pageRec.winningFrontierPageId &&
         validPageIds.has(pageRec.winningFrontierPageId)
       ) {
-        const migrated: BoardShapeItem = {
+        workingShapes.set(id, {
           ...existing,
           pageId: pageRec.winningFrontierPageId,
           points: existing.points.map((p) => ({ ...p })),
-        };
-        if (existing.authorPeerId === localPeerId && !existing.deleted) {
-          migratedLocalShapes.push(migrated);
-        }
-        workingShapes.set(id, migrated);
+        });
         continue;
       }
       if (!isShapeSuperseded(existing, nextClearWatermark, nextPageClearWatermarks, nextDeletedPages, validPageIds)) {
@@ -759,29 +828,46 @@ export function validateAndStageSnapshot(params: {
       fromPeerId;
 
     if (!existing) {
-      if (effectiveSh.deleted) {
-        const canInsertDeleted = isAuthorizedShapeMutationInSnapshot({
+      // P2-01 (v0.7.17): Verify creation provenance on EVERY new shape (blocks creator spoofing!)
+      const createStatus = verifyNewShapeCreationInSnapshot({
+        localPeerId,
+        fromPeerId,
+        shape: sh, // verify against original signed shape fields (before frontier page remap)
+        localIssuedShapeIds: params.localIssuedShapeIds,
+        callbacks: originCallbacks,
+      });
+      if (createStatus === "missing_key_or_receipt") {
+        return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+      }
+      if (createStatus !== "ok") {
+        return { ok: false, reason: "unauthorized_shape_creation" };
+      }
+
+      // If the new shape arrives already mutated (`deleted` or `rev > 1`), verify mutation provenance too!
+      if (effectiveSh.deleted || (effectiveSh.rev ?? 1) > 1) {
+        const mutStatus = verifyShapeMutationInSnapshot({
           localPeerId,
           fromPeerId,
           fromAuthz: authz,
           existingAuthorId: effectiveSh.authorPeerId,
-          modifierPeerId: effectiveSh.deletedByPeerId || modifierId,
+          modifierPeerId: effectiveSh.deleted ? (effectiveSh.deletedByPeerId || modifierId) : modifierId,
           shapeId: effectiveSh.id,
           epoch: nextClearWatermark.epoch,
           nextRev: effectiveSh.rev ?? 1,
-          nextDeleted: true,
+          nextDeleted: Boolean(effectiveSh.deleted),
           originProof: effectiveSh.originProof,
+          embeddedReceipt: effectiveSh.managerReceipt,
           localIssuedShapeRev: params.localIssuedShapeRevs.get(effectiveSh.id) ?? 0,
           callbacks: originCallbacks,
         });
-        if (!canInsertDeleted) {
+        if (mutStatus === "missing_key_or_receipt") {
+          return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+        }
+        if (mutStatus !== "ok") {
           return { ok: false, reason: "unauthorized_shape_mutation" };
         }
       }
       workingShapes.set(effectiveSh.id, effectiveSh);
-      if (authz.canClearAll || workingShapes.size < MAX_OPS_PER_BOARD) {
-        nextConfirmedShapeIds.add(effectiveSh.id);
-      }
     } else {
       if (existing.authorPeerId !== effectiveSh.authorPeerId) {
         return { ok: false, reason: "shape_author_spoofed" };
@@ -801,11 +887,10 @@ export function validateAndStageSnapshot(params: {
       };
       const cmp = compareShapeVersions(incTuple, curTuple);
       if (cmp <= 0) {
-        nextConfirmedShapeIds.add(existing.id);
         continue;
       }
 
-      const mutationAuthorized = isAuthorizedShapeMutationInSnapshot({
+      const mutStatus = verifyShapeMutationInSnapshot({
         localPeerId,
         fromPeerId,
         fromAuthz: authz,
@@ -816,10 +901,14 @@ export function validateAndStageSnapshot(params: {
         nextRev: effectiveSh.rev ?? 1,
         nextDeleted: Boolean(effectiveSh.deleted),
         originProof: effectiveSh.originProof,
+        embeddedReceipt: effectiveSh.managerReceipt,
         localIssuedShapeRev: params.localIssuedShapeRevs.get(existing.id) ?? 0,
         callbacks: originCallbacks,
       });
-      if (!mutationAuthorized) {
+      if (mutStatus === "missing_key_or_receipt") {
+        return { ok: false, reason: "missing_key_or_receipt", deferrable: true };
+      }
+      if (mutStatus !== "ok") {
         return { ok: false, reason: "unauthorized_shape_mutation" };
       }
 
@@ -829,31 +918,25 @@ export function validateAndStageSnapshot(params: {
       existing.rev = effectiveSh.rev ?? 1;
       existing.originOpId = effectiveSh.originOpId;
       existing.originProof = effectiveSh.originProof;
-      nextConfirmedShapeIds.add(existing.id);
+      existing.managerReceipt = effectiveSh.managerReceipt;
     }
   }
 
-  const { shapesById: finalShapesById, shapeOrder: finalShapeOrder } = reconcileShapesProtected({
+  // P2-02 (v0.7.17): Symmetric join-semilattice 2,000-shape cap + safe overflow archive!
+  const { shapesById: finalShapesById, shapeOrder: finalShapeOrder, overflowShapes } = reconcileShapesConvergent({
     shapesMap: workingShapes,
-    confirmedShapeIds: nextConfirmedShapeIds,
-    isManagerPeer: (pid) => originCallbacks.canPeerClearAll(pid) || originCallbacks.isCertifiedManager(pid),
-    senderIsManager: authz.canClearAll,
+    isManagerPeer: (pid) => originCallbacks.canPeerClearAll(pid),
     maxOps: MAX_OPS_PER_BOARD,
   });
 
-  for (const id of finalShapeOrder) {
-    nextConfirmedShapeIds.add(id);
-  }
-
   return {
     ok: true,
-    migratedLocalShapes,
+    overflowShapes,
     next: {
       clearWatermark: nextClearWatermark,
       pageClearWatermarks: nextPageClearWatermarks,
       deletedPages: nextDeletedPages,
       confirmedPageIds: nextConfirmedPageIds,
-      confirmedShapeIds: nextConfirmedShapeIds,
       pages: nextPages,
       activePageId: nextActivePageId,
       sharedActivePageId: nextSharedActivePageId,

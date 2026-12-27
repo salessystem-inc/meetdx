@@ -31,7 +31,7 @@ import {
   XIcon,
 } from "./components/Icons";
 import { CollabBoardEngine } from "./collab/collabBoardEngine";
-import { generateCollabKeyPair, type CollabKeyPair } from "./collab/proof";
+import { generateCollabKeyPair, type CertifiedManagerReceipt, type CollabKeyPair } from "./collab/proof";
 import {
   createInitialActiveSpeakerState,
   evaluateActiveSpeaker,
@@ -1916,12 +1916,27 @@ export const App: React.FC = () => {
               const certKeys = snap.collab_keys.map((k) => ({
                 peerId: k.peer_id,
                 publicKeyHex: k.public_key,
-                role: k.role,
-                canManage: k.can_manage,
               }));
               whiteboardEngineRef.current?.syncCertifiedPeerKeys(certKeys);
               for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
                 saEng.syncCertifiedPeerKeys(certKeys);
+              }
+            }
+            if (snap.collab_receipts && snap.collab_receipts.length > 0) {
+              const certReceipts: CertifiedManagerReceipt[] = snap.collab_receipts.map((r) => ({
+                receiptId: r.receipt_id,
+                roomId: r.room_id,
+                targetId: r.target_id,
+                actorPeerId: r.actor_peer_id,
+                roleAtOp: r.role_at_op,
+                action: r.action,
+                epoch: r.board_epoch,
+                detail: r.detail,
+                authzEpoch: r.authz_epoch,
+              }));
+              whiteboardEngineRef.current?.syncCertifiedManagerReceipts(certReceipts);
+              for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+                saEng.syncCertifiedManagerReceipts(certReceipts);
               }
             }
             mediaCtrlRef.current?.applyModerationPolicy({
@@ -2150,8 +2165,17 @@ export const App: React.FC = () => {
       const initialCertKeys = (joined.meeting_control?.collab_keys ?? []).map((k) => ({
         peerId: k.peer_id,
         publicKeyHex: k.public_key,
-        role: k.role,
-        canManage: k.can_manage,
+      }));
+      const initialCertReceipts: CertifiedManagerReceipt[] = (joined.meeting_control?.collab_receipts ?? []).map((r) => ({
+        receiptId: r.receipt_id,
+        roomId: r.room_id,
+        targetId: r.target_id,
+        actorPeerId: r.actor_peer_id,
+        roleAtOp: r.role_at_op,
+        action: r.action,
+        epoch: r.board_epoch,
+        detail: r.detail,
+        authzEpoch: r.authz_epoch,
       }));
       whiteboardEngineRef.current = new CollabBoardEngine({
         roomId: joined.room_id,
@@ -2162,12 +2186,22 @@ export const App: React.FC = () => {
         canPeerClearAll: (pid) => client.isPeerAllowedToClearBoard(pid),
         localKeyPair: collabKeyPair,
         initialCertifiedKeys: initialCertKeys,
+        initialCertifiedReceipts: initialCertReceipts,
+        onManagerOpExecuted: (op) => {
+          void client.authorizeCollabOp({
+            targetId: op.targetId,
+            action: op.action,
+            boardEpoch: op.epoch,
+            detail: op.detail,
+          }).catch(() => {});
+        },
         onBroadcast: (wire, targetPeerId) => client.sendCollabPayload(wire, targetPeerId),
         onChange: () => setCollabRevision((r) => r + 1),
         onCompatibilityWarning: () => setNotice(translate(detectInitialLocale(), "collabLegacyUpgradeRequired")),
         onBoardLimitReached: (kind) => {
           if (kind === "shapes") setNotice(translate(detectInitialLocale(), "collabShapeLimitReached"));
         },
+        onShapesArchived: () => setNotice(translate(detectInitialLocale(), "collabShapesArchivedNotice")),
         onSyncError: () => setNotice(translate(detectInitialLocale(), "collabSyncFailedNotice")),
       });
       await client.joinWithSession(joined, {
@@ -2192,7 +2226,23 @@ export const App: React.FC = () => {
       clientRef.current = client;
       hostRecoveryKeyRef.current = null;
       if (localCollabKeyPairRef.current) {
-        void client.registerCollabKey(localCollabKeyPairRef.current.publicKeyHex).catch(() => {});
+        const pubHex = localCollabKeyPairRef.current.publicKeyHex;
+        void (async () => {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (mediaCtrlRef.current?.currentEpoch !== joinEpoch) return;
+            try {
+              await client.registerCollabKey(pubHex);
+              return;
+            } catch {
+              if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+              }
+            }
+          }
+          if (mediaCtrlRef.current?.currentEpoch === joinEpoch) {
+            setNotice(translate(detectInitialLocale(), "collabKeyRegisterFailed"));
+          }
+        })();
       }
       if (collabSyncRetryTimerRef.current !== null) {
         clearInterval(collabSyncRetryTimerRef.current);
@@ -3859,15 +3909,34 @@ export const App: React.FC = () => {
                 initialCertifiedKeys: (meetingControl.collab_keys ?? []).map((k) => ({
                   peerId: k.peer_id,
                   publicKeyHex: k.public_key,
-                  role: k.role,
-                  canManage: k.can_manage,
                 })),
+                initialCertifiedReceipts: (meetingControl.collab_receipts ?? []).map((r) => ({
+                  receiptId: r.receipt_id,
+                  roomId: r.room_id,
+                  targetId: r.target_id,
+                  actorPeerId: r.actor_peer_id,
+                  roleAtOp: r.role_at_op,
+                  action: r.action,
+                  epoch: r.board_epoch,
+                  detail: r.detail,
+                  authzEpoch: r.authz_epoch,
+                })),
+                onManagerOpExecuted: (op) => {
+                  void cli.authorizeCollabOp({
+                    targetId: op.targetId,
+                    action: op.action,
+                    boardEpoch: op.epoch,
+                    detail: op.detail,
+                    isScreenPresenter: presId === localPeerId,
+                  }).catch(() => {});
+                },
                 onBroadcast: (wire, targetPeerId) => cli.sendCollabPayload(wire, targetPeerId),
                 onChange: () => setCollabRevision((r) => r + 1),
                 onCompatibilityWarning: () => setNotice(translate(detectInitialLocale(), "collabLegacyUpgradeRequired")),
                 onBoardLimitReached: (kind) => {
                   if (kind === "shapes") setNotice(translate(detectInitialLocale(), "collabShapeLimitReached"));
                 },
+                onShapesArchived: () => setNotice(translate(detectInitialLocale(), "collabShapesArchivedNotice")),
                 onSyncError: () => setNotice(translate(detectInitialLocale(), "collabSyncFailedNotice")),
               });
               engMap.set(tid, newEng);

@@ -1,3 +1,4 @@
+import type { CertifiedManagerReceipt } from "./proof";
 import {
   BOARD_EXPORT_FORMAT,
   BOARD_EXPORT_VERSION,
@@ -87,7 +88,9 @@ interface CompactWireShape {
   rv?: number;
   mb?: string;
   oo?: string;
+  cpf?: string;
   pf?: string;
+  mr?: CertifiedManagerReceipt;
   be?: number;
   bc?: string;
   pe?: number;
@@ -104,6 +107,7 @@ interface CompactWireSnapshot {
   ci?: string;
   cb?: string;
   cp?: string;
+  cmr?: CertifiedManagerReceipt;
   pcw?: CollabBoardSnapshot["pageClearWatermarks"];
   dp?: CollabBoardSnapshot["deletedPages"];
   pages: CollabBoardSnapshot["pages"];
@@ -138,7 +142,9 @@ export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
         ? { mb: s.lastModifiedByPeerId }
         : {}),
       ...(s.originOpId ? { oo: s.originOpId } : {}),
+      ...(s.createProof ? { cpf: s.createProof } : {}),
       ...(s.originProof ? { pf: s.originProof } : {}),
+      ...(s.managerReceipt ? { mr: s.managerReceipt } : {}),
       ...(s.boardEpoch && s.boardEpoch > 1 ? { be: s.boardEpoch } : {}),
       ...(s.boardClearId ? { bc: s.boardClearId } : {}),
       ...(s.pageClearEpoch ? { pe: s.pageClearEpoch } : {}),
@@ -156,6 +162,7 @@ export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
     ...(snapshot.clearId ? { ci: snapshot.clearId } : {}),
     ...(snapshot.clearByPeerId ? { cb: snapshot.clearByPeerId } : {}),
     ...(snapshot.clearOriginProof ? { cp: snapshot.clearOriginProof } : {}),
+    ...(snapshot.clearManagerReceipt ? { cmr: snapshot.clearManagerReceipt } : {}),
     ...(snapshot.pageClearWatermarks && Object.keys(snapshot.pageClearWatermarks).length > 0
       ? { pcw: snapshot.pageClearWatermarks }
       : {}),
@@ -233,7 +240,9 @@ export function decodeSnapshotWire(
       rev: typeof item.rv === "number" ? item.rv : 1,
       ...(typeof item.mb === "string" ? { lastModifiedByPeerId: item.mb } : {}),
       ...(typeof item.oo === "string" ? { originOpId: item.oo } : {}),
+      ...(typeof item.cpf === "string" ? { createProof: item.cpf } : {}),
       ...(typeof item.pf === "string" ? { originProof: item.pf } : {}),
+      ...(item.mr && typeof item.mr === "object" ? { managerReceipt: item.mr } : {}),
       boardEpoch: typeof item.be === "number" ? item.be : 1,
       boardClearId: typeof item.bc === "string" ? item.bc : "",
       pageClearEpoch: typeof item.pe === "number" ? item.pe : 0,
@@ -251,6 +260,7 @@ export function decodeSnapshotWire(
     clearId: c.ci,
     clearByPeerId: c.cb,
     clearOriginProof: c.cp,
+    clearManagerReceipt: c.cmr,
     pageClearWatermarks: c.pcw,
     deletedPages: c.dp,
     pages: c.pages,
@@ -278,6 +288,8 @@ export interface IncomingChunkTransfer {
 
 export interface OutboundChunkTransfer {
   transferId: string;
+  /** P2-03 (v0.7.17): Stable logical sync session ID preserved across retransmits with new transferIds! */
+  logicalSessionId: string;
   targetPeerId?: string;
   inReplyToRequestId?: string;
   isBoardReplace: boolean;
@@ -285,8 +297,14 @@ export interface OutboundChunkTransfer {
   totalBytes: number;
   chunks: string[];
   ackedPeers: Set<string>;
-  rejectedPeers: Map<string, { reason: string; attempts: number }>;
   createdAtMs: number;
+}
+
+export interface LogicalSessionRetryBudget {
+  attempts: number;
+  totalBytesSent: number;
+  lastAttemptAtMs: number;
+  lastReason: string;
 }
 
 export interface PendingSyncRequest {
@@ -306,11 +324,13 @@ export interface PendingResyncSchedule {
 const MAX_PENDING_INCOMING_TRANSFERS = 16;
 const MAX_CACHED_OUTBOUND_TRANSFERS = 16;
 export const MAX_NACK_RECOVERY_ATTEMPTS = 3;
+export const MAX_LOGICAL_SESSION_BYTES_BUDGET = MAX_SNAPSHOT_TRANSFER_BYTES * 4;
 
 export class CollabTransferManager {
   private pendingSyncRequests = new Map<string, PendingSyncRequest>();
   private incomingTransfers = new Map<string, IncomingChunkTransfer>();
   private outboundTransfers = new Map<string, OutboundChunkTransfer>();
+  private logicalRetryBySessionPeer = new Map<string, LogicalSessionRetryBudget>();
   private peerCapabilities = new Map<string, CollabPeerCapabilities>();
   private pendingResyncByPeer = new Map<string, PendingResyncSchedule>();
 
@@ -434,33 +454,60 @@ export class CollabTransferManager {
     const tx = this.outboundTransfers.get(transferId);
     if (!tx) return;
     tx.ackedPeers.add(fromPeerId);
-    tx.rejectedPeers.delete(fromPeerId);
+    this.logicalRetryBySessionPeer.delete(`${tx.logicalSessionId}:${fromPeerId}`);
     if (tx.targetPeerId && tx.targetPeerId === fromPeerId) {
       this.outboundTransfers.delete(transferId);
     }
   }
 
+  /**
+   * P2-03 (v0.7.17): Enforces retry ceiling (`MAX_NACK_RECOVERY_ATTEMPTS = 3`) and total byte budget
+   * across the *logical sync session ID*, surviving new `transferId` generations!
+   */
   public recordOutboundNack(
     transferId: string,
     fromPeerId: string,
-    reason: string
-  ): { retryable: boolean; shouldRetransmit: boolean; attempts: number } {
+    reason: string,
+    nowMs = Date.now()
+  ): {
+    retryable: boolean;
+    shouldRetransmit: boolean;
+    attempts: number;
+    logicalSessionId: string;
+  } {
     const tx = this.outboundTransfers.get(transferId);
     const retryable = isRetryableSyncRejectionReason(reason);
     if (!tx) {
-      return { retryable, shouldRetransmit: false, attempts: 0 };
+      return { retryable, shouldRetransmit: false, attempts: 0, logicalSessionId: "" };
     }
-    const prev = tx.rejectedPeers.get(fromPeerId);
+    const key = `${tx.logicalSessionId}:${fromPeerId}`;
+    const prev = this.logicalRetryBySessionPeer.get(key);
     const attempts = (prev?.attempts ?? 0) + 1;
-    tx.rejectedPeers.set(fromPeerId, { reason: reason || "rejected", attempts });
+    const totalBytesSent = (prev?.totalBytesSent ?? tx.totalBytes) + (retryable ? tx.totalBytes : 0);
 
-    if (!retryable || attempts > MAX_NACK_RECOVERY_ATTEMPTS) {
-      if (tx.targetPeerId && tx.targetPeerId === fromPeerId) {
-        this.outboundTransfers.delete(transferId);
-      }
-      return { retryable, shouldRetransmit: false, attempts };
+    this.logicalRetryBySessionPeer.set(key, {
+      attempts,
+      totalBytesSent,
+      lastAttemptAtMs: nowMs,
+      lastReason: reason || "rejected",
+    });
+    while (this.logicalRetryBySessionPeer.size > 64) {
+      const oldest = this.logicalRetryBySessionPeer.keys().next().value;
+      if (oldest) this.logicalRetryBySessionPeer.delete(oldest);
     }
-    return { retryable: true, shouldRetransmit: true, attempts };
+
+    if (tx.targetPeerId && tx.targetPeerId === fromPeerId) {
+      this.outboundTransfers.delete(transferId);
+    }
+
+    if (
+      !retryable ||
+      attempts > MAX_NACK_RECOVERY_ATTEMPTS ||
+      totalBytesSent > MAX_LOGICAL_SESSION_BYTES_BUDGET
+    ) {
+      return { retryable, shouldRetransmit: false, attempts, logicalSessionId: tx.logicalSessionId };
+    }
+    return { retryable: true, shouldRetransmit: true, attempts, logicalSessionId: tx.logicalSessionId };
   }
 
   public receiveChunk(params: {
@@ -582,6 +629,11 @@ export class CollabTransferManager {
         this.incomingTransfers.delete(key);
       }
     }
+    for (const key of Array.from(this.logicalRetryBySessionPeer.keys())) {
+      if (key.endsWith(`:${peerId}`)) {
+        this.logicalRetryBySessionPeer.delete(key);
+      }
+    }
   }
 
   public pruneExpired(nowMs = Date.now()): void {
@@ -598,6 +650,11 @@ export class CollabTransferManager {
     for (const [rid, req] of Array.from(this.pendingSyncRequests.entries())) {
       if (nowMs - req.createdAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS * 2) {
         this.pendingSyncRequests.delete(rid);
+      }
+    }
+    for (const [key, rec] of Array.from(this.logicalRetryBySessionPeer.entries())) {
+      if (nowMs - rec.lastAttemptAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS * 4) {
+        this.logicalRetryBySessionPeer.delete(key);
       }
     }
   }

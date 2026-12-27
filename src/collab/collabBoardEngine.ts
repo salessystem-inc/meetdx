@@ -6,8 +6,12 @@ import {
 } from "./authz";
 import {
   buildCanonicalCollabProofPayload,
+  buildCanonicalManagerReceiptKey,
+  computeShapeContentDigest,
   signCollabProof,
   verifyCollabProof,
+  verifySignedAuthorityReceipt,
+  type CertifiedManagerReceipt,
   type CertifiedPeerKey,
   type CollabKeyPair,
 } from "./proof";
@@ -21,8 +25,9 @@ import {
   makeDeterministicRecoveryPage,
   projectEffectivePageId,
   reconcilePagesProtected,
-  reconcileShapesProtected,
+  reconcileShapesConvergent,
   sanitizeLabel,
+  sanitizeManagerReceipt,
   sanitizePageMetaStrict,
   sanitizeShape,
   sortPagesCanonical,
@@ -51,6 +56,7 @@ import {
   MAX_SNAPSHOT_CHUNKS,
   MAX_SNAPSHOT_CHUNK_BYTES,
   MAX_SNAPSHOT_TRANSFER_BYTES,
+  SNAPSHOT_TRANSFER_TIMEOUT_MS,
   type BoardShapeItem,
   type ClearWatermark,
   type CollabBoardSnapshot,
@@ -71,6 +77,7 @@ const LASER_THROTTLE_MS = 32;
 const MAX_OPS_PER_PEER_PER_SEC = 120;
 const MAX_SNAPSHOT_CHUNKS_PER_PEER_PER_SEC = 240;
 const INLINE_SNAPSHOT_MAX_BYTES = 20 * 1024;
+const MAX_DEFERRED_SNAPSHOTS = 8;
 const SUPPORTED_ENCODINGS: SnapshotWireEncoding[] = ["json", "compact_v1"];
 
 export const COLLAB_COLOR_PRESETS = [
@@ -269,6 +276,14 @@ export function renderBoardToCanvas(
   }
 }
 
+interface DeferredSnapshotEntry {
+  fromPeerId: string;
+  rawSnap: unknown;
+  isBoardReplace: boolean;
+  inReplyToRequestId?: string;
+  receivedAtMs: number;
+}
+
 export interface CollabBoardEngineOptions {
   roomId: string;
   targetId: string;
@@ -278,16 +293,40 @@ export interface CollabBoardEngineOptions {
   canPeerClearAll: (peerId: string) => boolean;
   localKeyPair?: CollabKeyPair;
   initialCertifiedKeys?: CertifiedPeerKey[];
+  initialCertifiedReceipts?: CertifiedManagerReceipt[];
+  /** Optional trusted room authority public key for verifying offline-signed manager receipts */
+  authorityPublicKeyHex?: string;
+  /** Optional synchronous authority receipt issuer (for tests / offline authority) */
+  issueManagerReceipt?: (params: {
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    epoch: number;
+    detail: string;
+  }) => CertifiedManagerReceipt | undefined;
+  /** Async hook notified when local manager executes a manager op so App can persist server receipt */
+  onManagerOpExecuted?: (params: {
+    targetId: string;
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    epoch: number;
+    detail: string;
+  }) => void;
   onBroadcast: (wireJson: string, targetPeerId?: string) => boolean | void;
   onChange?: () => void;
   onSyncCompleted?: () => void;
   onCompatibilityWarning?: (peerId: string, reason: string) => void;
   onBoardLimitReached?: (kind: "shapes" | "pages") => void;
+  onShapesArchived?: (archivedCount: number) => void;
   onSyncError?: (peerId: string, reason: string, retryable: boolean) => void;
   now?: () => number;
   randomToken?: () => string;
 }
 
+/**
+ * Collaboration Board Engine (v0.7.17 Collaboration Authorization).
+ * Separates peer identity (`room_collab_keys`) from time- and target-scoped manager
+ * authorization (`room_collab_receipts`), enforces signature/receipt verification even on
+ * initial sync (P1-02), cryptographically proves new shape authorship (P2-01), converges
+ * symmetrically at 2,000 shapes with overflow archiving (P2-02), and caps logical NACK retries (P2-03).
+ */
 export class CollabBoardEngine {
   private readonly roomId: string;
   private readonly targetId: string;
@@ -296,17 +335,30 @@ export class CollabBoardEngine {
   private readonly canPeerAnnotateFn: (peerId: string) => boolean;
   private readonly canPeerClearAllFn: (peerId: string) => boolean;
   private readonly localKeyPair?: CollabKeyPair;
+  private readonly authorityPublicKeyHex?: string;
+  private readonly issueManagerReceiptFn?: CollabBoardEngineOptions["issueManagerReceipt"];
+  private readonly onManagerOpExecutedFn?: CollabBoardEngineOptions["onManagerOpExecuted"];
   private readonly onBroadcastFn: (wireJson: string, targetPeerId?: string) => boolean | void;
   private readonly onChangeFn?: () => void;
   private readonly onSyncCompletedFn?: () => void;
   private readonly onCompatibilityWarningFn?: (peerId: string, reason: string) => void;
   private readonly onBoardLimitReachedFn?: (kind: "shapes" | "pages") => void;
+  private readonly onShapesArchivedFn?: (archivedCount: number) => void;
   private readonly onSyncErrorFn?: (peerId: string, reason: string, retryable: boolean) => void;
   private readonly nowFn: () => number;
   private readonly randomTokenFn: () => string;
 
   private readonly transfer = new CollabTransferManager();
-  private certifiedKeysByPeer = new Map<string, CertifiedPeerKey>();
+  /** Pure identity registry: peerId -> compressed secp256k1 publicKeyHex (NO sticky manager flag!) */
+  private certifiedKeysByPeer = new Map<string, string>();
+  /** Server-certified manager op receipts keyed by canonical tuple */
+  private certifiedManagerReceipts = new Map<string, CertifiedManagerReceipt>();
+  /** Deferred snapshots awaiting key/receipt sync (P1-02) */
+  private deferredSnapshots: DeferredSnapshotEntry[] = [];
+  /** Overflow archive preserving any shapes displaced during >2,000 partition merges (P2-02) */
+  private overflowArchiveById = new Map<string, BoardShapeItem>();
+
+  private localIssuedShapeIds = new Set<string>();
   private localIssuedShapeRevs = new Map<string, number>();
   private localIssuedClearIds = new Set<string>();
   private localIssuedPageDeleteIds = new Set<string>();
@@ -316,7 +368,6 @@ export class CollabBoardEngine {
     pageClearWatermarks: new Map(),
     deletedPages: new Map(),
     confirmedPageIds: new Set(["page-1"]),
-    confirmedShapeIds: new Set(),
     pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
     activePageId: "page-1",
     sharedActivePageId: "page-1",
@@ -348,11 +399,15 @@ export class CollabBoardEngine {
     this.canPeerAnnotateFn = options.canPeerAnnotate;
     this.canPeerClearAllFn = options.canPeerClearAll;
     this.localKeyPair = options.localKeyPair;
+    this.authorityPublicKeyHex = options.authorityPublicKeyHex?.toLowerCase();
+    this.issueManagerReceiptFn = options.issueManagerReceipt;
+    this.onManagerOpExecutedFn = options.onManagerOpExecuted;
     this.onBroadcastFn = options.onBroadcast;
     this.onChangeFn = options.onChange;
     this.onSyncCompletedFn = options.onSyncCompleted;
     this.onCompatibilityWarningFn = options.onCompatibilityWarning;
     this.onBoardLimitReachedFn = options.onBoardLimitReached;
+    this.onShapesArchivedFn = options.onShapesArchived;
     this.onSyncErrorFn = options.onSyncError;
     this.nowFn = options.now ?? (() => Date.now());
     this.randomTokenFn = options.randomToken ?? (() => Math.random().toString(36).slice(2, 6));
@@ -360,13 +415,13 @@ export class CollabBoardEngine {
     if (options.initialCertifiedKeys) {
       this.syncCertifiedPeerKeys(options.initialCertifiedKeys);
     }
+    if (options.initialCertifiedReceipts) {
+      this.syncCertifiedManagerReceipts(options.initialCertifiedReceipts);
+    }
     if (this.localKeyPair) {
-      const localCanManage = this.canPeerClearAllFn(this.localPeerId);
       this.registerCertifiedPeerKey({
         peerId: this.localPeerId,
         publicKeyHex: this.localKeyPair.publicKeyHex,
-        role: localCanManage ? "host" : "participant",
-        canManage: localCanManage,
       });
     }
   }
@@ -385,23 +440,73 @@ export class CollabBoardEngine {
   public get isAtShapeLimit(): boolean { return this.state.shapeOrder.length >= MAX_OPS_PER_BOARD; }
   public get isAtPageLimit(): boolean { return this.state.pages.length >= MAX_PAGES_PER_WHITEBOARD; }
   public get pendingResyncCount(): number { return this.transfer.getPendingResyncCount(); }
+  public get deferredSnapshotCount(): number { return this.deferredSnapshots.length; }
   public get canUndo(): boolean { return this.undoStack.length > 0; }
   public get canRedo(): boolean { return this.redoStack.length > 0; }
 
+  /** P2-02 (v0.7.17): Access archived overflow shapes preserved during >2,000 partition merges */
+  public getOverflowShapes(): BoardShapeItem[] {
+    return Array.from(this.overflowArchiveById.values());
+  }
+
+  public exportOverflowJsonString(): string {
+    return JSON.stringify(
+      {
+        version: BOARD_EXPORT_VERSION,
+        format: BOARD_EXPORT_FORMAT,
+        targetId: this.targetId,
+        clearEpoch: this.state.clearWatermark.epoch,
+        pages: this.state.pages.map((p) => ({ ...p })),
+        activePageId: this.state.sharedActivePageId,
+        shapes: this.getOverflowShapes(),
+      },
+      null,
+      2
+    );
+  }
+
   public registerCertifiedPeerKey(entry: CertifiedPeerKey): void {
     if (!entry.peerId || !entry.publicKeyHex) return;
-    const prev = this.certifiedKeysByPeer.get(entry.peerId);
-    this.certifiedKeysByPeer.set(entry.peerId, {
-      peerId: entry.peerId,
-      publicKeyHex: entry.publicKeyHex.toLowerCase(),
-      role: entry.role,
-      canManage: Boolean(entry.canManage || prev?.canManage),
-    });
+    this.certifiedKeysByPeer.set(entry.peerId, entry.publicKeyHex.toLowerCase());
   }
 
   public syncCertifiedPeerKeys(keys: CertifiedPeerKey[]): void {
     for (const k of keys) {
       this.registerCertifiedPeerKey(k);
+    }
+    this.replayDeferredSnapshots();
+  }
+
+  public syncCertifiedManagerReceipts(receipts: CertifiedManagerReceipt[]): void {
+    for (const r of receipts) {
+      if (r.roomId !== this.roomId || r.targetId !== this.targetId) continue;
+      const key = buildCanonicalManagerReceiptKey({
+        roomId: r.roomId,
+        targetId: r.targetId,
+        actorPeerId: r.actorPeerId,
+        action: r.action,
+        epoch: r.epoch,
+        detail: r.detail,
+      });
+      this.certifiedManagerReceipts.set(key, r);
+    }
+    this.replayDeferredSnapshots();
+  }
+
+  private replayDeferredSnapshots(): void {
+    if (this.deferredSnapshots.length === 0) return;
+    const now = this.nowFn();
+    const pending = this.deferredSnapshots.splice(0, this.deferredSnapshots.length);
+    for (const entry of pending) {
+      if (now - entry.receivedAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS) continue;
+      const res = this.commitValidatedSnapshot(entry.fromPeerId, entry.rawSnap, {
+        isBoardReplace: entry.isBoardReplace,
+        inReplyToRequestId: entry.inReplyToRequestId,
+        isReplay: true,
+      });
+      if (!res.ok && res.deferrable) {
+        this.deferredSnapshots.push(entry);
+      }
     }
   }
 
@@ -418,12 +523,39 @@ export class CollabBoardEngine {
       targetId: this.targetId,
       canPeerAnnotate: (pid) => this.canPeerAnnotateFn(pid),
       canPeerClearAll: (pid) => this.canPeerClearAllFn(pid),
-      isCertifiedManager: (pid) => Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
-      verifyOriginProof: (actorPeerId, roleRequired, canonicalPayload, proof) => {
-        const cert = this.certifiedKeysByPeer.get(actorPeerId);
-        if (!cert) return false;
-        if (roleRequired === "manager" && !cert.canManage) return false;
-        return verifyCollabProof(cert.publicKeyHex, canonicalPayload, proof);
+      hasCertifiedKey: (pid) => this.certifiedKeysByPeer.has(pid),
+      verifyIdentityProof: (actorPeerId, canonicalPayload, proof) => {
+        const pk = this.certifiedKeysByPeer.get(actorPeerId);
+        if (!pk) return false;
+        return verifyCollabProof(pk, canonicalPayload, proof);
+      },
+      verifyManagerReceipt: ({ actorPeerId, action, epoch, detail, embeddedReceipt }) => {
+        const key = buildCanonicalManagerReceiptKey({
+          roomId: this.roomId,
+          targetId: this.targetId,
+          actorPeerId,
+          action,
+          epoch,
+          detail,
+        });
+        if (this.certifiedManagerReceipts.has(key)) {
+          return true;
+        }
+        if (embeddedReceipt && this.authorityPublicKeyHex) {
+          if (
+            embeddedReceipt.roomId === this.roomId &&
+            embeddedReceipt.targetId === this.targetId &&
+            embeddedReceipt.actorPeerId === actorPeerId &&
+            embeddedReceipt.action === action &&
+            embeddedReceipt.epoch === epoch &&
+            embeddedReceipt.detail === detail &&
+            verifySignedAuthorityReceipt(this.authorityPublicKeyHex, embeddedReceipt)
+          ) {
+            this.certifiedManagerReceipts.set(key, embeddedReceipt);
+            return true;
+          }
+        }
+        return false;
       },
     };
   }
@@ -431,7 +563,7 @@ export class CollabBoardEngine {
   private signLocalOperation(params: {
     roleAtOp: "manager" | "author";
     epoch: number;
-    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate" | "shape_create";
     detail: string;
   }): string | undefined {
     if (!this.localKeyPair) return undefined;
@@ -445,6 +577,24 @@ export class CollabBoardEngine {
       detail: params.detail,
     });
     return signCollabProof(this.localKeyPair, canonical);
+  }
+
+  private obtainLocalManagerReceipt(params: {
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    epoch: number;
+    detail: string;
+  }): CertifiedManagerReceipt | undefined {
+    const receipt = this.issueManagerReceiptFn?.(params);
+    if (receipt) {
+      this.syncCertifiedManagerReceipts([receipt]);
+    }
+    this.onManagerOpExecutedFn?.({
+      targetId: this.targetId,
+      action: params.action,
+      epoch: params.epoch,
+      detail: params.detail,
+    });
+    return receipt;
   }
 
   public setFollowSharedPage(follow: boolean): void {
@@ -500,7 +650,11 @@ export class CollabBoardEngine {
   }
 
   public pruneExpiredTransfers(nowMs?: number): void {
-    this.transfer.pruneExpired(nowMs ?? this.nowFn());
+    const now = nowMs ?? this.nowFn();
+    this.transfer.pruneExpired(now);
+    this.deferredSnapshots = this.deferredSnapshots.filter(
+      (entry) => now - entry.receivedAtMs <= SNAPSHOT_TRANSFER_TIMEOUT_MS
+    );
   }
 
   public requestMissingSnapshotChunks(nowMs?: number): number {
@@ -532,7 +686,7 @@ export class CollabBoardEngine {
 
   public processPendingSyncRecoveries(nowMs?: number): number {
     const now = nowMs ?? this.nowFn();
-    this.transfer.pruneExpired(now);
+    this.pruneExpiredTransfers(now);
     const duePeers = this.transfer.takeDueResyncPeers(now);
     let sent = 0;
     for (const entry of duePeers) {
@@ -660,16 +814,27 @@ export class CollabBoardEngine {
     );
     if (!shape) return null;
 
+    // P2-01 (v0.7.17): Cryptographically sign shape creation & content digest!
+    const digest = computeShapeContentDigest(shape);
+    const createProof = this.signLocalOperation({
+      roleAtOp: "author",
+      epoch: shape.boardEpoch ?? 1,
+      action: "shape_create",
+      detail: `${shape.id}:${digest}`,
+    });
+    if (createProof) {
+      shape.createProof = createProof;
+    }
+
     this.state.shapesById.set(shape.id, shape);
-    const ordered = reconcileShapesProtected({
+    const ordered = reconcileShapesConvergent({
       shapesMap: this.state.shapesById,
-      confirmedShapeIds: this.state.confirmedShapeIds,
-      isManagerPeer: (pid) => this.canPeerClearAllFn(pid) || Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
-      senderIsManager: this.canPeerClearAllFn(this.localPeerId),
+      isManagerPeer: (pid) => this.canPeerClearAllFn(pid),
       maxOps: MAX_OPS_PER_BOARD,
     });
     this.state.shapesById = ordered.shapesById;
     this.state.shapeOrder = ordered.shapeOrder;
+    this.localIssuedShapeIds.add(shape.id);
     this.localIssuedShapeRevs.set(shape.id, 1);
     this.undoStack.push({ shapeId: shape.id, prevDeleted: true, nextDeleted: false });
     this.redoStack = [];
@@ -702,19 +867,28 @@ export class CollabBoardEngine {
     const isOwn = sh.authorPeerId === this.localPeerId;
     const nextRev = (sh.rev ?? 1) + 1;
     const opId = this.nextOpId();
-    const roleAtOp: "manager" | "author" = !isOwn && authz.canClearAll ? "manager" : "author";
+    const isManagerOp = !isOwn && authz.canClearAll;
+    const detail = `${shapeId}:${nextRev}:1`;
     const proof = this.signLocalOperation({
-      roleAtOp,
+      roleAtOp: isManagerOp ? "manager" : "author",
       epoch: this.state.clearWatermark.epoch,
       action: "shape_mutate",
-      detail: `${shapeId}:${nextRev}:1`,
+      detail,
     });
+    const managerReceipt = isManagerOp
+      ? this.obtainLocalManagerReceipt({
+          action: "shape_mutate",
+          epoch: this.state.clearWatermark.epoch,
+          detail,
+        })
+      : undefined;
 
     sh.deleted = true;
     sh.deletedByPeerId = this.localPeerId;
     sh.lastModifiedByPeerId = this.localPeerId;
     sh.originOpId = opId;
     if (proof) sh.originProof = proof;
+    if (managerReceipt) sh.managerReceipt = managerReceipt;
     sh.rev = nextRev;
     this.localIssuedShapeRevs.set(shapeId, nextRev);
 
@@ -736,6 +910,7 @@ export class CollabBoardEngine {
       deleted: true,
       shapeRev: nextRev,
       ...(proof ? { originProof: proof } : {}),
+      ...(managerReceipt ? { managerReceipt } : {}),
     });
     this.onChangeFn?.();
     return true;
@@ -789,6 +964,7 @@ export class CollabBoardEngine {
       sh.lastModifiedByPeerId = this.localPeerId;
       sh.originOpId = opId;
       if (proof) sh.originProof = proof;
+      sh.managerReceipt = undefined;
       sh.rev = nextRev;
       this.localIssuedShapeRevs.set(entry.shapeId, nextRev);
       this.redoStack.push(entry);
@@ -834,6 +1010,7 @@ export class CollabBoardEngine {
       sh.lastModifiedByPeerId = this.localPeerId;
       sh.originOpId = opId;
       if (proof) sh.originProof = proof;
+      sh.managerReceipt = undefined;
       sh.rev = nextRev;
       this.localIssuedShapeRevs.set(entry.shapeId, nextRev);
       this.undoStack.push(entry);
@@ -868,11 +1045,17 @@ export class CollabBoardEngine {
       const cur = this.getPageClearWatermark(pageId);
       const nextPageEpoch = cur.epoch + 1;
       const nextPageClearId = `${nextPageEpoch}:${this.localPeerId}:${opId}`;
+      const detail = `${pageId}:${nextPageClearId}`;
       const proof = this.signLocalOperation({
         roleAtOp: "manager",
         epoch: nextPageEpoch,
         action: "page_clear",
-        detail: `${pageId}:${nextPageClearId}`,
+        detail,
+      });
+      const managerReceipt = this.obtainLocalManagerReceipt({
+        action: "page_clear",
+        epoch: nextPageEpoch,
+        detail,
       });
       this.localIssuedClearIds.add(nextPageClearId);
       this.state.pageClearWatermarks.set(pageId, {
@@ -880,6 +1063,7 @@ export class CollabBoardEngine {
         clearId: nextPageClearId,
         clearByPeerId: this.localPeerId,
         ...(proof ? { originProof: proof } : {}),
+        ...(managerReceipt ? { managerReceipt } : {}),
       });
       this.pruneSupersededShapes();
       this.undoStack = this.undoStack.filter((e) => this.state.shapesById.has(e.shapeId));
@@ -891,6 +1075,7 @@ export class CollabBoardEngine {
         boardEpoch: this.state.clearWatermark.epoch,
         clearByPeerId: this.localPeerId,
         ...(proof ? { originProof: proof } : {}),
+        ...(managerReceipt ? { managerReceipt } : {}),
         opId,
         seq: this.seq,
         kind: "board_clear",
@@ -910,16 +1095,21 @@ export class CollabBoardEngine {
       action: "board_clear",
       detail: nextClearId,
     });
+    const managerReceipt = this.obtainLocalManagerReceipt({
+      action: "board_clear",
+      epoch: nextEpoch,
+      detail: nextClearId,
+    });
     this.localIssuedClearIds.add(nextClearId);
     this.state.clearWatermark = {
       epoch: nextEpoch,
       clearId: nextClearId,
       clearByPeerId: this.localPeerId,
       ...(proof ? { originProof: proof } : {}),
+      ...(managerReceipt ? { managerReceipt } : {}),
     };
     this.state.pageClearWatermarks.clear();
     this.state.shapesById.clear();
-    this.state.confirmedShapeIds.clear();
     this.state.shapeOrder = [];
     this.undoStack = [];
     this.redoStack = [];
@@ -931,6 +1121,7 @@ export class CollabBoardEngine {
       clearId: nextClearId,
       clearByPeerId: this.localPeerId,
       ...(proof ? { originProof: proof } : {}),
+      ...(managerReceipt ? { managerReceipt } : {}),
       opId,
       seq: this.seq,
       kind: "board_clear",
@@ -1028,11 +1219,17 @@ export class CollabBoardEngine {
     const opId = this.nextOpId();
     this.rememberOpId(opId);
     const deleteId = `del_${this.localPeerId}_${opId}`;
+    const detail = `${pageId}:${deleteId}`;
     const proof = this.signLocalOperation({
       roleAtOp: "manager",
       epoch: this.state.clearWatermark.epoch,
       action: "page_delete",
-      detail: `${pageId}:${deleteId}`,
+      detail,
+    });
+    const managerReceipt = this.obtainLocalManagerReceipt({
+      action: "page_delete",
+      epoch: this.state.clearWatermark.epoch,
+      detail,
     });
     this.localIssuedPageDeleteIds.add(deleteId);
 
@@ -1043,6 +1240,7 @@ export class CollabBoardEngine {
       deletedAtMs: this.nowFn(),
       boardEpoch: this.state.clearWatermark.epoch,
       ...(proof ? { originProof: proof } : {}),
+      ...(managerReceipt ? { managerReceipt } : {}),
     });
     this.state.pages.splice(idx, 1);
     this.state.confirmedPageIds.delete(pageId);
@@ -1071,6 +1269,7 @@ export class CollabBoardEngine {
       pageId,
       deleteId,
       ...(proof ? { originProof: proof } : {}),
+      ...(managerReceipt ? { managerReceipt } : {}),
       nextActivePageId: nextActive,
       pageNavRev: this.state.sharedActivePageRev,
       pageNavClock: this.state.sharedActivePageClock,
@@ -1160,6 +1359,9 @@ export class CollabBoardEngine {
       ...(this.state.clearWatermark.originProof
         ? { clearOriginProof: this.state.clearWatermark.originProof }
         : {}),
+      ...(this.state.clearWatermark.managerReceipt
+        ? { clearManagerReceipt: this.state.clearWatermark.managerReceipt }
+        : {}),
       pageClearWatermarks: pageClearObj,
       deletedPages: deletedPagesObj,
       pages: this.state.pages.map((p) => ({ ...p })),
@@ -1181,6 +1383,7 @@ export class CollabBoardEngine {
       inReplyToRequestId?: string;
       isBoardReplace?: boolean;
       targetPeerId?: string;
+      logicalSessionId?: string;
     }
   ): void {
     const serializedStandard = JSON.stringify(snapshot);
@@ -1250,8 +1453,16 @@ export class CollabBoardEngine {
       return;
     }
     const transferId = `tx_${this.nextOpId()}`;
+    const logicalSessionId =
+      options.logicalSessionId ||
+      options.inReplyToRequestId ||
+      (options.isBoardReplace
+        ? `replace_${snapshot.clearEpoch}_${snapshot.clearId || transferId}`
+        : `sync_${options.targetPeerId ?? "*"}_${transferId}`);
+
     this.transfer.storeOutboundTransfer({
       transferId,
+      logicalSessionId,
       targetPeerId: options.targetPeerId,
       inReplyToRequestId: options.inReplyToRequestId,
       isBoardReplace: Boolean(options.isBoardReplace),
@@ -1259,7 +1470,6 @@ export class CollabBoardEngine {
       totalBytes,
       chunks,
       ackedPeers: new Set(),
-      rejectedPeers: new Map(),
       createdAtMs: this.nowFn(),
     });
 
@@ -1337,6 +1547,11 @@ export class CollabBoardEngine {
       action: "board_clear",
       detail: nextClearId,
     });
+    const managerReceipt = this.obtainLocalManagerReceipt({
+      action: "board_clear",
+      epoch: nextEpoch,
+      detail: nextClearId,
+    });
 
     const importedShapes: BoardShapeItem[] = [];
     for (const rawSh of obj.shapes) {
@@ -1348,6 +1563,13 @@ export class CollabBoardEngine {
       sh.pageClearEpoch = 0;
       sh.pageClearId = "";
       sh.lastModifiedByPeerId = this.localPeerId;
+      const cProof = this.signLocalOperation({
+        roleAtOp: "author",
+        epoch: nextEpoch,
+        action: "shape_create",
+        detail: `${sh.id}:${computeShapeContentDigest(sh)}`,
+      });
+      if (cProof) sh.createProof = cProof;
       importedShapes.push(sh);
     }
 
@@ -1359,12 +1581,11 @@ export class CollabBoardEngine {
     const nextShapesMap = new Map<string, BoardShapeItem>();
     for (const sh of importedShapes) {
       nextShapesMap.set(sh.id, sh);
+      this.localIssuedShapeIds.add(sh.id);
     }
-    const { shapesById: orderedMap, shapeOrder } = reconcileShapesProtected({
+    const { shapesById: orderedMap, shapeOrder } = reconcileShapesConvergent({
       shapesMap: nextShapesMap,
-      confirmedShapeIds: new Set(importedShapes.map((s) => s.id)),
       isManagerPeer: () => true,
-      senderIsManager: true,
       maxOps: MAX_OPS_PER_BOARD,
     });
 
@@ -1376,11 +1597,11 @@ export class CollabBoardEngine {
         clearId: nextClearId,
         clearByPeerId: this.localPeerId,
         ...(proof ? { originProof: proof } : {}),
+        ...(managerReceipt ? { managerReceipt } : {}),
       },
       pageClearWatermarks: new Map(),
       deletedPages: new Map(),
       confirmedPageIds: new Set(validPages.map((p) => p.id)),
-      confirmedShapeIds: new Set(shapeOrder),
       pages: sortPagesCanonical(validPages),
       activePageId: targetActive,
       sharedActivePageId: targetActive,
@@ -1402,10 +1623,12 @@ export class CollabBoardEngine {
   private commitValidatedSnapshot(
     fromPeerId: string,
     rawSnap: unknown,
-    options: { isBoardReplace: boolean; inReplyToRequestId?: string }
-  ): { ok: true } | { ok: false; reason: string } {
+    options: { isBoardReplace: boolean; inReplyToRequestId?: string; isReplay?: boolean }
+  ): { ok: true } | { ok: false; reason: string; deferrable?: boolean } {
     const authz = this.getPeerAuthz(fromPeerId);
-    const isSolicited = this.transfer.canPeerReplyToSyncRequest(options.inReplyToRequestId, fromPeerId);
+    const isSolicited =
+      Boolean(options.isReplay) ||
+      this.transfer.canPeerReplyToSyncRequest(options.inReplyToRequestId, fromPeerId);
     if (!canPeerAcceptSnapshotEnvelope({ isBoardReplace: options.isBoardReplace, isSolicited, authz })) {
       return { ok: false, reason: "unauthorized_snapshot_envelope" };
     }
@@ -1421,15 +1644,34 @@ export class CollabBoardEngine {
       isBoardReplace: options.isBoardReplace,
       authz,
       originCallbacks: this.getOriginCallbacks(),
+      localIssuedShapeIds: this.localIssuedShapeIds,
       localIssuedShapeRevs: this.localIssuedShapeRevs,
       localIssuedClearIds: this.localIssuedClearIds,
       localIssuedPageDeleteIds: this.localIssuedPageDeleteIds,
     });
     if (!staged.ok) {
-      return { ok: false, reason: staged.reason };
+      if (staged.deferrable && !options.isReplay) {
+        if (this.deferredSnapshots.length >= MAX_DEFERRED_SNAPSHOTS) {
+          this.deferredSnapshots.shift();
+        }
+        this.deferredSnapshots.push({
+          fromPeerId,
+          rawSnap,
+          isBoardReplace: options.isBoardReplace,
+          inReplyToRequestId: options.inReplyToRequestId,
+          receivedAtMs: this.nowFn(),
+        });
+      }
+      return { ok: false, reason: staged.reason, deferrable: staged.deferrable };
     }
 
     this.state = staged.next;
+    if (staged.overflowShapes.length > 0) {
+      for (const ov of staged.overflowShapes) {
+        this.overflowArchiveById.set(ov.id, ov);
+      }
+      this.onShapesArchivedFn?.(staged.overflowShapes.length);
+    }
     if (staged.next.clearUndoRedo) {
       this.undoStack = [];
       this.redoStack = [];
@@ -1563,12 +1805,14 @@ export class CollabBoardEngine {
       }
       if (msg.rejected) {
         const reason = msg.reason ?? "rejected";
-        const nackRes = this.transfer.recordOutboundNack(msg.transferId, fromPeerId, reason);
+        // P2-03 (v0.7.17): Enforce retry ceiling across the stable logicalSessionId!
+        const nackRes = this.transfer.recordOutboundNack(msg.transferId, fromPeerId, reason, now);
         if (nackRes.shouldRetransmit) {
           this.transmitSnapshot(this.exportSnapshot(), {
             inReplyToRequestId: outTx.inReplyToRequestId,
             isBoardReplace: outTx.isBoardReplace,
             targetPeerId: fromPeerId,
+            logicalSessionId: nackRes.logicalSessionId,
           });
         } else {
           this.onSyncErrorFn?.(fromPeerId, reason, nackRes.retryable);
@@ -1689,7 +1933,7 @@ export class CollabBoardEngine {
         },
         fromPeerId
       );
-      if (!commitRes.ok) {
+      if (!commitRes.ok && !commitRes.deferrable) {
         if (isRetryableSyncRejectionReason(commitRes.reason)) {
           const sched = this.transfer.schedulePeerResync(fromPeerId, commitRes.reason, now);
           if (sched.exhausted) {
@@ -1719,6 +1963,7 @@ export class CollabBoardEngine {
 
     if (msg.kind === "board_clear") {
       if (!authz.canClearAll) return false;
+      const receipt = sanitizeManagerReceipt(msg.managerReceipt);
       if (msg.pageId) {
         const incPageWm: ClearWatermark = {
           epoch: typeof msg.pageClearEpoch === "number" ? Math.floor(msg.pageClearEpoch) : 1,
@@ -1730,6 +1975,7 @@ export class CollabBoardEngine {
           ...(typeof msg.originProof === "string"
             ? { originProof: sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS) }
             : {}),
+          ...(receipt ? { managerReceipt: receipt } : {}),
         };
         const curPageWm = this.getPageClearWatermark(msg.pageId);
         if (compareWatermarks(incPageWm, curPageWm) <= 0) return false;
@@ -1751,11 +1997,11 @@ export class CollabBoardEngine {
         ...(typeof msg.originProof === "string"
           ? { originProof: sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS) }
           : {}),
+        ...(receipt ? { managerReceipt: receipt } : {}),
       };
       if (compareWatermarks(incWm, this.state.clearWatermark) <= 0) return false;
       this.state.clearWatermark = incWm;
       this.state.pageClearWatermarks.clear();
-      this.state.confirmedShapeIds.clear();
       this.pruneSupersededShapes();
       this.undoStack = this.undoStack.filter((e) => this.state.shapesById.has(e.shapeId));
       this.redoStack = this.redoStack.filter((e) => this.state.shapesById.has(e.shapeId));
@@ -1797,12 +2043,9 @@ export class CollabBoardEngine {
         return false;
       }
       this.state.shapesById.set(sh.id, sh);
-      this.state.confirmedShapeIds.add(sh.id);
-      const ordered = reconcileShapesProtected({
+      const ordered = reconcileShapesConvergent({
         shapesMap: this.state.shapesById,
-        confirmedShapeIds: this.state.confirmedShapeIds,
-        isManagerPeer: (pid) => this.canPeerClearAllFn(pid) || Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
-        senderIsManager: authz.canClearAll,
+        isManagerPeer: (pid) => this.canPeerClearAllFn(pid),
         maxOps: MAX_OPS_PER_BOARD,
       });
       this.state.shapesById = ordered.shapesById;
@@ -1841,6 +2084,7 @@ export class CollabBoardEngine {
         typeof msg.originProof === "string"
           ? sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS)
           : undefined;
+      sh.managerReceipt = sanitizeManagerReceipt(msg.managerReceipt);
       sh.deletedByPeerId = sh.deleted ? fromPeerId : undefined;
       this.onChangeFn?.();
       return true;
@@ -1858,7 +2102,7 @@ export class CollabBoardEngine {
         incomingPages: [cleanPage],
         confirmedPageIds: this.state.confirmedPageIds,
         deletedPages: this.state.deletedPages,
-        canPeerClearAll: (pid) => this.canPeerClearAllFn(pid) || Boolean(this.certifiedKeysByPeer.get(pid)?.canManage),
+        canPeerClearAll: (pid) => this.canPeerClearAllFn(pid),
         senderIsManager: false,
         maxPages: MAX_PAGES_PER_WHITEBOARD,
       });
@@ -1910,6 +2154,7 @@ export class CollabBoardEngine {
         typeof msg.deleteId === "string" && msg.deleteId
           ? sanitizeLabel(msg.deleteId, 128)
           : `del_${fromPeerId}_${msg.opId}`;
+      const receipt = sanitizeManagerReceipt(msg.managerReceipt);
       this.state.deletedPages.set(msg.pageId, {
         pageId: msg.pageId,
         deletedByPeerId: fromPeerId,
@@ -1919,6 +2164,7 @@ export class CollabBoardEngine {
         ...(typeof msg.originProof === "string"
           ? { originProof: sanitizeLabel(msg.originProof, MAX_ORIGIN_PROOF_CHARS) }
           : {}),
+        ...(receipt ? { managerReceipt: receipt } : {}),
       });
       const idx = this.state.pages.findIndex((p) => p.id === msg.pageId);
       if (idx >= 0) {

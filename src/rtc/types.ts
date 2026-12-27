@@ -147,7 +147,20 @@ export interface MeetingControlSnapshot {
   waiting_count: number;
   waiting_requests: WaitingRoomRequest[];
   active_recorders?: Array<{ peer_id: string; display_name: string }>;
-  collab_keys?: Array<{ peer_id: string; public_key: string; role: string; can_manage: boolean; issued_at: number }>;
+  collab_authz_epoch?: number;
+  collab_keys?: Array<{ peer_id: string; public_key: string; issued_at: number }>;
+  collab_receipts?: Array<{
+    receipt_id: string;
+    room_id: string;
+    target_id: string;
+    actor_peer_id: string;
+    role_at_op: "host" | "cohost" | "presenter";
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    board_epoch: number;
+    detail: string;
+    authz_epoch: number;
+    issued_at: number;
+  }>;
   auth_lease_ttl_sec?: number;
   host_recovery_token?: string;
 }

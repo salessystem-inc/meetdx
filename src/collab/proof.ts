@@ -1,48 +1,25 @@
 import { StreamingSha256 } from "../rtc/sha256";
+import type { BoardShapeItem } from "./types";
 
 /**
- * MeetDX v0.7.14 Collaboration Trust — Cryptographic Origin Proof Engine.
- * Zero external dependencies, synchronous ES2022 BigInt Schnorr signature over
- * IETF RFC 5114 Section 2.3 (2048-bit MODP Group with 256-bit Prime Order Subgroup).
+ * MeetDX v0.7.17 Collaboration Authorization — Fast Cryptographic Origin Proof Engine.
+ * Zero external dependencies, synchronous ES2022 BigInt Schnorr signature over SECG secp256k1
+ * (128-bit cryptographic security, 33-byte compressed pubkeys, 134-char signatures).
  *
- * Public keys and roles are certified by the self-hosted PHP/SQLite signaling server
- * (`room_collab_keys`), enabling any participant to cryptographically verify relayed
- * manager or author operations even after the original peer has departed (P1-01).
+ * Separates identity certification (`CertifiedPeerKey`: peerId -> publicKeyHex) from
+ * time- and target-scoped manager authorization (`CertifiedManagerReceipt`), eliminating
+ * revoked-cohost privilege retention (P1-01) and enabling per-shape creation proofs (P2-01).
  */
 
-const P = BigInt(
-  "0x" +
-    "87A8E61DB4B6663CFFBBD19C651959998CEEF608660DD0F2" +
-    "5D2CEED4435E3B00E00DF8F1D61957D4FAF7DF4561B2AA30" +
-    "16C3D91134096FAA3BF4296D830E9A7C209E0C6497517ABD" +
-    "5A8A9D306BCF67ED91F9E6725B4758C022E0B1EF4275BF7B" +
-    "6C5BFC11D45F9088B941F54EB1E59BB8BC39A0BF12307F5C" +
-    "4FDB70C581B23F76B63ACAE1CAA6B7902D52526735488A0E" +
-    "F13C6D9A51BFA4AB3AD8347796524D8EF6A167B5A41825D9" +
-    "67E144E5140564251CCACB83E6B486F6B3CA3F7971506026" +
-    "C0B857F689962856DED4010ABD0BE621C3A3960A54E710C3" +
-    "75F26375D7014103A4B54330C198AF126116D2276E11715F" +
-    "693877FAD7EF09CADB094AE91E1A1597"
-);
+const P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+const GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
+const SQRT_EXP = (P + 1n) >> 2n;
 
-const Q = BigInt(
-  "0x8CF83642A709A097B447997640129DA299B1A47D1EB3750BA308B0FE64F5FBD3"
-);
-
-const G = BigInt(
-  "0x" +
-    "3FB32C9B73134D0B2E77506660EDBD484CA7B18F21EF2054" +
-    "07F4793A1A0BA12510DBC15077BE463FFF4FED4AAC0BB555" +
-    "BE3A6C1B0C6B47B1BC3773BF7E8C6F62901228F8C28CBB18" +
-    "A55AE31341000A650196F931C77A57F2DDF463E5E9EC144B" +
-    "777DE62AAAB8A8628AC376D282D6ED3864E67982428EBC83" +
-    "1D14348F6F2F9193B5045AF2767164E1DFC967C1FB3F2E55" +
-    "A4BD1BFFE83B9C80D052B985D182EA0ADB2A3B7313D3FE14" +
-    "C8484B1E052588B9B7D2BBD2DF016199ECD06E1557CD0915" +
-    "B3353BBB64E0EC377FD028370DF92B52C7891428CDC67EB6" +
-    "184B523D1DB246C32F63078490F00EF8D647D148D4795451" +
-    "5E2327CFEF98C582664B4C0F6CC41659"
-);
+type JacPoint = readonly [bigint, bigint, bigint];
+const INF: JacPoint = [0n, 1n, 0n];
+const G_JAC: JacPoint = [GX, GY, 1n];
 
 const HEX_RE = /^[0-9a-f]+$/;
 const textEncoder = new TextEncoder();
@@ -52,17 +29,35 @@ export interface CollabKeyPair {
   publicKeyHex: string;
 }
 
+/** Pure peer identity binding (NO sticky manager role flag!) */
 export interface CertifiedPeerKey {
   peerId: string;
   publicKeyHex: string;
-  role: string;
-  canManage: boolean;
 }
 
-function sha256HexSync(input: string): string {
+/** Time- and target-scoped server-certified (or authority-signed) manager operation receipt */
+export interface CertifiedManagerReceipt {
+  receiptId: string;
+  roomId: string;
+  targetId: string;
+  actorPeerId: string;
+  roleAtOp: "host" | "cohost" | "presenter";
+  action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+  epoch: number;
+  detail: string;
+  authzEpoch: number;
+  authorityProof?: string;
+}
+
+export function sha256HexSync(input: string): string {
   const h = new StreamingSha256();
   h.update(textEncoder.encode(input));
   return h.digestHex();
+}
+
+function modP(a: bigint): bigint {
+  const r = a % P;
+  return r >= 0n ? r : r + P;
 }
 
 function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
@@ -70,28 +65,131 @@ function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
   let b = ((base % mod) + mod) % mod;
   let e = exp;
   while (e > 0n) {
-    if ((e & 1n) === 1n) {
-      result = (result * b) % mod;
-    }
+    if ((e & 1n) === 1n) result = (result * b) % mod;
     e >>= 1n;
-    if (e > 0n) {
-      b = (b * b) % mod;
-    }
+    if (e > 0n) b = (b * b) % mod;
   }
   return result;
 }
 
-function hashModQ(msg: string): bigint {
-  return BigInt("0x" + sha256HexSync(msg)) % Q;
+function jacDouble(pt: JacPoint): JacPoint {
+  const [x1, y1, z1] = pt;
+  if (z1 === 0n || y1 === 0n) return INF;
+  const y1sq = (y1 * y1) % P;
+  const s = (4n * x1 * y1sq) % P;
+  const m = (3n * x1 * x1) % P;
+  const x3 = modP(m * m - 2n * s);
+  const y3 = modP(m * (s - x3) - 8n * ((y1sq * y1sq) % P));
+  const z3 = (2n * y1 * z1) % P;
+  return [x3, y3, z3];
 }
 
-/**
- * Generates an ephemeral Schnorr keypair. Pass a deterministic `seed` ONLY in unit/fuzz tests.
- */
+function jacAdd(p1: JacPoint, p2: JacPoint): JacPoint {
+  const [x1, y1, z1] = p1;
+  const [x2, y2, z2] = p2;
+  if (z1 === 0n) return p2;
+  if (z2 === 0n) return p1;
+  const z1sq = (z1 * z1) % P;
+  const z2sq = (z2 * z2) % P;
+  const u1 = (x1 * z2sq) % P;
+  const u2 = (x2 * z1sq) % P;
+  const s1 = (((y1 * z2sq) % P) * z2) % P;
+  const s2 = (((y2 * z1sq) % P) * z1) % P;
+  if (u1 === u2) {
+    return s1 === s2 ? jacDouble(p1) : INF;
+  }
+  const h = modP(u2 - u1);
+  const r = modP(s2 - s1);
+  const h2 = (h * h) % P;
+  const h3 = (h * h2) % P;
+  const u1h2 = (u1 * h2) % P;
+  const x3 = modP(r * r - h3 - 2n * u1h2);
+  const y3 = modP(r * (u1h2 - x3) - s1 * h3);
+  const z3 = (((h * z1) % P) * z2) % P;
+  return [x3, y3, z3];
+}
+
+function jacToAffine(pt: JacPoint): readonly [bigint, bigint] | null {
+  const [x, y, z] = pt;
+  if (z === 0n) return null;
+  const zinv = modPow(z, P - 2n, P);
+  const zinv2 = (zinv * zinv) % P;
+  return [(x * zinv2) % P, (((y * zinv2) % P) * zinv) % P];
+}
+
+// 4-bit windowed precomputed table for basepoint G (only 16 entries, 4x faster scalarMulG!)
+const G_WINDOW_TABLE: JacPoint[][] = (() => {
+  const tables: JacPoint[][] = [];
+  let base: JacPoint = G_JAC;
+  for (let w = 0; w < 64; w += 1) {
+    const row: JacPoint[] = [INF];
+    let acc: JacPoint = INF;
+    for (let d = 1; d < 16; d += 1) {
+      acc = jacAdd(acc, base);
+      row.push(acc);
+    }
+    tables.push(row);
+    base = jacDouble(jacDouble(jacDouble(jacDouble(base))));
+  }
+  return tables;
+})();
+
+function scalarMulG(k: bigint): JacPoint {
+  let rem = ((k % N) + N) % N;
+  let res: JacPoint = INF;
+  for (let w = 0; w < 64 && rem > 0n; w += 1) {
+    const nibble = Number(rem & 0xfn);
+    if (nibble !== 0) {
+      res = jacAdd(res, G_WINDOW_TABLE[w][nibble]);
+    }
+    rem >>= 4n;
+  }
+  return res;
+}
+
+function scalarMulPoint(k: bigint, pt: JacPoint): JacPoint {
+  let rem = ((k % N) + N) % N;
+  let res: JacPoint = INF;
+  let addend: JacPoint = pt;
+  while (rem > 0n) {
+    if ((rem & 1n) === 1n) {
+      res = jacAdd(res, addend);
+    }
+    addend = jacDouble(addend);
+    rem >>= 1n;
+  }
+  return res;
+}
+
+function compressPoint(x: bigint, y: bigint): string {
+  const prefix = (y & 1n) === 0n ? "02" : "03";
+  return prefix + x.toString(16).padStart(64, "0");
+}
+
+function decompressPoint(hexPk: string): readonly [bigint, bigint] | null {
+  if (hexPk.length !== 66 || !HEX_RE.test(hexPk)) return null;
+  const prefix = hexPk.slice(0, 2);
+  if (prefix !== "02" && prefix !== "03") return null;
+  const x = BigInt("0x" + hexPk.slice(2));
+  if (x >= P) return null;
+  const rhs = modP(modPow(x, 3n, P) + 7n);
+  let y = modPow(rhs, SQRT_EXP, P);
+  if ((y * y) % P !== rhs) return null;
+  const wantOdd = prefix === "03" ? 1n : 0n;
+  if ((y & 1n) !== wantOdd) {
+    y = P - y;
+  }
+  return [x, y];
+}
+
+function hashModN(msg: string): bigint {
+  return BigInt("0x" + sha256HexSync(msg)) % N;
+}
+
 export function generateCollabKeyPair(deterministicSeed?: string): CollabKeyPair {
   let entropyHex: string;
   if (deterministicSeed !== undefined) {
-    entropyHex = sha256HexSync(`meetdx-keyseed-v1|${deterministicSeed}`);
+    entropyHex = sha256HexSync(`meetdx-ec-keyseed-v2|${deterministicSeed}`);
   } else if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
@@ -99,56 +197,82 @@ export function generateCollabKeyPair(deterministicSeed?: string): CollabKeyPair
   } else {
     entropyHex = sha256HexSync(`fallback|${Date.now()}|${Math.random()}|${Math.random()}`);
   }
-  const x = (BigInt("0x" + entropyHex) % (Q - 1n)) + 1n;
-  const y = modPow(G, x, P);
+  const d = (BigInt("0x" + entropyHex) % (N - 1n)) + 1n;
+  const aff = jacToAffine(scalarMulG(d));
+  if (!aff) throw new Error("Invalid generated keypair");
   return {
-    privateKeyHex: x.toString(16),
-    publicKeyHex: y.toString(16),
+    privateKeyHex: d.toString(16).padStart(64, "0"),
+    publicKeyHex: compressPoint(aff[0], aff[1]),
   };
 }
 
 /**
- * Builds the canonical signing string binding meeting ID, target board, actor, role at op time,
- * generation/epoch, action, and operation details (P1-01).
+ * P2-01 (v0.7.17): Deterministic content digest of a shape's immutable creation fields,
+ * quantized identically to `compact_v1` so proofs remain 100% valid across compact chunk roundtrips!
  */
+export function computeShapeContentDigest(sh: Pick<
+  BoardShapeItem,
+  "id" | "pageId" | "authorPeerId" | "tool" | "color" | "width" | "opacity" | "points" | "text" | "boardEpoch"
+>): string {
+  const qPts: number[] = new Array(sh.points.length * 2);
+  for (let i = 0; i < sh.points.length; i += 1) {
+    qPts[i * 2] = Math.round(Math.min(1, Math.max(0, sh.points[i].x)) * 10000);
+    qPts[i * 2 + 1] = Math.round(Math.min(1, Math.max(0, sh.points[i].y)) * 10000);
+  }
+  const w = Math.round(sh.width * 100000);
+  const op = Math.round(sh.opacity * 100);
+  const raw = `${sh.id}|${sh.pageId}|${sh.authorPeerId}|${sh.boardEpoch ?? 1}|${sh.tool}|${sh.color}|${w}|${op}|${sh.text ?? ""}|${qPts.join(",")}`;
+  return sha256HexSync(raw).slice(0, 32);
+}
+
 export function buildCanonicalCollabProofPayload(params: {
   roomId: string;
   targetId: string;
   actorPeerId: string;
   roleAtOp: "manager" | "author";
   epoch: number;
-  action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+  action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate" | "shape_create";
   detail: string;
 }): string {
-  return `meetdx-collab-proof-v1|room=${params.roomId}|target=${params.targetId}|actor=${params.actorPeerId}|role=${params.roleAtOp}|epoch=${params.epoch}|action=${params.action}|detail=${params.detail}`;
+  return `meetdx-collab-proof-v2|room=${params.roomId}|target=${params.targetId}|actor=${params.actorPeerId}|role=${params.roleAtOp}|epoch=${params.epoch}|action=${params.action}|detail=${params.detail}`;
 }
 
-/**
- * Signs a canonical collaboration proof payload with a peer's private key (deterministic nonce).
- */
+export function buildCanonicalManagerReceiptKey(params: {
+  roomId: string;
+  targetId: string;
+  actorPeerId: string;
+  action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+  epoch: number;
+  detail: string;
+}): string {
+  return `rcpt|${params.roomId}|${params.targetId}|${params.actorPeerId}|${params.action}|${params.epoch}|${params.detail}`;
+}
+
+export function buildCanonicalAuthorityReceiptPayload(receipt: Omit<CertifiedManagerReceipt, "authorityProof">): string {
+  return `meetdx-authority-receipt-v1|id=${receipt.receiptId}|room=${receipt.roomId}|target=${receipt.targetId}|actor=${receipt.actorPeerId}|role=${receipt.roleAtOp}|action=${receipt.action}|epoch=${receipt.epoch}|authz=${receipt.authzEpoch}|detail=${receipt.detail}`;
+}
+
 export function signCollabProof(keyPair: CollabKeyPair, canonicalPayload: string): string {
-  const x = BigInt("0x" + keyPair.privateKeyHex);
+  const d = BigInt("0x" + keyPair.privateKeyHex);
   const pk = keyPair.publicKeyHex.toLowerCase();
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const kHash = sha256HexSync(`meetdx-nonce-v1|${attempt}|${keyPair.privateKeyHex}|${canonicalPayload}`);
-    const k = (BigInt("0x" + kHash) % (Q - 1n)) + 1n;
-    const R = modPow(G, k, P);
-    const rHex = R.toString(16);
-    const e = hashModQ(`meetdx-schnorr-v1|${rHex}|${pk}|${canonicalPayload}`);
-    const s = (k + e * x) % Q;
+    const kHash = sha256HexSync(`meetdx-ec-nonce-v2|${attempt}|${keyPair.privateKeyHex}|${canonicalPayload}`);
+    const k = (BigInt("0x" + kHash) % (N - 1n)) + 1n;
+    const aff = jacToAffine(scalarMulG(k));
+    if (!aff) continue;
+    const rComp = compressPoint(aff[0], aff[1]);
+    const e = hashModN(`meetdx-ec-schnorr-v2|${rComp}|${pk}|${canonicalPayload}`);
+    const s = (k + e * d) % N;
     if (s > 0n) {
-      return `v1.${rHex}.${s.toString(16)}`;
+      return `v2.${rComp}.${s.toString(16).padStart(64, "0")}`;
     }
   }
-  throw new Error("Failed to generate non-zero Schnorr proof");
+  throw new Error("Failed to generate non-zero EC Schnorr proof");
 }
 
-const VERIFY_CACHE_MAX = 4096;
+const VERIFY_CACHE_MAX = 8192;
 const verifyTrueCache = new Set<string>();
 
-/**
- * Cryptographically verifies a Schnorr `originProof` against a certified `publicKeyHex` and `canonicalPayload`.
- */
 export function verifyCollabProof(
   publicKeyHex: string,
   canonicalPayload: string,
@@ -156,44 +280,28 @@ export function verifyCollabProof(
 ): boolean {
   if (!publicKeyHex || !proof || typeof proof !== "string") return false;
   const pk = publicKeyHex.toLowerCase();
-  if (pk.length < 64 || pk.length > 600 || !HEX_RE.test(pk)) return false;
+  if (pk.length !== 66 || !HEX_RE.test(pk)) return false;
 
   const cacheKey = `${pk}|${canonicalPayload}|${proof}`;
   if (verifyTrueCache.has(cacheKey)) return true;
 
   const parts = proof.split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") return false;
-  const [, rHex, sHex] = parts;
-  if (
-    !rHex ||
-    !sHex ||
-    rHex.length > 600 ||
-    sHex.length > 80 ||
-    !HEX_RE.test(rHex) ||
-    !HEX_RE.test(sHex)
-  ) {
+  if (parts.length !== 3 || parts[0] !== "v2") return false;
+  const [, rComp, sHex] = parts;
+  if (rComp.length !== 66 || sHex.length !== 64 || !HEX_RE.test(rComp) || !HEX_RE.test(sHex)) {
     return false;
   }
 
-  let y: bigint;
-  let R: bigint;
-  let s: bigint;
-  try {
-    y = BigInt("0x" + pk);
-    R = BigInt("0x" + rHex);
-    s = BigInt("0x" + sHex);
-  } catch {
-    return false;
-  }
+  const qPt = decompressPoint(pk);
+  const rPt = decompressPoint(rComp);
+  if (!qPt || !rPt) return false;
+  const s = BigInt("0x" + sHex);
+  if (s <= 0n || s >= N) return false;
 
-  if (y <= 1n || y >= P || R <= 1n || R >= P || s <= 0n || s >= Q) {
-    return false;
-  }
-
-  const e = hashModQ(`meetdx-schnorr-v1|${rHex}|${pk}|${canonicalPayload}`);
-  const lhs = modPow(G, s, P);
-  const rhs = (R * modPow(y, e, P)) % P;
-  if (lhs !== rhs) return false;
+  const e = hashModN(`meetdx-ec-schnorr-v2|${rComp}|${pk}|${canonicalPayload}`);
+  const lhs = jacToAffine(scalarMulG(s));
+  const rhs = jacToAffine(jacAdd([rPt[0], rPt[1], 1n], scalarMulPoint(e, [qPt[0], qPt[1], 1n])));
+  if (!lhs || !rhs || lhs[0] !== rhs[0] || lhs[1] !== rhs[1]) return false;
 
   if (verifyTrueCache.size >= VERIFY_CACHE_MAX) {
     const oldest = verifyTrueCache.values().next().value;
@@ -201,4 +309,24 @@ export function verifyCollabProof(
   }
   verifyTrueCache.add(cacheKey);
   return true;
+}
+
+export function issueSignedAuthorityReceipt(
+  authorityKeyPair: CollabKeyPair,
+  receipt: Omit<CertifiedManagerReceipt, "authorityProof">
+): CertifiedManagerReceipt {
+  const payload = buildCanonicalAuthorityReceiptPayload(receipt);
+  return {
+    ...receipt,
+    authorityProof: signCollabProof(authorityKeyPair, payload),
+  };
+}
+
+export function verifySignedAuthorityReceipt(
+  authorityPublicKeyHex: string,
+  receipt: CertifiedManagerReceipt
+): boolean {
+  if (!authorityPublicKeyHex || !receipt.authorityProof) return false;
+  const payload = buildCanonicalAuthorityReceiptPayload(receipt);
+  return verifyCollabProof(authorityPublicKeyHex, payload, receipt.authorityProof);
 }

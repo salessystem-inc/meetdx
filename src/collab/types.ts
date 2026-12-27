@@ -1,3 +1,5 @@
+import type { CertifiedManagerReceipt } from "./proof";
+
 export const COLLAB_PROTOCOL_VERSION = 1;
 export const COLLAB_CAPABILITY_VERSION = 2;
 export const BOARD_EXPORT_FORMAT = "meetdx-board-json";
@@ -11,7 +13,7 @@ export const MAX_OPS_PER_BOARD = 2000;
 export const MAX_POINTS_PER_STROKE = 512;
 export const MAX_TEXT_ITEM_CHARS = 300;
 export const MAX_PAGES_PER_WHITEBOARD = 20;
-export const MAX_ORIGIN_PROOF_CHARS = 768;
+export const MAX_ORIGIN_PROOF_CHARS = 256;
 
 export type SnapshotWireEncoding = "json" | "compact_v1";
 
@@ -48,7 +50,12 @@ export interface BoardShapeItem {
   rev?: number;
   lastModifiedByPeerId?: string;
   originOpId?: string;
+  /** P2-01 (v0.7.17): Cryptographic proof of initial shape creation & content */
+  createProof?: string;
+  /** P1-01 (v0.7.17): Cryptographic proof of latest rev/delete mutation */
   originProof?: string;
+  /** P1-01 (v0.7.17): Server/authority receipt when a manager deleted/mutated another peer's shape */
+  managerReceipt?: CertifiedManagerReceipt;
   boardEpoch?: number;
   boardClearId?: string;
   pageClearEpoch?: number;
@@ -81,6 +88,7 @@ export interface ClearWatermark {
   clearId: string;
   clearByPeerId?: string;
   originProof?: string;
+  managerReceipt?: CertifiedManagerReceipt;
 }
 
 export interface PageDeletionTombstone {
@@ -90,6 +98,7 @@ export interface PageDeletionTombstone {
   deletedAtMs: number;
   boardEpoch?: number;
   originProof?: string;
+  managerReceipt?: CertifiedManagerReceipt;
 }
 
 export interface CollabBoardSnapshot {
@@ -100,6 +109,7 @@ export interface CollabBoardSnapshot {
   clearId?: string;
   clearByPeerId?: string;
   clearOriginProof?: string;
+  clearManagerReceipt?: CertifiedManagerReceipt;
   pageClearWatermarks?: Record<string, ClearWatermark>;
   deletedPages?: Record<string, PageDeletionTombstone>;
   pages: WhiteboardPageMeta[];
@@ -153,6 +163,7 @@ export type CollabWireMessage =
       deleted: boolean;
       shapeRev?: number;
       originProof?: string;
+      managerReceipt?: CertifiedManagerReceipt;
     }
   | {
       v: typeof COLLAB_PROTOCOL_VERSION;
@@ -162,6 +173,7 @@ export type CollabWireMessage =
       clearId?: string;
       clearByPeerId?: string;
       originProof?: string;
+      managerReceipt?: CertifiedManagerReceipt;
       opId: string;
       seq: number;
       kind: "board_clear";
@@ -216,6 +228,7 @@ export type CollabWireMessage =
       pageId: string;
       deleteId?: string;
       originProof?: string;
+      managerReceipt?: CertifiedManagerReceipt;
       nextActivePageId: string;
       pageNavRev?: number;
       pageNavClock?: string;

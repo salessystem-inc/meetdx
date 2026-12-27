@@ -368,6 +368,22 @@ export class MeetClient {
     });
   }
 
+  public async authorizeCollabOp(params: {
+    targetId: string;
+    action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+    boardEpoch: number;
+    detail: string;
+    isScreenPresenter?: boolean;
+  }): Promise<RoomControlResponse | null> {
+    return this.executeMeetingControl("authorize_collab_op", undefined, {
+      target_id: params.targetId,
+      action: params.action,
+      board_epoch: params.boardEpoch,
+      detail: params.detail,
+      is_screen_presenter: Boolean(params.isScreenPresenter),
+    });
+  }
+
   public get isAuthLeaseSuspended(): boolean {
     return this.authLeaseSuspended;
   }
