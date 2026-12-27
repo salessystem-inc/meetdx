@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.13 (2026-12-27)
+- **ページ確定後の正規表示順統一 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `reconcilePagesProtected()` の保持ページ選定後および `addPage()` で同一の正規ソート `sortPagesCanonical()`（`page-1` 先頭・`(createdAtMs ASC, id ASC)`）と 4 桁ゼロ埋め連番を適用し、同一ミリ秒連続追加や多シード同時追加でも全端末のページ配列順を完全一致。
+- **ホスト退室後リレーテストの応答配信ループ修正 (`src/collab/collaboration.test.ts`)**: `P2-01 (v0.7.12)` のテストヘルパー `deliver()` を 1 回のキュー取り出しから `while (outbox.length > 0)` へ修正し、`snapshot_request` に対する `snapshot_state` 応答まで確実に配送して検証するよう修正。
+
 ## v0.7.12 (2026-12-27)
 **v0.7.12 Collaboration Integrity** — v0.7.11 徹底レビューで特定された **P1 全 2 件・P2 全 6 件（計 8 件）** を一括で根本修正し、操作出所検証・決定論的状態収束・旧版互換ネゴシエーション・録画ホールド保護および多シード決定論的ファズ検証を完了しました。
 

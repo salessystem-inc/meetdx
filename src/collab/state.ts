@@ -237,6 +237,15 @@ export function reconcileShapesDeterministic(
  *    NEVER trusting an attacker-controlled `createdAtMs`!
  *  - If all pages are deleted, generates a deterministic non-tombstoned recovery page (P2-03).
  */
+export function sortPagesCanonical(pages: WhiteboardPageMeta[]): WhiteboardPageMeta[] {
+  return [...pages].sort((a, b) => {
+    if (a.id === "page-1" && b.id !== "page-1") return -1;
+    if (b.id === "page-1" && a.id !== "page-1") return 1;
+    if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
 export function reconcilePagesProtected(params: {
   existingPages: WhiteboardPageMeta[];
   incomingPages: WhiteboardPageMeta[];
@@ -314,7 +323,7 @@ export function reconcilePagesProtected(params: {
     };
   }
 
-  const kept = combined.slice(0, maxPages);
+  const kept = sortPagesCanonical(combined.slice(0, maxPages));
   const evictedPageIds = combined.slice(maxPages).map((p) => p.id);
   return { pages: kept, evictedPageIds };
 }

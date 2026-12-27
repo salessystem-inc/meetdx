@@ -15,6 +15,7 @@ import {
   sanitizeLabel,
   sanitizePageMetaStrict,
   sanitizeShape,
+  sortPagesCanonical,
   validateAndStageSnapshot,
   type StagedBoardState,
 } from "./state";
@@ -865,10 +866,12 @@ export class CollabBoardEngine {
     const opId = this.nextOpId();
     this.rememberOpId(opId);
     const parentLastPageId = this.state.pages[this.state.pages.length - 1]?.id ?? "page-1";
+    const pageNow = this.nowFn();
+    const seqPad = String(this.seq).padStart(4, "0");
     const page: WhiteboardPageMeta = {
-      id: `page_${this.localPeerId}_${this.nowFn()}_${this.seq}_${this.randomTokenFn()}`,
+      id: `page_${this.localPeerId}_${pageNow}_${seqPad}_${this.randomTokenFn()}`,
       title: `Page ${num}`,
-      createdAtMs: this.nowFn(),
+      createdAtMs: pageNow,
       createdByPeerId: this.localPeerId,
       parentLastPageId,
     };
@@ -878,7 +881,7 @@ export class CollabBoardEngine {
     for (const prev of this.state.pages) {
       this.state.confirmedPageIds.add(prev.id);
     }
-    this.state.pages = [...this.state.pages, page];
+    this.state.pages = sortPagesCanonical([...this.state.pages, page]);
     // If still strictly under the cap (< 20), immediately confirm it as well
     if (this.state.pages.length < MAX_PAGES_PER_WHITEBOARD) {
       this.state.confirmedPageIds.add(page.id);

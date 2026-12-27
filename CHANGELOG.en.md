@@ -4,6 +4,10 @@
 
 # Changelog
 
+## v0.7.13 (2026-12-27)
+- **Canonical post-selection page ordering (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: Applied `sortPagesCanonical()` after protected page selection and in `addPage()` with zero-padded sequence IDs so page array order converges identically across all peers even under same-millisecond bursts and multi-seed concurrent edits.
+- **Drain full reply wave in P2-01 relay test (`src/collab/collaboration.test.ts`)**: Changed `deliver()` from single-pass `outbox.splice(0)` to `while (outbox.length > 0)` so `peer-b`'s `snapshot_state` reply is delivered back to `engC`.
+
 ## v0.7.12 (2026-12-27)
 **v0.7.12 Collaboration Integrity** — Resolved all **2 P1 and 6 P2 findings (8 total)** from the v0.7.11 thorough review across origin provenance, deterministic convergence, mixed-version capability negotiation, strict ACK/NACK verification, and deferred composite-recording stream protection.
 

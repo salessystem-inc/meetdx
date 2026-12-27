@@ -1354,7 +1354,8 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     const engC = mk("peer-c");
 
     const deliver = (excludePeer?: string) => {
-      for (const m of outbox.splice(0)) {
+      while (outbox.length > 0) {
+        const m = outbox.shift()!;
         for (const [pid, eng] of [["host", engHost], ["peer-b", engB], ["peer-c", engC]] as const) {
           if (pid === m.from || pid === excludePeer) continue;
           if (m.target && m.target !== pid) continue;
