@@ -123,4 +123,25 @@ describe("createPageLeaveHandlers (P2-01 v0.2.37 beforeunload vs pagehide separa
     expect(stopRecordingOnUnload).toHaveBeenCalledTimes(1);
     expect(leaveMeetingOnUnload).toHaveBeenCalledTimes(1);
   });
+  it("M20-06 (v0.7.21): triggers beforeunload warning when unsaved collab overflow exists even with zero active recordings", () => {
+    const disposeFileTransfer = vi.fn();
+    const stopRecordingOnUnload = vi.fn();
+    const leaveMeetingOnUnload = vi.fn();
+
+    const handlers = createPageLeaveHandlers({
+      hasUnsavedOrActiveRecording: () => false,
+      hasUnsavedCollabOverflow: () => true,
+      disposeFileTransfer,
+      stopRecordingOnUnload,
+      leaveMeetingOnUnload,
+    });
+
+    const { ev, preventDefault, getReturnValue } = makeBeforeUnloadEvent();
+    handlers.onBeforeUnload(ev);
+
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(getReturnValue()).toBe("");
+    expect(disposeFileTransfer).not.toHaveBeenCalled();
+    expect(leaveMeetingOnUnload).not.toHaveBeenCalled();
+  });
 });

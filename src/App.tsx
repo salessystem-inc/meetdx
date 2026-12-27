@@ -30,7 +30,14 @@ import {
   VolumeIcon,
   XIcon,
 } from "./components/Icons";
-import { CollabBoardEngine } from "./collab/collabBoardEngine";
+import { CollabBoardEngine, type OverflowStorageAdapter } from "./collab/collabBoardEngine";
+import {
+  CollabReceiptBackfillTracker,
+  ScreenShareRegistrationController,
+  loadDetachedOverflowArchives,
+  persistDetachedOverflowArchives,
+  type DetachedOverflowArchiveEntry,
+} from "./collab/collabSessionHelpers";
 import { generateCollabKeyPair, type CertifiedManagerReceipt, type CollabKeyPair } from "./collab/proof";
 import {
   createInitialActiveSpeakerState,
@@ -406,8 +413,61 @@ export const App: React.FC = () => {
   const compositeSourceRef = useRef<MeetingCompositeSource | null>(null);
   const deferredCompositeSourcesRef = useRef<Map<string, MeetingCompositeSource>>(new Map());
   const localCollabKeyPairRef = useRef<CollabKeyPair | null>(null);
-  const activeServerScreenTargetRef = useRef<string | null>(null);
-  const highestCollabReceiptSeqRef = useRef<number>(0);
+  const receiptBackfillRef = useRef<CollabReceiptBackfillTracker>(new CollabReceiptBackfillTracker());
+  const screenShareRegRef = useRef<ScreenShareRegistrationController>(new ScreenShareRegistrationController());
+  const [detachedOverflowArchives, setDetachedOverflowArchives] = useState<DetachedOverflowArchiveEntry[]>(() =>
+    loadDetachedOverflowArchives()
+  );
+  const detachedOverflowArchivesRef = useRef<DetachedOverflowArchiveEntry[]>(detachedOverflowArchives);
+  useEffect(() => {
+    detachedOverflowArchivesRef.current = detachedOverflowArchives;
+    persistDetachedOverflowArchives(detachedOverflowArchives);
+  }, [detachedOverflowArchives]);
+
+  const browserOverflowStorageRef = useRef<OverflowStorageAdapter>({
+    writeSegment: (key, payload) => {
+      try {
+        if (typeof sessionStorage !== "undefined") sessionStorage.setItem(key, payload);
+      } catch {
+        // fallback handled inside engine inlineCompact
+      }
+    },
+    readSegment: (key) => {
+      try {
+        return typeof sessionStorage !== "undefined" ? sessionStorage.getItem(key) : null;
+      } catch {
+        return null;
+      }
+    },
+    deleteSegment: (key) => {
+      try {
+        if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(key);
+      } catch {
+        // ignore
+      }
+    },
+  });
+
+  const hasAnyUnsavedCollabOverflow = useCallback((): boolean => {
+    if (whiteboardEngineRef.current?.hasUnsavedOverflow) return true;
+    for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+      if (saEng.hasUnsavedOverflow) return true;
+    }
+    return detachedOverflowArchivesRef.current.length > 0;
+  }, []);
+
+  const preserveDetachedOverflowFromEngine = useCallback((tid: string, eng: CollabBoardEngine) => {
+    const count = eng.getTotalOverflowCount();
+    if (!eng.hasUnsavedOverflow && count === 0) return;
+    const entry: DetachedOverflowArchiveEntry = {
+      id: `det_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      targetId: tid,
+      count: Math.max(count, eng.getOverflowShapes().length),
+      json: eng.exportOverflowJsonString(),
+      createdAtMs: Date.now(),
+    };
+    setDetachedOverflowArchives((prev) => [...prev.slice(-7), entry]);
+  }, []);
   const recordingPolicyRevRef = useRef(0);
   const recordingAuthInFlightRef = useRef(false);
   const remoteAudioMonitorRef = useRef<RemoteAudioLevelMonitor | null>(null);
@@ -594,11 +654,6 @@ export const App: React.FC = () => {
     authz_epoch: number;
   }>) => {
     if (wireReceipts.length === 0) return;
-    for (const r of wireReceipts) {
-      if (typeof r.seq === "number" && r.seq > highestCollabReceiptSeqRef.current) {
-        highestCollabReceiptSeqRef.current = r.seq;
-      }
-    }
     const mapped: CertifiedManagerReceipt[] = wireReceipts.map((r) => ({
       receiptId: r.receipt_id,
       roomId: r.room_id,
@@ -921,19 +976,26 @@ export const App: React.FC = () => {
     streamKindsRef.current = streamKinds;
   }, [streamKinds]);
 
-  // P1-01 (v0.7.19): Register/end local screen-share ownership on PHP server
+  // M20-07 (v0.7.21): State-machine screen-share ownership registration with bounded retry & failure notice
   useEffect(() => {
     const cli = clientRef.current;
-    const prevTarget = activeServerScreenTargetRef.current;
     const nextTarget = inCall && activeShare ? `screen:${activeShare.stream.id}` : null;
-    if (prevTarget === nextTarget) return;
-    if (prevTarget && cli) {
-      void cli.endScreenShare(prevTarget).catch(() => {});
+    if (!cli) {
+      if (!inCall) screenShareRegRef.current.reset();
+      return;
     }
-    activeServerScreenTargetRef.current = nextTarget;
-    if (nextTarget && cli) {
-      void cli.registerScreenShare(nextTarget).catch(() => {});
-    }
+    void screenShareRegRef.current.syncTarget({
+      nextTargetId: nextTarget,
+      registerFn: async (tid) => {
+        await cli.registerScreenShare(tid);
+      },
+      endFn: async (tid) => {
+        await cli.endScreenShare(tid);
+      },
+      onFailed: () => {
+        setNotice(translate(detectInitialLocale(), "collabScreenShareRegisterFailed"));
+      },
+    });
   }, [inCall, activeShare]);
 
   // P2-05 (v0.7.14): Release remaining detached recording composite sources ONLY on full App unmount
@@ -1012,8 +1074,8 @@ export const App: React.FC = () => {
       }
     }
     localCollabKeyPairRef.current = null;
-    activeServerScreenTargetRef.current = null;
-    highestCollabReceiptSeqRef.current = 0;
+    screenShareRegRef.current.reset();
+    receiptBackfillRef.current.reset();
     whiteboardEngineRef.current = null;
     screenAnnotEnginesByTargetRef.current.clear();
     setSidebarTab("chat");
@@ -1412,6 +1474,7 @@ export const App: React.FC = () => {
           rec.reservedWebBytes > 0
         );
       },
+      hasUnsavedCollabOverflow: () => hasAnyUnsavedCollabOverflow(),
       disposeFileTransfer: () => {
         fileTransferRef.current?.dispose();
       },
@@ -2008,22 +2071,22 @@ export const App: React.FC = () => {
             if (snap.collab_receipts && snap.collab_receipts.length > 0) {
               syncReceiptsToAllEngines(snap.collab_receipts);
             }
-            if (
-              (snap.collab_receipts_total ?? 0) > (snap.collab_receipts?.length ?? 0) &&
-              highestCollabReceiptSeqRef.current < (snap.collab_receipts_latest_seq ?? 0)
-            ) {
-              void (async () => {
-                let cursor = highestCollabReceiptSeqRef.current;
-                for (let page = 0; page < 20; page += 1) {
-                  if (clientRef.current !== client) return;
-                  const res = await client.fetchCollabReceipts({ afterSeq: cursor, limit: 250 }).catch(() => null);
-                  if (!res || !res.receipts || res.receipts.length === 0) break;
-                  syncReceiptsToAllEngines(res.receipts);
-                  cursor = res.next_after_seq ?? cursor;
-                  if (!res.has_more) break;
-                }
-              })();
-            }
+            void receiptBackfillRef.current.observeSnapshotAndBackfill({
+              snapshotReceipts: snap.collab_receipts ?? [],
+              totalReceipts: snap.collab_receipts_total ?? (snap.collab_receipts?.length ?? 0),
+              latestServerSeq: snap.collab_receipts_latest_seq ?? 0,
+              onReceiptsBatch: (batch) => syncReceiptsToAllEngines(batch),
+              fetchPage: async (afterSeq, limit) => {
+                const res = await client.fetchCollabReceipts({ afterSeq, limit }).catch(() => null);
+                if (!res || !res.receipts) return null;
+                return {
+                  receipts: res.receipts,
+                  nextAfterSeq: res.next_after_seq ?? afterSeq,
+                  hasMore: Boolean(res.has_more),
+                };
+              },
+              isStillActive: () => clientRef.current === client,
+            });
             mediaCtrlRef.current?.applyModerationPolicy({
               selfUnmuteAllowed: snap.self_permissions.can_self_unmute,
               cameraAllowed: snap.self_permissions.can_camera,
@@ -2306,6 +2369,7 @@ export const App: React.FC = () => {
         onBoardLimitReached: (kind) => {
           if (kind === "shapes") setNotice(translate(detectInitialLocale(), "collabShapeLimitReached"));
         },
+        overflowStorage: browserOverflowStorageRef.current,
         onShapesArchived: () => setNotice(translate(detectInitialLocale(), "collabShapesArchivedNotice")),
         onSyncError: () => setNotice(translate(detectInitialLocale(), "collabSyncFailedNotice")),
       });
@@ -2330,6 +2394,25 @@ export const App: React.FC = () => {
 
       clientRef.current = client;
       hostRecoveryKeyRef.current = null;
+      if (joined.meeting_control) {
+        const mcJoin = joined.meeting_control;
+        void receiptBackfillRef.current.observeSnapshotAndBackfill({
+          snapshotReceipts: mcJoin.collab_receipts ?? [],
+          totalReceipts: mcJoin.collab_receipts_total ?? (mcJoin.collab_receipts?.length ?? 0),
+          latestServerSeq: mcJoin.collab_receipts_latest_seq ?? 0,
+          onReceiptsBatch: (batch) => syncReceiptsToAllEngines(batch),
+          fetchPage: async (afterSeq, limit) => {
+            const res = await client.fetchCollabReceipts({ afterSeq, limit }).catch(() => null);
+            if (!res || !res.receipts) return null;
+            return {
+              receipts: res.receipts,
+              nextAfterSeq: res.next_after_seq ?? afterSeq,
+              hasMore: Boolean(res.has_more),
+            };
+          },
+          isStillActive: () => clientRef.current === client,
+        });
+      }
       if (localCollabKeyPairRef.current) {
         const pubHex = localCollabKeyPairRef.current.publicKeyHex;
         void (async () => {
@@ -2646,11 +2729,7 @@ export const App: React.FC = () => {
   };
 
   const handleLeave = async () => {
-    const hasUnsavedWbOverflow = Boolean(whiteboardEngineRef.current?.hasUnsavedOverflow);
-    const hasUnsavedScreenOverflow = Array.from(screenAnnotEnginesByTargetRef.current.values()).some(
-      (eng) => eng.hasUnsavedOverflow
-    );
-    if (hasUnsavedWbOverflow || hasUnsavedScreenOverflow) {
+    if (hasAnyUnsavedCollabOverflow()) {
       if (!window.confirm(t("collabLeaveUnsavedOverflowConfirm"))) {
         return;
       }
@@ -3936,6 +4015,45 @@ export const App: React.FC = () => {
             </span>
           </div>
         )}
+        {detachedOverflowArchives.length > 0 && (
+          <div className="banner notice banner-actions" data-testid="detached-overflow-banner">
+            <span>
+              {t("collabDetachedOverflowBanner", {
+                count: detachedOverflowArchives.reduce((sum, item) => sum + item.count, 0),
+              })}
+            </span>
+            <span className="banner-retained-actions">
+              <button
+                type="button"
+                className="small-btn primary"
+                data-testid="save-detached-overflow-btn"
+                onClick={() => {
+                  for (const item of detachedOverflowArchives) {
+                    const blob = new Blob([item.json], { type: "application/json" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = `meetdx_screen_archived_${item.createdAtMs}.json`;
+                    a.click();
+                    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+                  }
+                  setDetachedOverflowArchives([]);
+                  setNotice(t("collabExportedOverflow"));
+                }}
+              >
+                {t("collabSaveOverflowBtn")}
+              </button>
+              <button
+                type="button"
+                className="small-btn"
+                data-testid="dismiss-detached-overflow-btn"
+                onClick={() => setDetachedOverflowArchives([])}
+              >
+                {t("collabDismissOverflowBtn")}
+              </button>
+            </span>
+          </div>
+        )}
         {waitingToast && (meetingControl.self_role === "host" || meetingControl.self_role === "cohost") && (
           <div className="banner info banner-actions" data-testid="waiting-room-toast">
             <span>{t("waitingRoomToastMsg", { name: waitingToast.display_name })}</span>
@@ -4005,7 +4123,11 @@ export const App: React.FC = () => {
         const engMap = screenAnnotEnginesByTargetRef.current;
         for (const existingTarget of Array.from(engMap.keys())) {
           if (!activeScreenTargets.has(existingTarget)) {
+            const staleEng = engMap.get(existingTarget);
             engMap.delete(existingTarget);
+            if (staleEng && (staleEng.hasUnsavedOverflow || staleEng.getTotalOverflowCount() > 0)) {
+              window.queueMicrotask(() => preserveDetachedOverflowFromEngine(existingTarget, staleEng));
+            }
           }
         }
         if (clientRef.current) {
@@ -4035,8 +4157,21 @@ export const App: React.FC = () => {
                   detail: r.detail,
                   authzEpoch: r.authz_epoch,
                 })),
+                overflowStorage: browserOverflowStorageRef.current,
                 requireReceiptForDirectOps: true,
                 authorizeManagerOpAsync: async (op) => {
+                  if (presId === localPeerId && screenShareRegRef.current.registrationStatus !== "registered") {
+                    await screenShareRegRef.current.syncTarget({
+                      nextTargetId: tid,
+                      registerFn: async (target) => {
+                        await cli.registerScreenShare(target);
+                      },
+                      endFn: async (target) => {
+                        await cli.endScreenShare(target);
+                      },
+                      retryDelaysMs: [0, 500],
+                    });
+                  }
                   const res = await cli.authorizeCollabOp({
                     targetId: op.targetId,
                     action: op.action,

@@ -306,7 +306,24 @@ jobs:
               console.error("[FAIL] Unexpected E2E failures detected!");
               process.exit(1);
             }
+            if ((s.flaky || 0) > 0) {
+              console.error("[FAIL] Flaky E2E test(s) detected! All E2E tests must pass cleanly on the first attempt.");
+              process.exit(1);
+            }
           '
+
+      - name: Upload Playwright E2E JSON & diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-diagnostics
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            playwright-results.json
+            test-results/
+            php_e2e.log
+            coturn_e2e.log
 
   windows-package-verify:
     name: Windows Installer (NSIS+MSI) & Portable ZIP Verify

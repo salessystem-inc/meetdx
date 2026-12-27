@@ -9,6 +9,10 @@ import {
   type CertifiedPeerKey,
 } from "./proof";
 import {
+  CollabReceiptBackfillTracker,
+  ScreenShareRegistrationController,
+} from "./collabSessionHelpers";
+import {
   CollabBoardEngine,
   clientPointToNormalized,
   computeContainedContentRect,
@@ -3314,5 +3318,545 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     const idsB = engB.getVisibleShapes().map((s) => s.id).sort();
     expect(idsA).toHaveLength(2000);
     expect(idsA).toEqual(idsB);
+  });
+  it("M20-01 (v0.7.21 P1): deferred live page_clear survives intermediate syncCertifiedPeerKeys updates and applies cleanly when receipt arrives later", async () => {
+    const kpHost = generateCollabKeyPair("m2001-host");
+    const kpCo = generateCollabKeyPair("m2001-co");
+    const wireHost: string[] = [];
+    const wireCo: string[] = [];
+
+    let issuedReceipt: {
+      receiptId: string;
+      roomId: string;
+      targetId: string;
+      actorPeerId: string;
+      roleAtOp: "cohost";
+      action: "page_clear";
+      epoch: number;
+      detail: string;
+      authzEpoch: number;
+    } | null = null;
+
+    const engCo = new CollabBoardEngine({
+      roomId: "r-m2001",
+      targetId: "whiteboard",
+      localPeerId: "co",
+      localDisplayName: "CoHost",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host" || pid === "co",
+      localKeyPair: kpCo,
+      requireReceiptForDirectOps: true,
+      authorizeManagerOpAsync: async (op) => {
+        issuedReceipt = {
+          receiptId: "rcpt_m2001_1",
+          roomId: "r-m2001",
+          targetId: op.targetId,
+          actorPeerId: "co",
+          roleAtOp: "cohost",
+          action: "page_clear",
+          epoch: op.epoch,
+          detail: op.detail,
+          authzEpoch: 2,
+        };
+        return issuedReceipt;
+      },
+      onBroadcast: (w) => { wireCo.push(w); return true; },
+    });
+
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m2001",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host" || pid === "co",
+      localKeyPair: kpHost,
+      requireReceiptForDirectOps: true,
+      onBroadcast: (w) => { wireHost.push(w); return true; },
+    });
+
+    // Host draws 1 shape -> synced to CoHost
+    engHost.addLocalShape({ tool: "rect", color: "#ef4444", width: 0.008, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.4 }] });
+    for (const m of wireHost.splice(0)) engCo.applyRemotePayload("host", m);
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+    expect(engCo.getVisibleShapes()).toHaveLength(1);
+
+    // CoHost runs server-authorized page clear -> CoHost is now 0 shapes
+    const res = await engCo.clearBoardAuthorized("page-1");
+    expect(res.ok).toBe(true);
+    expect(engCo.getVisibleShapes()).toHaveLength(0);
+
+    // 1. P2P board_clear arrives at Host BEFORE receipt -> deferred (1 shape, 1 deferredLiveOp)
+    const clearMsg = wireCo.shift()!;
+    expect(engHost.applyRemotePayload("co", clearMsg)).toBe(false);
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+    expect(engHost.deferredLiveOpCount).toBe(1);
+
+    // 2. Normal key list update (`syncCertifiedPeerKeys`) arrives FIRST (just like App.tsx!) -> MUST NOT drop deferred op!
+    engHost.syncCertifiedPeerKeys([
+      { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+      { peerId: "co", publicKeyHex: kpCo.publicKeyHex },
+    ]);
+    expect(engHost.getVisibleShapes()).toHaveLength(1);
+    expect(engHost.deferredLiveOpCount).toBe(1); // Still safely retained!
+
+    // 3. Repeated partial key updates still keep it retained!
+    engHost.syncCertifiedPeerKeys([{ peerId: "co", publicKeyHex: kpCo.publicKeyHex }]);
+    expect(engHost.deferredLiveOpCount).toBe(1);
+
+    // 4. Receipt arrives -> deferred page_clear replays and clears Host to 0 shapes!
+    engHost.syncCertifiedManagerReceipts([issuedReceipt!]);
+    expect(engHost.deferredLiveOpCount).toBe(0);
+    expect(engHost.getVisibleShapes()).toHaveLength(0);
+  });
+
+  it("M20-02 (v0.7.21): concurrent manager page_clear arriving while Manager A awaits server receipt aborts A cleanly instead of committing mismatched epoch/receipt", async () => {
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    let resolveAuthA!: (r: {
+      receiptId: string;
+      roomId: string;
+      targetId: string;
+      actorPeerId: string;
+      roleAtOp: "host";
+      action: "page_clear";
+      epoch: number;
+      detail: string;
+      authzEpoch: number;
+    }) => void;
+
+    const engA = new CollabBoardEngine({
+      roomId: "r-m2002",
+      targetId: "whiteboard",
+      localPeerId: "mgr-a",
+      localDisplayName: "MgrA",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      requireReceiptForDirectOps: true,
+      authorizeManagerOpAsync: (op) =>
+        new Promise((resolve) => {
+          resolveAuthA = resolve;
+          void op;
+        }),
+      onBroadcast: (w) => { wireA.push(w); return true; },
+    });
+
+    const engB = new CollabBoardEngine({
+      roomId: "r-m2002",
+      targetId: "whiteboard",
+      localPeerId: "mgr-b",
+      localDisplayName: "MgrB",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      requireReceiptForDirectOps: true,
+      authorizeManagerOpAsync: async (op) => ({
+        receiptId: "rcpt_b_1",
+        roomId: "r-m2002",
+        targetId: op.targetId,
+        actorPeerId: "mgr-b",
+        roleAtOp: "cohost",
+        action: op.action,
+        epoch: op.epoch,
+        detail: op.detail,
+        authzEpoch: 1,
+      }),
+      onBroadcast: (w) => { wireB.push(w); return true; },
+    });
+
+    engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.006, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    for (const m of wireA.splice(0)) engB.applyRemotePayload("mgr-a", m);
+
+    // 1. MgrA initiates page_clear (requesting epoch 1) and waits for slow server auth
+    const clearAPromise = engA.clearBoardAuthorized("page-1");
+
+    // 2. Meanwhile MgrB clears page-1 (epoch 1) AND draws a brand-new shape!
+    const clearBRes = await engB.clearBoardAuthorized("page-1");
+    expect(clearBRes.ok).toBe(true);
+    const bClearWire = wireB.shift()!;
+    const bParsed = JSON.parse(bClearWire) as { managerReceipt: { receiptId: string; detail: string; epoch: number } };
+    engA.syncCertifiedManagerReceipts([
+      {
+        receiptId: bParsed.managerReceipt.receiptId,
+        roomId: "r-m2002",
+        targetId: "whiteboard",
+        actorPeerId: "mgr-b",
+        roleAtOp: "cohost",
+        action: "page_clear",
+        epoch: 1,
+        detail: bParsed.managerReceipt.detail,
+        authzEpoch: 1,
+      },
+    ]);
+    expect(engA.applyRemotePayload("mgr-b", bClearWire)).toBe(true);
+
+    engB.addLocalShape({ tool: "rect", color: "#2563eb", width: 0.008, opacity: 1, points: [{ x: 0.5, y: 0.5 }, { x: 0.8, y: 0.8 }] });
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("mgr-b", m);
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+    expect(engB.getVisibleShapes()).toHaveLength(1);
+
+    // 3. Now MgrA's stale epoch-1 receipt arrives -> MgrA MUST abort cleanly (no mismatched epoch-2 commit, both stay at 1 shape!)
+    resolveAuthA({
+      receiptId: "rcpt_a_stale_1",
+      roomId: "r-m2002",
+      targetId: "whiteboard",
+      actorPeerId: "mgr-a",
+      roleAtOp: "host",
+      action: "page_clear",
+      epoch: 1,
+      detail: "page-1:1:mgr-a:stale",
+      authzEpoch: 1,
+    });
+    const clearARes = await clearAPromise;
+    expect(clearARes.ok).toBe(false);
+    expect(wireA).toHaveLength(0);
+    expect(engA.getVisibleShapes()).toHaveLength(1);
+    expect(engB.getVisibleShapes()).toHaveLength(1);
+  });
+
+  it("M20-03 (v0.7.21): CollabReceiptBackfillTracker backfills seqs 1..44 when snapshot only has latest 256 of 300, AND snapshot multi-missing discovery fetches all 8 old page clears at once", async () => {
+    // Part A: Backfill tracker on 300 total receipts where snapshot has only latest 256 (seqs 45..300)
+    const all300 = Array.from({ length: 300 }, (_, i) => ({
+      seq: i + 1,
+      receipt_id: `rcpt_${i + 1}`,
+      room_id: "r-long",
+      target_id: "whiteboard",
+      actor_peer_id: "host",
+      role_at_op: "host" as const,
+      action: "page_clear" as const,
+      board_epoch: 1,
+      detail: `p:${i + 1}`,
+      authz_epoch: 1,
+      issued_at: 1000 + i,
+    }));
+    const syncedIds = new Set<string>();
+    const tracker = new CollabReceiptBackfillTracker();
+    const snapWindow = all300.slice(44); // latest 256 (seqs 45..300)
+    for (const r of snapWindow) syncedIds.add(r.receipt_id);
+
+    let fetchCalls = 0;
+    const bf = await tracker.observeSnapshotAndBackfill({
+      snapshotReceipts: snapWindow,
+      totalReceipts: 300,
+      latestServerSeq: 300,
+      onReceiptsBatch: (batch) => {
+        for (const r of batch) syncedIds.add(r.receipt_id);
+      },
+      fetchPage: async (afterSeq, limit) => {
+        fetchCalls += 1;
+        const slice = all300.filter((r) => r.seq > afterSeq).slice(0, limit);
+        const lastSeq = slice.length > 0 ? slice[slice.length - 1].seq : afterSeq;
+        return {
+          receipts: slice,
+          nextAfterSeq: lastSeq,
+          hasMore: lastSeq < 300,
+        };
+      },
+      isStillActive: () => true,
+      pageLimit: 120,
+    });
+    expect(fetchCalls).toBeGreaterThanOrEqual(2);
+    expect(bf.receiptsFetched).toBe(300);
+    expect(syncedIds.size).toBe(300);
+    expect(syncedIds.has("rcpt_1")).toBe(true);
+    expect(syncedIds.has("rcpt_44")).toBe(true);
+    expect(tracker.contiguousSyncedSeq).toBe(300);
+
+    // Part B: 8 old page clears missing simultaneously -> engine requests ALL 8 receiptIds in 1 batch and commits all 8 shapes!
+    const kpHost = generateCollabKeyPair("m2003-host");
+    const kpLate = generateCollabKeyPair("m2003-late");
+    const certKeys: CertifiedPeerKey[] = [
+      { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+      { peerId: "late", publicKeyHex: kpLate.publicKeyHex },
+    ];
+    const receiptsById = new Map<string, {
+      receiptId: string;
+      roomId: string;
+      targetId: string;
+      actorPeerId: string;
+      roleAtOp: "host";
+      action: "page_clear";
+      epoch: number;
+      detail: string;
+      authzEpoch: number;
+    }>();
+    let rIdx = 0;
+    const wireHost: string[] = [];
+    const wireLate: string[] = [];
+
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m2003-8p",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpHost,
+      initialCertifiedKeys: certKeys,
+      issueManagerReceipt: (op) => {
+        const r = {
+          receiptId: `rcpt_old_${++rIdx}`,
+          roomId: "r-m2003-8p",
+          targetId: "whiteboard",
+          actorPeerId: "host",
+          roleAtOp: "host" as const,
+          action: op.action as "page_clear",
+          epoch: op.epoch,
+          detail: op.detail,
+          authzEpoch: 1,
+        };
+        receiptsById.set(r.receiptId, r);
+        return r;
+      },
+      onBroadcast: (w) => { wireHost.push(w); return true; },
+    });
+
+    const pages: string[] = ["page-1"];
+    for (let i = 0; i < 7; i += 1) pages.push(engHost.addPage()!.id);
+    for (const pid of pages) {
+      engHost.clearBoard(pid);
+      engHost.addLocalShape({ tool: "line", color: "#2563eb", width: 0.006, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.3, y: 0.3 }], pageId: pid });
+    }
+    expect(receiptsById.size).toBe(8);
+    wireHost.length = 0;
+
+    const requestedBatches: string[][] = [];
+    const engLate = new CollabBoardEngine({
+      roomId: "r-m2003-8p",
+      targetId: "whiteboard",
+      localPeerId: "late",
+      localDisplayName: "LateJoiner",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpLate,
+      initialCertifiedKeys: certKeys,
+      requireReceiptForDirectOps: true,
+      onMissingCredentialsNeeded: ({ receiptIds }) => {
+        if (receiptIds.length > 0) {
+          requestedBatches.push(receiptIds);
+        }
+      },
+      onBroadcast: (w) => { wireLate.push(w); return true; },
+    });
+
+    engLate.requestSnapshotSync("host");
+    engHost.applyRemotePayload("late", wireLate.shift()!);
+    for (const m of wireHost.splice(0)) engLate.applyRemotePayload("host", m);
+
+    // ALL 8 missing receipts discovered in ONE single batch!
+    expect(requestedBatches).toHaveLength(1);
+    expect(requestedBatches[0]).toHaveLength(8);
+    expect(engLate.deferredSnapshotCount).toBe(1);
+
+    // Fulfill those 8 receipts -> LateJoiner syncs ALL 8 shapes cleanly!
+    engLate.syncCertifiedManagerReceipts(requestedBatches[0].map((id) => receiptsById.get(id)!));
+    expect(engLate.deferredSnapshotCount).toBe(0);
+    expect(engLate.isSynced).toBe(true);
+    expect(engLate.getAllShapes()).toHaveLength(8);
+  });
+
+  it("M20-04 (v0.7.21): restoring 300 overflow shapes delivers ALL 300 shapes to remote peer via shape_add_batch without hitting 120 ops/s limit and clears pendingRestoreBatchCount on ACK", () => {
+    const kpA = generateCollabKeyPair("m2004-a");
+    const kpB = generateCollabKeyPair("m2004-b");
+    const certKeys: CertifiedPeerKey[] = [
+      { peerId: "peer-a", publicKeyHex: kpA.publicKeyHex },
+      { peerId: "peer-b", publicKeyHex: kpB.publicKeyHex },
+    ];
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const fixedNow = 50_000; // Same 1-second rate-limit window!
+
+    const engA = new CollabBoardEngine({
+      roomId: "r-m2004",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      localKeyPair: kpA,
+      initialCertifiedKeys: certKeys,
+      onBroadcast: (w) => { wireA.push(w); return true; },
+      now: () => fixedNow,
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-m2004",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      localKeyPair: kpB,
+      initialCertifiedKeys: certKeys,
+      onBroadcast: (w) => { wireB.push(w); return true; },
+      now: () => fixedNow,
+    });
+
+    // Build 2,000 shapes on A and 300 shapes on B -> sync -> 300 overflow shapes on A!
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+    expect(engA.getTotalOverflowCount()).toBe(300);
+
+    // Clear both boards to free slots
+    engA.clearBoard();
+    for (const m of wireA.splice(0)) engB.applyRemotePayload("peer-a", m);
+    expect(engA.getAllShapes()).toHaveLength(0);
+    expect(engB.getAllShapes()).toHaveLength(0);
+    wireA.length = 0;
+    wireB.length = 0;
+
+    // Restore 300 shapes in a single instant (same fixedNow timestamp!) -> MUST send far fewer than 120 messages!
+    const restored = engA.restoreOverflowShapesToNewPage();
+    expect(restored.ok).toBe(true);
+    expect(restored.restoredCount).toBe(300);
+    expect(wireA.length).toBeLessThan(30); // ~13 messages (1 page_add + 12 shape_add_batch)!
+    expect(engA.pendingRestoreBatchCount).toBe(1);
+    expect(engA.hasUnsavedOverflow).toBe(true); // Still true until peer ACKs!
+
+    // Deliver all messages to Peer B within the SAME millisecond -> Peer B receives ALL 300/300 shapes!
+    for (const m of wireA.splice(0)) {
+      expect(engB.applyRemotePayload("peer-a", m, fixedNow)).toBe(true);
+    }
+    expect(engB.getAllShapes()).toHaveLength(300);
+    expect(engA.getAllShapes()).toHaveLength(300);
+
+    // Peer B's shape_batch_ack(complete=true) arrives at Peer A -> clears pendingRestoreBatchCount & hasUnsavedOverflow!
+    expect(wireB.length).toBeGreaterThanOrEqual(1);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m, fixedNow);
+    expect(engA.pendingRestoreBatchCount).toBe(0);
+    expect(engA.hasUnsavedOverflow).toBe(false);
+  });
+
+  it("M20-05 (v0.7.21): 3 partitioned peers each drawing 2,000 shapes (6,000 total) preserve 100% of shapes across board + bounded hot cache + spilled storage (0 silent deletions)", () => {
+    const spillStore = new Map<string, string>();
+    const storageAdapter = {
+      writeSegment: (k: string, v: string) => { spillStore.set(k, v); },
+      readSegment: (k: string) => spillStore.get(k) ?? null,
+      deleteSegment: (k: string) => { spillStore.delete(k); },
+    };
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const wireC: string[] = [];
+    const mk = (id: string, q: string[], withStorage = false) =>
+      new CollabBoardEngine({
+        roomId: "r-m2005",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: () => false,
+        ...(withStorage ? { overflowStorage: storageAdapter } : {}),
+        onBroadcast: (w) => { q.push(w); return true; },
+      });
+
+    const engA = mk("peer-a", wireA, true);
+    const engB = mk("peer-b", wireB);
+    const engC = mk("peer-c", wireC);
+
+    const origAIds = new Set<string>();
+    for (let i = 0; i < 2000; i += 1) {
+      origAIds.add(engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] })!.id);
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.4, y: 0.4 }, { x: 0.5, y: 0.5 }] });
+      engC.addLocalShape({ tool: "line", color: "#16a34a", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+    wireC.length = 0;
+
+    // A syncs with B -> 2,000 active + 2,000 hot overflow
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+    expect(engA.hotOverflowCacheCount).toBe(2000);
+    expect(engA.spilledOverflowCount).toBe(0);
+
+    // A then syncs with C -> 2,000 more shapes overflow -> hot cache stays strictly <= 2,000 while previous 2,000 spill durably to storageAdapter!
+    engA.requestSnapshotSync("peer-c");
+    engC.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireC.splice(0)) engA.applyRemotePayload("peer-c", m);
+
+    expect(engA.hotOverflowCacheCount).toBeLessThanOrEqual(2000);
+    expect(engA.spilledOverflowCount).toBe(2000);
+    expect(spillStore.size).toBeGreaterThanOrEqual(1);
+    expect(engA.getTotalOverflowCount()).toBe(4000);
+
+    // Verify ALL 2,000 of A's original shapes exist in A's active board U overflow vault (ZERO lost!)
+    const preservedOnA = new Set<string>([
+      ...engA.getAllShapes().map((s) => s.id),
+      ...engA.getOverflowShapes().map((s) => s.id),
+    ]);
+    expect(preservedOnA.size).toBe(6000);
+    for (const id of origAIds) {
+      expect(preservedOnA.has(id)).toBe(true);
+    }
+  });
+
+  it("M20-07 (v0.7.21): ScreenShareRegistrationController recovers automatically from initial transient network failure and notifies on persistent failure", async () => {
+    const ctrl = new ScreenShareRegistrationController();
+    let registerAttempts = 0;
+    let endCalls = 0;
+    const failures: string[] = [];
+
+    // 1. First attempt fails with network error, second attempt succeeds -> status becomes "registered"!
+    const ok1 = await ctrl.syncTarget({
+      nextTargetId: "screen:stream-presenter-1",
+      registerFn: async () => {
+        registerAttempts += 1;
+        if (registerAttempts === 1) throw new Error("Transient 503");
+      },
+      endFn: async () => { endCalls += 1; },
+      onFailed: (tid) => failures.push(tid),
+      retryDelaysMs: [0, 0, 0],
+    });
+    expect(ok1).toBe(true);
+    expect(registerAttempts).toBe(2);
+    expect(ctrl.registrationStatus).toBe("registered");
+    expect(failures).toEqual([]);
+
+    // 2. Stopping share calls endFn cleanly
+    const okEnd = await ctrl.syncTarget({
+      nextTargetId: null,
+      registerFn: async () => {},
+      endFn: async () => { endCalls += 1; },
+      retryDelaysMs: [0],
+    });
+    expect(okEnd).toBe(true);
+    expect(endCalls).toBe(1);
+    expect(ctrl.registrationStatus).toBe("idle");
+
+    // 3. Persistent failure across all 3 retries transitions to "failed" & fires onFailed, AND subsequent syncTarget with same target retries cleanly!
+    let failCount = 0;
+    const okFail = await ctrl.syncTarget({
+      nextTargetId: "screen:stream-presenter-2",
+      registerFn: async () => {
+        failCount += 1;
+        throw new Error("Offline");
+      },
+      endFn: async () => {},
+      onFailed: (tid) => failures.push(tid),
+      retryDelaysMs: [0, 0, 0],
+    });
+    expect(okFail).toBe(false);
+    expect(failCount).toBe(3);
+    expect(ctrl.registrationStatus).toBe("failed");
+    expect(failures).toEqual(["screen:stream-presenter-2"]);
+
+    // Same target retried later once network recovers -> succeeds!
+    const okRecover = await ctrl.syncTarget({
+      nextTargetId: "screen:stream-presenter-2",
+      registerFn: async () => { failCount += 1; },
+      endFn: async () => {},
+      retryDelaysMs: [0],
+    });
+    expect(okRecover).toBe(true);
+    expect(failCount).toBe(4);
+    expect(ctrl.registrationStatus).toBe("registered");
   });
 });

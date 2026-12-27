@@ -159,6 +159,34 @@ export type CollabWireMessage =
       targetId: string;
       boardEpoch: number;
       boardClearId?: string;
+      pageClearEpoch?: number;
+      pageClearId?: string;
+      opId: string;
+      seq: number;
+      kind: "shape_add_batch";
+      batchId: string;
+      batchIndex: number;
+      totalBatches: number;
+      shapes: BoardShapeItem[];
+    }
+  | {
+      v: typeof COLLAB_PROTOCOL_VERSION;
+      roomId: string;
+      targetId: string;
+      boardEpoch: number;
+      opId: string;
+      seq: number;
+      kind: "shape_batch_ack";
+      batchId: string;
+      complete: boolean;
+      missingIndices?: number[];
+    }
+  | {
+      v: typeof COLLAB_PROTOCOL_VERSION;
+      roomId: string;
+      targetId: string;
+      boardEpoch: number;
+      boardClearId?: string;
       opId: string;
       seq: number;
       kind: "shape_set_deleted";

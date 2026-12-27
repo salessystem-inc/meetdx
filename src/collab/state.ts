@@ -497,7 +497,15 @@ export function validateAndStageSnapshot(params: {
   localIssuedPageDeleteIds: Set<string>;
 }):
   | { ok: true; next: StagedBoardState; overflowShapes: BoardShapeItem[] }
-  | { ok: false; reason: string; deferrable?: boolean; missingPeerId?: string; missingReceiptId?: string } {
+  | {
+      ok: false;
+      reason: string;
+      deferrable?: boolean;
+      missingPeerId?: string;
+      missingReceiptId?: string;
+      missingPeerIds?: string[];
+      missingReceiptIds?: string[];
+    } {
   const { current, localPeerId, rawSnap, fromPeerId, isBoardReplace, authz, originCallbacks } = params;
 
   if (!rawSnap || typeof rawSnap !== "object" || Array.isArray(rawSnap)) {
@@ -550,6 +558,15 @@ export function validateAndStageSnapshot(params: {
     return { ok: false, reason: "stale_clear_watermark" };
   }
 
+  // M20-03 (v0.7.21): Accumulate ALL missing peer keys & manager receipts across the entire snapshot
+  // so multi-page / long-meeting catchup resolves in a single batch fetch instead of stalling!
+  const missingPeerIds = new Set<string>();
+  const missingReceiptIds = new Set<string>();
+  const recordMissing = (res: { missingPeerId?: string; missingReceiptId?: string }) => {
+    if (res.missingPeerId) missingPeerIds.add(res.missingPeerId);
+    if (res.missingReceiptId) missingReceiptIds.add(res.missingReceiptId);
+  };
+
   // P1-02 (v0.7.17): ALWAYS verify clearEpoch advance — NO `isFreshEmptyReceiver` bypass!
   if (wmCmp > 0) {
     const clearStatus = verifyManagerOpInSnapshot({
@@ -565,14 +582,11 @@ export function validateAndStageSnapshot(params: {
       localIssuedCheck: () => Boolean(incWm.clearId && params.localIssuedClearIds.has(incWm.clearId)),
       callbacks: originCallbacks,
     });
-    if (clearStatus.status !== "ok") {
-      return {
-        ok: false,
-        reason: clearStatus.status === "missing_key_or_receipt" ? "missing_key_or_receipt" : "unauthorized_clear_epoch_advance",
-        deferrable: clearStatus.status === "missing_key_or_receipt",
-        missingPeerId: clearStatus.missingPeerId,
-        missingReceiptId: clearStatus.missingReceiptId,
-      };
+    if (clearStatus.status === "denied") {
+      return { ok: false, reason: "unauthorized_clear_epoch_advance" };
+    }
+    if (clearStatus.status === "missing_key_or_receipt") {
+      recordMissing(clearStatus);
     }
   }
 
@@ -691,17 +705,12 @@ export function validateAndStageSnapshot(params: {
       localIssuedCheck: () => Boolean(pWm.clearId && params.localIssuedClearIds.has(pWm.clearId)),
       callbacks: originCallbacks,
     });
-    if (pStatus.status === "missing_key_or_receipt") {
-      return {
-        ok: false,
-        reason: "missing_key_or_receipt",
-        deferrable: true,
-        missingPeerId: pStatus.missingPeerId,
-        missingReceiptId: pStatus.missingReceiptId,
-      };
-    }
-    if (pStatus.status !== "ok") {
+    if (pStatus.status === "denied") {
       return { ok: false, reason: "unauthorized_page_clear" };
+    }
+    if (pStatus.status === "missing_key_or_receipt") {
+      recordMissing(pStatus);
+      continue;
     }
     nextPageClearWatermarks.set(pid, pWm);
   }
@@ -725,17 +734,12 @@ export function validateAndStageSnapshot(params: {
       localIssuedCheck: () => params.localIssuedPageDeleteIds.has(tomb.deleteId),
       callbacks: originCallbacks,
     });
-    if (dStatus.status === "missing_key_or_receipt") {
-      return {
-        ok: false,
-        reason: "missing_key_or_receipt",
-        deferrable: true,
-        missingPeerId: dStatus.missingPeerId,
-        missingReceiptId: dStatus.missingReceiptId,
-      };
-    }
-    if (dStatus.status !== "ok") {
+    if (dStatus.status === "denied") {
       return { ok: false, reason: "unauthorized_page_delete" };
+    }
+    if (dStatus.status === "missing_key_or_receipt") {
+      recordMissing(dStatus);
+      continue;
     }
     nextDeletedPages.set(pid, tomb);
   }
@@ -857,17 +861,11 @@ export function validateAndStageSnapshot(params: {
         localIssuedShapeIds: params.localIssuedShapeIds,
         callbacks: originCallbacks,
       });
-      if (createStatus.status === "missing_key_or_receipt") {
-        return {
-          ok: false,
-          reason: "missing_key_or_receipt",
-          deferrable: true,
-          missingPeerId: createStatus.missingPeerId,
-          missingReceiptId: createStatus.missingReceiptId,
-        };
-      }
-      if (createStatus.status !== "ok") {
+      if (createStatus.status === "denied") {
         return { ok: false, reason: "unauthorized_shape_creation" };
+      }
+      if (createStatus.status === "missing_key_or_receipt") {
+        recordMissing(createStatus);
       }
 
       // If the new shape arrives already mutated (`deleted` or `rev > 1`), verify mutation provenance too!
@@ -887,17 +885,11 @@ export function validateAndStageSnapshot(params: {
           localIssuedShapeRev: params.localIssuedShapeRevs.get(effectiveSh.id) ?? 0,
           callbacks: originCallbacks,
         });
-        if (mutStatus.status === "missing_key_or_receipt") {
-          return {
-            ok: false,
-            reason: "missing_key_or_receipt",
-            deferrable: true,
-            missingPeerId: mutStatus.missingPeerId,
-            missingReceiptId: mutStatus.missingReceiptId,
-          };
-        }
-        if (mutStatus.status !== "ok") {
+        if (mutStatus.status === "denied") {
           return { ok: false, reason: "unauthorized_shape_mutation" };
+        }
+        if (mutStatus.status === "missing_key_or_receipt") {
+          recordMissing(mutStatus);
         }
       }
       workingShapes.set(effectiveSh.id, effectiveSh);
@@ -938,17 +930,12 @@ export function validateAndStageSnapshot(params: {
         localIssuedShapeRev: params.localIssuedShapeRevs.get(existing.id) ?? 0,
         callbacks: originCallbacks,
       });
-      if (mutStatus.status === "missing_key_or_receipt") {
-        return {
-          ok: false,
-          reason: "missing_key_or_receipt",
-          deferrable: true,
-          missingPeerId: mutStatus.missingPeerId,
-          missingReceiptId: mutStatus.missingReceiptId,
-        };
-      }
-      if (mutStatus.status !== "ok") {
+      if (mutStatus.status === "denied") {
         return { ok: false, reason: "unauthorized_shape_mutation" };
+      }
+      if (mutStatus.status === "missing_key_or_receipt") {
+        recordMissing(mutStatus);
+        continue;
       }
 
       existing.deleted = Boolean(effectiveSh.deleted);
@@ -959,6 +946,20 @@ export function validateAndStageSnapshot(params: {
       existing.originProof = effectiveSh.originProof;
       existing.managerReceipt = effectiveSh.managerReceipt;
     }
+  }
+
+  if (missingPeerIds.size > 0 || missingReceiptIds.size > 0) {
+    const peersArr = Array.from(missingPeerIds);
+    const receiptsArr = Array.from(missingReceiptIds);
+    return {
+      ok: false,
+      reason: "missing_key_or_receipt",
+      deferrable: true,
+      missingPeerId: peersArr[0],
+      missingReceiptId: receiptsArr[0],
+      missingPeerIds: peersArr,
+      missingReceiptIds: receiptsArr,
+    };
   }
 
   // P2-02 (v0.7.17): Symmetric join-semilattice 2,000-shape cap + safe overflow archive!

@@ -4,6 +4,25 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.21 (2026-12-28)
+**v0.7.21 Collaboration Stability** — v0.7.20 徹底レビューで再現確認された **P1: 1 件・P2: 6 件（計 7 件: M20-01〜M20-07）** および CI Flaky ゲート・ドキュメント差分表記を一括修正しました。
+
+### P1（重大）修正
+- **M20-01 認可情報待ちの保留ライブ操作が部分更新で消失する不具合を修正 (`src/collab/collabBoardEngine.ts`)**: `deferLiveManagerOp()` / `replayDeferredSnapshots()` を改修し、`syncCertifiedPeerKeys()` 等の部分的な鍵更新が先に到着しても証跡待ち中のライブ操作（全消去・ページ削除・他者図形削除）を待機列から失わず保持し続け、後続の `syncCertifiedManagerReceipts()` 到着時に確実に反映するよう修正。
+
+### P2（重要）修正
+- **M20-02 認可待機中の別管理者同時操作で古い認可と異なる世代を確定する不具合を修正 (`src/collab/collabBoardEngine.ts`)**: `clearBoardAuthorized`・`eraseShapeByIdAuthorized`・`deletePageAuthorized`・`importJsonStringAuthorized` および対応する同期コミット関数へ事前認可ウォーターマーク／リビジョン一致検証を追加し、待機中に状態が競合変更された場合は不整合コミットせず安全に中止。
+- **M20-03 長時間会議（256 件超）の古い認可履歴補完と複数不足証跡の連続取得を修正 (`src/collab/collabSessionHelpers.ts`, `src/collab/state.ts`, `src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: `CollabReceiptBackfillTracker` で欠落なく同期済みの連続カーソル（`contiguousSeq`）を最新 256 件の最大番号から分離し、300 件超でも先頭から確実に補完取得。さらに `validateAndStageSnapshot()` で不足する全鍵・全レシート ID を一括収集し、リプレイ時の新規不足も自動連鎖要求。
+- **M20-04 「退避を復元」の 300 件超一括復元を `shape_add_batch` / `shape_batch_ack` へ刷新 (`src/collab/types.ts`, `src/collab/collabBoardEngine.ts`)**: 1 図形 1 メッセージのバースト送信を廃止し、最大 25 図形／20 KiB 単位のバッチ送信＋ACK 確認＋欠損再送・有界再試行へ刷新。120 ops/s 制限に抵触せず相手側へ全 300 件が到達し、ACK 確認まで未保存フラグを保持。
+- **M20-05 退避上限（2,000 件）超過時の未保存図形無通知削除を廃止 (`src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: ホット RAM キャッシュを 2,000 件以下に保ちつつ、超過した未保存図形をコンパクト圧縮セグメント（ブラウザでは `sessionStorage` 連携 `OverflowStorageAdapter`）へ無損失スピルオーバーし、3 端末分断同期（6,000 図形）でも未保存図形を 1 件も消失しない設計へ刷新。
+- **M20-06 再読み込み／タブ終了および画面共有終了時の退避データ保護 (`src/media/pageLeaveGuard.ts`, `src/collab/collabSessionHelpers.ts`, `src/App.tsx`)**: `pageLeaveGuard` の `beforeunload` 判定に `hasUnsavedCollabOverflow` を統合し、画面共有終了時は破棄前に未保存退避データを `detachedOverflowArchives`（`sessionStorage` 永続化＋保存／破棄バナー）へ退避。
+- **M20-07 画面共有所有者登録の通信失敗回復と利用者通知 (`src/collab/collabSessionHelpers.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**: `ScreenShareRegistrationController` 状態機械により成功前登録扱いを廃止し、最大 3 回バックオフ再試行・失敗時通知・発表者操作前の自動再登録を実装。
+
+### CI・品質監査改善
+- **Playwright E2E Flaky 不合格ゲート＆診断アーティファクト保存 (`.github/workflows/ci.yml`)**: `(s.flaky || 0) > 0` を CI 不合格条件へ追加し、`playwright-results.json`・`test-results/`・サーバーログを常時アーティファクト保存。
+- **2 MiB 超過 JSON 保存時の明示警告 (`src/components/CollaborationOverlay.tsx`)** および **`TEST_REPORT.md` の v0.6.9 比差分表記（`+85`）** を修正。
+- **自動テスト拡充（代表 OS 計 450 件 / +7 件）**: M20-01〜M20-07 の全 7 件に対する固定回帰テストを Vitest へ追加（Vitest 307 件・PHP 77 件・Rust Core 7 件・Tauri 40 件・Playwright E2E 19 件）。
+
 ## v0.7.20 (2026-12-28)
 - **Playwright E2E #19 の参加者タブセレクタ修正＆実 PHP 403 直接検証の追加 (`e2e/meeting.spec.ts`)**:
   - 誤った `tab-participants-btn` を実 UI の `sidebar-tab-participants`（および `participant-row-AuthzCoHost` / `peer-menu-btn-AuthzCoHost` / `peer-make-cohost-AuthzCoHost` / `peer-remove-cohost-AuthzCoHost`）へ修正し、150 秒タイムアウトを解消。

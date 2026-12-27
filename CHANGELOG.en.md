@@ -4,6 +4,23 @@
 
 # Changelog
 
+## v0.7.21 (2026-12-28)
+**v0.7.21 Collaboration Stability** — Resolved all **1 P1 and 6 P2 findings (M20-01 through M20-07)** from the v0.7.20 thorough review, hardened CI against flaky E2E runs, and fixed `TEST_REPORT.md` delta math.
+
+### P1 Fix
+- **M20-01 Preserve deferred live manager ops across partial key updates (`collabBoardEngine.ts`)**: Fixed `replayDeferredSnapshots()` and `deferLiveManagerOp()` so pending live clears/deletes waiting for receipts are retained across `syncCertifiedPeerKeys()` updates and commit cleanly once receipts arrive.
+
+### P2 Fixes
+- **M20-02 Guard concurrent manager ops while awaiting server receipt (`collabBoardEngine.ts`)**: Added strict pre-commit state/receipt checks across all 4 `*Authorized` methods so concurrent state changes abort cleanly instead of committing mismatched epochs.
+- **M20-03 Contiguous >256 receipt backfill & multi-missing credential discovery (`collabSessionHelpers.ts`, `state.ts`, `collabBoardEngine.ts`, `App.tsx`)**: Added `CollabReceiptBackfillTracker` separating contiguous synced sequence from latest-256 window max, and collected all missing peer keys & receipt IDs in one batch plus chained replay discovery.
+- **M20-04 Reliable `shape_add_batch` / `shape_batch_ack` bulk overflow restoration (`types.ts`, `collabBoardEngine.ts`)**: Replaced 1-msg-per-shape burst with <=25-shape / <=20 KiB batches, ACK confirmation, and bounded retry so 300+ restored shapes arrive intact under rate limits.
+- **M20-05 Lossless overflow spillover (`collabBoardEngine.ts`, `App.tsx`)**: Kept hot RAM bounded at 2,000 shapes while spilling excess unsaved overflow into compact persisted segments (`OverflowStorageAdapter`) with zero silent deletions.
+- **M20-06 Unsaved overflow protection on reload & screen-share stop (`pageLeaveGuard.ts`, `collabSessionHelpers.ts`, `App.tsx`)**: Added `hasUnsavedCollabOverflow` to `beforeunload` and detached screen-share overflow preservation banner.
+- **M20-07 Self-healing screen-share ownership registration (`collabSessionHelpers.ts`, `App.tsx`, `messages.ts`)**: Added `ScreenShareRegistrationController` with bounded retry, failure notice, and pre-auth re-registration.
+
+### CI & Automated Tests (450 Representative-OS Tests / +7)
+- Enforced `flaky === 0` E2E CI gate and always-on diagnostic artifact uploads (`.github/workflows/ci.yml`), added >2 MiB JSON export warning, corrected `TEST_REPORT.md` delta (`+85`), and added 7 dedicated regression tests for M20-01..M20-07 (Vitest 307, PHP 77, Rust Core 7, Tauri 40, E2E 19).
+
 ## v0.7.20 (2026-12-28)
 - **Fix Playwright E2E #19 participant tab testid & add direct real-PHP 403 checks (`e2e/meeting.spec.ts`)**: Corrected `tab-participants-btn` to `sidebar-tab-participants` (eliminating the 150s timeout) and added direct real-PHP assertions confirming HTTP 403 for both revoked Co-host whiteboard `authorize_collab_op` and forged foreign screen-share `authorize_collab_op`.
 

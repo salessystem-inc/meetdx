@@ -5,9 +5,10 @@ import {
   clientPointToNormalized,
   computeContainedContentRect,
   renderBoardToCanvas,
+  utf8ByteLength,
   type CollabBoardEngine,
 } from "../collab/collabBoardEngine";
-import type { BoardShapeItem, DrawingTool, NormalizedPoint, ShapeTool } from "../collab/types";
+import { MAX_BOARD_IMPORT_BYTES, type BoardShapeItem, type DrawingTool, type NormalizedPoint, type ShapeTool } from "../collab/types";
 import type { MessageKey } from "../i18n/messages";
 
 type TranslateFn = (key: MessageKey, params?: Record<string, string | number>) => string;
@@ -306,7 +307,11 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
     a.download = `meetdx_whiteboard_${Date.now()}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-    onNotice?.(t("collabExportedJson"));
+    if (utf8ByteLength(json) > MAX_BOARD_IMPORT_BYTES) {
+      onNotice?.(t("collabExportedJsonLargeWarning"));
+    } else {
+      onNotice?.(t("collabExportedJson"));
+    }
   };
 
   const handleExportOverflowJson = () => {
@@ -357,7 +362,7 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
 
   const pages = engine.currentPages;
   const activePageId = engine.currentActivePageId;
-  const overflowCount = engine.getOverflowShapes().length;
+  const overflowCount = engine.getTotalOverflowCount();
 
   return (
     <div

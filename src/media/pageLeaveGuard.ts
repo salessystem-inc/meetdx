@@ -1,6 +1,8 @@
 export interface PageLeaveGuardDeps {
   /** Returns true when unsaved Web recordings, active recording, or finalizing recording exist */
   hasUnsavedOrActiveRecording: () => boolean;
+  /** M20-06 (v0.7.21): Returns true when unsaved whiteboard/annotation overflow drawings exist */
+  hasUnsavedCollabOverflow?: () => boolean;
   /** Disposes file transfer controller on confirmed page exit */
   disposeFileTransfer: () => void;
   /** Detaches/stops any active recording on confirmed page exit */
@@ -34,7 +36,7 @@ export function createPageLeaveHandlers(
   let teardownExecuted = false;
 
   const onBeforeUnload = (ev: BeforeUnloadEvent): void => {
-    if (deps.hasUnsavedOrActiveRecording()) {
+    if (deps.hasUnsavedOrActiveRecording() || Boolean(deps.hasUnsavedCollabOverflow?.())) {
       ev.preventDefault();
       ev.returnValue = "";
     }
