@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.18 (2026-12-27)
+- **Fix TypeScript typecheck error (TS2339) (`src/collab/collabBoardEngine.ts`)**: Explicitly typed `commitRes` in `snapshot_chunk` handling and added `deferrable: false` to the `decode_failed` fallback branch so `!commitRes.deferrable` typechecks cleanly under `strict` mode.
+
 ## v0.7.17 (2026-12-27)
 **v0.7.17 Collaboration Authorization** — Resolved all **2 P1 and 4 P2 findings (6 total)** from the v0.7.16 thorough review by separating secp256k1 identity certification from monotonic server-attested manager receipts, closing initial-sync verification gaps, authenticating new-shape creation, converging 2,000-shape merges with overflow archiving, capping logical NACK retries, and upgrading randomized sync testing to **200 seeds (2–32 peers)**.
 

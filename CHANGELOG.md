@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.18 (2026-12-27)
+- **TypeScript 型チェックエラー（TS2339）の修正 (`src/collab/collabBoardEngine.ts`)**: `snapshot_chunk` 受信時の `commitRes` 変数へ明示的なユニオン型注釈と `decode_failed` 分岐の `deferrable: false` を付与し、`!commitRes.deferrable` 参照時の型不整合を解消。
+
 ## v0.7.17 (2026-12-27)
 **v0.7.17 Collaboration Authorization** — v0.7.16 徹底レビューで特定された **P1 全 2 件・P2 全 4 件（計 6 件）** を一括で根本修正し、本人認証（secp256k1 Schnorr 鍵）と時間・対象スコープ付き管理者認可（サーバー `collab_authz_epoch` ＋ `room_collab_receipts`）の完全分離および **200 シード（2〜32 人）** ランダム化同期検証を実装しました。
 

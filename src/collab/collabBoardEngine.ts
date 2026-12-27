@@ -1907,13 +1907,13 @@ export class CollabBoardEngine {
       }
 
       const decoded = decodeSnapshotWire(res.fullJson!, res.transfer!.encoding);
-      const commitRes =
+      const commitRes: { ok: true } | { ok: false; reason: string; deferrable?: boolean } =
         decoded !== null
           ? this.commitValidatedSnapshot(fromPeerId, decoded, {
               isBoardReplace: res.transfer!.isBoardReplace,
               inReplyToRequestId: res.transfer!.inReplyToRequestId,
             })
-          : ({ ok: false, reason: "decode_failed" } as const);
+          : { ok: false, reason: "decode_failed", deferrable: false };
 
       const ackOpId = this.nextOpId();
       this.rememberOpId(ackOpId);
