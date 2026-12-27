@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.11 (2026-12-27)
+- **Align chunk-count expectation with `compact_v1` compression (`src/collab/collaboration.test.ts`)**: Updated `P2-01 (v0.7.6) (1/2)` to expect `>= 2` chunks (since `compact_v1` compresses >180 KiB raw JSON to ~44 KiB across 2 chunks) while keeping `< 64 KiB` per-frame, dropped-chunk retransmit ACK, and full 8-stroke restoration checks intact.
+
 ## v0.7.10 (2026-12-27)
 **v0.7.10 Collaboration Reliability** — Resolved all **2 P1 and 6 P2 findings (8 total)** from the v0.7.9 re-review and modularized the collaboration core into `authz.ts`, `state.ts`, `transfer.ts`, and `collabBoardEngine.ts`.
 

@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.11 (2026-12-27)
+- **コンパクト符号化（`compact_v1`）導入に伴うチャンク数期待値の整合 (`src/collab/collaboration.test.ts`)**: `P2-01 (v0.7.6) (1/2)` テストにおいて、v0.7.10 の量子化コンパクト符号化により 180 KiB 超の生 JSON が約 44 KiB（2 チャンク）へ高効率圧縮される動作に合わせ、マルチチャンク分割検証を `toBeGreaterThanOrEqual(2)` へ整合（64 KiB 未満・欠落チャンク再送 ACK・全 8 図形復元検証は維持）。
+
 ## v0.7.10 (2026-12-27)
 **v0.7.10 Collaboration Reliability** — v0.7.9 再レビューで特定された **P1 全 2 件・P2 全 6 件（計 8 件）** を一括で根本修正し、共同編集エンジンを 4 モジュール（`authz.ts` / `state.ts` / `transfer.ts` / `collabBoardEngine.ts`）へ責務分離しました。
 

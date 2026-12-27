@@ -526,7 +526,8 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     engA.applyRemotePayload("peer-b", reqMsg);
 
     // Verify EVERY single wire frame emitted by Alice fits strictly inside the 64 KiB DataChannel cap!
-    expect(wireFromA.length).toBeGreaterThan(3);
+    // With compact_v1 quantized encoding, >180 KiB raw JSON compresses to ~44 KiB (2+ chunks of <=24 KiB).
+    expect(wireFromA.length).toBeGreaterThanOrEqual(2);
     for (const frame of wireFromA) {
       expect(utf8ByteLength(frame)).toBeLessThan(64 * 1024);
     }
