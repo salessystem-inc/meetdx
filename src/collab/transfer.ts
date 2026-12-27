@@ -7,7 +7,9 @@ import {
   SNAPSHOT_TRANSFER_TIMEOUT_MS,
   type BoardShapeItem,
   type CollabBoardSnapshot,
+  type CollabPeerCapabilities,
   type NormalizedPoint,
+  type SnapshotWireEncoding,
 } from "./types";
 
 const utf8Encoder = new TextEncoder();
@@ -16,9 +18,6 @@ export function utf8ByteLength(str: string): number {
   return utf8Encoder.encode(str).byteLength;
 }
 
-/**
- * Splits a string into UTF-8 byte-bounded chunks without splitting UTF-16 surrogate pairs.
- */
 export function splitStringByUtf8Bytes(input: string, maxChunkBytes: number): string[] {
   if (input.length === 0) return [""];
   const chunks: string[] = [];
@@ -69,11 +68,13 @@ interface CompactWireShape {
   cl: string;
   w: number;
   op: number;
-  /** Flat quantized integer pairs [round(x*10000), round(y*10000), ...] (~4x smaller than JSON objects!) */
   pts: number[];
   tx?: string;
   ts: number;
   rv?: number;
+  mb?: string;
+  oo?: string;
+  pf?: string;
   be?: number;
   bc?: string;
   pe?: number;
@@ -88,6 +89,8 @@ interface CompactWireSnapshot {
   t: string;
   ce: number;
   ci?: string;
+  cb?: string;
+  cp?: string;
   pcw?: CollabBoardSnapshot["pageClearWatermarks"];
   dp?: CollabBoardSnapshot["deletedPages"];
   pages: CollabBoardSnapshot["pages"];
@@ -97,11 +100,6 @@ interface CompactWireSnapshot {
   sh: CompactWireShape[];
 }
 
-/**
- * P2-01 (v0.7.10): Compact wire encoder for chunked P2P snapshot transfers.
- * Reduces 100 strokes x 512 points (~2.37 MiB raw JSON) to ~550 KiB (~24 chunks)
- * while maintaining 1/10,000 normalized precision (<0.2px on 1080p).
- */
 export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
   const sh: CompactWireShape[] = snapshot.shapes.map((s) => {
     const pts: number[] = new Array(s.points.length * 2);
@@ -122,6 +120,11 @@ export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
       ...(s.text !== undefined ? { tx: s.text } : {}),
       ts: s.createdAtMs,
       ...(s.rev && s.rev > 1 ? { rv: s.rev } : {}),
+      ...(s.lastModifiedByPeerId && s.lastModifiedByPeerId !== s.authorPeerId
+        ? { mb: s.lastModifiedByPeerId }
+        : {}),
+      ...(s.originOpId ? { oo: s.originOpId } : {}),
+      ...(s.originProof ? { pf: s.originProof } : {}),
       ...(s.boardEpoch && s.boardEpoch > 1 ? { be: s.boardEpoch } : {}),
       ...(s.boardClearId ? { bc: s.boardClearId } : {}),
       ...(s.pageClearEpoch ? { pe: s.pageClearEpoch } : {}),
@@ -137,6 +140,8 @@ export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
     t: snapshot.targetId,
     ce: snapshot.clearEpoch,
     ...(snapshot.clearId ? { ci: snapshot.clearId } : {}),
+    ...(snapshot.clearByPeerId ? { cb: snapshot.clearByPeerId } : {}),
+    ...(snapshot.clearOriginProof ? { cp: snapshot.clearOriginProof } : {}),
     ...(snapshot.pageClearWatermarks && Object.keys(snapshot.pageClearWatermarks).length > 0
       ? { pcw: snapshot.pageClearWatermarks }
       : {}),
@@ -152,13 +157,9 @@ export function encodeSnapshotCompact(snapshot: CollabBoardSnapshot): string {
   return JSON.stringify(compact);
 }
 
-/**
- * Decodes either a compact wire snapshot (`encoding: "compact_v1"`) or standard JSON snapshot.
- * Returns `null` on any malformed syntax, prototype-pollution key, or bad array shape.
- */
 export function decodeSnapshotWire(
   rawJson: string,
-  encoding?: "json" | "compact_v1"
+  encoding?: SnapshotWireEncoding
 ): unknown | null {
   if (
     !rawJson ||
@@ -215,6 +216,9 @@ export function decodeSnapshotWire(
       ...(item.tx !== undefined ? { text: item.tx } : {}),
       createdAtMs: item.ts,
       rev: typeof item.rv === "number" ? item.rv : 1,
+      ...(typeof item.mb === "string" ? { lastModifiedByPeerId: item.mb } : {}),
+      ...(typeof item.oo === "string" ? { originOpId: item.oo } : {}),
+      ...(typeof item.pf === "string" ? { originProof: item.pf } : {}),
       boardEpoch: typeof item.be === "number" ? item.be : 1,
       boardClearId: typeof item.bc === "string" ? item.bc : "",
       pageClearEpoch: typeof item.pe === "number" ? item.pe : 0,
@@ -230,6 +234,8 @@ export function decodeSnapshotWire(
     targetId: c.t,
     clearEpoch: c.ce,
     clearId: c.ci,
+    clearByPeerId: c.cb,
+    clearOriginProof: c.cp,
     pageClearWatermarks: c.pcw,
     deletedPages: c.dp,
     pages: c.pages,
@@ -245,7 +251,7 @@ export interface IncomingChunkTransfer {
   fromPeerId: string;
   inReplyToRequestId?: string;
   isBoardReplace: boolean;
-  encoding: "json" | "compact_v1";
+  encoding: SnapshotWireEncoding;
   totalChunks: number;
   totalBytes: number;
   chunks: Map<number, string>;
@@ -259,10 +265,11 @@ export interface OutboundChunkTransfer {
   targetPeerId?: string;
   inReplyToRequestId?: string;
   isBoardReplace: boolean;
-  encoding: "json" | "compact_v1";
+  encoding: SnapshotWireEncoding;
   totalBytes: number;
   chunks: string[];
   ackedPeers: Set<string>;
+  rejectedPeers: Map<string, string>;
   createdAtMs: number;
 }
 
@@ -276,13 +283,39 @@ export interface PendingSyncRequest {
 const MAX_PENDING_INCOMING_TRANSFERS = 16;
 const MAX_CACHED_OUTBOUND_TRANSFERS = 16;
 
-/**
- * Manages multi-peer sync request tracking (P2-05) and per-recipient chunked transfers (P2-01, P2-04).
- */
 export class CollabTransferManager {
   private pendingSyncRequests = new Map<string, PendingSyncRequest>();
   private incomingTransfers = new Map<string, IncomingChunkTransfer>();
   private outboundTransfers = new Map<string, OutboundChunkTransfer>();
+  private peerCapabilities = new Map<string, CollabPeerCapabilities>();
+
+  public recordPeerCapabilities(peerId: string, capVersion: number, encodings: SnapshotWireEncoding[]): void {
+    const cleanEncodings: SnapshotWireEncoding[] = encodings.filter(
+      (e): e is SnapshotWireEncoding => e === "json" || e === "compact_v1"
+    );
+    if (cleanEncodings.length === 0) cleanEncodings.push("json");
+    this.peerCapabilities.set(peerId, {
+      capVersion: Math.max(1, Math.floor(capVersion)),
+      encodings: cleanEncodings,
+    });
+  }
+
+  public peerSupportsCompactEncoding(peerId: string | undefined): boolean {
+    if (!peerId) {
+      // For broadcast: use compact_v1 ONLY if we have seen at least one peer and ALL known peers support it!
+      if (this.peerCapabilities.size === 0) return false;
+      for (const caps of this.peerCapabilities.values()) {
+        if (!caps.encodings.includes("compact_v1")) return false;
+      }
+      return true;
+    }
+    const caps = this.peerCapabilities.get(peerId);
+    return Boolean(caps && caps.encodings.includes("compact_v1"));
+  }
+
+  public getPeerCapabilities(peerId: string): CollabPeerCapabilities | undefined {
+    return this.peerCapabilities.get(peerId);
+  }
 
   public registerSyncRequest(syncRequestId: string, targetPeerId?: string, nowMs = Date.now()): void {
     this.pendingSyncRequests.set(syncRequestId, {
@@ -297,10 +330,6 @@ export class CollabTransferManager {
     }
   }
 
-  /**
-   * P2-05 (v0.7.10): Checks whether `fromPeerId` is allowed to reply to `syncRequestId`
-   * WITHOUT deleting the request on the first responder (supporting 3-8+ concurrent responders!).
-   */
   public canPeerReplyToSyncRequest(syncRequestId: string | undefined, fromPeerId: string): boolean {
     if (!syncRequestId) return false;
     const req = this.pendingSyncRequests.get(syncRequestId);
@@ -314,8 +343,6 @@ export class CollabTransferManager {
     const req = this.pendingSyncRequests.get(syncRequestId);
     if (!req) return;
     req.respondedPeers.add(fromPeerId);
-    // Only remove unicast sync requests once their exact target peer replied;
-    // keep broadcast sync requests open for remaining peers until TTL expires!
     if (req.targetPeerId && req.targetPeerId === fromPeerId) {
       this.pendingSyncRequests.delete(syncRequestId);
     }
@@ -333,18 +360,20 @@ export class CollabTransferManager {
     return this.outboundTransfers.get(transferId);
   }
 
-  /**
-   * P2-04 (v0.7.10): Records per-peer completion ACK.
-   * Unicast transfers are freed immediately; broadcast transfers stay cached for other peers
-   * needing missing-chunk retransmissions until TTL expiry!
-   */
   public recordOutboundAck(transferId: string, fromPeerId: string): void {
     const tx = this.outboundTransfers.get(transferId);
     if (!tx) return;
     tx.ackedPeers.add(fromPeerId);
+    tx.rejectedPeers.delete(fromPeerId);
     if (tx.targetPeerId && tx.targetPeerId === fromPeerId) {
       this.outboundTransfers.delete(transferId);
     }
+  }
+
+  public recordOutboundNack(transferId: string, fromPeerId: string, reason: string): void {
+    const tx = this.outboundTransfers.get(transferId);
+    if (!tx) return;
+    tx.rejectedPeers.set(fromPeerId, reason || "rejected");
   }
 
   public receiveChunk(params: {
@@ -352,13 +381,18 @@ export class CollabTransferManager {
     transferId: string;
     inReplyToRequestId?: string;
     isBoardReplace: boolean;
-    encoding: "json" | "compact_v1";
+    encoding: SnapshotWireEncoding;
     chunkIndex: number;
     totalChunks: number;
     totalBytes: number;
     data: string;
     nowMs: number;
-  }): { status: "invalid" | "buffered" | "complete"; fullJson?: string; transfer?: IncomingChunkTransfer } {
+  }): {
+    status: "invalid" | "buffered" | "complete";
+    reason?: string;
+    fullJson?: string;
+    transfer?: IncomingChunkTransfer;
+  } {
     if (
       !params.transferId ||
       params.totalChunks < 1 ||
@@ -370,7 +404,7 @@ export class CollabTransferManager {
       typeof params.data !== "string" ||
       utf8ByteLength(params.data) > MAX_SNAPSHOT_CHUNK_BYTES + 1024
     ) {
-      return { status: "invalid" };
+      return { status: "invalid", reason: "invalid_chunk_metadata" };
     }
 
     const key = `${params.fromPeerId}:${params.transferId}`;
@@ -396,15 +430,20 @@ export class CollabTransferManager {
       this.incomingTransfers.set(key, tr);
     }
 
-    if (tr.totalChunks !== params.totalChunks || tr.totalBytes !== params.totalBytes) {
-      return { status: "invalid" };
+    if (
+      tr.totalChunks !== params.totalChunks ||
+      tr.totalBytes !== params.totalBytes ||
+      tr.encoding !== params.encoding ||
+      tr.isBoardReplace !== params.isBoardReplace
+    ) {
+      return { status: "invalid", reason: "chunk_header_mismatch" };
     }
 
     if (!tr.chunks.has(params.chunkIndex)) {
       const chunkBytes = utf8ByteLength(params.data);
       if (tr.receivedBytes + chunkBytes > MAX_SNAPSHOT_TRANSFER_BYTES) {
         this.incomingTransfers.delete(key);
-        return { status: "invalid" };
+        return { status: "invalid", reason: "transfer_byte_limit_exceeded" };
       }
       tr.chunks.set(params.chunkIndex, params.data);
       tr.receivedBytes += chunkBytes;
@@ -415,11 +454,21 @@ export class CollabTransferManager {
       const ordered: string[] = [];
       for (let i = 0; i < tr.totalChunks; i += 1) {
         const part = tr.chunks.get(i);
-        if (part === undefined) return { status: "invalid" };
+        if (part === undefined) {
+          this.incomingTransfers.delete(key);
+          return { status: "invalid", reason: "missing_chunk_index" };
+        }
         ordered.push(part);
       }
+      const fullJson = ordered.join("");
       this.incomingTransfers.delete(key);
-      return { status: "complete", fullJson: ordered.join(""), transfer: tr };
+
+      // P2-05 (v0.7.12): Strictly verify actual reassembled UTF-8 byte length against declared `totalBytes`!
+      const actualBytes = utf8ByteLength(fullJson);
+      if (actualBytes !== tr.totalBytes || tr.receivedBytes !== tr.totalBytes) {
+        return { status: "invalid", reason: "total_bytes_mismatch", transfer: tr };
+      }
+      return { status: "complete", fullJson, transfer: tr };
     }
 
     return { status: "buffered", transfer: tr };
@@ -440,6 +489,7 @@ export class CollabTransferManager {
   }
 
   public handlePeerDisconnected(peerId: string): void {
+    this.peerCapabilities.delete(peerId);
     for (const [key, tr] of Array.from(this.incomingTransfers.entries())) {
       if (tr.fromPeerId === peerId) {
         this.incomingTransfers.delete(key);

@@ -320,6 +320,10 @@ export class MeetClient {
     return this.meetingControl.isPeerAllowedToAnnotate(peerId, activePresenterPeerId);
   }
 
+  public wasPeerEverBoardManager(peerId: string): boolean {
+    return this.meetingControl.wasPeerEverBoardManager(peerId);
+  }
+
   public isPeerAllowedToClearBoard(peerId: string, activePresenterPeerId?: string | null): boolean {
     if (this.authLeaseSuspended) return false;
     return this.meetingControl.isPeerAllowedToClearBoard(peerId, activePresenterPeerId);

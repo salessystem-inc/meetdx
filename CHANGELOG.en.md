@@ -4,6 +4,24 @@
 
 # Changelog
 
+## v0.7.12 (2026-12-27)
+**v0.7.12 Collaboration Integrity** — Resolved all **2 P1 and 6 P2 findings (8 total)** from the v0.7.11 thorough review across origin provenance, deterministic convergence, mixed-version capability negotiation, strict ACK/NACK verification, and deferred composite-recording stream protection.
+
+### P1 Fixes
+- **P1-01 Prevent shape owner spoofing & unauthorized rev/delete tampering (`authz.ts`, `state.ts`, `collabBoardEngine.ts`)**.
+- **P1-02 Protect confirmed/occupied pages from non-manager backdated eviction (`state.ts`, `collabBoardEngine.ts`)**.
+
+### P2 Fixes
+- **P2-01 Recover legitimate manager deletions/clears relayed by non-managers after host departure (`authz.ts`, `state.ts`, `meetingControlController.ts`, `meetClient.ts`)**.
+- **P2-02 Join-semilattice deterministic convergence at the 2,000-shape cap (`state.ts`, `collabBoardEngine.ts`)**.
+- **P2-03 Deterministic non-tombstoned recovery page (`page_recovery_<hash12>`) after simultaneous deletion of all pages (`state.ts`, `collabBoardEngine.ts`)**.
+- **P2-04 Protocol capability negotiation (`collab_hello` / `snapshot_request`) with v0.7.9 JSON chunk fallback and explicit >2 MiB upgrade warning (`types.ts`, `transfer.ts`, `collabBoardEngine.ts`, `App.tsx`)**.
+- **P2-05 Strict `totalBytes` validation and success ACK vs. failure NACK separation (`transfer.ts`, `collabBoardEngine.ts`)**.
+- **P2-06 Deferred hold-keyed disposal and session matching for `MeetingCompositeSource` (`App.tsx`)**.
+
+### Automated Tests (420 Representative-OS Tests / +9)
+- **Vitest 282 (+9)** covering all 8 findings plus a **100% deterministic multi-seed randomized sync suite** (20 seeds in CI, `MEETDX_FUZZ_SEEDS` scalable to 100+, 2–16 peers, 0/25/50% loss, host departure, verifying full semantic board equality including shape owners, revisions, tombstones, and shared active page). All existing 273 unit tests and 18 E2E tests preserved.
+
 ## v0.7.11 (2026-12-27)
 - **Align chunk-count expectation with `compact_v1` compression (`src/collab/collaboration.test.ts`)**: Updated `P2-01 (v0.7.6) (1/2)` to expect `>= 2` chunks (since `compact_v1` compresses >180 KiB raw JSON to ~44 KiB across 2 chunks) while keeping `< 64 KiB` per-frame, dropped-chunk retransmit ACK, and full 8-stroke restoration checks intact.
 

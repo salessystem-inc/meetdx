@@ -1513,4 +1513,57 @@ describe("RecordingController (P2-03 state machine & double-start prevention)", 
     expect(ctrl.isRecording).toBe(false);
     ctrl.dispose();
   });
+  it("P2-06 (v0.7.12): forceCancelOrStopForPolicy returns allowImmediateTrackDisposal=false while stop hangs, and fires onRecordingHoldReleased only after save completes", async () => {
+    let resolveStop!: (out: { outcome: "saved"; recordingId: string; location: string; totalBytes: number }) => void;
+    const releasedHolds: string[] = [];
+
+    const ctrl = new RecordingController(
+      {
+        onRecordingHoldReleased: (holdKey) => releasedHolds.push(holdKey),
+      },
+      {
+        isNativeRuntime: () => true,
+        startRecording: async () => ({
+          id: "rec-p206-1",
+          stop: () =>
+            new Promise((resolve) => {
+              resolveStop = resolve;
+            }),
+        }),
+      }
+    );
+
+    const dummyStream = { id: "s-comp-p206", getTracks: () => [] } as unknown as MediaStream;
+    const started = await ctrl.toggle({
+      roomId: "room-p206",
+      targetStream: dummyStream,
+      sourceKind: "composite",
+      getCallEpoch: () => 1,
+    });
+    expect(started.kind).toBe("started");
+
+    // Host revokes recording while disk finalization hangs past timeoutMs=40 -> MUST keep hold active!
+    const guard = await ctrl.forceCancelOrStopForPolicy({
+      roomId: "room-p206",
+      reason: "recording_permission_revoked",
+      getCallEpoch: () => 1,
+      timeoutMs: 40,
+    });
+    expect(guard.status).toBe("detached_pending");
+    expect(guard.allowImmediateTrackDisposal).toBe(false);
+    expect(guard.holdKey).toBeTruthy();
+    expect(releasedHolds).toEqual([]);
+
+    // Now underlying save finishes -> onRecordingHoldReleased fires with exact holdKey!
+    resolveStop({
+      outcome: "saved",
+      recordingId: "rec-p206-1",
+      location: "/tmp/rec-p206-1.webm",
+      totalBytes: 4096,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(releasedHolds).toContain(guard.holdKey);
+    expect(ctrl.isHoldResolved(guard.holdKey!)).toBe(true);
+    ctrl.dispose();
+  });
 });

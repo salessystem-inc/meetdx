@@ -1,9 +1,10 @@
 export const COLLAB_PROTOCOL_VERSION = 1;
+export const COLLAB_CAPABILITY_VERSION = 2;
 export const BOARD_EXPORT_FORMAT = "meetdx-board-json";
 export const BOARD_EXPORT_VERSION = 1;
-/** Ceiling for user-uploaded JSON file imports (item 17) */
+/** Ceiling for user-uploaded JSON file imports and legacy v0.7.9 JSON sync */
 export const MAX_BOARD_IMPORT_BYTES = 2 * 1024 * 1024; // 2 MiB
-/** Ceiling for live P2P chunked snapshot sync (P2-01 v0.7.10: handles >2 MiB raw high-density boards) */
+/** Ceiling for live P2P chunked snapshot sync (compact_v1) */
 export const MAX_SNAPSHOT_TRANSFER_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_SNAPSHOT_CHUNK_BYTES = 24 * 1024; // 24 KiB UTF-8 per chunk (< 64 KiB DC cap after envelope)
 export const MAX_SNAPSHOT_CHUNKS = 1024;
@@ -12,6 +13,8 @@ export const MAX_OPS_PER_BOARD = 2000;
 export const MAX_POINTS_PER_STROKE = 512;
 export const MAX_TEXT_ITEM_CHARS = 300;
 export const MAX_PAGES_PER_WHITEBOARD = 20;
+
+export type SnapshotWireEncoding = "json" | "compact_v1";
 
 export type DrawingTool =
   | "pen"
@@ -43,9 +46,14 @@ export interface BoardShapeItem {
   points: NormalizedPoint[];
   text?: string;
   createdAtMs: number;
-  /** P2-02 (v0.7.6): Monotonic per-shape revision for deterministic Undo/Redo/Tombstone convergence */
+  /** Monotonic per-shape revision for deterministic Undo/Redo/Tombstone convergence */
   rev?: number;
-  /** P2-03 (v0.7.6): Clear generation tuple under which this shape was created */
+  /** P1-01 / P2-01 (v0.7.12): Actor who performed the latest rev/delete mutation */
+  lastModifiedByPeerId?: string;
+  /** P1-01 / P2-01 (v0.7.12): Origin opId & optional cryptographic proof for relayed provenance */
+  originOpId?: string;
+  originProof?: string;
+  /** Clear generation tuple under which this shape was created */
   boardEpoch?: number;
   boardClearId?: string;
   pageClearEpoch?: number;
@@ -69,19 +77,26 @@ export interface WhiteboardPageMeta {
   id: string;
   title: string;
   createdAtMs: number;
+  /** P1-02 (v0.7.12): Creator & frontier metadata protecting confirmed existing pages */
+  createdByPeerId?: string;
+  parentLastPageId?: string;
 }
 
 export interface ClearWatermark {
   epoch: number;
   clearId: string;
+  /** P2-01 (v0.7.12): Original manager who issued this clear */
+  clearByPeerId?: string;
+  originProof?: string;
 }
 
-/** P2-02 (v0.7.10): Persistent tombstone preventing resurrection of deleted pages & their shapes */
+/** Persistent tombstone preventing resurrection of deleted pages & their shapes */
 export interface PageDeletionTombstone {
   pageId: string;
   deletedByPeerId: string;
   deleteId: string;
   deletedAtMs: number;
+  originProof?: string;
 }
 
 export interface CollabBoardSnapshot {
@@ -90,6 +105,8 @@ export interface CollabBoardSnapshot {
   targetId: string;
   clearEpoch: number;
   clearId?: string;
+  clearByPeerId?: string;
+  clearOriginProof?: string;
   pageClearWatermarks?: Record<string, ClearWatermark>;
   deletedPages?: Record<string, PageDeletionTombstone>;
   pages: WhiteboardPageMeta[];
@@ -99,7 +116,23 @@ export interface CollabBoardSnapshot {
   shapes: BoardShapeItem[];
 }
 
+export interface CollabPeerCapabilities {
+  capVersion: number;
+  encodings: SnapshotWireEncoding[];
+}
+
 export type CollabWireMessage =
+  | {
+      v: typeof COLLAB_PROTOCOL_VERSION;
+      roomId: string;
+      targetId: string;
+      boardEpoch: number;
+      opId: string;
+      seq: number;
+      kind: "collab_hello";
+      capVersion: number;
+      encodings: SnapshotWireEncoding[];
+    }
   | {
       v: typeof COLLAB_PROTOCOL_VERSION;
       roomId: string;
@@ -125,6 +158,7 @@ export type CollabWireMessage =
       shapeId: string;
       deleted: boolean;
       shapeRev?: number;
+      originProof?: string;
     }
   | {
       v: typeof COLLAB_PROTOCOL_VERSION;
@@ -132,6 +166,8 @@ export type CollabWireMessage =
       targetId: string;
       boardEpoch: number;
       clearId?: string;
+      clearByPeerId?: string;
+      originProof?: string;
       opId: string;
       seq: number;
       kind: "board_clear";
@@ -185,6 +221,7 @@ export type CollabWireMessage =
       kind: "page_delete";
       pageId: string;
       deleteId?: string;
+      originProof?: string;
       nextActivePageId: string;
       pageNavRev?: number;
       pageNavClock?: string;
@@ -213,6 +250,8 @@ export type CollabWireMessage =
       seq: number;
       kind: "snapshot_request";
       syncRequestId?: string;
+      capVersion?: number;
+      encodings?: SnapshotWireEncoding[];
     }
   | {
       v: typeof COLLAB_PROTOCOL_VERSION;
@@ -236,7 +275,7 @@ export type CollabWireMessage =
       transferId: string;
       inReplyToRequestId?: string;
       isBoardReplace?: boolean;
-      encoding?: "json" | "compact_v1";
+      encoding?: SnapshotWireEncoding;
       chunkIndex: number;
       totalChunks: number;
       totalBytes: number;
@@ -253,6 +292,8 @@ export type CollabWireMessage =
       transferId: string;
       inReplyToRequestId?: string;
       complete: boolean;
+      rejected?: boolean;
+      reason?: string;
       missingIndices?: number[];
     };
 

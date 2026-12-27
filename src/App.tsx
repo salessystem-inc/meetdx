@@ -403,6 +403,7 @@ export const App: React.FC = () => {
   const whiteboardEngineRef = useRef<CollabBoardEngine | null>(null);
   const screenAnnotEnginesByTargetRef = useRef<Map<string, CollabBoardEngine>>(new Map());
   const compositeSourceRef = useRef<MeetingCompositeSource | null>(null);
+  const deferredCompositeSourcesRef = useRef<Map<string, MeetingCompositeSource>>(new Map());
   const recordingPolicyRevRef = useRef(0);
   const recordingAuthInFlightRef = useRef(false);
   const remoteAudioMonitorRef = useRef<RemoteAudioLevelMonitor | null>(null);
@@ -548,6 +549,34 @@ export const App: React.FC = () => {
       }
     );
   }
+  /**
+   * P2-06 (v0.7.12): Safely disposes a MeetingCompositeSource ONLY if it matches the expected recording
+   * session AND `allowImmediateDisposal !== false`. When a detached recording stop is still finalizing
+   * (`allowImmediateTrackDisposal === false`), defers disposal until `onRecordingHoldReleased(holdKey)`!
+   */
+  const releaseCompositeSourceSafely = useCallback(
+    (
+      expectedSource: MeetingCompositeSource | null,
+      options?: { allowImmediateDisposal?: boolean; holdKey?: string }
+    ) => {
+      if (!expectedSource) return;
+      if (compositeSourceRef.current === expectedSource) {
+        compositeSourceRef.current = null;
+      }
+      const holdKey = options?.holdKey;
+      if (options?.allowImmediateDisposal === false && holdKey) {
+        if (recCtrlRef.current?.isHoldResolved(holdKey)) {
+          expectedSource.dispose();
+        } else {
+          deferredCompositeSourcesRef.current.set(holdKey, expectedSource);
+        }
+        return;
+      }
+      expectedSource.dispose();
+    },
+    []
+  );
+
   const presentRecordingOutcome = useCallback(
     (
       res: {
@@ -626,8 +655,7 @@ export const App: React.FC = () => {
       onPhaseChange: setRecordingPhase,
       onSourceKindChange: setRecordingSourceKind,
       onAutoStop: (reason, res) => {
-        compositeSourceRef.current?.dispose();
-        compositeSourceRef.current = null;
+        releaseCompositeSourceSafely(compositeSourceRef.current);
         setRecPaused(false);
         void clientRef.current?.setRecordingStatus(false).catch(() => {});
         presentRecordingOutcome(res, reason);
@@ -635,6 +663,11 @@ export const App: React.FC = () => {
       onSalvageResolved: (res) => presentRecordingOutcome(res),
       onRecordingHoldReleased: (holdKey) => {
         mediaCtrlRef.current?.releaseDeferredStreams(holdKey);
+        const deferredComp = deferredCompositeSourcesRef.current.get(holdKey);
+        if (deferredComp) {
+          deferredCompositeSourcesRef.current.delete(holdKey);
+          deferredComp.dispose();
+        }
       },
       onPendingSalvageDetailsChange: setPendingSalvageItems,
       onRetainedRecordingsChange: setRetainedRecordings,
@@ -874,6 +907,10 @@ export const App: React.FC = () => {
     recordingAuthInFlightRef.current = false;
     compositeSourceRef.current?.dispose();
     compositeSourceRef.current = null;
+    for (const comp of deferredCompositeSourcesRef.current.values()) {
+      comp.dispose();
+    }
+    deferredCompositeSourcesRef.current.clear();
     whiteboardEngineRef.current = null;
     screenAnnotEnginesByTargetRef.current.clear();
     setSidebarTab("chat");
@@ -1871,6 +1908,7 @@ export const App: React.FC = () => {
               recordingPolicyRevRef.current += 1;
               const recCtrl = recCtrlRef.current;
               if (recCtrl && recCtrl.currentPhase !== "idle") {
+                const capturedComp = compositeSourceRef.current;
                 void recCtrl
                   .forceCancelOrStopForPolicy({
                     roomId: joined.room_id,
@@ -1878,8 +1916,10 @@ export const App: React.FC = () => {
                     getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
                   })
                   .then((guard) => {
-                    compositeSourceRef.current?.dispose();
-                    compositeSourceRef.current = null;
+                    releaseCompositeSourceSafely(capturedComp, {
+                      allowImmediateDisposal: guard.allowImmediateTrackDisposal,
+                      holdKey: guard.holdKey,
+                    });
                     setRecPaused(false);
                     void clientRef.current?.setRecordingStatus(false).catch(() => {});
                     if (guard.output) {
@@ -1889,8 +1929,7 @@ export const App: React.FC = () => {
                     }
                   })
                   .catch(() => {
-                    compositeSourceRef.current?.dispose();
-                    compositeSourceRef.current = null;
+                    releaseCompositeSourceSafely(capturedComp);
                   });
               }
             }
@@ -1930,6 +1969,7 @@ export const App: React.FC = () => {
               recordingPolicyRevRef.current += 1;
               const recCtrl = recCtrlRef.current;
               if (recCtrl && recCtrl.currentPhase !== "idle") {
+                const capturedComp = compositeSourceRef.current;
                 void recCtrl
                   .forceCancelOrStopForPolicy({
                     roomId: joined.room_id,
@@ -1937,8 +1977,10 @@ export const App: React.FC = () => {
                     getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
                   })
                   .then((guard) => {
-                    compositeSourceRef.current?.dispose();
-                    compositeSourceRef.current = null;
+                    releaseCompositeSourceSafely(capturedComp, {
+                      allowImmediateDisposal: guard.allowImmediateTrackDisposal,
+                      holdKey: guard.holdKey,
+                    });
                     setRecPaused(false);
                     if (guard.output) {
                       presentRecordingOutcome(guard.output, translate(detectInitialLocale(), "recLeaseSuspendedStopped"));
@@ -1947,8 +1989,7 @@ export const App: React.FC = () => {
                     }
                   })
                   .catch(() => {
-                    compositeSourceRef.current?.dispose();
-                    compositeSourceRef.current = null;
+                    releaseCompositeSourceSafely(capturedComp);
                   });
               }
             }
@@ -2011,10 +2052,12 @@ export const App: React.FC = () => {
             }
           },
           onPeerDataChannelConnected: (peerId) => {
-            // P2-04 (v0.7.6): Event-driven collaboration sync upon DataChannel connect OR ICE/TURN reconnect!
+            // P2-04 (v0.7.12): Advertise protocol capabilities AND request sync on DataChannel open/reconnect!
             if (mediaCtrlRef.current?.currentEpoch !== joinEpoch) return;
+            whiteboardEngineRef.current?.sendCapabilitiesHello(peerId);
             whiteboardEngineRef.current?.requestSnapshotSync(peerId);
             for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+              saEng.sendCapabilitiesHello(peerId);
               saEng.requestSnapshotSync(peerId);
             }
           },
@@ -2077,8 +2120,13 @@ export const App: React.FC = () => {
         localDisplayName: displayName.trim(),
         canPeerAnnotate: (pid) => client.isPeerAllowedToAnnotate(pid),
         canPeerClearAll: (pid) => client.isPeerAllowedToClearBoard(pid),
+        wasPeerEverManager: (pid) => client.wasPeerEverBoardManager(pid),
         onBroadcast: (wire, targetPeerId) => client.sendCollabPayload(wire, targetPeerId),
         onChange: () => setCollabRevision((r) => r + 1),
+        onCompatibilityWarning: () => setNotice(translate(detectInitialLocale(), "collabLegacyUpgradeRequired")),
+        onBoardLimitReached: (kind) => {
+          if (kind === "shapes") setNotice(translate(detectInitialLocale(), "collabShapeLimitReached"));
+        },
       });
       await client.joinWithSession(joined, {
         initialStreams: outboundJoinStream ? { camera: outboundJoinStream } : undefined,
@@ -2634,6 +2682,7 @@ export const App: React.FC = () => {
     const shareStream = screenShareCtrlRef.current?.currentShare?.stream ?? null;
 
     if (recCtrl.currentPhase === "recording") {
+      const capturedComp = compositeSourceRef.current;
       try {
         const res = await recCtrl.toggle({
           roomId: roomId || "room",
@@ -2641,8 +2690,7 @@ export const App: React.FC = () => {
           sourceKind: recCtrl.currentSourceKind ?? "camera",
           getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
         });
-        compositeSourceRef.current?.dispose();
-        compositeSourceRef.current = null;
+        releaseCompositeSourceSafely(capturedComp);
         setRecPaused(false);
         void clientRef.current?.setRecordingStatus(false).catch(() => {});
         if (res.kind === "stopped" && !res.detachedNotified) {
@@ -2722,11 +2770,13 @@ export const App: React.FC = () => {
         }
       | undefined;
 
+    let startedComp: MeetingCompositeSource | null = null;
     try {
       if (effectiveMode === "composite") {
         sourceKind = "composite";
-        compositeSourceRef.current?.dispose();
+        releaseCompositeSourceSafely(compositeSourceRef.current);
         const comp = new MeetingCompositeSource(recQualityPreset, () => compositeSceneRef.current());
+        startedComp = comp;
         compositeSourceRef.current = comp;
         targetStream = comp.start();
         const preset = COMPOSITE_QUALITY_PRESETS[recQualityPreset];
@@ -2761,9 +2811,16 @@ export const App: React.FC = () => {
               reason: "policy_revoked_during_start",
               getCallEpoch: () => mediaCtrlRef.current?.currentEpoch ?? 0,
             })
+            .then((guard) => {
+              releaseCompositeSourceSafely(startedComp, {
+                allowImmediateDisposal: guard.allowImmediateTrackDisposal,
+                holdKey: guard.holdKey,
+              });
+            })
+            .catch(() => {
+              releaseCompositeSourceSafely(startedComp);
+            })
             .finally(() => {
-              compositeSourceRef.current?.dispose();
-              compositeSourceRef.current = null;
               void clientRef.current?.setRecordingStatus(false).catch(() => {});
             });
           return;
@@ -2771,16 +2828,14 @@ export const App: React.FC = () => {
         setRecPaused(false);
         setRecElapsedSec(0);
       } else {
-        compositeSourceRef.current?.dispose();
-        compositeSourceRef.current = null;
+        releaseCompositeSourceSafely(startedComp);
         void clientRef.current?.setRecordingStatus(false).catch(() => {});
         if (res.kind === "stopped" && !res.detachedNotified) {
           presentRecordingOutcome(res);
         }
       }
     } catch (e) {
-      compositeSourceRef.current?.dispose();
-      compositeSourceRef.current = null;
+      releaseCompositeSourceSafely(startedComp);
       void clientRef.current?.setRecordingStatus(false).catch(() => {});
       if ((mediaCtrlRef.current?.currentEpoch ?? 0) === myEpoch) {
         setError(e instanceof Error ? e.message : String(e));
@@ -3753,8 +3808,13 @@ export const App: React.FC = () => {
                 localDisplayName: displayName.trim(),
                 canPeerAnnotate: (pid) => cli.isPeerAllowedToAnnotate(pid, presId),
                 canPeerClearAll: (pid) => cli.isPeerAllowedToClearBoard(pid, presId),
+                wasPeerEverManager: (pid) => cli.wasPeerEverBoardManager(pid),
                 onBroadcast: (wire, targetPeerId) => cli.sendCollabPayload(wire, targetPeerId),
                 onChange: () => setCollabRevision((r) => r + 1),
+                onCompatibilityWarning: () => setNotice(translate(detectInitialLocale(), "collabLegacyUpgradeRequired")),
+                onBoardLimitReached: (kind) => {
+                  if (kind === "shapes") setNotice(translate(detectInitialLocale(), "collabShapeLimitReached"));
+                },
               });
               engMap.set(tid, newEng);
               newEng.requestSnapshotSync();

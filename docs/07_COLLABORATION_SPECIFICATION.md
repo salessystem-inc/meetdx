@@ -1,6 +1,6 @@
-# MeetDX v0.7.11 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.7.12 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.7.11
+**対象バージョン:** MeetDX v0.7.12
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 5. v0.7.11 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
+## 5. v0.7.12 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
 
 * **P1-01（ボード同期・置換の厳格な権限分離）:** `board_replace`（`importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、ボード置換・JSON 読込には管理権限（`canPeerClearAll`）を必須化。描画禁止ピアからのスナップショットや未要求スナップショットは受信側で完全に拒否します。
 * **P1-02（サーバー先行録画認可＆権限取り消し時自動停止）:** `toggleRecording()` はローカル録画開始前にサーバーの `setRecordingStatus(true)` で認可と告知を取得し、403 拒否や通信失敗時は録画を開始しません。録画中に権限が取り消された場合・認可リースが失効した場合は安全に自動停止して録画済みデータを保存し、告知バナーを更新します。
@@ -71,7 +71,7 @@
 
 ---
 
-## 6. v0.7.11 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
+## 6. v0.7.12 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
 
 * **4 モジュール分離アーキテクチャ:** `src/collab/authz.ts`（権限制御）・`src/collab/state.ts`（トランザクション状態検証＆収束）・`src/collab/transfer.ts`（コンパクト符号化・チャンク・参加者別 ACK・複数応答管理）・`src/collab/collabBoardEngine.ts`（統合オーケストレータ）へ責務分離しました。
 * **P1-01（他者図形の権限外削除を全経路で遮断）:** `shape_add` の事前削除／上書き禁止に加え、`snapshot_state` / `snapshot_chunk` マージ時でも作成者本人または管理権限者（`canPeerClearAll`）以外の他者図形 `deleted: true` 変更を完全に拒否します。
@@ -81,3 +81,17 @@
 * **P2-03（ページ上限 20 件付近の同時追加収束）:** `reconcilePagesDeterministic()` により全ページを `(createdAtMs, id)` で決定論的ソート・上限超過分の同一淘汰を行い、19 ページからの同時追加でも全端末が同一の 20 ページへ収束します。
 * **P2-04 / P2-05（参加者別 ACK・再送＆複数参加者同期応答管理）:** ブロードキャストチャンク転送は `ackedPeers` で管理し他参加者の完了 ACK で早期削除せず、同期要求も `respondedPeers` 付きで全参加者からの正当な応答をすべて受理します。
 * **P2-06（スナップショット反映のトランザクション原子性）:** `validateAndStageSnapshot()` が全フィールド・全ページ・全図形を事前検証して一時領域へ構築し、100% 検証成功時のみ既存状態へ一括コミットします（`null` ページ等の不正データ受信時も既存状態を一切破壊しません）。
+
+
+---
+
+## 7. v0.7.12 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
+
+* **P1-01（図形所有者の不変性＆全フィールド権限検証）:** 既存図形の `authorPeerId` を不変化し、スナップショットで所有者が偽装された場合はスナップショット全体を原子拒否。さらに `deleted` だけでなく `rev`・`deletedByPeerId`・`lastModifiedByPeerId` のすべての変更に `isAuthorizedShapeMutationInSnapshot()` と自己なりすまし防止（`localIssuedShapeRevs`）を適用しました。
+* **P1-02（確定済み既存ページ・描画の保護）:** `reconcilePagesProtected()` により確定済み・描画ありの既存ページを保護し、非管理者による `createdAtMs` 偽装・上限超過時の既存ページ強制除外を完全に遮断しました。
+* **P2-01（ホスト退室後の管理者操作再同期＆出所検証）:** `MeetingControlController.wasPeerEverBoardManager()`・`knownManagerPeerIds`・`clearByPeerId` / `deletedByPeerId` / `lastModifiedByPeerId`（および任意暗号検証フック `signOriginOp` / `verifyOriginProof`）により、ホスト退室後に一般参加者経由でリレーされた正当な図形削除・全消去・ページ削除を確実に復旧します。
+* **P2-02（2,000 図形上限の半束決定論的収束）:** `(createdAtMs ASC, id ASC)` による結合半束演算 `reconcileShapesDeterministic()` を導入し、各端末が互いに異なる 2,000 図形を保持した状態から相互同期しても全端末が完全に同一の 2,000 図形へ収束。上限到達時は新規描画を制限し `collabShapeLimitReached` を案内します。
+* **P2-03（同時ページ削除後の非トゥームストーン復旧ページ）:** 全ページ同時削除時に `deletedPages` キー集合の決定論的ハッシュから全端末同一の未使用 ID（`page_recovery_<hash12>`）を生成し、最低 1 ページの描画可能性と収束を両立しました。
+* **P2-04（プロトコル能力ネゴシエーション＆v0.7.9 混在互換）:** `collab_hello` と `snapshot_request` で `capVersion` / `encodings` を交換し、旧版（v0.7.9 等）へは 2 MiB 以下なら標準 JSON チャンクへ自動フォールバック、2 MiB 超は `collabLegacyUpgradeRequired` で更新必要性を明示します。
+* **P2-05（成功 ACK・失敗 NACK・総転送バイト数厳密検証）:** `receiveChunk()` で再構成後 UTF-8 バイト数と宣言 `totalBytes` の完全一致を検証し、デコード・権限・状態反映がすべて成功した場合のみ `complete: true` ACK を返却（失敗時は `complete: false, rejected: true` NACK を送信）。
+* **P2-06（合成録画ストリームのホールド連動保護）:** `App.tsx` に `releaseCompositeSourceSafely()` と `deferredCompositeSourcesRef` を導入し、`allowImmediateTrackDisposal === false` の場合は `onRecordingHoldReleased(holdKey)` まで合成ストリームの破棄を遅延し、セッション照合により新録画への誤破棄を防止しました。

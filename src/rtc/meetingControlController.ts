@@ -124,6 +124,7 @@ export class MeetingControlController {
   private readonly events: MeetingControlEvents;
   private snapshot: MeetingControlSnapshot = createDefaultMeetingControlSnapshot();
   private peerSnapshotsById = new Map<string, PeerSnapshot>();
+  private historicalManagerPeerIds = new Set<string>();
   private highestRevision = 0;
   private seenWaitingRequestIds = new Set<string>();
   private lastAudioModState: AudioModerationState = "normal";
@@ -242,6 +243,12 @@ export class MeetingControlController {
       : annPolicy === "all";
   }
 
+  /** P2-01 (v0.7.12): Preserves knowledge of departed Host/Co-host peers within the current meeting session. */
+  public wasPeerEverBoardManager(peerId: string): boolean {
+    if (!peerId) return false;
+    return this.historicalManagerPeerIds.has(peerId);
+  }
+
   public isPeerAllowedToClearBoard(peerId: string, activePresenterPeerId?: string | null): boolean {
     const policy = this.snapshot.policy;
     if (policy.meeting_status !== "active") return false;
@@ -325,8 +332,12 @@ export class MeetingControlController {
       }
       if (peers) {
         this.peerSnapshotsById.clear();
+    this.historicalManagerPeerIds.clear();
         for (const p of peers) {
           this.peerSnapshotsById.set(p.peer_id, p);
+      if (p.role === "host" || p.role === "cohost") {
+        this.historicalManagerPeerIds.add(p.peer_id);
+      }
         }
       }
       return true;

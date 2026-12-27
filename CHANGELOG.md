@@ -4,6 +4,24 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.12 (2026-12-27)
+**v0.7.12 Collaboration Integrity** — v0.7.11 徹底レビューで特定された **P1 全 2 件・P2 全 6 件（計 8 件）** を一括で根本修正し、操作出所検証・決定論的状態収束・旧版互換ネゴシエーション・録画ホールド保護および多シード決定論的ファズ検証を完了しました。
+
+### P1（重大）修正
+- **P1-01 図形所有者の偽装・リビジョン改変を完全防止 (`src/collab/authz.ts`, `src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: 既存図形の `authorPeerId` を厳格に不変化（不一致時はスナップショット全体を原子拒否）し、`deleted` だけでなく `rev`・`deletedByPeerId`・`lastModifiedByPeerId` の全更新に元の実行者権限検証と自己なりすまし防止を適用。
+- **P1-02 一般参加者による既存ページ・描画の強制消失を防止 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `reconcilePagesProtected()` により確定済み・描画ありの既存ページを保護し、非管理者が偽装 `createdAtMs` で 20 ページ上限の既存ページを追い出す攻撃を完全遮断。
+
+### P2（重要）修正
+- **P2-01 ホスト退室後の正当な管理者操作の再同期＆出所検証 (`src/collab/authz.ts`, `src/collab/state.ts`, `src/rtc/meetingControlController.ts`, `src/rtc/meetClient.ts`)**: リレー送信者と元の操作実行者を分離し、履歴管理者認識（`wasPeerEverBoardManager` / `knownManagerPeerIds`）および任意署名検証フックにより、ホスト退室後に一般参加者経由でリレーされた正当な削除・全消去を復旧。
+- **P2-02 最大 2,000 図形上限の結合半束による決定論的収束 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: `(createdAtMs ASC, id ASC)` 全順序の `reconcileShapesDeterministic()` により互いに異なる 2,000 図形同士の相互同期でも全端末が同一の 2,000 図形へ収束し、上限到達時は新規描画を制限して案内を表示。
+- **P2-03 同時ページ削除後の最低 1 ページ整合性保証 (`src/collab/state.ts`, `src/collab/collabBoardEngine.ts`)**: 全ページ同時削除時に削除済み ID を再利用せず、`deletedPages` から決定論的に生成される未使用ページ ID（`page_recovery_<hash12>`）を全端末で一貫生成。
+- **P2-04 共同編集プロトコル能力ネゴシエーション＆v0.7.9 混在互換 (`src/collab/types.ts`, `src/collab/transfer.ts`, `src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: `collab_hello` / `snapshot_request` で `capVersion` / `encodings` を交換し、旧版（v0.7.9）へは 2 MiB 以下なら標準 JSON チャンクへ自動切替、2 MiB 超は `onCompatibilityWarning` で更新必要性を明示通知。
+- **P2-05 成功 ACK・失敗 NACK・総転送バイト数厳密検証 (`src/collab/transfer.ts`, `src/collab/collabBoardEngine.ts`)**: 再構成後 UTF-8 バイト数と `totalBytes` の完全一致、デコード、権限検証、状態反映のすべてが成功した時のみ `complete: true` ACK を返却し、失敗時は `complete: false, rejected: true` NACK を送信。
+- **P2-06 合成録画ストリームのホールド連動保護＆セッション照合 (`src/App.tsx`)**: `forceCancelOrStopForPolicy()` が `allowImmediateTrackDisposal === false` を返した場合、`onRecordingHoldReleased(holdKey)` まで合成ソースの破棄を遅延し、セッション照合で新録画への誤破棄を防止。
+
+### 自動テスト拡充（代表 OS 計 420 件 / +9 件）
+- **Vitest ユニットテスト 282 件（+9 件）**: P1-01・P1-02・P2-01〜P2-06 の個別再現回帰テスト 8 件に加え、決定論的注入クロック・トークンによる **多シード（20 シード・`MEETDX_FUZZ_SEEDS` で 100+ 拡張可能）2〜16 人・損失率 0/25/50%・ホスト退室含むランダム化同期スイート**（`clearEpoch`・`pages`・`sharedActivePageId`・`deletedPages`・全図形の所有者／リビジョン／削除履歴の完全一致検証）を追加。既存 273 件および E2E 18 件をすべて維持。
+
 ## v0.7.11 (2026-12-27)
 - **コンパクト符号化（`compact_v1`）導入に伴うチャンク数期待値の整合 (`src/collab/collaboration.test.ts`)**: `P2-01 (v0.7.6) (1/2)` テストにおいて、v0.7.10 の量子化コンパクト符号化により 180 KiB 超の生 JSON が約 44 KiB（2 チャンク）へ高効率圧縮される動作に合わせ、マルチチャンク分割検証を `toBeGreaterThanOrEqual(2)` へ整合（64 KiB 未満・欠落チャンク再送 ACK・全 8 図形復元検証は維持）。
 
