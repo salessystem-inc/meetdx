@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.22 (2026-12-28)
+- **Clear step-1 completion ACK queue before Peer C sync in M20-05 test (`src/collab/collaboration.test.ts`)**: Added `wireA.length = 0` before `engA.requestSnapshotSync("peer-c")` so Peer C receives the `snapshot_request` rather than Peer B's prior `snapshot_ack`.
+
 ## v0.7.21 (2026-12-28)
 **v0.7.21 Collaboration Stability** — Resolved all **1 P1 and 6 P2 findings (M20-01 through M20-07)** from the v0.7.20 thorough review, hardened CI against flaky E2E runs, and fixed `TEST_REPORT.md` delta math.
 

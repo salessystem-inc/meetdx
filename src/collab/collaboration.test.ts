@@ -3777,7 +3777,8 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(engA.hotOverflowCacheCount).toBe(2000);
     expect(engA.spilledOverflowCount).toBe(0);
 
-    // A then syncs with C -> 2,000 more shapes overflow -> hot cache stays strictly <= 2,000 while previous 2,000 spill durably to storageAdapter!
+    // A then syncs with C -> clear step 1's completion ACK from wireA before requesting snapshot from C!
+    wireA.length = 0;
     engA.requestSnapshotSync("peer-c");
     engC.applyRemotePayload("peer-a", wireA.shift()!);
     for (const m of wireC.splice(0)) engA.applyRemotePayload("peer-c", m);

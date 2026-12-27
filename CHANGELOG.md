@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.22 (2026-12-28)
+- **M20-05 テストのステップ間送信キュークリア修正 (`src/collab/collaboration.test.ts`)**: Peer B との同期完了時に `wireA` へ積まれた完了 ACK（`snapshot_ack`）を `wireA.length = 0` でクリアしてから Peer C へ `requestSnapshotSync("peer-c")` を配送するよう修正。
+
 ## v0.7.21 (2026-12-28)
 **v0.7.21 Collaboration Stability** — v0.7.20 徹底レビューで再現確認された **P1: 1 件・P2: 6 件（計 7 件: M20-01〜M20-07）** および CI Flaky ゲート・ドキュメント差分表記を一括修正しました。
 
