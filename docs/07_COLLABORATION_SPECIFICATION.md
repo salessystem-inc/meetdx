@@ -1,6 +1,6 @@
-# MeetDX v0.7.15 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.7.16 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.7.15
+**対象バージョン:** MeetDX v0.7.16
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 5. v0.7.15 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
+## 5. v0.7.16 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
 
 * **P1-01（ボード同期・置換の厳格な権限分離）:** `board_replace`（`importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、ボード置換・JSON 読込には管理権限（`canPeerClearAll`）を必須化。描画禁止ピアからのスナップショットや未要求スナップショットは受信側で完全に拒否します。
 * **P1-02（サーバー先行録画認可＆権限取り消し時自動停止）:** `toggleRecording()` はローカル録画開始前にサーバーの `setRecordingStatus(true)` で認可と告知を取得し、403 拒否や通信失敗時は録画を開始しません。録画中に権限が取り消された場合・認可リースが失効した場合は安全に自動停止して録画済みデータを保存し、告知バナーを更新します。
@@ -71,7 +71,7 @@
 
 ---
 
-## 6. v0.7.15 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
+## 6. v0.7.16 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
 
 * **4 モジュール分離アーキテクチャ:** `src/collab/authz.ts`（権限制御）・`src/collab/state.ts`（トランザクション状態検証＆収束）・`src/collab/transfer.ts`（コンパクト符号化・チャンク・参加者別 ACK・複数応答管理）・`src/collab/collabBoardEngine.ts`（統合オーケストレータ）へ責務分離しました。
 * **P1-01（他者図形の権限外削除を全経路で遮断）:** `shape_add` の事前削除／上書き禁止に加え、`snapshot_state` / `snapshot_chunk` マージ時でも作成者本人または管理権限者（`canPeerClearAll`）以外の他者図形 `deleted: true` 変更を完全に拒否します。
@@ -85,7 +85,7 @@
 
 ---
 
-## 7. v0.7.15 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
+## 7. v0.7.16 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
 
 * **P1-01（図形所有者の不変性＆全フィールド権限検証）:** 既存図形の `authorPeerId` を不変化し、スナップショットで所有者が偽装された場合はスナップショット全体を原子拒否。さらに `deleted` だけでなく `rev`・`deletedByPeerId`・`lastModifiedByPeerId` のすべての変更に `isAuthorizedShapeMutationInSnapshot()` と自己なりすまし防止（`localIssuedShapeRevs`）を適用しました。
 * **P1-02（確定済み既存ページ・描画の保護）:** `reconcilePagesProtected()` により確定済み・描画ありの既存ページを保護し、非管理者による `createdAtMs` 偽装・上限超過時の既存ページ強制除外を完全に遮断しました。
@@ -99,7 +99,7 @@
 
 ---
 
-## 8. v0.7.15 Collaboration Trust（暗号学的操作出所証明・ハイブリッド信頼モデル・100 シード検証）
+## 8. v0.7.16 Collaboration Trust（暗号学的操作出所証明・ハイブリッド信頼モデル・100 シード検証）
 
 * **P1-01（サーバー認定 Schnorr 暗号証明によるリレー操作の厳格検証）:** 自社 PHP/SQLite 管理サーバーに `room_collab_keys` テーブルと `register_collab_key` コマンドを追加し、各参加者のエフェメラル Schnorr 公開鍵（IETF RFC 5114 2048-bit MODP / 256-bit 素数位数部分群・外部依存ゼロ）と `can_manage` 権限を会議単位で認定・永続配信します。第三者リレーの管理者操作・作成者操作は `(roomId, targetId, actor, roleAtOp, epoch, action, detail)` を束縛した暗号署名が一致しない限り Fail-Closed で拒否します。
 * **P1-02（2,000 図形上限での確定済み描画保護）:** ライブ `shape_add` で 2,000 図形到達時の押し出しを全面禁止し、スナップショット統合の `reconcileShapesProtected()` でも確定済み図形を保護しつつ未確定競合から偽装可能な `createdAtMs` 依存を排除しました。

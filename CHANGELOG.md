@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.16 (2026-12-27)
+- **PHP 結合テスト #74（`register_collab_key`）の `createRoom()` 引数シグネチャ修正 (`server-php/tests/run_tests.php`)**: 第 4 引数 `$customRoomId = null` の欠落による `TypeError` を修正し、標準テストハーネスの `SignalingService $svc` および `assert_api_error()` を用いる形へ統一。
+
 ## v0.7.15 (2026-12-27)
 - **100 シード Schnorr ファズテストのタイムアウト設定および P2-04 テストキュークリア修正 (`src/collab/collaboration.test.ts`)**:
   - 100 シード（2〜32 人・実 Schnorr 署名検証付き）ランダム化同期テストへ明示タイムアウト `60_000ms` を設定（デフォルト 5,000ms 超過を解消）。

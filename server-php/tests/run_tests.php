@@ -3407,51 +3407,44 @@ run_test('v0.7.0 Item 19: annotation_permission and per-peer recording/annotatio
     assert_same(false, $pol2['meeting_control']['self_permissions']['can_annotate'], 'room-wide disabled blocks annotation');
 }, $passed, $failed);
 
-run_test('v0.7.14 P1-01: register_collab_key certifies manager keys, blocks key replacement, and retains departed host key for relayed proof verification', function (): void {
-    $db = tempnam(sys_get_temp_dir(), 'meetdx_v0714_keys_');
-    try {
-        $svc = new SignalingService(meetdx_open_db($db), ['default_ice_servers' => []]);
-        $created = $svc->createRoom('Collab Trust Room', null, 8, 1000, []);
-        $roomId = $created['room_id'];
+run_test('v0.7.14 P1-01: register_collab_key certifies manager keys, blocks key replacement, and retains departed host key for relayed proof verification', function (SignalingService $svc): void {
+    $v2 = ['meeting_control_version' => 2];
+    $created = $svc->createRoom('Collab Trust Room', null, 8, null, 25000, []);
+    $roomId = $created['room_id'];
 
-        $host = $svc->joinRoom($roomId, 'Host', null, $created['host_secret'], 1001, ['meeting_control_version' => 2]);
-        $guest = $svc->joinRoom($roomId, 'Guest', null, null, 1002, ['meeting_control_version' => 2]);
+    $host = $svc->joinRoom($roomId, 'Host', null, $created['host_secret'], 25001, $v2);
+    $guest = $svc->joinRoom($roomId, 'Guest', null, null, 25002, $v2);
 
-        $hostPub = str_repeat('a', 128);
-        $guestPub = str_repeat('b', 128);
-        $svc->roomControl($roomId, $host['peer_id'], $host['token'], 'register_collab_key', null, 1003, ['public_key' => $hostPub]);
-        $svc->roomControl($roomId, $guest['peer_id'], $guest['token'], 'register_collab_key', null, 1004, ['public_key' => $guestPub]);
+    $hostPub = str_repeat('a', 128);
+    $guestPub = str_repeat('b', 128);
+    $svc->roomControl($roomId, $host['peer_id'], $host['token'], 'register_collab_key', null, 25003, ['public_key' => $hostPub]);
+    $svc->roomControl($roomId, $guest['peer_id'], $guest['token'], 'register_collab_key', null, 25004, ['public_key' => $guestPub]);
 
-        $badKeyThrown = false;
-        try {
-            $svc->roomControl($roomId, $guest['peer_id'], $guest['token'], 'register_collab_key', null, 1005, ['public_key' => 'not-hex!']);
-        } catch (ApiException $e) {
-            $badKeyThrown = $e->errorCode === 'INVALID_COLLAB_KEY';
-        }
-        assert_true($badKeyThrown, 'invalid collab key rejected');
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $guest['peer_id'], $guest['token'], 'register_collab_key', null, 25005, ['public_key' => 'not-hex!']),
+        'INVALID_COLLAB_KEY',
+        400,
+        'invalid collab key rejected'
+    );
 
-        $dupKeyThrown = false;
-        try {
-            $svc->roomControl($roomId, $guest['peer_id'], $guest['token'], 'register_collab_key', null, 1006, ['public_key' => str_repeat('c', 128)]);
-        } catch (ApiException $e) {
-            $dupKeyThrown = $e->errorCode === 'COLLAB_KEY_ALREADY_REGISTERED';
-        }
-        assert_true($dupKeyThrown, 'duplicate key overwrite rejected');
+    assert_api_error(
+        fn() => $svc->roomControl($roomId, $guest['peer_id'], $guest['token'], 'register_collab_key', null, 25006, ['public_key' => str_repeat('c', 128)]),
+        'COLLAB_KEY_ALREADY_REGISTERED',
+        409,
+        'duplicate key overwrite rejected'
+    );
 
-        $svc->leaveRoom($roomId, $host['peer_id'], $host['token'], 1007);
-        $snap = $svc->getMeetingPolicy($roomId, $guest['peer_id'], $guest['token'], 1008);
-        $keys = $snap['meeting_control']['collab_keys'] ?? [];
-        assert_same(2, count($keys), 'both host and guest keys retained');
-        $byPeer = [];
-        foreach ($keys as $k) {
-            $byPeer[$k['peer_id']] = $k;
-        }
-        assert_same($hostPub, $byPeer[$host['peer_id']]['public_key'] ?? '', 'host key preserved after departure');
-        assert_same(true, $byPeer[$host['peer_id']]['can_manage'] ?? false, 'host certified as manager');
-        assert_same(false, $byPeer[$guest['peer_id']]['can_manage'] ?? true, 'guest not certified as manager');
-    } finally {
-        @unlink($db);
+    $svc->leaveRoom($roomId, $host['peer_id'], $host['token'], 25007);
+    $snap = $svc->getMeetingPolicy($roomId, $guest['peer_id'], $guest['token'], 25008);
+    $keys = $snap['meeting_control']['collab_keys'] ?? [];
+    assert_same(2, count($keys), 'both host and guest keys retained');
+    $byPeer = [];
+    foreach ($keys as $k) {
+        $byPeer[$k['peer_id']] = $k;
     }
+    assert_same($hostPub, $byPeer[$host['peer_id']]['public_key'] ?? '', 'host key preserved after departure');
+    assert_same(true, $byPeer[$host['peer_id']]['can_manage'] ?? false, 'host certified as manager');
+    assert_same(false, $byPeer[$guest['peer_id']]['can_manage'] ?? true, 'guest not certified as manager');
 }, $passed, $failed);
 
 echo sprintf("\nResult: %d passed, %d failed\n", $passed, $failed);

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.16 (2026-12-27)
+- **Fix `createRoom()` argument signature in PHP integration test #74 (`server-php/tests/run_tests.php`)**: Passed `null` for the 4th parameter `$customRoomId` and aligned the test with the harness-injected `SignalingService $svc` and `assert_api_error()`.
+
 ## v0.7.15 (2026-12-27)
 - **Set explicit 60s timeout for 100-seed Schnorr fuzz suite & clear step-1 ACK queue in P2-04 test (`src/collab/collaboration.test.ts`)**: Added `60_000` ms test timeout to the 100-seed 2–32 peer randomized sync suite and cleared `wireB` before step 2's `requestSnapshotSync` in the P2-04 NACK test.
 
