@@ -876,9 +876,9 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(requestedDelegates).toEqual(["CPU"]);
     tracker.dispose();
   });
-  it("V87-02 (v0.8.10): full continuous VideoEffectsEngine output on 320x180 low-contrast Δ12 moving silhouette in performance mode yields ZERO exposed raw-like background pixels while static noisy scenes retain skip savings", async () => {
-    const w = 160;
-    const h = 90;
+  it("V87-02 (v0.8.12): full continuous VideoEffectsEngine output on 320x180 low-contrast Δ12 moving silhouette in performance mode yields ZERO exposed raw-like background pixels while static noisy scenes retain skip savings", async () => {
+    const w = 320;
+    const h = 180;
     const insidePerson = (nx: number, ny: number, cx: number): boolean => {
       const head = ((nx - cx) / 0.067) ** 2 + ((ny - 0.24) / 0.13) ** 2 <= 1;
       const neck = Math.abs(nx - cx) < 0.036 && ny > 0.33 && ny < 0.46;
@@ -888,22 +888,42 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       return head || neck || torso || larm || rarm;
     };
 
+    const sampleConfidence = (sw: number, sh: number, cx: number, supersample: number): Float32Array => {
+      const out = new Float32Array(sw * sh);
+      const inv = 1 / (supersample * supersample);
+      for (let y = 0; y < sh; y += 1) {
+        for (let x = 0; x < sw; x += 1) {
+          let hits = 0;
+          for (let sy = 0; sy < supersample; sy += 1) {
+            const ny = (y + (sy + 0.5) / supersample) / sh;
+            for (let sx = 0; sx < supersample; sx += 1) {
+              const nx = (x + (sx + 0.5) / supersample) / sw;
+              if (insidePerson(nx, ny, cx)) hits += 1;
+            }
+          }
+          out[y * sw + x] = hits * inv;
+        }
+      }
+      return out;
+    };
+
     const buildLowContrastFrame = (cx: number, addNoiseSeed = 0) => {
+      const truth = sampleConfidence(w, h, cx, 2);
       const rgba = new Uint8ClampedArray(w * h * 4);
-      const truth = new Uint8Array(w * h);
       let seed = (0x9e3779b9 ^ addNoiseSeed) >>> 0;
+      const d = 12; // Low-contrast Δ12 per channel!
       for (let y = 0; y < h; y += 1) {
-        const ny = (y + 0.5) / h;
         for (let x = 0; x < w; x += 1) {
-          const nx = (x + 0.5) / w;
-          const isFg = insidePerson(nx, ny, cx);
-          truth[y * w + x] = isFg ? 1 : 0;
-          const p = (y * w + x) * 4;
-          const bright = (Math.floor(x / 2) + Math.floor(y / 2)) % 2 === 0;
-          const d = 12; // Low-contrast Δ12 per channel!
-          let r = isFg ? 76 : 76 + (bright ? d : -d);
-          let g = isFg ? 79 : 79 + (bright ? d : -d);
-          let b = isFg ? 83 : 83 + (bright ? d : -d);
+          const i = y * w + x;
+          const a = truth[i];
+          const p = i * 4;
+          const bright = (Math.floor(x / 4) + Math.floor(y / 4)) % 2 === 0;
+          const bgR = 76 + (bright ? d : -d);
+          const bgG = 79 + (bright ? d : -d);
+          const bgB = 83 + (bright ? d : -d);
+          let r = Math.round(76 * a + bgR * (1 - a));
+          let g = Math.round(79 * a + bgG * (1 - a));
+          let b = Math.round(83 * a + bgB * (1 - a));
           if (addNoiseSeed > 0) {
             seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
             const n = ((seed >>> 24) % 7) - 3; // [-3, +3] sensor noise
@@ -923,7 +943,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     let currentCx = 0.5;
     let prevFloat: Float32Array | null = null;
     let segCalls = 0;
-    let lastMaskFull = new Uint8ClampedArray(w * h);
+    let lastCompositorMask: Uint8ClampedArray | null = null;
 
     const makeEngine = () =>
       new VideoEffectsEngine({
@@ -932,14 +952,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
           init: async () => {},
           segment: (_rgba, mw, mh, opts) => {
             segCalls += 1;
-            const conf = new Float32Array(mw * mh);
-            for (let y = 0; y < mh; y += 1) {
-              const ny = (y + 0.5) / mh;
-              for (let x = 0; x < mw; x += 1) {
-                const nx = (x + 0.5) / mw;
-                conf[y * mw + x] = insidePerson(nx, ny, currentCx) ? 1.0 : 0.0;
-              }
-            }
+            const conf = sampleConfidence(mw, mh, currentCx, 3);
             const res = refineConfidenceMaskToUint8({
               confidence: conf,
               srcW: mw,
@@ -951,17 +964,18 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
               frameDeltaMs: opts?.frameDeltaMs ?? 50,
             });
             prevFloat = res.nextPrev;
-            for (let y = 0; y < h; y += 1) {
-              const sy = Math.min(mh - 1, Math.floor((y * mh) / h));
-              for (let x = 0; x < w; x += 1) {
-                const sx = Math.min(mw - 1, Math.floor((x * mw) / w));
-                lastMaskFull[y * w + x] = res.mask[sy * mw + sx];
-              }
-            }
             return res.mask;
           },
           dispose: () => {},
         },
+        postProcessors: [
+          {
+            id: "capture-final-mask",
+            processFrame: (_rgba, _pw, _ph, mask) => {
+              lastCompositorMask = mask ? new Uint8ClampedArray(mask) : null;
+            },
+          },
+        ],
       });
 
     // 1. Moving Δ12 low-contrast silhouette across 30 frames in performance mode (frameSkip=2) -> ZERO exposed raw-like bg pixels!
@@ -979,16 +993,23 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       currentCx = 0.5 + 0.15 * Math.sin(2 * Math.PI * 0.35 * (f * 0.05));
       const { rgba, truth } = buildLowContrastFrame(currentCx, 0);
       const out = await movingEng.processSingleRgbaFrame(rgba, w, h);
+      const finalMask = lastCompositorMask;
+      expect(finalMask).not.toBeNull();
       let exposed = 0;
       for (let i = 0; i < w * h; i += 1) {
-        if (truth[i] === 0 && lastMaskFull[i] >= 230) {
+        if (truth[i] === 0 && finalMask && finalMask[i] >= 230) {
           const p = i * 4;
-          const diff = (Math.abs(out[p] - rgba[p]) + Math.abs(out[p + 1] - rgba[p + 1]) + Math.abs(out[p + 2] - rgba[p + 2])) / 3;
+          const diff =
+            (Math.abs(out[p] - rgba[p]) +
+              Math.abs(out[p + 1] - rgba[p + 1]) +
+              Math.abs(out[p + 2] - rgba[p + 2])) /
+            3;
           if (diff <= 2) exposed += 1;
         }
       }
       if (exposed > worstExposed) worstExposed = exposed;
     }
+    expect(segCalls).toBe(30); // Fresh segmentation triggered on every moving frame (0 stale reuses!)
     expect(worstExposed).toBe(0);
     movingEng.dispose();
 

@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.12 (2026-12-28)
+- **`V87-02` 低コントラスト Δ12 ユニットテストの解像度・マスク取得方式を実合成経路へ統一 (`src/media/videoEffects/v080MediaQuality.test.ts`)**: `160×90` の 2 値マスク最近傍アップサンプルによる 1 画素の境界量子化誤差を解消し、題名どおりの実寸 `320×180`＋スーパーサンプリング（`truth=2x` / `confidence=3x`）と実 `VideoCompositor` の `postProcessors` 最終マスク検証、および全 30 移動フレームでの最新推論実行（`segCalls === 30`）検証へ更新。
+
 ## v0.8.11 (2026-12-28)
 - **TypeScript 型エラー 1 件を修正 (`src/media/callMediaController.test.ts`)**: `V89-01` 回帰テストの `applyModerationPolicy()` 引数キーを `{ selfUnmuteAllowed: true, cameraAllowed: false }` へ修正（`TS2353` 解消）。
 

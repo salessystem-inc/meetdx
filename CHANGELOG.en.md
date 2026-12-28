@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.12 (2026-12-28)
+- **Align `V87-02` low-contrast Δ12 unit test to true 320×180 supersampled geometry & compositor final mask (`src/media/videoEffects/v080MediaQuality.test.ts`)**: Replaced the `160×90` binary nearest-neighbor mock mask copy (which caused a 1-pixel quantization mismatch even on fresh frames) with true `320×180` supersampled inputs (`truth=2x`, `confidence=3x`), real compositor `postProcessors` final-mask inspection, and explicit `segCalls === 30` + `worstExposed === 0` assertions.
+
 ## v0.8.11 (2026-12-28)
 - **Fix TypeScript test argument typo (`src/media/callMediaController.test.ts`)**: Corrected `applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: false })` keys in the `V89-01` regression test (resolving `TS2353`).
 
