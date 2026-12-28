@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.7 (2026-12-28)
+- **Fix Playwright E2E `E80-02/03/06` room-creation wait and unsaved-cancel dialog handling (`e2e/meeting.spec.ts`)**: Awaited `expect(roomIdInput).not.toHaveValue("")` before reading `roomId` and registered `page.on("dialog", d => d.accept())` plus modal-close assertion so canceling an unsaved audio-mode change closes the modal before stopping camera recording.
+
 ## v0.8.6 (2026-12-28)
 - **Align RNNoise smoke-test fixture to stationary fan/HVAC broadband noise with 600 ms GRU warmup (`crates/meetdx-rnnoise-wasm/src/lib.rs`, `scripts/build-rnnoise-wasm.mjs`, `e2e/meeting.spec.ts`)**: Kept the strict `>= 6.0 dB` threshold unchanged while replacing the short 150 ms uniform white-noise test (5.81 dB due to short warmup and high-band energy) with 120 frames (600 ms warmup + 600 ms measured) of deterministic 1-pole low-pass stationary fan noise (~1.35 kHz roll-off, ~-30 dBFS RMS).
 

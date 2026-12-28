@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.7 (2026-12-28)
+- **Playwright E2E `E80-02/03/06` のテスト待機・確認ダイアログ処理を修正 (`e2e/meeting.spec.ts`)**:
+  - ルーム作成直後に `room-id-input` が非空になるまで待機する `expect(roomIdInput).not.toHaveValue("")` を追加し、Guest が空ルーム ID で入室試行するレースを解消。
+  - 未保存の音声モード変更後にキャンセルする際の `window.confirm()` を受理する `page.on("dialog", d => d.accept())` とモーダル閉鎖確認（`toHaveCount(0)`）を追加し、モーダル背面による `record-btn` クリック阻害を解消。
+
 ## v0.8.6 (2026-12-28)
 - **RNNoise 定常ノイズ減衰スモークテストの入力フィクスチャをファン／空調系定常帯域ノイズ＋十分な GRU ウォームアップへ統一 (`crates/meetdx-rnnoise-wasm/src/lib.rs`, `scripts/build-rnnoise-wasm.mjs`, `e2e/meeting.spec.ts`)**: `>= 6.0 dB` の合格基準は下げずに、短時間（150 ms ウォームアップ）かつ 12–24 kHz 帯域の多い均一白色雑音（実測 5.81 dB）から、600 ms ウォームアップ＋600 ms 計測の 1 次ローパス定常ファンノイズ（約 1.35 kHz ロールオフ、約 -30 dBFS RMS、80 Hz〜16 kHz にエネルギー集中）へ統一。
 
