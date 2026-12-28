@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.15 (2026-12-29)
+- **TypeScript テスト型エラー 1 件を修正 (`src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: コールバック内でのみ代入される遅延 Promise リゾルバ変数をホルダーオブジェクト（`cpuInitGateA.resolve` / `segInitGate.resolve`）へ変更し、TypeScript の制御フロー解析による `null`→`never` 絞り込みエラー（`TS2349`）を解消。
+
 ## v0.8.14 (2026-12-29)
 - **Vitest 新規回帰テスト 2 件のテストハーネスを修正 (`src/media/videoEffects/videoEffects.test.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
   - `V812-01` テストで `engine.configure()` が `segBackend.init()` へ到達するまで `await h.segInitStarted` で待機してからミュート・解放するよう修正（`resolveSegInit is not a function` を解消）。

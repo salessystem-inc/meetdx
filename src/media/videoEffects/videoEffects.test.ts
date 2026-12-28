@@ -1285,7 +1285,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
     }
   });
-  it("V812-01 (v0.8.14) [REC-01..REC-07]: camera OFF / host restriction during pending blur configure while camera recording is locked pauses on the EXACT SAME live outputVideoTrack, resumes on ON, and stops cleanly when unlocked or disposed", async () => {
+  it("V812-01 (v0.8.15) [REC-01..REC-07]: camera OFF / host restriction during pending blur configure while camera recording is locked pauses on the EXACT SAME live outputVideoTrack, resumes on ON, and stops cleanly when unlocked or disposed", async () => {
     const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
     const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
     const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
@@ -1385,7 +1385,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       setGlobal("MediaStream", SimpleMS);
       setGlobal("ImageData", SimpleImageData);
 
-      let resolveSegInit: (() => void) | null = null;
+      const segInitGate: { resolve: (() => void) | null } = { resolve: null };
       let markSegInitStarted!: () => void;
       const segInitStarted = new Promise<void>((r) => {
         markSegInitStarted = r;
@@ -1394,7 +1394,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         name: "deferred-seg",
         init: () =>
           new Promise<void>((r) => {
-            resolveSegInit = r;
+            segInitGate.resolve = r;
             markSegInitStarted();
           }),
         segment: (_rgba: Uint8ClampedArray, w: number, h: number) => new Uint8ClampedArray(w * h).fill(255),
@@ -1407,7 +1407,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         trackStopSpy, rawCamStopSpy, rawMicStopSpy, fillTextSpy,
         segInitStarted,
         releaseSegInit: () => {
-          resolveSegInit?.();
+          segInitGate.resolve?.();
         },
       };
     };

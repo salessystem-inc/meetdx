@@ -1055,7 +1055,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     t2.dispose();
     expect(requested).toEqual(["GPU", "CPU"]);
   });
-  it("V88-01 (v0.8.14): full VideoEffectsEngine GPU runtime failure -> CPU fallback preserves CPU delegate across slider-during-CPU-init AND blur-kept appearance OFF->ON", async () => {
+  it("V88-01 (v0.8.15): full VideoEffectsEngine GPU runtime failure -> CPU fallback preserves CPU delegate across slider-during-CPU-init AND blur-kept appearance OFF->ON", async () => {
     const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
     const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
     const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
@@ -1166,7 +1166,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       const envA = makeBrowserStub();
       const createdDelegatesA: Array<"GPU" | "CPU"> = [];
       let failGpuA = false;
-      let resolveCpuInitA: (() => void) | null = null;
+      const cpuInitGateA: { resolve: (() => void) | null } = { resolve: null };
       let markCpuInitStartedA!: () => void;
       const cpuInitStartedA = new Promise<void>((r) => {
         markCpuInitStartedA = r;
@@ -1183,7 +1183,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
               createdDelegatesA.push(chosen);
               if (chosen === "CPU") {
                 await new Promise<void>((r) => {
-                  resolveCpuInitA = r;
+                  cpuInitGateA.resolve = r;
                   markCpuInitStartedA();
                 });
               }
@@ -1216,7 +1216,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(createdDelegatesA).toEqual(["GPU", "CPU"]); // MUST NOT recreate GPU!
 
       // Complete CPU init -> flush promises -> engine processes frame with CPU & produces visible pixel smoothing!
-      resolveCpuInitA?.();
+      cpuInitGateA.resolve?.();
       await new Promise((r) => setTimeout(r, 0));
       const outA = await engA.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
       expect(engA.currentAppearanceStatus).toBe("active");

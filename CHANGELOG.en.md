@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.15 (2026-12-29)
+- **Fix TypeScript CFA narrowing error (`TS2349`) in test harness (`src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: Stored deferred Promise resolvers on mutable gate objects (`cpuInitGateA.resolve` / `segInitGate.resolve`) so TypeScript does not narrow closure-assigned nullable functions to `never`.
+
 ## v0.8.14 (2026-12-29)
 - **Fix Vitest test harness in `V812-01` and `V88-01` regression tests (`src/media/videoEffects/videoEffects.test.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Awaited `segInitStarted` before releasing the deferred segmenter init promise, and used `Object.defineProperty(..., { configurable: true, writable: true })` with descriptor restoration for `globalThis.MediaStream` / `document` / `ImageData` mocks.
 
