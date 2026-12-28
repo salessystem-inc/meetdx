@@ -4,6 +4,21 @@
 
 # Changelog
 
+## v0.8.1 (2026-12-28)
+**v0.8.1 Pre-Release Audit Hardening** — Resolved 7 audit findings before release: restored 100% Playwright E2E selector/CSS parity in `VideoEffectsModal`, fixed 44.1 kHz <-> 48 kHz fractional resampling in `mdxa-rnnoise-processor.js`, added `applyConstraints` fallback re-enablement & leak-free cleanup in `MicAudioProcessor`, decoupled mute toggles from AudioContext rebuilds, unified effective-mic routing across join/device-switch/recording even when video effects are off, and added 3 targeted regression tests (496 representative-OS tests total).
+
+## v0.8.0 (2026-12-28)
+**v0.8.0 Media Quality** — Fixes v0.7.30 review residuals (**FIX-01: M30-01**, **FIX-02: N30-01**, **C30-01 isolation**) and integrates on-device **edge refinement (V-01)**, **appearance smoothing (V-02)**, **low-light correction (V-03)**, **auto framing (V-04)**, **4-mode mic noise suppression & RNNoise Worklet host (A-01)**, **unified Video/Audio settings UI & pre-call mic test (UX-01/02)**, **stage telemetry/adaptation (PERF-01)**, and a **unified 4-stream media composer**.
+
+### Residual Fixes
+- **FIX-01 (M30-01)**: Replaced direct `outBatch.status = "failed"` assignments in non-manager legacy restore branches with per-peer `failedPeers` + `settleOutboundRestoreBatch()` so unacked modern peers keep retrying.
+- **FIX-02 (N30-01)**: Separated `ownedSpillSegments` from unread `pendingSpillSegments` across persistence, rehydration, partial recovery, and final save/dismiss cleanup.
+- **C30-01**: Added `loadDetachedOverflowArchivesWithStatus()` distinguishing `loaded` / `empty` / `read_failed` to avoid overwriting persisted indexes after transient startup read failures.
+
+### Media Quality Features & Tests (493 Representative-OS Tests)
+- Implemented `mediaComposer.ts`, area-average downsampling, bilinear float mask refinement + passed `temporalAlpha`, joint bilateral edge snapping, foreground edge decontamination, mask-weighted blur, shared `FaceTracker`, landmark-protected `AppearanceEnhancer`, anti-pulsing `LowLightEnhancer`, smooth multi-face `AutoFramer`, inverse-mapped chroma eyedropper, `EffectsPerformanceManager` stage/p50/p95 telemetry, 4-mode `MicAudioProcessor` + `mdxa-rnnoise-processor.js`, `PreCallMicTestController`, v1->v2 settings migration, Tauri `portable.rs` `audio_processing`, format-aware asset validators, and `scripts/build-rnnoise-wasm.sh` (zero fabricated hashes/binaries).
+- Added regression & unit tests across `collaboration.test.ts`, `v080MediaQuality.test.ts`, and `audioProcessing.test.ts` (Vitest 350, PHP 77, Rust Core 7, Tauri 40, E2E 19).
+
 ## v0.7.30 (2026-12-28)
 - **Fix TypeScript `TS7006` implicit `any` in `loadDetachedOverflowArchives()` (`src/collab/collabSessionHelpers.ts`)**: Typed `(item.pendingSpillSegments as unknown[])` and `.map((seg: Record<string, unknown>): DetachedSpillSegmentRef => ...)` explicitly so `tsc --noEmit` passes cleanly.
 

@@ -1237,10 +1237,11 @@ export class CollabBoardEngine {
             }
           }
           if (failedSendCount > 0) {
+            // FIX-01 / M30-01 (v0.8.0): Record per-peer failure and settle uniformly so unacked modern peers keep retrying!
             outBatch.failedPeers.set(legacyPid, "legacy_peer_single_op_send_failed");
-            outBatch.status = "failed";
             outBatch.errorNotified = true;
             this.outboundRestoreBatches.set(batchId, outBatch);
+            this.settleOutboundRestoreBatch(batchId, outBatch);
             this.onSyncErrorFn?.(legacyPid, "legacy_peer_single_op_send_failed", true);
           } else {
             dispatchedUnconfirmedPeers.push(legacyPid);
@@ -1248,11 +1249,12 @@ export class CollabBoardEngine {
         }
       } else {
         for (const legacyPid of legacyPeers) {
+          // FIX-01 / M30-01 (v0.8.0): Record per-peer failure and settle uniformly so unacked modern peers keep retrying!
           legacyUpgradeRequired = true;
           outBatch.failedPeers.set(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
-          outBatch.status = "failed";
           outBatch.errorNotified = true;
           this.outboundRestoreBatches.set(batchId, outBatch);
+          this.settleOutboundRestoreBatch(batchId, outBatch);
           this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
           this.onSyncErrorFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore", false);
         }

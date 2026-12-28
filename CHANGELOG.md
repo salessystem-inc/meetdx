@@ -4,6 +4,40 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.1 (2026-12-28)
+**v0.8.1 Pre-Release Audit Hardening** — v0.8.0 ソース全体の精査で検出した **E2E セレクタ・CSS 退行、44.1 kHz リサンプラーのピッチずれ／ドリフト、ミュート同期・AudioContext 再生成、フォールバック時の native NS 再有効化、および入室・端末切替時の有効マイク統一** を一括修正しました。
+
+### 精査による修正（7 項目）
+- **仮想背景モーダルの既存 E2E セレクタ・CSS 互換を完全復元 (`src/components/VideoEffectsModal.tsx`)**: `effects-bg-file-input`・`effects-add-image-btn`・`effect-card-custom-*`・`button.effect-card-hit`・`effect-in-use-badge`・`effect-delete-custom-*`・`effect-card-<builtin>` および既存スタイルクラスを完全復元し、既存 Playwright E2E 19 件との完全互換を確保。`effectiveAppliedAudio` も `useMemo` で安定化。
+- **AudioWorklet 44.1 kHz ⇔ 48 kHz 出力ダウンサンプラーの分数位相補間修正 (`public/worklets/mdxa-rnnoise-processor.js`)**: `Math.round(1 / invRatio)` により 44.1 kHz 環境で 1:1 読み出しとなり 8.8% のピッチ低下・バッファオーバーランを起こす欠陥を解消し、入力・出力ともに正確な分数位相アキュムレータ＋線形補間へ刷新。
+- **MicAudioProcessor の制約再適用・ノード確実解放・suspended 検出・冪等化 (`src/media/audio/MicAudioProcessor.ts`)**: `strong` / `auto` → `standard` 縮退時に `applyConstraints({ echoCancellation: true, noiseSuppression: true, autoGainControl: true })` でブラウザー標準ノイズ抑制を確実に再有効化し、`readyOk` 待機前に全ノードを登録して中断・失敗時のリークを根絶。`ctx.state === "suspended"` 検出と同一トラック／モードでの冪等維持、`stop()` メソッドも追加。
+- **ミュート同期・AudioContext 非再生成・入室／端末切替／録画での有効マイク統一 (`src/App.tsx`, `src/media/callMediaController.ts`)**: ① `CallMediaController` へ `getNoiseSuppressionMode` を渡し初期 `getUserMedia` から適切な制約を要求、② `onMuteChange`・`onForceMuteAudio`・`cleanupCallResources` で同期的に `micProcessorRef.current?.setMuted(...)` / `stop()` を実行、③ ミュート切替を `MicAudioProcessor.configure()` の依存配列から分離してミュート時の AudioContext 再構築を廃止、④ 映像補正 OFF 時でも入室・端末切替・カメラ録画・会議全体録画（キャッシュ済み `effectiveMicStreamRef` 使用）のすべてで有効マイク 1 本を一貫送出、⑤ `handleFallbackToRawVideo` でキャンバス／GPU 障害時は全映像処理を安全リセット。
+- **`FaceTracker.ts` の `window.location?.href` 防御** および **`VideoEffectsEngine.ts` の顔検出間引き（`beautyInterval`）最適化** を実施。
+
+### 自動テスト拡充（代表 OS 計 496 件 / +3 件）
+- **Vitest ユニットテスト 353 件（+3 件）**: `VideoEffectsModal` 実 React SSR による全 E2E セレクタ＋v0.8 新コントロール検証、`MicAudioProcessor` 縮退時の `applyConstraints({ noiseSuppression: true })` ＆ `stop()` 検証、および 44.1 kHz→48 kHz→44.1 kHz 往復精度検証を追加。
+
+## v0.8.0 (2026-12-28)
+**v0.8.0 Media Quality** — v0.7.30 レビュー残存修正（**FIX-01: M30-01 / FIX-02: N30-01 / C30-01 分離**）に加え、**人物・背景境界の高精細化（V-01）**、**外見補正（V-02）**、**低照度補正（V-03）**、**オートフレーミング（V-04）**、**4 モードのマイクノイズ除去＆ローカル AudioWorklet（A-01）**、**統合映像・音声設定 UI＆会議前マイク試聴（UX-01/02）**、**負荷計測・段階調整（PERF-01）**、および **共通 4 ストリームメディア合成基盤（`mediaComposer.ts`）** を統合実装しました。
+
+### レビュー残存修正（FIX-01 / FIX-02 / C30-01）
+- **FIX-01（M30-01 / P2）非管理者の新旧混在復元における再送停止を修正 (`src/collab/collabBoardEngine.ts`)**: 非管理者経路の旧版単発送信失敗・101 図形以上非対応の直接 `outBatch.status = "failed"` 代入を廃止し、参加者別 `failedPeers` 記録＋`settleOutboundRestoreBatch()` へ統一して未完了新版ピアへの 3 秒定期再送を維持。
+- **FIX-02（N30-01 / P3）部分回収後の `meetdx_ovf_*` 清掃漏れを修正 (`src/collab/collabSessionHelpers.ts`, `src/App.tsx`)**: `ownedSpillSegments` を未読込 `pendingSpillSegments` と分離して永続化・再読込・清掃まで引き継ぎ、最終保存成功・明示破棄時に全所有セグメントを漏れなく清掃。
+- **C30-01 分離対応 (`src/collab/collabSessionHelpers.ts`, `src/App.tsx`)**: `loadDetachedOverflowArchivesWithStatus()` で `loaded` / `empty` / `read_failed` を区別し、初回読込失敗時に空配列で既存インデックスを上書きしないよう保護。
+
+### 共通メディア基盤・映像・音声新機能（V-01〜V-04 / A-01 / UX-01〜02 / PERF-01）
+- **共通 4 ストリーム合成 (`src/media/mediaComposer.ts`, `src/App.tsx`)**: 送信・カメラ録画・会議全体録画のすべてで `effectiveVideo` と **単一 `effectiveMic`** を束ね、映像設定更新時に raw mic へ戻ったり二重ミックスされたりしないよう統一。
+- **V-01 境界高精細化 (`BackgroundSegmenter.ts`, `VideoCompositor.ts`, `BackgroundBlur.ts`)**: 面積平均縮小、バイリニア float 信頼度抽出（`profile.temporalAlpha` 受渡し・動き／dt 適応平滑化）、原画像ガイド Joint Bilateral 境界補正、前景エッジ色デコンタミ、マスク重み付き背景ぼかし（halo 抑制）を標準適用。
+- **V-02 外見補正 (`FaceTracker.ts`, `AppearanceEnhancer.ts`)**: 目・眉・口元を保護したエッジ保持バイラテラル平滑化（初期 OFF、ON 時 30/100、強度 0 無加工）。背景 `none`＋外見 ON 対応、顔処理失敗は背景保護を維持したまま分離停止。
+- **V-03 低照度補正 (`LowLightEnhancer.ts`)**: `off` / `auto` / `manual`（初期 OFF）。前景重み付き輝度推定＋EMA 脈動抑制＋ハイライト肩付きトーンカーブ（背景画像非加工・クロマ判定前保持）。
+- **V-04 オートフレーミング (`AutoFramer.ts`, `ChromaKey.ts`)**: 初期 OFF、最大 1.5x。未クロップ検出・deadband/hysteresis・速度上限・複数顔全画角復帰・映像＆マスク同一 crop 変換・鏡像／レターボックス／crop 逆変換スポイト。
+- **A-01 / UX-01 音声 4 モード＆会議前マイク試聴 (`deviceManager.ts`, `MicAudioProcessor.ts`, `PreCallMicTestController.ts`, `public/worklets/mdxa-rnnoise-processor.js`)**: `auto` / `standard` / `strong` / `off`（AEC 維持、二重処理防止検証、誠実な縮退表示）、任意ブロック長・有界リングバッファ・同期ミュートクリア、および最大 5 秒（上限 10 秒）の端末内ローカル試聴。
+- **設定 v2 移行＆統合 UI (`EffectsSettingsStore.ts`, `AudioSettingsStore.ts`, `settingsStore.ts`, `src-tauri/src/portable.rs`, `VideoEffectsModal.tsx`, `messages.ts`)**: v1→v2 非破壊移行（新規補正 OFF 初期値）、将来版保護、映像／音声タブ、比較プレビュー、要求値／実適用モード別表示。
+- **アセット検証＆配布準備 (`scripts/prepare-mediapipe-assets.mjs`, `scripts/audio-assets-manifest.json`, `scripts/build-rnnoise-wasm.sh`, `.github/workflows/ci.yml`)**: `.task` (ZIP/PK) と `.wasm` (`\0asm`) の形式別検証を追加し、CI で `mdxa-rnnoise-processor.js` 同梱を検証。外部モデル／RNNoise WASM 実バイナリは未取得環境のため架空ハッシュを入れずビルド手順・マニフェストを分離同梱。
+
+### 自動テスト拡充（代表 OS 計 493 件）
+- **Vitest ユニットテスト 350 件**: FIX-01（M30-01 5/101 図形混在）、FIX-02（N30-01 8,000 図形部分回収・全清掃）、C30-01、`v080MediaQuality.test.ts`（10 件）、`audioProcessing.test.ts`（5 件）を追加。
+
 ## v0.7.30 (2026-12-28)
 - **TypeScript `TS7006` 型注釈修正 (`src/collab/collabSessionHelpers.ts`)**: `loadDetachedOverflowArchives()` 内の `pendingSpillSegments` 読込チェーンで `(item.pendingSpillSegments as unknown[])` および `.map((seg: Record<string, unknown>): DetachedSpillSegmentRef => ...)` を明示型付けし、`tsc --noEmit` の暗黙 `any` エラーを解消。
 

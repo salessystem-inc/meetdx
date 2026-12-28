@@ -265,9 +265,18 @@ export interface DetachedOverflowArchiveEntry {
   /** True if all expected segments were intact when captured (M22-01) */
   complete?: boolean;
   missingCount?: number;
-  /** M27-02 & M28-01 (v0.7.29): Ownership-bound external `meetdx_ovf_*` spill segment refs for retry recovery */
+  /** M27-02 & M28-01 (v0.7.29): Ownership-bound external `meetdx_ovf_*` spill segment refs still pending read */
   pendingSpillSegments?: DetachedSpillSegmentRef[];
+  /** FIX-02 / N30-01 (v0.8.0): ALL external `meetdx_ovf_*` spill segment refs owned by this entry for final cleanup */
+  ownedSpillSegments?: DetachedSpillSegmentRef[];
   createdAtMs: number;
+}
+
+/** C30-01 (v0.8.0): Distinguishes empty storage from transient read failure on startup load */
+export interface LoadDetachedOverflowResult {
+  status: "loaded" | "empty" | "read_failed";
+  entries: DetachedOverflowArchiveEntry[];
+  error?: string;
 }
 
 const DETACHED_STORAGE_KEY = "meetdx_detached_collab_overflow_v1";
@@ -537,6 +546,20 @@ export function rehydrateDetachedOverflowEntry(
     2
   );
 
+  // FIX-02 / N30-01 (v0.8.0): Merge all previously owned + pending + newly recovered segment refs into
+  // `ownedSpillSegments` so partial recovery never drops cleanup ownership before final save/dismiss!
+  const ownedByKey = new Map<string, DetachedSpillSegmentRef>();
+  for (const seg of [
+    ...(entry.ownedSpillSegments ?? []),
+    ...pendingSegs,
+    ...recoveredSpillSegments,
+  ]) {
+    if (seg.key && !ownedByKey.has(seg.key)) {
+      ownedByKey.set(seg.key, seg);
+    }
+  }
+  const mergedOwnedSegments = Array.from(ownedByKey.values());
+
   const nextEntry: DetachedOverflowArchiveEntry = {
     ...entry,
     json: mergedJson,
@@ -544,6 +567,7 @@ export function rehydrateDetachedOverflowEntry(
     complete: isNowComplete,
     missingCount: remainingMissing,
     ...(remainingSegments.length > 0 ? { pendingSpillSegments: remainingSegments } : { pendingSpillSegments: undefined }),
+    ...(mergedOwnedSegments.length > 0 ? { ownedSpillSegments: mergedOwnedSegments } : { ownedSpillSegments: undefined }),
   };
 
   return {
@@ -682,11 +706,15 @@ export function clearDetachedOverflowStorageKeys(
     if (item.id) {
       del(deriveDetachedOverflowStorageKey(item.id));
     }
-    // M27-02 & M28-01 (v0.7.29): Ownership-checked release of pending `meetdx_ovf_*` spill segments!
-    if (Array.isArray(item.pendingSpillSegments)) {
-      for (const seg of item.pendingSpillSegments) {
-        deleteOwnedSpillSegment(seg, deleteSegmentFn, readSegmentFn);
+    // M27-02, M28-01 & FIX-02 / N30-01 (v0.8.0): Ownership-checked release of ALL owned & pending `meetdx_ovf_*` spill segments!
+    const segsToDelete = new Map<string, DetachedSpillSegmentRef>();
+    for (const seg of [...(item.ownedSpillSegments ?? []), ...(item.pendingSpillSegments ?? [])]) {
+      if (seg?.key && !segsToDelete.has(seg.key)) {
+        segsToDelete.set(seg.key, seg);
       }
+    }
+    for (const seg of segsToDelete.values()) {
+      deleteOwnedSpillSegment(seg, deleteSegmentFn, readSegmentFn);
     }
   }
 }
@@ -708,6 +736,7 @@ export function persistDetachedOverflowArchives(entries: DetachedOverflowArchive
       complete?: boolean;
       missingCount?: number;
       pendingSpillSegments?: DetachedSpillSegmentRef[];
+      ownedSpillSegments?: DetachedSpillSegmentRef[];
       createdAtMs: number;
     }> = [];
     for (const item of entries) {
@@ -732,6 +761,9 @@ export function persistDetachedOverflowArchives(entries: DetachedOverflowArchive
         ...(item.pendingSpillSegments && item.pendingSpillSegments.length > 0
           ? { pendingSpillSegments: item.pendingSpillSegments }
           : {}),
+        ...(item.ownedSpillSegments && item.ownedSpillSegments.length > 0
+          ? { ownedSpillSegments: item.ownedSpillSegments }
+          : {}),
         createdAtMs: item.createdAtMs,
       });
     }
@@ -741,13 +773,47 @@ export function persistDetachedOverflowArchives(entries: DetachedOverflowArchive
   }
 }
 
-export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
+function parseDetachedSpillSegmentRefList(raw: unknown): DetachedSpillSegmentRef[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list = (raw as unknown[])
+    .filter(
+      (seg: unknown): seg is Record<string, unknown> =>
+        Boolean(
+          seg &&
+            typeof seg === "object" &&
+            typeof (seg as Record<string, unknown>).key === "string" &&
+            typeof (seg as Record<string, unknown>).count === "number"
+        )
+    )
+    .map((seg: Record<string, unknown>): DetachedSpillSegmentRef => ({
+      key: seg.key as string,
+      count: seg.count as number,
+      ...(typeof seg.ownerId === "string" ? { ownerId: seg.ownerId } : {}),
+      ...(typeof seg.segmentId === "string" ? { segmentId: seg.segmentId } : {}),
+      ...(typeof seg.roomId === "string" ? { roomId: seg.roomId } : {}),
+      ...(typeof seg.targetId === "string" ? { targetId: seg.targetId } : {}),
+      ...(typeof seg.shapeIdsDigest === "string" ? { shapeIdsDigest: seg.shapeIdsDigest } : {}),
+    }));
+  return list.length > 0 ? list : undefined;
+}
+
+/**
+ * C30-01 (v0.8.0): Separates storage-empty from storage-read-failed so App startup effects
+ * never overwrite an existing detached overflow index after a transient read exception.
+ */
+export function loadDetachedOverflowArchivesWithStatus(): LoadDetachedOverflowResult {
   try {
-    if (typeof sessionStorage === "undefined") return [];
+    if (typeof sessionStorage === "undefined") {
+      return { status: "empty", entries: [] };
+    }
     const raw = sessionStorage.getItem(DETACHED_STORAGE_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      return { status: "empty", entries: [] };
+    }
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      return { status: "read_failed", entries: [], error: "Detached overflow index is not an array." };
+    }
     const out: DetachedOverflowArchiveEntry[] = [];
     for (const item of parsed) {
       if (
@@ -765,27 +831,8 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
         json = sessionStorage.getItem(storageKey) ?? "";
       }
       if (!json) continue;
-      const pendingSpillSegments: DetachedSpillSegmentRef[] | undefined = Array.isArray(item.pendingSpillSegments)
-        ? (item.pendingSpillSegments as unknown[])
-            .filter(
-              (seg: unknown): seg is Record<string, unknown> =>
-                Boolean(
-                  seg &&
-                    typeof seg === "object" &&
-                    typeof (seg as Record<string, unknown>).key === "string" &&
-                    typeof (seg as Record<string, unknown>).count === "number"
-                )
-            )
-            .map((seg: Record<string, unknown>): DetachedSpillSegmentRef => ({
-              key: seg.key as string,
-              count: seg.count as number,
-              ...(typeof seg.ownerId === "string" ? { ownerId: seg.ownerId } : {}),
-              ...(typeof seg.segmentId === "string" ? { segmentId: seg.segmentId } : {}),
-              ...(typeof seg.roomId === "string" ? { roomId: seg.roomId } : {}),
-              ...(typeof seg.targetId === "string" ? { targetId: seg.targetId } : {}),
-              ...(typeof seg.shapeIdsDigest === "string" ? { shapeIdsDigest: seg.shapeIdsDigest } : {}),
-            }))
-        : undefined;
+      const pendingSpillSegments = parseDetachedSpillSegmentRefList(item.pendingSpillSegments);
+      const ownedSpillSegments = parseDetachedSpillSegmentRefList(item.ownedSpillSegments);
       out.push({
         id: item.id,
         targetId: item.targetId,
@@ -794,12 +841,21 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
         ...(storageKey ? { storageKey } : {}),
         complete: typeof item.complete === "boolean" ? item.complete : true,
         missingCount: typeof item.missingCount === "number" ? item.missingCount : 0,
-        ...(pendingSpillSegments && pendingSpillSegments.length > 0 ? { pendingSpillSegments } : {}),
+        ...(pendingSpillSegments ? { pendingSpillSegments } : {}),
+        ...(ownedSpillSegments ? { ownedSpillSegments } : {}),
         createdAtMs: typeof item.createdAtMs === "number" ? item.createdAtMs : Date.now(),
       });
     }
-    return out;
-  } catch {
-    return [];
+    return { status: out.length > 0 ? "loaded" : "empty", entries: out };
+  } catch (err) {
+    return {
+      status: "read_failed",
+      entries: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
+  return loadDetachedOverflowArchivesWithStatus().entries;
 }

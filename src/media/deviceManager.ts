@@ -4,12 +4,15 @@ export interface MediaDeviceList {
   speakers: MediaDeviceInfo[];
 }
 
+import type { NoiseSuppressionMode } from "./audio/audioTypes";
+
 export interface CameraMicSelection {
   cameraId: string;
   microphoneId: string;
   speakerId: string;
   audioEnabled: boolean;
   videoEnabled: boolean;
+  noiseSuppressionMode?: NoiseSuppressionMode;
 }
 
 export const DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS = 10_000;
@@ -46,19 +49,53 @@ export async function enumerateAvDevices(): Promise<MediaDeviceList> {
   };
 }
 
-function buildAudioConstraint(microphoneId?: string): MediaTrackConstraints {
+/**
+ * A-01 (v0.8.0): Builds audio constraints for the 4 noise suppression modes while preserving AEC.
+ * - `standard`: requests native `noiseSuppression: true`
+ * - `strong` / `auto`: requests `noiseSuppression: false` so local RNNoise WASM avoids double-processing
+ * - `off`: requests `noiseSuppression: false` while retaining `echoCancellation: true`
+ */
+export function buildAudioConstraint(
+  microphoneId?: string,
+  noiseSuppressionMode: NoiseSuppressionMode = "standard"
+): MediaTrackConstraints {
+  const wantNativeNs = noiseSuppressionMode === "standard";
+  const base: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: wantNativeNs,
+    autoGainControl: true,
+  };
   return microphoneId
     ? {
         deviceId: { exact: microphoneId },
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
+        ...base,
       }
-    : {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      };
+    : base;
+}
+
+export function inspectAudioTrackCapabilitiesAndSettings(stream: MediaStream | null): {
+  supportsNoiseSuppressionConstraint: boolean;
+  echoCancellation: boolean | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  sampleRate: number | null;
+  channelCount: number | null;
+} {
+  const supportsNs = Boolean(
+    typeof navigator !== "undefined" &&
+      typeof navigator.mediaDevices?.getSupportedConstraints === "function" &&
+      navigator.mediaDevices.getSupportedConstraints().noiseSuppression
+  );
+  const tr = stream?.getAudioTracks().find((t) => t.readyState === "live") ?? stream?.getAudioTracks()[0] ?? null;
+  const s = tr && typeof tr.getSettings === "function" ? tr.getSettings() : {};
+  return {
+    supportsNoiseSuppressionConstraint: supportsNs,
+    echoCancellation: typeof s.echoCancellation === "boolean" ? s.echoCancellation : null,
+    noiseSuppression: typeof s.noiseSuppression === "boolean" ? s.noiseSuppression : null,
+    autoGainControl: typeof s.autoGainControl === "boolean" ? s.autoGainControl : null,
+    sampleRate: typeof s.sampleRate === "number" ? s.sampleRate : null,
+    channelCount: typeof s.channelCount === "number" ? s.channelCount : null,
+  };
 }
 
 function buildVideoConstraint(cameraId?: string): MediaTrackConstraints {
@@ -176,14 +213,15 @@ async function tryAcquireSingleKind(
   kind: "audio" | "video",
   specificDeviceId: string | undefined,
   signal: AbortSignal | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  noiseSuppressionMode: NoiseSuppressionMode = "standard"
 ): Promise<MediaStream | null> {
   if (signal?.aborted) {
     return null;
   }
   const primaryConstraint =
     kind === "audio"
-      ? { audio: buildAudioConstraint(specificDeviceId), video: false }
+      ? { audio: buildAudioConstraint(specificDeviceId, noiseSuppressionMode), video: false }
       : { audio: false, video: buildVideoConstraint(specificDeviceId) };
   try {
     const st = await acquireGetUserMediaBounded(primaryConstraint, signal, timeoutMs);
@@ -202,7 +240,7 @@ async function tryAcquireSingleKind(
     // If an exact saved deviceId was unplugged, fall back to system default for that kind
     const defaultConstraint =
       kind === "audio"
-        ? { audio: buildAudioConstraint(undefined), video: false }
+        ? { audio: buildAudioConstraint(undefined, noiseSuppressionMode), video: false }
         : { audio: false, video: buildVideoConstraint(undefined) };
     try {
       const st = await acquireGetUserMediaBounded(defaultConstraint, signal, timeoutMs);
@@ -244,7 +282,7 @@ export async function openCameraMicStream(
   try {
     stream = await acquireGetUserMediaBounded(
       {
-        audio: buildAudioConstraint(sel.microphoneId),
+        audio: buildAudioConstraint(sel.microphoneId, sel.noiseSuppressionMode ?? "standard"),
         video: buildVideoConstraint(sel.cameraId),
       },
       signal,
@@ -261,7 +299,7 @@ export async function openCameraMicStream(
     if (signal?.aborted) {
       return null;
     }
-    const audioStream = await tryAcquireSingleKind("audio", sel.microphoneId, signal, timeoutMs);
+    const audioStream = await tryAcquireSingleKind("audio", sel.microphoneId, signal, timeoutMs, sel.noiseSuppressionMode ?? "standard");
     if (signal?.aborted) {
       stopStreamQuietly(audioStream);
       return null;

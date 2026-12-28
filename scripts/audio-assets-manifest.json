@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "rnnoise": {
+    "repository": "https://github.com/xiph/rnnoise",
+    "license": "BSD-3-Clause",
+    "pinnedCommit": "PENDING_PIN_IN_BUILD_ENV",
+    "wasmOutputPath": "public/models/audio/rnnoise.wasm",
+    "workletPath": "public/worklets/mdxa-rnnoise-processor.js",
+    "expectedBytes": null,
+    "expectedSha256": null,
+    "notes": "Compile pinned Xiph RNNoise commit + bundled model weights with Emscripten via scripts/build-rnnoise-wasm.sh, then record exact byte count & SHA-256 here. Runtime gracefully falls back to Standard native NS when rnnoise.wasm is absent."
+  }
+}

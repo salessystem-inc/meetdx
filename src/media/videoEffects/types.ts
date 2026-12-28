@@ -3,6 +3,7 @@ export type BlurPreset = "light" | "standard" | "strong";
 export type BackgroundDetectionMode = "ai" | "chroma_key";
 export type ChromaKeyColorPreset = "green" | "blue" | "custom";
 export type ProcessingQualityMode = "auto" | "performance" | "high_quality";
+export type LowLightMode = "off" | "auto" | "manual";
 
 export interface ChromaKeySettings {
   colorPreset: ChromaKeyColorPreset;
@@ -12,8 +13,28 @@ export interface ChromaKeySettings {
   spillRemoval: number;
 }
 
+/** V-02 (v0.8.0): On-device natural skin appearance smoothing (OFF by default, strength 30 when enabled) */
+export interface AppearanceEnhancementSettings {
+  enabled: boolean;
+  /** 0..100 (0 = strict no-op) */
+  strength: number;
+}
+
+/** V-03 (v0.8.0): On-device low-light tone/gamma enhancement (OFF by default) */
+export interface LowLightEnhancementSettings {
+  mode: LowLightMode;
+  /** 0..100 used in manual mode (0 = strict no-op) */
+  strength: number;
+}
+
+/** V-04 (v0.8.0): On-device smooth face-tracking auto framing (OFF by default, max zoom <= 1.5x) */
+export interface AutoFramingSettings {
+  enabled: boolean;
+  maxZoom: number;
+}
+
 export interface VideoEffectsSettings {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   effect: VideoEffectKind;
   blurPreset: BlurPreset;
   blurIntensity: number;
@@ -22,6 +43,9 @@ export interface VideoEffectsSettings {
   chromaKey: ChromaKeySettings;
   quality: ProcessingQualityMode;
   rememberSettings: boolean;
+  appearance: AppearanceEnhancementSettings;
+  lowLight: LowLightEnhancementSettings;
+  autoFraming: AutoFramingSettings;
 }
 
 export type BuiltinBackgroundCategory = "business" | "simple" | "gradient";
@@ -62,6 +86,10 @@ export type VideoEffectsErrorCode =
   | "SEGMENTATION_FAILED"
   | "MASK_UNAVAILABLE"
   | "BACKGROUND_IMAGE_FAILED"
+  | "FACE_TRACKER_FAILED"
+  | "APPEARANCE_FAILED"
+  | "LOW_LIGHT_FAILED"
+  | "AUTO_FRAMING_FAILED"
   | "PROCESSING_TIMEOUT"
   | "SETTINGS_CORRUPTED"
   | "CANVAS_UNSUPPORTED"
@@ -73,6 +101,17 @@ export interface VideoEffectsFailureInfo {
   occurredAtMs: number;
 }
 
+export interface StageTimingBreakdown {
+  captureMs: number;
+  personInferMs: number;
+  faceInferMs: number;
+  edgeRefineMs: number;
+  appearanceMs: number;
+  lowLightMs: number;
+  cropMs: number;
+  compositeMs: number;
+}
+
 export interface VideoEffectsTelemetry {
   phase: VideoEffectsEnginePhase;
   detectionMode: BackgroundDetectionMode;
@@ -80,11 +119,23 @@ export interface VideoEffectsTelemetry {
   effectiveFps: number;
   avgInferenceMs: number;
   avgCompositeMs: number;
+  p50FrameMs?: number;
+  p95FrameMs?: number;
   maskWidth: number;
   maskHeight: number;
   frameSkip: number;
   droppedFrames: number;
+  tierIndex?: number;
+  degradedReason?: string | null;
+  maskAgeMs?: number;
+  faceAgeMs?: number;
+  faceDetectedCount?: number;
+  appearanceActive?: boolean;
+  lowLightActive?: boolean;
+  autoFramingActive?: boolean;
+  activeZoom?: number;
   backend: "canvas2d" | "webgl2" | "software";
+  stageTimings?: StageTimingBreakdown;
 }
 
 export interface VideoEffectPostProcessor {
@@ -97,6 +148,15 @@ export interface VideoEffectPostProcessor {
   ): void;
   dispose?(): void;
 }
+
+export interface CropRectNormalized {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export const FULL_FRAME_CROP: CropRectNormalized = { x: 0, y: 0, width: 1, height: 1 };
 
 export const BLUR_PRESET_INTENSITY: Record<BlurPreset, number> = {
   light: 25,
@@ -119,9 +179,30 @@ export function createDefaultChromaKeySettings(): ChromaKeySettings {
   };
 }
 
+export function createDefaultAppearanceSettings(): AppearanceEnhancementSettings {
+  return {
+    enabled: false,
+    strength: 30,
+  };
+}
+
+export function createDefaultLowLightSettings(): LowLightEnhancementSettings {
+  return {
+    mode: "off",
+    strength: 50,
+  };
+}
+
+export function createDefaultAutoFramingSettings(): AutoFramingSettings {
+  return {
+    enabled: false,
+    maxZoom: 1.5,
+  };
+}
+
 export function createDefaultVideoEffectsSettings(): VideoEffectsSettings {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     effect: "none",
     blurPreset: "standard",
     blurIntensity: BLUR_PRESET_INTENSITY.standard,
@@ -130,11 +211,93 @@ export function createDefaultVideoEffectsSettings(): VideoEffectsSettings {
     chromaKey: createDefaultChromaKeySettings(),
     quality: "auto",
     rememberSettings: true,
+    appearance: createDefaultAppearanceSettings(),
+    lowLight: createDefaultLowLightSettings(),
+    autoFraming: createDefaultAutoFramingSettings(),
   };
 }
 
-export function isEffectActive(settings: VideoEffectsSettings): boolean {
+/** v0.8.0 Separated Media Predicates (Section 11.2) */
+
+export function needsBackgroundPrivacy(settings: VideoEffectsSettings): boolean {
   return settings.effect !== "none";
+}
+
+export function needsPersonSegmenter(settings: VideoEffectsSettings): boolean {
+  return settings.effect !== "none" && settings.detectionMode === "ai";
+}
+
+export function needsAppearanceEnhancement(settings: VideoEffectsSettings): boolean {
+  return Boolean(settings.appearance?.enabled && settings.appearance.strength > 0);
+}
+
+export function needsLowLightEnhancement(settings: VideoEffectsSettings): boolean {
+  if (!settings.lowLight || settings.lowLight.mode === "off") return false;
+  if (settings.lowLight.mode === "manual") return settings.lowLight.strength > 0;
+  return true;
+}
+
+export function needsAutoFraming(settings: VideoEffectsSettings): boolean {
+  return Boolean(settings.autoFraming?.enabled);
+}
+
+export function needsFaceTracker(settings: VideoEffectsSettings): boolean {
+  return needsAppearanceEnhancement(settings) || needsAutoFraming(settings);
+}
+
+export function needsVideoProcessing(settings: VideoEffectsSettings): boolean {
+  return (
+    needsBackgroundPrivacy(settings) ||
+    needsAppearanceEnhancement(settings) ||
+    needsLowLightEnhancement(settings) ||
+    needsAutoFraming(settings)
+  );
+}
+
+export function isEffectActive(settings: VideoEffectsSettings): boolean {
+  return needsVideoProcessing(settings);
+}
+
+export function areVideoEffectsSettingsEqual(a: VideoEffectsSettings, b: VideoEffectsSettings): boolean {
+  return (
+    a.effect === b.effect &&
+    a.blurPreset === b.blurPreset &&
+    a.blurIntensity === b.blurIntensity &&
+    a.backgroundId === b.backgroundId &&
+    a.detectionMode === b.detectionMode &&
+    a.quality === b.quality &&
+    a.rememberSettings === b.rememberSettings &&
+    a.chromaKey.colorPreset === b.chromaKey.colorPreset &&
+    a.chromaKey.customColor === b.chromaKey.customColor &&
+    a.chromaKey.tolerance === b.chromaKey.tolerance &&
+    a.chromaKey.edgeSoftness === b.chromaKey.edgeSoftness &&
+    a.chromaKey.spillRemoval === b.chromaKey.spillRemoval &&
+    a.appearance.enabled === b.appearance.enabled &&
+    a.appearance.strength === b.appearance.strength &&
+    a.lowLight.mode === b.lowLight.mode &&
+    a.lowLight.strength === b.lowLight.strength &&
+    a.autoFraming.enabled === b.autoFraming.enabled &&
+    Math.abs(a.autoFraming.maxZoom - b.autoFraming.maxZoom) < 0.001
+  );
+}
+
+export function cloneVideoEffectsSettings(settings: VideoEffectsSettings): VideoEffectsSettings {
+  return {
+    ...settings,
+    chromaKey: { ...settings.chromaKey },
+    appearance: {
+      enabled: Boolean(settings.appearance?.enabled),
+      strength: settings.appearance?.strength ?? 30,
+    },
+    lowLight: {
+      mode: settings.lowLight?.mode ?? "off",
+      strength: settings.lowLight?.strength ?? 50,
+    },
+    autoFraming: {
+      enabled: Boolean(settings.autoFraming?.enabled),
+      maxZoom: settings.autoFraming?.maxZoom ?? 1.5,
+    },
+  };
 }
 
 export function getActiveChromaHex(chroma: ChromaKeySettings): string {

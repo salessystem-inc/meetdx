@@ -37,7 +37,7 @@ import {
   appendDetachedOverflowArchive,
   clearDetachedOverflowStorageKeys,
   deleteOwnedSpillSegment,
-  loadDetachedOverflowArchives,
+  loadDetachedOverflowArchivesWithStatus,
   partitionDetachedOverflowForSave,
   persistDetachedOverflowArchives,
   type DetachedOverflowArchiveEntry,
@@ -135,20 +135,33 @@ import {
 } from "./media/videoEffects/BackgroundImageStore";
 import { findBuiltinBackground } from "./media/videoEffects/builtinBackgrounds";
 import {
+  createInitialAudioRuntimeStatus,
+  type AudioProcessingRuntimeStatus,
+  type AudioProcessingSettings,
+} from "./media/audio/audioTypes";
+import {
+  loadAudioProcessingSettings,
+  saveAudioProcessingSettingsLocal,
+} from "./media/audio/AudioSettingsStore";
+import { MicAudioProcessor } from "./media/audio/MicAudioProcessor";
+import { composeEffectiveCameraStream } from "./media/mediaComposer";
+import {
   loadVideoEffectsSettings,
   saveVideoEffectsSettingsLocal,
 } from "./media/videoEffects/EffectsSettingsStore";
 import {
+  cloneVideoEffectsSettings,
   createDefaultVideoEffectsSettings,
   getActiveChromaHex,
   isEffectActive,
+  needsBackgroundPrivacy,
   type CustomBackgroundItem,
   type VideoEffectsFailureInfo,
   type VideoEffectsSettings,
+  type VideoEffectsTelemetry,
 } from "./media/videoEffects/types";
 import {
   isCameraRecordingEffectToggleBlocked,
-  resolveSafeOutboundCameraStream,
   VideoEffectsEngine,
 } from "./media/videoEffects/VideoEffectsEngine";
 import type { CaptureSourceInfo } from "./media/tauriNativeShare";
@@ -420,12 +433,19 @@ export const App: React.FC = () => {
   const localCollabKeyPairRef = useRef<CollabKeyPair | null>(null);
   const receiptBackfillRef = useRef<CollabReceiptBackfillTracker>(new CollabReceiptBackfillTracker());
   const screenShareRegRef = useRef<ScreenShareRegistrationController>(new ScreenShareRegistrationController());
-  const [detachedOverflowArchives, setDetachedOverflowArchives] = useState<DetachedOverflowArchiveEntry[]>(() =>
-    loadDetachedOverflowArchives()
+  const initialDetachedLoadRef = useRef(loadDetachedOverflowArchivesWithStatus());
+  const detachedLoadFailedRef = useRef<boolean>(initialDetachedLoadRef.current.status === "read_failed");
+  const [detachedOverflowArchives, setDetachedOverflowArchives] = useState<DetachedOverflowArchiveEntry[]>(
+    () => initialDetachedLoadRef.current.entries
   );
   const detachedOverflowArchivesRef = useRef<DetachedOverflowArchiveEntry[]>(detachedOverflowArchives);
   useEffect(() => {
     detachedOverflowArchivesRef.current = detachedOverflowArchives;
+    // C30-01 (v0.8.0): Do NOT overwrite persisted index with empty array after a transient startup read failure!
+    if (detachedLoadFailedRef.current && detachedOverflowArchives.length === 0) {
+      return;
+    }
+    detachedLoadFailedRef.current = false;
     persistDetachedOverflowArchives(detachedOverflowArchives);
   }, [detachedOverflowArchives]);
 
@@ -476,7 +496,10 @@ export const App: React.FC = () => {
         complete: pkg.complete,
         missingCount: pkg.missingCount,
         ...(pkg.unreadableSpillSegments.length > 0
-          ? { pendingSpillSegments: pkg.unreadableSpillSegments }
+          ? {
+              pendingSpillSegments: pkg.unreadableSpillSegments,
+              ownedSpillSegments: pkg.unreadableSpillSegments,
+            }
           : {}),
         createdAtMs: Date.now(),
       };
@@ -576,15 +599,29 @@ export const App: React.FC = () => {
   const [videoEffectsSettings, setVideoEffectsSettings] = useState<VideoEffectsSettings>(() =>
     createDefaultVideoEffectsSettings()
   );
+  const [audioSettings, setAudioSettings] = useState<AudioProcessingSettings>(() =>
+    loadAudioProcessingSettings().settings
+  );
+  const [audioRuntimeStatus, setAudioRuntimeStatus] = useState<AudioProcessingRuntimeStatus>(() =>
+    createInitialAudioRuntimeStatus("auto")
+  );
+  const [effectsTelemetry, setEffectsTelemetry] = useState<VideoEffectsTelemetry | null>(null);
   const [customBackgrounds, setCustomBackgrounds] = useState<CustomBackgroundItem[]>([]);
   const [processedCameraStream, setProcessedCameraStream] = useState<MediaStream | null>(null);
   const [effectsFailure, setEffectsFailure] = useState<VideoEffectsFailureInfo | null>(null);
   const effectsEngineRef = useRef<VideoEffectsEngine | null>(null);
+  const micProcessorRef = useRef<MicAudioProcessor | null>(null);
+  const effectiveMicTrackRef = useRef<MediaStreamTrack | null>(null);
+  const effectiveMicStreamRef = useRef<MediaStream | null>(null);
   const effectsApplySeqRef = useRef(0);
   const videoEffectsSettingsRef = useRef<VideoEffectsSettings>(videoEffectsSettings);
+  const audioSettingsRef = useRef<AudioProcessingSettings>(audioSettings);
   const customBackgroundsRef = useRef<CustomBackgroundItem[]>(customBackgrounds);
   videoEffectsSettingsRef.current = videoEffectsSettings;
+  audioSettingsRef.current = audioSettings;
   customBackgroundsRef.current = customBackgrounds;
+  const videoFutureVersionRef = useRef(false);
+  const audioFutureVersionRef = useRef(false);
   const [netSyncState, setNetSyncState] = useState<NetworkPolicySyncState>({
     policy: null,
     corruptInfo: null,
@@ -830,6 +867,7 @@ export const App: React.FC = () => {
     mediaCtrlRef.current = new CallMediaController({
       onStreamChange: setLocalCameraStream,
       onMuteChange: ({ audioMuted: a, videoMuted: v }) => {
+        micProcessorRef.current?.setMuted(a);
         setAudioMuted(a);
         setVideoMuted(v);
         clientRef.current?.syncRawCameraTransmitMute(v);
@@ -900,11 +938,41 @@ export const App: React.FC = () => {
       },
       transformOutboundStream: async (rawStream) => {
         clientRef.current?.registerRawCameraStream(rawStream);
+        const audioMutedNow = Boolean(mediaCtrlRef.current?.isAudioMuted);
+        const videoMutedNow = Boolean(mediaCtrlRef.current?.isVideoMuted);
+        // A-01 (v0.8.1): Always configure effective mic BEFORE composing outbound tracks (even when video effects are OFF!)
+        if (!micProcessorRef.current) {
+          micProcessorRef.current = new MicAudioProcessor({
+            onStatusChange: (st) => setAudioRuntimeStatus(st),
+          });
+        }
+        const micRes = await micProcessorRef.current.configure(
+          rawStream,
+          audioSettingsRef.current.noiseSuppressionMode,
+          { isMuted: audioMutedNow }
+        );
+        effectiveMicTrackRef.current = micRes.effectiveTrack;
+        effectiveMicStreamRef.current =
+          micRes.effectiveTrack && typeof MediaStream !== "undefined"
+            ? new MediaStream([micRes.effectiveTrack])
+            : null;
+        setAudioRuntimeStatus(micRes.status);
+        effectsEngineRef.current?.setEffectiveMicTrack(micRes.effectiveTrack);
+
         const curSettings = videoEffectsSettingsRef.current;
         const active = isEffectActive(curSettings);
         clientRef.current?.setCameraEffectsRequired(active);
         if (!active) {
-          return rawStream;
+          const composedAudio = composeEffectiveCameraStream({
+            rawStream,
+            effectiveVideoStream: null,
+            effectiveMicTrack: micRes.effectiveTrack,
+            videoProcessingRequired: false,
+            backgroundPrivacyRequired: false,
+            videoMuted: videoMutedNow,
+            audioMuted: audioMutedNow,
+          });
+          return composedAudio.stream ?? rawStream;
         }
         const mySeq = ++effectsApplySeqRef.current;
         const eng = effectsEngineRef.current;
@@ -917,12 +985,16 @@ export const App: React.FC = () => {
         if (effectsApplySeqRef.current === mySeq) {
           setProcessedCameraStream(processed);
         }
-        const safe = resolveSafeOutboundCameraStream({
+        const composed = composeEffectiveCameraStream({
           rawStream,
-          processedStream: processed,
-          effectsActive: true,
+          effectiveVideoStream: processed,
+          effectiveMicTrack: micRes.effectiveTrack,
+          videoProcessingRequired: true,
+          backgroundPrivacyRequired: needsBackgroundPrivacy(curSettings),
+          videoMuted: videoMutedNow,
+          audioMuted: audioMutedNow,
         });
-        return safe ?? new MediaStream(rawStream.getAudioTracks());
+        return composed.stream ?? new MediaStream(micRes.effectiveTrack ? [micRes.effectiveTrack] : rawStream.getAudioTracks().slice(0, 1));
       },
       onError: (err) =>
         setError(
@@ -930,6 +1002,8 @@ export const App: React.FC = () => {
             ? translate(detectInitialLocale(), "deviceAcquireTimeoutError")
             : err.message
         ),
+    }, {
+      getNoiseSuppressionMode: () => audioSettingsRef.current.noiseSuppressionMode,
     });
   }
 
@@ -1019,9 +1093,12 @@ export const App: React.FC = () => {
     });
   }, [inCall, activeShare]);
 
-  // P2-05 (v0.7.14): Release remaining detached recording composite sources ONLY on full App unmount
+  // P2-05 (v0.7.14) & A-01 (v0.8.0): Release remaining composite sources & mic DSP graph on full App unmount
   useEffect(() => {
     return () => {
+      micProcessorRef.current?.dispose();
+      micProcessorRef.current = null;
+      effectiveMicTrackRef.current = null;
       for (const comp of deferredCompositeSourcesRef.current.values()) {
         comp.dispose();
       }
@@ -1042,6 +1119,9 @@ export const App: React.FC = () => {
     effectsApplySeqRef.current += 1;
     effectsEngineRef.current?.stop();
     setProcessedCameraStream(null);
+    micProcessorRef.current?.stop();
+    effectiveMicTrackRef.current = null;
+    effectiveMicStreamRef.current = null;
     mediaCtrlRef.current?.leaveCall();
 
     // 2. Detach & finalize recording asynchronously (returns active holdKey so composite tracks stay protected until save finishes!)
@@ -1150,6 +1230,7 @@ export const App: React.FC = () => {
         video_effects: videoEffectsSettingsRef.current.rememberSettings
           ? videoEffectsSettingsRef.current
           : { ...createDefaultVideoEffectsSettings(), rememberSettings: false },
+        audio_processing: audioSettingsRef.current,
       });
     },
     [
@@ -1474,7 +1555,20 @@ export const App: React.FC = () => {
       if (saved.preferred_audio_device_id) setSelectedMicId(saved.preferred_audio_device_id);
       if (saved.preferred_speaker_device_id) setSelectedSpeakerId(saved.preferred_speaker_device_id);
 
+      const loadedAudio = loadAudioProcessingSettings(saved.audio_processing);
+      if (loadedAudio.status === "future_version") {
+        audioFutureVersionRef.current = true;
+      } else {
+        audioSettingsRef.current = loadedAudio.settings;
+        setAudioSettings(loadedAudio.settings);
+      }
+      if (detachedLoadFailedRef.current) {
+        setNotice(translate(detectInitialLocale(), "collabOverflowLoadFailedNotice"));
+      }
       const loadedEffects = loadVideoEffectsSettings(saved.video_effects);
+      if (loadedEffects.futureVersionDetected) {
+        videoFutureVersionRef.current = true;
+      }
       if (loadedEffects.corrupted) {
         setJoinMutedVideo(true);
         setVideoMuted(true);
@@ -1713,20 +1807,23 @@ export const App: React.FC = () => {
         isPreview: false,
         privacyPausedLabel: t("effectsFailClosedTitle"),
         callbacks: {
+          onTelemetry: (tm) => setEffectsTelemetry(tm),
           onFailure: (info) => {
             setEffectsFailure(info);
-            // P1-01 (v0.5.4): If processed stream is unavailable on failure while in call,
-            // immediately push an audio-only safe stream so raw camera pixels NEVER leak!
             const eng = effectsEngineRef.current;
             const raw = mediaCtrlRef.current?.stream ?? null;
-            const safeStream = resolveSafeOutboundCameraStream({
+            const composed = composeEffectiveCameraStream({
               rawStream: raw,
-              processedStream: eng?.processedStream ?? null,
-              effectsActive: isEffectActive(videoEffectsSettingsRef.current),
+              effectiveVideoStream: eng?.processedStream ?? null,
+              effectiveMicTrack: effectiveMicTrackRef.current,
+              videoProcessingRequired: isEffectActive(videoEffectsSettingsRef.current),
+              backgroundPrivacyRequired: needsBackgroundPrivacy(videoEffectsSettingsRef.current),
+              videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
+              audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
             });
             setProcessedCameraStream(eng?.processedStream ?? null);
-            if (clientRef.current && safeStream) {
-              void clientRef.current.replaceLocalStreamTracks("camera", safeStream);
+            if (clientRef.current && composed.stream) {
+              void clientRef.current.replaceLocalStreamTracks("camera", composed.stream);
             }
           },
         },
@@ -1787,13 +1884,17 @@ export const App: React.FC = () => {
           setEffectsFailure(null);
         }
         if (inCall && clientRef.current) {
-          const safeOutbound = resolveSafeOutboundCameraStream({
+          const composed = composeEffectiveCameraStream({
             rawStream: localCameraStream,
-            processedStream: processed,
-            effectsActive: true,
+            effectiveVideoStream: processed,
+            effectiveMicTrack: effectiveMicTrackRef.current,
+            videoProcessingRequired: true,
+            backgroundPrivacyRequired: needsBackgroundPrivacy(videoEffectsSettingsRef.current),
+            videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
+            audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
           });
-          if (safeOutbound) {
-            await clientRef.current.replaceLocalStreamTracks("camera", safeOutbound);
+          if (composed.stream) {
+            await clientRef.current.replaceLocalStreamTracks("camera", composed.stream);
           }
         }
       });
@@ -1852,10 +1953,7 @@ export const App: React.FC = () => {
   }, [videoEffectsSettings, customBackgrounds, t]);
 
   const handleApplyVideoEffects = async (next: VideoEffectsSettings) => {
-    const normalized: VideoEffectsSettings = {
-      ...next,
-      chromaKey: { ...next.chromaKey },
-    };
+    const normalized = cloneVideoEffectsSettings(next);
 
     // P2-02 (v0.5.4): Prevent toggling none <-> active while recording camera stream
     if (
@@ -1874,7 +1972,7 @@ export const App: React.FC = () => {
     videoEffectsSettingsRef.current = normalized;
     setVideoEffectsSettings(normalized);
     setEffectsFailure(null);
-    saveVideoEffectsSettingsLocal(normalized);
+    saveVideoEffectsSettingsLocal(normalized, { preserveFutureVersion: videoFutureVersionRef.current });
     persistCurrentSettings();
 
     const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
@@ -1910,7 +2008,16 @@ export const App: React.FC = () => {
       effectsEngineRef.current?.stop();
       setProcessedCameraStream(null);
       if (inCall && clientRef.current && raw && !willBeActive) {
-        await clientRef.current.replaceLocalStreamTracks("camera", raw);
+        const composed = composeEffectiveCameraStream({
+          rawStream: raw,
+          effectiveVideoStream: null,
+          effectiveMicTrack: effectiveMicTrackRef.current,
+          videoProcessingRequired: false,
+          backgroundPrivacyRequired: false,
+          videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
+          audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
+        });
+        await clientRef.current.replaceLocalStreamTracks("camera", composed.stream ?? raw);
       }
       return;
     }
@@ -1930,13 +2037,117 @@ export const App: React.FC = () => {
     setProcessedCameraStream(processed);
 
     if (inCall && clientRef.current) {
-      const safeOutbound = resolveSafeOutboundCameraStream({
+      const composed = composeEffectiveCameraStream({
         rawStream: raw,
-        processedStream: processed,
-        effectsActive: true,
+        effectiveVideoStream: processed,
+        effectiveMicTrack: effectiveMicTrackRef.current,
+        videoProcessingRequired: true,
+        backgroundPrivacyRequired: needsBackgroundPrivacy(normalized),
+        videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
+        audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
       });
-      if (safeOutbound) {
-        await clientRef.current.replaceLocalStreamTracks("camera", safeOutbound);
+      if (composed.stream) {
+        await clientRef.current.replaceLocalStreamTracks("camera", composed.stream);
+      }
+    }
+  };
+
+  const ensureMicProcessor = useCallback((): MicAudioProcessor => {
+    if (!micProcessorRef.current) {
+      micProcessorRef.current = new MicAudioProcessor({
+        onStatusChange: (st) => setAudioRuntimeStatus(st),
+      });
+    }
+    return micProcessorRef.current;
+  }, []);
+
+  // A-01 (v0.8.1): Reconfigure MicAudioProcessor ONLY when raw stream or noiseSuppressionMode changes
+  // (NEVER tear down AudioContext/Worklet on mute/unmute or camera toggle!)
+  useEffect(() => {
+    let cancelled = false;
+    const proc = ensureMicProcessor();
+    const micMutedNow = Boolean(mediaCtrlRef.current?.isAudioMuted);
+    const prevEffectiveTrack = effectiveMicTrackRef.current;
+    void proc
+      .configure(localCameraStream, audioSettings.noiseSuppressionMode, { isMuted: micMutedNow })
+      .then(({ effectiveTrack, status }) => {
+        if (cancelled) return;
+        effectiveMicTrackRef.current = effectiveTrack;
+        effectiveMicStreamRef.current =
+          effectiveTrack && typeof MediaStream !== "undefined"
+            ? new MediaStream([effectiveTrack])
+            : null;
+        setAudioRuntimeStatus(status);
+        effectsEngineRef.current?.setEffectiveMicTrack(effectiveTrack);
+        if (
+          inCall &&
+          clientRef.current &&
+          localCameraStream &&
+          effectiveTrack &&
+          effectiveTrack !== prevEffectiveTrack &&
+          !isEffectActive(videoEffectsSettingsRef.current)
+        ) {
+          const composed = composeEffectiveCameraStream({
+            rawStream: localCameraStream,
+            effectiveVideoStream: null,
+            effectiveMicTrack: effectiveTrack,
+            videoProcessingRequired: false,
+            backgroundPrivacyRequired: false,
+            videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
+            audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
+          });
+          if (composed.stream) {
+            void clientRef.current.replaceLocalStreamTracks("camera", composed.stream);
+          }
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [localCameraStream, audioSettings.noiseSuppressionMode, inCall, ensureMicProcessor]);
+
+  // Synchronous mute propagation into MicAudioProcessor (zero AudioContext rebuild)
+  useEffect(() => {
+    const micMutedNow = inCall ? audioMuted : joinMutedAudio;
+    micProcessorRef.current?.setMuted(micMutedNow);
+  }, [inCall, audioMuted, joinMutedAudio]);
+
+  const handleApplyAudioSettings = async (nextAudio: AudioProcessingSettings) => {
+    const clean: AudioProcessingSettings = {
+      schemaVersion: 1,
+      noiseSuppressionMode: nextAudio.noiseSuppressionMode,
+    };
+    audioSettingsRef.current = clean;
+    setAudioSettings(clean);
+    saveAudioProcessingSettingsLocal(clean, { preserveFutureVersion: audioFutureVersionRef.current });
+    persistCurrentSettings();
+
+    const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
+    const micMuted = inCall ? audioMuted : joinMutedAudio;
+    const proc = ensureMicProcessor();
+    const { effectiveTrack, status } = await proc.configure(raw, clean.noiseSuppressionMode, {
+      isMuted: micMuted,
+    });
+    effectiveMicTrackRef.current = effectiveTrack;
+    effectiveMicStreamRef.current =
+      effectiveTrack && typeof MediaStream !== "undefined"
+        ? new MediaStream([effectiveTrack])
+        : null;
+    setAudioRuntimeStatus(status);
+    effectsEngineRef.current?.setEffectiveMicTrack(effectiveTrack);
+
+    if (inCall && clientRef.current && raw) {
+      const composed = composeEffectiveCameraStream({
+        rawStream: raw,
+        effectiveVideoStream: effectsEngineRef.current?.processedStream ?? processedCameraStream,
+        effectiveMicTrack: effectiveTrack,
+        videoProcessingRequired: isEffectActive(videoEffectsSettingsRef.current),
+        backgroundPrivacyRequired: needsBackgroundPrivacy(videoEffectsSettingsRef.current),
+        videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
+        audioMuted: micMuted,
+      });
+      if (composed.stream) {
+        await clientRef.current.replaceLocalStreamTracks("camera", composed.stream);
       }
     }
   };
@@ -1948,6 +2159,14 @@ export const App: React.FC = () => {
 
   const handleFallbackToRawVideo = async () => {
     if (!window.confirm(t("effectsFailClosedRawConfirm"))) return;
+    const code = effectsFailure?.code;
+    if (code === "CANVAS_UNSUPPORTED" || code === "GPU_CONTEXT_LOST" || code === "ENGINE_ERROR") {
+      await handleApplyVideoEffects({
+        ...createDefaultVideoEffectsSettings(),
+        rememberSettings: videoEffectsSettingsRef.current.rememberSettings,
+      });
+      return;
+    }
     await handleApplyVideoEffects({ ...videoEffectsSettingsRef.current, effect: "none" });
   };
 
@@ -2059,10 +2278,31 @@ export const App: React.FC = () => {
         return;
       }
 
+      let joinEffectiveMicTrack = effectiveMicTrackRef.current;
+      if (camStream) {
+        const micProc = ensureMicProcessor();
+        const micRes = await micProc.configure(
+          camStream,
+          audioSettingsRef.current.noiseSuppressionMode,
+          { isMuted: initialMuteAudio }
+        );
+        if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
+          return;
+        }
+        joinEffectiveMicTrack = micRes.effectiveTrack;
+        effectiveMicTrackRef.current = joinEffectiveMicTrack;
+        effectiveMicStreamRef.current =
+          joinEffectiveMicTrack && typeof MediaStream !== "undefined"
+            ? new MediaStream([joinEffectiveMicTrack])
+            : null;
+        setAudioRuntimeStatus(micRes.status);
+      }
+
       let outboundJoinStream: MediaStream | null = camStream;
       if (camStream && !initialMuteVideo && isEffectActive(videoEffectsSettingsRef.current)) {
         const myJoinEffectsSeq = ++effectsApplySeqRef.current;
         const eng = ensureProductionEffectsEngine();
+        eng.setEffectiveMicTrack(joinEffectiveMicTrack);
         const processed = await eng.configure(
           camStream,
           videoEffectsSettingsRef.current,
@@ -2071,11 +2311,25 @@ export const App: React.FC = () => {
         if (effectsApplySeqRef.current === myJoinEffectsSeq) {
           setProcessedCameraStream(processed);
         }
-        outboundJoinStream = resolveSafeOutboundCameraStream({
+        outboundJoinStream = composeEffectiveCameraStream({
           rawStream: camStream,
-          processedStream: processed,
-          effectsActive: true,
-        });
+          effectiveVideoStream: processed,
+          effectiveMicTrack: joinEffectiveMicTrack,
+          videoProcessingRequired: true,
+          backgroundPrivacyRequired: needsBackgroundPrivacy(videoEffectsSettingsRef.current),
+          videoMuted: initialMuteVideo,
+          audioMuted: initialMuteAudio,
+        }).stream;
+      } else if (camStream) {
+        outboundJoinStream = composeEffectiveCameraStream({
+          rawStream: camStream,
+          effectiveVideoStream: null,
+          effectiveMicTrack: joinEffectiveMicTrack,
+          videoProcessingRequired: false,
+          backgroundPrivacyRequired: false,
+          videoMuted: initialMuteVideo,
+          audioMuted: initialMuteAudio,
+        }).stream;
       }
 
       createFileTransferController(joinEpoch);
@@ -2169,6 +2423,7 @@ export const App: React.FC = () => {
             }
           },
           onForceMuteAudio: () => {
+            micProcessorRef.current?.setMuted(true);
             mediaCtrlRef.current?.setAudioMuted(true);
             setNotice(translate(detectInitialLocale(), "selfUnmuteRestrictedNotice"));
           },
@@ -2806,7 +3061,9 @@ export const App: React.FC = () => {
       setNotice(t("selfUnmuteRestrictedNotice"));
       return;
     }
-    ctrl.setAudioMuted(!ctrl.isAudioMuted);
+    const nextMuted = !ctrl.isAudioMuted;
+    micProcessorRef.current?.setMuted(nextMuted);
+    ctrl.setAudioMuted(nextMuted);
   };
 
   const toggleVideo = () => {
@@ -2928,7 +3185,7 @@ export const App: React.FC = () => {
         peerId: localId,
         displayName: `${displayName} ${t("youSuffix")}`,
         videoStream: effectiveLocalCameraStream,
-        audioStream: localCameraStream,
+        audioStream: effectiveMicStreamRef.current ?? localCameraStream,
         videoMuted,
         audioMuted,
         isActiveSpeaker: activeSpeakerState.activeSpeakerPeerId === localId,
@@ -3121,9 +3378,19 @@ export const App: React.FC = () => {
       } else {
         sourceKind = shareStream ? "screen" : "camera";
         const cameraRecStream = isEffectActive(videoEffectsSettingsRef.current)
-          ? (effectsEngineRef.current?.createRecordingStreamSnapshot(localCameraStream) ??
-              effectiveLocalCameraStream)
-          : effectiveLocalCameraStream;
+          ? (effectsEngineRef.current?.createRecordingStreamSnapshot(
+              localCameraStream,
+              effectiveMicTrackRef.current
+            ) ?? effectiveLocalCameraStream)
+          : (composeEffectiveCameraStream({
+              rawStream: localCameraStream,
+              effectiveVideoStream: effectiveLocalCameraStream,
+              effectiveMicTrack: effectiveMicTrackRef.current,
+              videoProcessingRequired: false,
+              backgroundPrivacyRequired: false,
+              videoMuted,
+              audioMuted,
+            }).stream ?? effectiveLocalCameraStream);
         targetStream = shareStream ?? cameraRecStream;
         recOptions = recSelectedMime ? { preferredMimeType: recSelectedMime } : undefined;
       }
@@ -3918,14 +4185,20 @@ export const App: React.FC = () => {
           open={effectsModalOpen}
           inCall={false}
           rawCameraStream={localCameraStream}
+          effectiveMicTrack={effectiveMicTrackRef.current}
           cameraOff={joinMutedVideo}
+          micLevel={micLevel}
           appliedSettings={videoEffectsSettings}
+          appliedAudioSettings={audioSettings}
+          audioRuntimeStatus={audioRuntimeStatus}
+          effectsTelemetry={effectsTelemetry}
           activeBackgroundId={activeAppliedBackgroundId}
           isRecordingCamera={false}
           customBackgrounds={customBackgrounds}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
           onApply={handleApplyVideoEffects}
+          onApplyAudio={handleApplyAudioSettings}
           onAddBackgroundFiles={handleAddBackgroundFiles}
           onRenameBackground={handleRenameBackground}
           onDeleteBackgrounds={handleDeleteBackgrounds}
@@ -5199,14 +5472,20 @@ export const App: React.FC = () => {
         open={effectsModalOpen}
         inCall={true}
         rawCameraStream={localCameraStream}
+        effectiveMicTrack={effectiveMicTrackRef.current}
         cameraOff={videoMuted}
+        micLevel={micLevel}
         appliedSettings={videoEffectsSettings}
+        appliedAudioSettings={audioSettings}
+        audioRuntimeStatus={audioRuntimeStatus}
+        effectsTelemetry={effectsTelemetry}
         activeBackgroundId={activeAppliedBackgroundId}
         isRecordingCamera={isRecordingCamera}
         customBackgrounds={customBackgrounds}
         t={t}
         onClose={() => setEffectsModalOpen(false)}
         onApply={handleApplyVideoEffects}
+        onApplyAudio={handleApplyAudioSettings}
         onAddBackgroundFiles={handleAddBackgroundFiles}
         onRenameBackground={handleRenameBackground}
         onDeleteBackgrounds={handleDeleteBackgrounds}

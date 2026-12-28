@@ -1,10 +1,24 @@
+import { AutoFramer } from "./AutoFramer";
 import { BackgroundSegmenter, type SegmentationBackend } from "./BackgroundSegmenter";
 import { findBuiltinBackground } from "./builtinBackgrounds";
-import { sampleChromaColorFromRgba } from "./ChromaKey";
+import { sampleChromaColorFromPreviewRect, sampleChromaColorFromRgba } from "./ChromaKey";
 import { EffectsPerformanceManager } from "./EffectsPerformanceManager";
+import { FaceTracker, type FaceTrackerBackend, type TrackedFaceRegion } from "./FaceTracker";
+import { LowLightEnhancer } from "./LowLightEnhancer";
 import {
+  areVideoEffectsSettingsEqual,
+  cloneVideoEffectsSettings,
   createDefaultVideoEffectsSettings,
+  FULL_FRAME_CROP,
   isEffectActive,
+  needsAppearanceEnhancement,
+  needsAutoFraming,
+  needsBackgroundPrivacy,
+  needsFaceTracker,
+  needsLowLightEnhancement,
+  needsPersonSegmenter,
+  needsVideoProcessing,
+  type CropRectNormalized,
   type CustomBackgroundItem,
   type VideoEffectPostProcessor,
   type VideoEffectsEnginePhase,
@@ -15,7 +29,7 @@ import {
 } from "./types";
 import {
   compositeVideoFrameRgba,
-  downsampleRgba,
+  downsampleRgbaAreaAverage,
   renderPrivacySafeCanvasFrame,
 } from "./VideoCompositor";
 import { VirtualBackgroundCache, type DecodedBackgroundRgba } from "./VirtualBackground";
@@ -25,51 +39,53 @@ const DEFAULT_OUTPUT_HEIGHT = 360;
 const FRAME_TIMEOUT_MS = 4000;
 
 /**
- * P1-01 (v0.5.4): Authoritative Fail-Closed Outbound Stream Resolver.
- * Used across Join, Camera Switch, Camera Unmute, Mid-Call Apply, Recording, and Reconnect.
+ * P1-01 (v0.5.4) / v0.8.0: Authoritative Fail-Closed Outbound Stream Resolver.
+ * Preserves backwards compatibility with existing callers; prefers `effectiveMicTrack` when provided.
  *
  * Rules:
- *  - When `effectsActive === false`: returns `rawStream` normally.
+ *  - When `effectsActive === false`: returns `rawStream` (or composed single-mic stream if `effectiveMicTrack` supplied).
  *  - When `effectsActive === true`:
  *      * If `processedStream` exists and has a live video track -> returns `processedStream`.
- *      * Otherwise (Canvas unsupported, captureStream() failed, model failed before canvas, etc.) ->
- *        NEVER falls back to `rawStream`! Returns an AUDIO-ONLY MediaStream (zero video tracks)
- *        so microphone audio and chat continue without ever leaking raw camera pixels!
+ *      * Otherwise -> NEVER leaks raw video tracks! Returns an audio-only MediaStream (effective mic preferred).
  */
 export function resolveSafeOutboundCameraStream(params: {
   rawStream: MediaStream | null;
   processedStream: MediaStream | null;
   effectsActive: boolean;
+  effectiveMicTrack?: MediaStreamTrack | null;
 }): MediaStream | null {
-  const { rawStream, processedStream, effectsActive } = params;
+  const { rawStream, processedStream, effectsActive, effectiveMicTrack } = params;
   if (!effectsActive) {
-    return rawStream;
+    if (!effectiveMicTrack || typeof MediaStream === "undefined") {
+      return rawStream;
+    }
+    const vTracks = rawStream ? rawStream.getVideoTracks().filter((tr) => tr.readyState === "live") : [];
+    return new MediaStream([...vTracks, effectiveMicTrack]);
   }
 
   const hasLiveProcessedVideo = Boolean(
-    processedStream
-      ?.getVideoTracks()
-      .some((tr) => tr.readyState === "live")
+    processedStream?.getVideoTracks().some((tr) => tr.readyState === "live")
   );
   if (processedStream && hasLiveProcessedVideo) {
     return processedStream;
   }
 
-  // FAIL-CLOSED PRIVACY: strip ALL raw video tracks, retain audio tracks only!
   if (typeof MediaStream === "undefined") {
     return null;
   }
-  const audioTracks = rawStream ? rawStream.getAudioTracks() : [];
-  return new MediaStream(audioTracks);
+  const chosenMic =
+    effectiveMicTrack && effectiveMicTrack.readyState === "live"
+      ? [effectiveMicTrack]
+      : (rawStream ? rawStream.getAudioTracks().slice(0, 1) : []);
+  return new MediaStream(chosenMic);
 }
 
 /**
- * P2-02 (v0.5.4): Determines whether switching between `currentSettings` and `nextSettings`
+ * P2-02 (v0.5.4) / v0.8.0: Determines whether switching between `currentSettings` and `nextSettings`
  * is safe while a local camera recording is active.
- * - Active -> Active (e.g., blur <-> virtual_background <-> chroma_key): SAFE! Updates the SAME
- *   `outCanvas` & `outputVideoTrack` continuously so `MediaRecorder` records the new effect seamlessly.
- * - None -> Active or Active -> None during camera recording: BLOCKED to prevent recording raw
- *   unprocessed video or abruptly killing the active canvas video track.
+ * - Any processed -> processed transition (blur <-> virtual_bg <-> beauty <-> lowLight <-> framing): SAFE!
+ *   Updates the SAME `outCanvas` & `outputVideoTrack` continuously.
+ * - None -> processed or processed -> none during camera recording: BLOCKED to keep MediaRecorder track stable.
  */
 export function isCameraRecordingEffectToggleBlocked(params: {
   isRecordingCamera: boolean;
@@ -79,20 +95,23 @@ export function isCameraRecordingEffectToggleBlocked(params: {
   if (!params.isRecordingCamera) {
     return false;
   }
-  return isEffectActive(params.currentSettings) !== isEffectActive(params.nextSettings);
+  return needsVideoProcessing(params.currentSettings) !== needsVideoProcessing(params.nextSettings);
 }
 
 export interface VideoEffectsEngineCallbacks {
   onPhaseChange?: (phase: VideoEffectsEnginePhase) => void;
   onFailure?: (failure: VideoEffectsFailureInfo) => void;
   onTelemetry?: (telemetry: VideoEffectsTelemetry) => void;
+  onOptionalStageDegraded?: (info: { stage: "appearance" | "face_tracker" | "low_light" | "auto_framing"; reason: string }) => void;
 }
 
 export interface VideoEffectsEngineOptions {
   isPreview?: boolean;
   callbacks?: VideoEffectsEngineCallbacks;
   segmenterBackend?: SegmentationBackend;
+  faceTrackerBackend?: FaceTrackerBackend;
   localModelUrl?: string;
+  localFaceModelUrl?: string;
   localWasmDirUrl?: string;
   initTimeoutMs?: number;
   bgCache?: VirtualBackgroundCache;
@@ -104,12 +123,16 @@ export class VideoEffectsEngine {
   private readonly isPreview: boolean;
   private readonly callbacks: VideoEffectsEngineCallbacks;
   private readonly segmenterBackend?: SegmentationBackend;
+  private readonly faceTrackerBackend?: FaceTrackerBackend;
   private readonly localModelUrl?: string;
+  private readonly localFaceModelUrl?: string;
   private readonly localWasmDirUrl?: string;
   private readonly initTimeoutMs?: number;
   private readonly postProcessors: VideoEffectPostProcessor[];
   private readonly perf: EffectsPerformanceManager;
   private readonly bgCache: VirtualBackgroundCache;
+  private readonly lowLightEnhancer: LowLightEnhancer;
+  private readonly autoFramer: AutoFramer;
 
   private privacyPausedLabel: string;
   private settings: VideoEffectsSettings = createDefaultVideoEffectsSettings();
@@ -118,6 +141,7 @@ export class VideoEffectsEngine {
   private lastFailure: VideoEffectsFailureInfo | null = null;
 
   private rawStream: MediaStream | null = null;
+  private effectiveMicTrackOverride: MediaStreamTrack | null = null;
   private outputStream: MediaStream | null = null;
   private outputVideoTrack: MediaStreamTrack | null = null;
   private sourceVideoEl: HTMLVideoElement | null = null;
@@ -127,13 +151,21 @@ export class VideoEffectsEngine {
   private outCtx: CanvasRenderingContext2D | null = null;
 
   private segmenter: BackgroundSegmenter | null = null;
+  private faceTracker: FaceTracker | null = null;
+  private faceTrackerUnavailableReason: string | null = null;
   private activeBgRgba: DecodedBackgroundRgba | null = null;
   private cachedAiMask: Uint8ClampedArray | null = null;
   private cachedAiMaskW = 0;
   private cachedAiMaskH = 0;
+  private cachedAiMaskAtMs = 0;
+  private cachedFaces: TrackedFaceRegion[] = [];
+  private cachedFacesAtMs = 0;
+  private activeCrop: CropRectNormalized = { ...FULL_FRAME_CROP };
   private lastRawRgba: Uint8ClampedArray | null = null;
   private lastRawW = 0;
   private lastRawH = 0;
+  private lastFrameTimestampMs = 0;
+  private lastSourceTrackId = "";
 
   private frameCounter = 0;
   private processingInFlight = false;
@@ -148,12 +180,16 @@ export class VideoEffectsEngine {
     this.isPreview = Boolean(options.isPreview);
     this.callbacks = options.callbacks ?? {};
     this.segmenterBackend = options.segmenterBackend;
+    this.faceTrackerBackend = options.faceTrackerBackend;
     this.localModelUrl = options.localModelUrl;
+    this.localFaceModelUrl = options.localFaceModelUrl;
     this.localWasmDirUrl = options.localWasmDirUrl;
     this.initTimeoutMs = options.initTimeoutMs;
     this.bgCache = options.bgCache ?? new VirtualBackgroundCache();
     this.postProcessors = [...(options.postProcessors ?? [])];
     this.perf = new EffectsPerformanceManager("auto");
+    this.lowLightEnhancer = new LowLightEnhancer();
+    this.autoFramer = new AutoFramer();
     this.privacyPausedLabel = options.privacyPausedLabel ?? "Camera paused for privacy";
   }
 
@@ -181,6 +217,10 @@ export class VideoEffectsEngine {
     return this.segmenter !== null && this.segmenter.isInitialized;
   }
 
+  public get hasActiveFaceTracker(): boolean {
+    return this.faceTracker !== null && this.faceTracker.isInitialized;
+  }
+
   public get isPausedForCameraOff(): boolean {
     return this.pausedForCameraOff;
   }
@@ -191,6 +231,14 @@ export class VideoEffectsEngine {
 
   public get hasActiveRenderLoop(): boolean {
     return this.loopTimer !== null || this.processingInFlight;
+  }
+
+  public get currentCrop(): CropRectNormalized {
+    return { ...this.activeCrop };
+  }
+
+  public get currentFaceTrackerStatus(): string | null {
+    return this.faceTrackerUnavailableReason;
   }
 
   public get activeBackgroundDebugInfo(): { width: number; height: number; firstPixel: number[] } | null {
@@ -215,6 +263,17 @@ export class VideoEffectsEngine {
     this.customBackgrounds = items;
   }
 
+  /**
+   * v0.8.0: Sets the authoritative effective microphone track (from MicAudioProcessor)
+   * so canvas output & recording snapshots never revert to raw microphone audio!
+   */
+  public setEffectiveMicTrack(track: MediaStreamTrack | null): void {
+    this.effectiveMicTrackOverride = track;
+    if (this.outputStream) {
+      this.syncAudioTracksFrom(this.rawStream);
+    }
+  }
+
   public sampleColorAt(normX: number, normY: number, mirrored = true): string | null {
     if (!this.lastRawRgba || this.lastRawW <= 0 || this.lastRawH <= 0) {
       return null;
@@ -230,10 +289,33 @@ export class VideoEffectsEngine {
   }
 
   /**
-   * P2-03 (v0.5.4): Strictly epoch-guarded async `configure()`.
-   * Every async step writes into local variables FIRST and verifies `this.runEpoch === myEpoch && !this.disposed`
-   * BEFORE mutating shared engine state (`activeBgRgba`, `rawStream`, `phase`, timers).
+   * V-04 (v0.8.0): Inverse-mapped eyedropper handling container aspect/letterbox, mirror flip, and active auto-framing crop!
    */
+  public sampleColorAtPreviewRect(params: {
+    clickNormX: number;
+    clickNormY: number;
+    containerWidth: number;
+    containerHeight: number;
+    mirrored?: boolean;
+    objectFit?: "contain" | "cover";
+  }): string | null {
+    if (!this.lastRawRgba || this.lastRawW <= 0 || this.lastRawH <= 0) {
+      return null;
+    }
+    return sampleChromaColorFromPreviewRect({
+      rgba: this.lastRawRgba,
+      width: this.lastRawW,
+      height: this.lastRawH,
+      clickNormX: params.clickNormX,
+      clickNormY: params.clickNormY,
+      containerWidth: params.containerWidth,
+      containerHeight: params.containerHeight,
+      mirrored: params.mirrored ?? true,
+      crop: this.activeCrop,
+      objectFit: params.objectFit ?? "contain",
+    });
+  }
+
   public async configure(
     rawStream: MediaStream | null,
     nextSettings: VideoEffectsSettings,
@@ -242,12 +324,8 @@ export class VideoEffectsEngine {
     if (this.disposed) return null;
     if (customBackgrounds) this.customBackgrounds = customBackgrounds;
 
-    const normalizedNext: VideoEffectsSettings = {
-      ...nextSettings,
-      chromaKey: { ...nextSettings.chromaKey },
-    };
+    const normalizedNext = cloneVideoEffectsSettings(nextSettings);
 
-    // P2-01 (v0.5.14): NEVER early-return while paused for camera OFF or when render loop is stopped!
     if (
       !this.pausedForCameraOff &&
       this.phase === "active" &&
@@ -257,7 +335,7 @@ export class VideoEffectsEngine {
       this.outputStream !== null &&
       this.outputVideoTrack !== null &&
       this.outputVideoTrack.readyState === "live" &&
-      this.isSameSettings(this.settings, normalizedNext)
+      areVideoEffectsSettingsEqual(this.settings, normalizedNext)
     ) {
       this.syncAudioTracksFrom(rawStream);
       return this.outputStream;
@@ -277,6 +355,18 @@ export class VideoEffectsEngine {
       ?.getVideoTracks()
       .find((t) => t.readyState === "live" && t.enabled);
 
+    // Reset temporal histories when switching camera track or resolution
+    const nextTrackId = liveVideoTrack?.id ?? "";
+    if (nextTrackId !== this.lastSourceTrackId) {
+      this.lastSourceTrackId = nextTrackId;
+      this.segmenter?.resetHistory();
+      this.cachedAiMask = null;
+      this.cachedFaces = [];
+      this.lowLightEnhancer.reset();
+      this.autoFramer.reset();
+      this.activeCrop = { ...FULL_FRAME_CROP };
+    }
+
     if (!isEffectActive(normalizedNext) || !rawStream || !liveVideoTrack) {
       this.stopProcessingResources();
       this.rawStream = rawStream;
@@ -288,10 +378,24 @@ export class VideoEffectsEngine {
     this.lastFailure = null;
     this.setPhase("initializing");
 
-    if (normalizedNext.detectionMode === "chroma_key" && this.segmenter) {
+    // Dispose unused heavy models when disabled
+    if (!needsPersonSegmenter(normalizedNext) && this.segmenter) {
       this.segmenter.dispose();
       this.segmenter = null;
       this.cachedAiMask = null;
+    }
+    if (!needsFaceTracker(normalizedNext) && this.faceTracker) {
+      this.faceTracker.dispose();
+      this.faceTracker = null;
+      this.cachedFaces = [];
+      this.faceTrackerUnavailableReason = null;
+    }
+    if (!needsAutoFraming(normalizedNext)) {
+      this.autoFramer.reset();
+      this.activeCrop = { ...FULL_FRAME_CROP };
+    }
+    if (!needsLowLightEnhancement(normalizedNext)) {
+      this.lowLightEnhancer.reset();
     }
 
     const trackSettings =
@@ -313,7 +417,7 @@ export class VideoEffectsEngine {
       return null;
     }
 
-    if (this.outCtx && this.outCanvas) {
+    if (needsBackgroundPrivacy(normalizedNext) && this.outCtx && this.outCanvas) {
       renderPrivacySafeCanvasFrame(
         this.outCtx,
         this.outCanvas.width,
@@ -327,15 +431,20 @@ export class VideoEffectsEngine {
       await this.attachSourceVideo(rawStream);
     } catch (err) {
       if (this.runEpoch !== myEpoch || this.disposed) return null;
-      this.enterFailedClosed(
-        "ENGINE_ERROR",
-        `Failed to read camera video stream: ${err instanceof Error ? err.message : String(err)}`
-      );
-      return this.outputStream;
+      if (needsBackgroundPrivacy(normalizedNext)) {
+        this.enterFailedClosed(
+          "ENGINE_ERROR",
+          `Failed to read camera video stream: ${err instanceof Error ? err.message : String(err)}`
+        );
+        return this.outputStream;
+      }
+      this.setPhase("idle");
+      return null;
     }
     if (this.runEpoch !== myEpoch || this.disposed) return null;
 
-    if (normalizedNext.detectionMode === "ai") {
+    // 1. Person segmenter (REQUIRED only when background blur/virtual_background + AI mode is active!)
+    if (needsPersonSegmenter(normalizedNext)) {
       try {
         if (!this.segmenter) {
           this.segmenter = new BackgroundSegmenter({
@@ -363,7 +472,36 @@ export class VideoEffectsEngine {
     }
     if (this.runEpoch !== myEpoch || this.disposed) return null;
 
-    // P2-03 (v0.5.4): Load into local variable FIRST; commit ONLY if myEpoch is still current!
+    // 2. Shared FaceTracker (OPTIONAL failure isolation — failure NEVER drops background privacy!)
+    if (needsFaceTracker(normalizedNext)) {
+      try {
+        if (!this.faceTracker) {
+          this.faceTracker = new FaceTracker({
+            backend: this.faceTrackerBackend,
+            modelAssetPath: this.localFaceModelUrl,
+            wasmDirUrl: this.localWasmDirUrl,
+          });
+        }
+        await this.faceTracker.ensureInitialized(myInitAbort.signal);
+        this.faceTrackerUnavailableReason = null;
+      } catch (err) {
+        if (this.runEpoch !== myEpoch || this.disposed || myInitAbort.signal.aborted) {
+          return null;
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        this.faceTrackerUnavailableReason = reason;
+        this.faceTracker?.dispose();
+        this.faceTracker = null;
+        this.cachedFaces = [];
+        this.callbacks.onOptionalStageDegraded?.({
+          stage: "face_tracker",
+          reason,
+        });
+      }
+    }
+    if (this.runEpoch !== myEpoch || this.disposed) return null;
+
+    // 3. Virtual background image
     let nextBgRgba: DecodedBackgroundRgba | null = null;
     if (normalizedNext.effect === "virtual_background") {
       const bgUrl = this.resolveBackgroundUrl(normalizedNext.backgroundId);
@@ -409,15 +547,20 @@ export class VideoEffectsEngine {
     return this.outputStream;
   }
 
+  private getDesiredAudioTracks(rawStream: MediaStream | null): MediaStreamTrack[] {
+    if (this.effectiveMicTrackOverride && this.effectiveMicTrackOverride.readyState === "live") {
+      return [this.effectiveMicTrackOverride];
+    }
+    return rawStream ? rawStream.getAudioTracks().slice(0, 1) : [];
+  }
+
   /**
-   * P2-03 (v0.5.8): Diff-only audio track synchronization.
-   * Performs ZERO `removeTrack` / `addTrack` calls when the audio track list is unchanged,
-   * preventing `MediaRecorder` `InvalidModificationError` during mid-recording effect switches.
+   * P2-03 (v0.5.8) / v0.8.0: Diff-only audio track sync using AT MOST ONE effective mic track.
    */
   public syncAudioTracksFrom(rawStream: MediaStream | null): void {
     if (!this.outputStream) return;
     const current = this.outputStream.getAudioTracks();
-    const desired = rawStream ? rawStream.getAudioTracks() : [];
+    const desired = this.getDesiredAudioTracks(rawStream);
 
     if (
       current.length === desired.length &&
@@ -441,12 +584,13 @@ export class VideoEffectsEngine {
   }
 
   /**
-   * P2-03 (v0.5.8): Creates a dedicated MediaStream for MediaRecorder separated from the WebRTC
-   * outbound `outputStream`. Shares the continuous `outputVideoTrack` (so background/blur/chroma
-   * updates appear seamlessly in the recording) while isolating MediaRecorder from any future
-   * `addTrack`/`removeTrack` mutations on the outbound stream.
+   * P2-03 (v0.5.8) / v0.8.0: Dedicated MediaRecorder snapshot sharing `outputVideoTrack`
+   * and using the single authoritative effective microphone track (never duplicating raw + processed!).
    */
-  public createRecordingStreamSnapshot(rawStream: MediaStream | null): MediaStream | null {
+  public createRecordingStreamSnapshot(
+    rawStream: MediaStream | null,
+    effectiveMicTrack?: MediaStreamTrack | null
+  ): MediaStream | null {
     if (
       !this.outputVideoTrack ||
       this.outputVideoTrack.readyState !== "live" ||
@@ -454,9 +598,10 @@ export class VideoEffectsEngine {
     ) {
       return this.outputStream;
     }
-    const audioTracks = rawStream
-      ? rawStream.getAudioTracks()
-      : (this.outputStream?.getAudioTracks() ?? []);
+    const audioTracks =
+      effectiveMicTrack && effectiveMicTrack.readyState === "live"
+        ? [effectiveMicTrack]
+        : this.getDesiredAudioTracks(rawStream);
     return new MediaStream([this.outputVideoTrack, ...audioTracks]);
   }
 
@@ -478,17 +623,24 @@ export class VideoEffectsEngine {
     const snapBgRgba = overrideBackgroundRgba ?? this.activeBgRgba?.rgba ?? null;
     if (!isEffectActive(snapSettings)) return rgba;
 
-    const t0 = performance.now();
+    const nowMs = performance.now();
+    const frameDeltaMs = this.lastFrameTimestampMs > 0 ? Math.max(1, nowMs - this.lastFrameTimestampMs) : 33;
+    this.lastFrameTimestampMs = nowMs;
+
     this.lastRawRgba = rgba;
     this.lastRawW = width;
     this.lastRawH = height;
 
+    const profile = this.perf.profile;
     let aiMask: Uint8ClampedArray | null = null;
     let aiMaskW = 0;
     let aiMaskH = 0;
-    let inferMs = 0;
+    let personInferMs = 0;
+    let faceInferMs = 0;
 
-    if (snapSettings.detectionMode === "ai") {
+    // 1. Person segmentation (only when background privacy + AI mode enabled)
+    if (needsPersonSegmenter(snapSettings)) {
+      const tSeg0 = performance.now();
       if (!this.segmenter) {
         this.segmenter = new BackgroundSegmenter({
           backend: this.segmenterBackend,
@@ -496,7 +648,6 @@ export class VideoEffectsEngine {
           localWasmDirUrl: this.localWasmDirUrl,
         });
       }
-      const profile = this.perf.profile;
       const shouldRunInference =
         !this.cachedAiMask ||
         this.cachedAiMaskW !== profile.maskWidth ||
@@ -504,25 +655,66 @@ export class VideoEffectsEngine {
         this.frameCounter % profile.frameSkip === 0;
 
       if (shouldRunInference) {
-        const small = downsampleRgba(rgba, width, height, profile.maskWidth, profile.maskHeight);
+        const small = downsampleRgbaAreaAverage(rgba, width, height, profile.maskWidth, profile.maskHeight);
         const mask = await this.withTimeout(
-          this.segmenter.segmentFrame(small, profile.maskWidth, profile.maskHeight),
+          this.segmenter.segmentFrame(small, profile.maskWidth, profile.maskHeight, {
+            temporalAlpha: profile.temporalAlpha,
+            frameDeltaMs,
+          }),
           FRAME_TIMEOUT_MS
         );
-        // P2-03 (v0.5.4): Discard stale AI mask if engine epoch changed while inferring!
         if (this.disposed || this.runEpoch !== activeEpoch) {
           return rgba;
         }
         this.cachedAiMask = mask;
         this.cachedAiMaskW = profile.maskWidth;
         this.cachedAiMaskH = profile.maskHeight;
+        this.cachedAiMaskAtMs = performance.now();
       }
       aiMask = this.cachedAiMask;
       aiMaskW = this.cachedAiMaskW;
       aiMaskH = this.cachedAiMaskH;
-      inferMs = performance.now() - t0;
+      personInferMs = performance.now() - tSeg0;
     }
 
+    // 2. Shared FaceTracker detection on UN-CROPPED raw frame (single inference shared by V-02 & V-04!)
+    if (needsFaceTracker(snapSettings) && this.faceTracker?.isInitialized) {
+      const tFace0 = performance.now();
+      try {
+        if (this.frameCounter % profile.beautyInterval === 0 || this.cachedFacesAtMs === 0) {
+          this.cachedFaces = this.faceTracker.detectFaces(rgba, width, height);
+          this.cachedFacesAtMs = performance.now();
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        this.cachedFaces = [];
+        this.faceTrackerUnavailableReason = reason;
+        this.callbacks.onOptionalStageDegraded?.({ stage: "face_tracker", reason });
+      }
+      faceInferMs = performance.now() - tFace0;
+    }
+
+    // 3. Auto-framing crop update (always safe full-frame fallback when off or failed)
+    let crop: CropRectNormalized = FULL_FRAME_CROP;
+    if (needsAutoFraming(snapSettings)) {
+      try {
+        crop = this.autoFramer.update({
+          faces: this.cachedFaces,
+          settings: snapSettings.autoFraming,
+          nowMs: Date.now(),
+        });
+      } catch (err) {
+        crop = FULL_FRAME_CROP;
+        this.autoFramer.reset();
+        this.callbacks.onOptionalStageDegraded?.({
+          stage: "auto_framing",
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    this.activeCrop = { ...crop };
+
+    // 4. Composite frame using ordered V-01/V-02/V-03/V-04 pipeline
     const tc0 = performance.now();
     const out = compositeVideoFrameRgba({
       foregroundRgba: rgba,
@@ -533,46 +725,47 @@ export class VideoEffectsEngine {
       aiMaskWidth: aiMaskW,
       aiMaskHeight: aiMaskH,
       backgroundRgba: snapBgRgba,
+      faces: this.cachedFaces,
+      lowLightEnhancer: needsLowLightEnhancement(snapSettings) ? this.lowLightEnhancer : null,
+      crop,
+      edgeRefineRadius: profile.edgeRefineRadius,
+      applyAppearanceThisFrame:
+        needsAppearanceEnhancement(snapSettings) && this.cachedFaces.length > 0,
       postProcessors: this.postProcessors,
     });
     const compMs = performance.now() - tc0;
     if (!this.disposed && this.runEpoch === activeEpoch) {
       this.frameCounter += 1;
-      this.perf.recordFrameTiming(inferMs, compMs);
+      this.perf.recordStageTimings({
+        personInferMs: Math.round(personInferMs * 10) / 10,
+        faceInferMs: Math.round(faceInferMs * 10) / 10,
+        compositeMs: Math.round(compMs * 10) / 10,
+      });
+      this.perf.recordFrameTiming(personInferMs + faceInferMs, compMs);
     }
     return out;
   }
 
-  /**
-   * P2-02 (v0.5.11): Pauses camera reading & AI inference during a camera-OFF toggle while
-   * keeping `outCanvas` and `outputVideoTrack` ALIVE (painting a safe dark "Camera Off" frame)
-   * so an active MediaRecorder continues smoothly and resumes processed video on the EXACT SAME
-   * track when the camera is turned back ON!
-   */
-  /**
-   * P2-03 (v0.5.16): Updates pending background/blur/chroma-key settings while paused for
-   * camera OFF during an active camera recording, WITHOUT stopping `outputVideoTrack` or
-   * interrupting the keepalive "Camera Off" frame. The updated settings take effect immediately
-   * when the camera is turned back ON and `configure()` resumes the render loop.
-   */
   public updatePendingSettingsWhilePaused(
     nextSettings: VideoEffectsSettings,
     customBackgrounds?: ReadonlyArray<CustomBackgroundItem>
   ): void {
     if (this.disposed) return;
-    const normalized: VideoEffectsSettings = {
-      ...nextSettings,
-      chromaKey: { ...nextSettings.chromaKey },
-    };
+    const normalized = cloneVideoEffectsSettings(nextSettings);
     this.settings = normalized;
     this.perf.setQualityMode(normalized.quality);
     if (customBackgrounds) {
       this.customBackgrounds = customBackgrounds;
     }
-    if (normalized.detectionMode === "chroma_key" && this.segmenter) {
+    if (!needsPersonSegmenter(normalized) && this.segmenter) {
       this.segmenter.dispose();
       this.segmenter = null;
       this.cachedAiMask = null;
+    }
+    if (!needsFaceTracker(normalized) && this.faceTracker) {
+      this.faceTracker.dispose();
+      this.faceTracker = null;
+      this.cachedFaces = [];
     }
   }
 
@@ -587,6 +780,9 @@ export class VideoEffectsEngine {
     }
     this.processingInFlight = false;
     this.clearPauseKeepalive();
+    this.cachedAiMask = null;
+    this.cachedFaces = [];
+    this.lastRawRgba = null;
 
     if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
       this.pausedForCameraOff = false;
@@ -594,7 +790,6 @@ export class VideoEffectsEngine {
       return null;
     }
 
-    // P2-01 (v0.5.14): Explicitly transition to "paused" so configure() NEVER skips resuming!
     this.pausedForCameraOff = true;
     this.setPhase("paused");
 
@@ -690,7 +885,7 @@ export class VideoEffectsEngine {
         const vTrack = captured.getVideoTracks()[0];
         if (!vTrack) return false;
         this.outputVideoTrack = vTrack;
-        this.outputStream = new MediaStream([vTrack, ...rawStream.getAudioTracks()]);
+        this.outputStream = new MediaStream([vTrack, ...this.getDesiredAudioTracks(rawStream)]);
       } else {
         this.syncAudioTracksFrom(rawStream);
       }
@@ -778,8 +973,10 @@ export class VideoEffectsEngine {
     try {
       const w = outCanvas.width;
       const h = outCanvas.height;
+      const tCap0 = performance.now();
       readCtx.drawImage(videoEl, 0, 0, w, h);
       const frame = readCtx.getImageData(0, 0, w, h);
+      this.perf.recordStageTimings({ captureMs: Math.round((performance.now() - tCap0) * 10) / 10 });
       const composited = await this.processSingleRgbaFrame(frame.data, w, h, undefined, epoch);
       if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
       outCtx.putImageData(new ImageData(new Uint8ClampedArray(composited), w, h), 0, 0);
@@ -788,6 +985,7 @@ export class VideoEffectsEngine {
       if (this.frameCounter % 15 === 0) {
         const m = this.perf.getMetrics();
         const p = this.perf.profile;
+        const nowPerf = performance.now();
         this.callbacks.onTelemetry?.({
           phase: this.phase,
           detectionMode: this.settings.detectionMode,
@@ -795,11 +993,23 @@ export class VideoEffectsEngine {
           effectiveFps: m.effectiveFps,
           avgInferenceMs: m.avgInferenceMs,
           avgCompositeMs: m.avgCompositeMs,
+          p50FrameMs: m.p50FrameMs,
+          p95FrameMs: m.p95FrameMs,
           maskWidth: p.maskWidth,
           maskHeight: p.maskHeight,
           frameSkip: p.frameSkip,
           droppedFrames: m.droppedFrames,
+          tierIndex: m.tierIndex,
+          degradedReason: m.degradedReason,
+          maskAgeMs: this.cachedAiMaskAtMs > 0 ? Math.round(nowPerf - this.cachedAiMaskAtMs) : 0,
+          faceAgeMs: this.cachedFacesAtMs > 0 ? Math.round(nowPerf - this.cachedFacesAtMs) : 0,
+          faceDetectedCount: this.cachedFaces.length,
+          appearanceActive: needsAppearanceEnhancement(this.settings) && Boolean(this.faceTracker?.isInitialized),
+          lowLightActive: needsLowLightEnhancement(this.settings),
+          autoFramingActive: needsAutoFraming(this.settings) && Boolean(this.faceTracker?.isInitialized),
+          activeZoom: this.autoFramer.activeZoom,
           backend: "canvas2d",
+          stageTimings: m.stageTimings,
         });
       }
     } catch (err) {
@@ -826,7 +1036,7 @@ export class VideoEffectsEngine {
     }
     this.processingInFlight = false;
     this.cachedAiMask = null;
-    if (this.outCtx && this.outCanvas) {
+    if (this.outCtx && this.outCanvas && needsBackgroundPrivacy(this.settings)) {
       try {
         renderPrivacySafeCanvasFrame(
           this.outCtx,
@@ -836,7 +1046,6 @@ export class VideoEffectsEngine {
         );
         this.requestCapturedFrame();
       } catch {
-        // Context lost -> stop output video track so caller drops video track cleanly
         if (this.outputVideoTrack) {
           try {
             this.outputVideoTrack.stop();
@@ -865,14 +1074,26 @@ export class VideoEffectsEngine {
     }
     this.processingInFlight = false;
     this.cachedAiMask = null;
+    this.cachedAiMaskAtMs = 0;
+    this.cachedFaces = [];
+    this.cachedFacesAtMs = 0;
     this.activeBgRgba = null;
     this.lastRawRgba = null;
     this.lastRawW = 0;
     this.lastRawH = 0;
+    this.lastFrameTimestampMs = 0;
+    this.lowLightEnhancer.reset();
+    this.autoFramer.reset();
+    this.activeCrop = { ...FULL_FRAME_CROP };
     if (this.segmenter) {
       this.segmenter.dispose();
       this.segmenter = null;
     }
+    if (this.faceTracker) {
+      this.faceTracker.dispose();
+      this.faceTracker = null;
+    }
+    this.faceTrackerUnavailableReason = null;
     if (this.sourceVideoEl) {
       try {
         this.sourceVideoEl.pause();
@@ -897,22 +1118,6 @@ export class VideoEffectsEngine {
     this.outCtx = null;
     this.outCanvas = null;
     this.perf.reset();
-  }
-
-  private isSameSettings(a: VideoEffectsSettings, b: VideoEffectsSettings): boolean {
-    return (
-      a.effect === b.effect &&
-      a.blurPreset === b.blurPreset &&
-      a.blurIntensity === b.blurIntensity &&
-      a.backgroundId === b.backgroundId &&
-      a.detectionMode === b.detectionMode &&
-      a.quality === b.quality &&
-      a.chromaKey.colorPreset === b.chromaKey.colorPreset &&
-      a.chromaKey.customColor === b.chromaKey.customColor &&
-      a.chromaKey.tolerance === b.chromaKey.tolerance &&
-      a.chromaKey.edgeSoftness === b.chromaKey.edgeSoftness &&
-      a.chromaKey.spillRemoval === b.chromaKey.spillRemoval
-    );
   }
 
   private requestCapturedFrame(): void {

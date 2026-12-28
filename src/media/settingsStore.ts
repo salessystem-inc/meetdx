@@ -12,6 +12,7 @@ export interface StoredAppSettings {
   preferred_video_device_id: string | null;
   preferred_speaker_device_id: string | null;
   video_effects?: unknown;
+  audio_processing?: unknown;
 }
 
 const WEB_STORAGE_KEY = "meetdx_settings_v1";

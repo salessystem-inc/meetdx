@@ -18,6 +18,7 @@ import {
   appendDetachedOverflowArchive,
   clearDetachedOverflowStorageKeys,
   deleteOwnedSpillSegment,
+  loadDetachedOverflowArchivesWithStatus,
   partitionDetachedOverflowForSave,
   persistDetachedOverflowArchives,
   rehydrateDetachedOverflowEntry,
@@ -5997,5 +5998,316 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(engHost.pendingRestoreBatchCount).toBe(0);
     expect(engHost.failedRestoreBatchCount).toBe(1);
     expect(engHost.exportOverflowPackage().shapeCount).toBe(5);
+  });
+  it("FIX-01 / M30-01 (v0.8.0) (1/2): non-manager mixed restore (5 shapes) keeps retrying modern peer at 3s even when legacy single-op send fails", () => {
+    let simNow = 600_000;
+    let modernChunkAttempts = 0;
+    let allowModernSend = false;
+    const sent: Array<{ target?: string; raw: string; msg: { kind: string; batchId?: string } }> = [];
+    const qPeer: string[] = [];
+
+    const engGuest = new CollabBoardEngine({
+      roomId: "r-m3001-5",
+      targetId: "whiteboard",
+      localPeerId: "guest",
+      localDisplayName: "Guest",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw, target) => {
+        const msg = JSON.parse(raw) as { kind: string; batchId?: string };
+        if (target === "legacy-0" && msg.kind === "shape_add") {
+          return false; // Legacy send fails!
+        }
+        if (target === "modern-0" && msg.kind === "shape_add_batch") {
+          modernChunkAttempts += 1;
+          if (!allowModernSend) return false; // Initial chunk send fails; retry should succeed!
+        }
+        sent.push({ target, raw, msg });
+        return true;
+      },
+      now: () => simNow,
+    });
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m3001-5",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw) => { qPeer.push(raw); return true; },
+      now: () => simNow,
+    });
+
+    // Seed 5 overflow shapes on guest
+    for (let i = 0; i < 2000; i += 1) {
+      engGuest.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    sent.length = 0;
+    qPeer.length = 0;
+    engGuest.requestSnapshotSync("host");
+    engHost.applyRemotePayload("guest", sent.shift()!.raw);
+    for (const m of qPeer.splice(0)) engGuest.applyRemotePayload("host", m);
+    engHost.clearBoard();
+    for (const m of qPeer.splice(0)) engGuest.applyRemotePayload("host", m);
+    engGuest.handlePeerDisconnected("host");
+
+    // Register 1 modern + 1 legacy peer
+    engGuest.applyRemotePayload(
+      "modern-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m3001-5",
+        targetId: "whiteboard",
+        boardEpoch: 2,
+        opId: "m3001-mod-5",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 3,
+        encodings: ["json", "compact_v1"],
+        features: ["shape_add_batch_v1"],
+      })
+    );
+    engGuest.applyRemotePayload(
+      "legacy-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m3001-5",
+        targetId: "whiteboard",
+        boardEpoch: 2,
+        opId: "m3001-leg-5",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+    sent.length = 0;
+
+    const res = engGuest.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(res.syncStatus).toBe("partial_failed");
+    expect(engGuest.pendingRestoreBatchCount).toBe(1); // MUST stay pending for modern-0!
+    expect(modernChunkAttempts).toBe(1);
+
+    // At 3s, modern-0 becomes sendable -> MUST retry and succeed!
+    allowModernSend = true;
+    simNow += 3000;
+    engGuest.processPendingSyncRecoveries(simNow);
+    expect(modernChunkAttempts).toBe(2);
+
+    // When modern-0 ACKs complete -> batch settles as failed (legacy-0 failed) with recovery JSON kept!
+    engGuest.applyRemotePayload(
+      "modern-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m3001-5",
+        targetId: "whiteboard",
+        boardEpoch: 2,
+        opId: "m3001-mod-ack",
+        seq: 2,
+        kind: "shape_batch_ack",
+        batchId: res.batchId,
+        complete: true,
+      })
+    );
+    expect(engGuest.pendingRestoreBatchCount).toBe(0);
+    expect(engGuest.failedRestoreBatchCount).toBe(1);
+    expect(engGuest.exportOverflowPackage().shapeCount).toBe(5);
+  });
+
+  it("FIX-01 / M30-01 (v0.8.0) (2/2): non-manager mixed restore (101 shapes) keeps retrying modern peer even when legacy peer is unsupported (>100 limit)", () => {
+    let simNow = 700_000;
+    let modernChunkAttempts = 0;
+    const sent: Array<{ target?: string; raw: string }> = [];
+    const qPeer: string[] = [];
+
+    const engGuest = new CollabBoardEngine({
+      roomId: "r-m3001-101",
+      targetId: "whiteboard",
+      localPeerId: "guest",
+      localDisplayName: "Guest",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw, target) => {
+        const msg = JSON.parse(raw) as { kind: string };
+        if (target === "modern-0" && msg.kind === "shape_add_batch") {
+          modernChunkAttempts += 1;
+        }
+        sent.push({ target, raw });
+        return true;
+      },
+      now: () => simNow,
+    });
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m3001-101",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw) => { qPeer.push(raw); return true; },
+      now: () => simNow,
+    });
+
+    for (let i = 0; i < 2000; i += 1) {
+      engGuest.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 101; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    sent.length = 0;
+    qPeer.length = 0;
+    engGuest.requestSnapshotSync("host");
+    engHost.applyRemotePayload("guest", sent.shift()!.raw);
+    for (const m of qPeer.splice(0)) engGuest.applyRemotePayload("host", m);
+    engHost.clearBoard();
+    for (const m of qPeer.splice(0)) engGuest.applyRemotePayload("host", m);
+    engGuest.handlePeerDisconnected("host");
+
+    engGuest.applyRemotePayload("modern-0", JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION, roomId: "r-m3001-101", targetId: "whiteboard", boardEpoch: 2,
+      opId: "m3001-101-mod", seq: 1, kind: "collab_hello", capVersion: 3, encodings: ["json", "compact_v1"], features: ["shape_add_batch_v1"],
+    }));
+    engGuest.applyRemotePayload("legacy-0", JSON.stringify({
+      v: COLLAB_PROTOCOL_VERSION, roomId: "r-m3001-101", targetId: "whiteboard", boardEpoch: 2,
+      opId: "m3001-101-leg", seq: 1, kind: "collab_hello", capVersion: 2, encodings: ["json", "compact_v1"],
+    }));
+
+    const res = engGuest.restoreOverflowShapesToNewPage();
+    expect(res.syncStatus).toBe("partial_failed");
+    expect(res.legacyUpgradeRequired).toBe(true);
+    expect(engGuest.pendingRestoreBatchCount).toBe(1);
+    const initialAttempts = modernChunkAttempts;
+    expect(initialAttempts).toBe(5); // 101 shapes / 25 per chunk = 5 chunks
+
+    // Advance 3s -> modern peer MUST receive retry chunks despite legacy peer failure!
+    simNow += 3000;
+    engGuest.processPendingSyncRecoveries(simNow);
+    expect(modernChunkAttempts).toBe(initialAttempts * 2);
+  });
+
+  it("FIX-02 / N30-01 (v0.8.0): partial recovery of spill A preserves ownedSpillSegments so final save/dismiss cleans BOTH spill A and spill B without leaking keys", () => {
+    const spillStore = new Map<string, string>();
+    const blockedKeys = new Set<string>();
+    const adapter = {
+      writeSegment: (k: string, v: string) => { spillStore.set(k, v); return true; },
+      readSegment: (k: string) => (blockedKeys.has(k) ? null : (spillStore.get(k) ?? null)),
+      deleteSegment: (k: string) => { spillStore.delete(k); },
+    };
+
+    const mk = (id: string, q: string[], withStorage = false) =>
+      new CollabBoardEngine({
+        roomId: "r-n3001",
+        targetId: "whiteboard",
+        localPeerId: id,
+        localDisplayName: id,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: () => false,
+        ...(withStorage ? { overflowStorage: adapter } : {}),
+        onBroadcast: (w) => { q.push(w); return true; },
+      });
+
+    const wA: string[] = [];
+    const wB: string[] = [];
+    const wC: string[] = [];
+    const wD: string[] = [];
+    const engA = mk("a", wA, true);
+    const engB = mk("b", wB);
+    const engC = mk("c", wC);
+    const engD = mk("d", wD);
+
+    // 4 peers * 2,000 shapes = 8,000 total -> 2,000 active + 2,000 hot + 2x spill (4,000) = 6,000 overflow!
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.3, y: 0.3 }, { x: 0.4, y: 0.4 }] });
+      engC.addLocalShape({ tool: "line", color: "#16a34a", width: 0.004, opacity: 1, points: [{ x: 0.5, y: 0.5 }, { x: 0.6, y: 0.6 }] });
+      engD.addLocalShape({ tool: "line", color: "#9333ea", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wA.length = 0; wB.length = 0; wC.length = 0; wD.length = 0;
+    for (const [peer, pid, pq] of [[engB, "b", wB], [engC, "c", wC], [engD, "d", wD]] as const) {
+      wA.length = 0;
+      engA.requestSnapshotSync(pid);
+      peer.applyRemotePayload("a", wA.shift()!);
+      for (const m of pq.splice(0)) engA.applyRemotePayload(pid, m);
+    }
+
+    const keys = Array.from(spillStore.keys());
+    expect(keys).toHaveLength(2);
+    const [keyA, keyB] = keys;
+
+    // 1. Both spill keys temporarily unreadable during cleanup
+    blockedKeys.add(keyA);
+    blockedKeys.add(keyB);
+    const partialPkg = engA.exportOverflowPackage();
+    expect(partialPkg.complete).toBe(false);
+    expect(partialPkg.unreadableSpillSegments).toHaveLength(2);
+
+    const incompleteEntry = {
+      id: "det_n3001",
+      targetId: "whiteboard",
+      count: 6000,
+      json: partialPkg.json,
+      complete: false,
+      missingCount: 4000,
+      pendingSpillSegments: partialPkg.unreadableSpillSegments,
+      ownedSpillSegments: partialPkg.unreadableSpillSegments,
+      createdAtMs: 1000,
+    };
+    const unrelatedComplete = {
+      id: "det_other",
+      targetId: "screen:ok",
+      count: 1,
+      json: '{"version":1,"format":"meetdx-board-json","shapes":[{"id":"ok"}]}',
+      complete: true,
+      missingCount: 0,
+      createdAtMs: 1001,
+    };
+
+    // 2. Recover ONLY spill A while B stays blocked -> save unrelated complete entry
+    blockedKeys.delete(keyA);
+    const pass1 = partitionDetachedOverflowForSave([incompleteEntry, unrelatedComplete], adapter.readSegment);
+    expect(pass1.readyToSave).toHaveLength(1);
+    expect(pass1.remainingIncomplete).toHaveLength(1);
+    const updatedIncomplete = pass1.remainingIncomplete[0];
+    expect(updatedIncomplete.pendingSpillSegments).toHaveLength(1); // Only B pending
+    expect(updatedIncomplete.ownedSpillSegments).toHaveLength(2);   // BOTH A and B still owned!
+    expect(spillStore.has(keyA)).toBe(true); // Not prematurely deleted!
+
+    // 3. Now B recovers -> final save completes all 6,000 shapes AND cleans BOTH A and B!
+    blockedKeys.delete(keyB);
+    const pass2 = partitionDetachedOverflowForSave([updatedIncomplete], adapter.readSegment);
+    expect(pass2.readyToSave).toHaveLength(1);
+    expect((JSON.parse(pass2.readyToSave[0].payload) as { shapes: unknown[] }).shapes).toHaveLength(6000);
+    clearDetachedOverflowStorageKeys([pass2.readyToSave[0].original], adapter.deleteSegment, adapter.readSegment);
+    expect(spillStore.size).toBe(0);
+  });
+
+  it("C30-01 (v0.8.0): loadDetachedOverflowArchivesWithStatus distinguishes transient read_failed from empty storage", () => {
+    const prevStorage = (globalThis as { sessionStorage?: unknown }).sessionStorage;
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      value: {
+        getItem: () => { throw new Error("Transient SecurityError"); },
+        setItem: () => {},
+        removeItem: () => {},
+      },
+    });
+    try {
+      const failRes = loadDetachedOverflowArchivesWithStatus();
+      expect(failRes.status).toBe("read_failed");
+      expect(failRes.entries).toEqual([]);
+      expect(failRes.error).toContain("Transient SecurityError");
+    } finally {
+      Object.defineProperty(globalThis, "sessionStorage", {
+        configurable: true,
+        value: prevStorage,
+      });
+    }
+    const emptyRes = loadDetachedOverflowArchivesWithStatus();
+    expect(emptyRes.status).toBe("empty");
+    expect(emptyRes.entries).toEqual([]);
   });
 });

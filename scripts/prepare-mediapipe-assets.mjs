@@ -316,3 +316,59 @@ if (isDirectRun) {
     process.exit(1);
   });
 }
+
+
+/**
+ * v0.8.0 (Section 19.1): Format-aware integrity validators so `.task` (ZIP/PK archive)
+ * and `.wasm` (`\0asm` binary) are NOT falsely validated against TFLite `TFL3` headers!
+ */
+export function isValidTaskBundleBuffer(buf, minBytes = 100_000) {
+  if (!buf || buf.byteLength < minBytes) return false;
+  // MediaPipe `.task` files are ZIP containers starting with `PK\x03\x04`
+  return buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+}
+
+export function isValidWasmBinaryBuffer(buf, minBytes = 16) {
+  if (!buf || buf.byteLength < minBytes) return false;
+  return buf[0] === 0x00 && buf[1] === 0x61 && buf[2] === 0x73 && buf[3] === 0x6d;
+}
+
+export function verifyTaskModelBufferIntegrity(buf, spec) {
+  if (!Buffer.isBuffer(buf)) throw new Error("Task model buffer is invalid.");
+  const expectedSha256 =
+    typeof spec?.expectedSha256 === "string" ? spec.expectedSha256.trim().toLowerCase() : "";
+  if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    throw new Error("Mandatory expectedSha256 pin is missing or invalid for .task model.");
+  }
+  if (!isValidTaskBundleBuffer(buf, spec?.minBytes ?? 100_000)) {
+    throw new Error(`Model failed ZIP/PK .task bundle header verification (${buf.byteLength} bytes).`);
+  }
+  if (typeof spec?.expectedBytes === "number" && spec.expectedBytes > 0 && buf.byteLength !== spec.expectedBytes) {
+    throw new Error(`Task model byte-size mismatch: expected ${spec.expectedBytes}, got ${buf.byteLength}.`);
+  }
+  const actualSha256 = computeSha256Hex(buf);
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(`Task model SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+  }
+  return { bytes: buf.byteLength, sha256: actualSha256, format: "task_zip", sha256VerifiedAgainstPin: true };
+}
+
+export function verifyWasmBufferIntegrity(buf, spec) {
+  if (!Buffer.isBuffer(buf)) throw new Error("WASM buffer is invalid.");
+  const expectedSha256 =
+    typeof spec?.expectedSha256 === "string" ? spec.expectedSha256.trim().toLowerCase() : "";
+  if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    throw new Error("Mandatory expectedSha256 pin is missing or invalid for .wasm binary.");
+  }
+  if (!isValidWasmBinaryBuffer(buf)) {
+    throw new Error(`Binary failed WebAssembly \\0asm header verification (${buf.byteLength} bytes).`);
+  }
+  if (typeof spec?.expectedBytes === "number" && spec.expectedBytes > 0 && buf.byteLength !== spec.expectedBytes) {
+    throw new Error(`WASM byte-size mismatch: expected ${spec.expectedBytes}, got ${buf.byteLength}.`);
+  }
+  const actualSha256 = computeSha256Hex(buf);
+  if (actualSha256 !== expectedSha256) {
+    throw new Error(`WASM SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+  }
+  return { bytes: buf.byteLength, sha256: actualSha256, format: "wasm", sha256VerifiedAgainstPin: true };
+}

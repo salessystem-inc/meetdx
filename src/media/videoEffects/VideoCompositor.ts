@@ -1,6 +1,18 @@
-import { applySeparableBoxBlur, blurRadiusForIntensity } from "./BackgroundBlur";
+import { applyAppearanceEnhancementRgba } from "./AppearanceEnhancer";
+import { cropMaskFloatBilinear, cropRgbaBilinear, isFullFrameCrop } from "./AutoFramer";
+import { applyMaskWeightedBoxBlur, applySeparableBoxBlur, blurRadiusForIntensity } from "./BackgroundBlur";
 import { computeChromaKeyMask } from "./ChromaKey";
-import type { VideoEffectPostProcessor, VideoEffectsSettings } from "./types";
+import type { TrackedFaceRegion } from "./FaceTracker";
+import type { LowLightEnhancer } from "./LowLightEnhancer";
+import {
+  FULL_FRAME_CROP,
+  needsAppearanceEnhancement,
+  needsBackgroundPrivacy,
+  needsLowLightEnhancement,
+  type CropRectNormalized,
+  type VideoEffectPostProcessor,
+  type VideoEffectsSettings,
+} from "./types";
 
 export function upsampleMaskBilinear(
   srcMask: Uint8ClampedArray,
@@ -33,7 +45,11 @@ export function upsampleMaskBilinear(
   return out;
 }
 
-export function downsampleRgba(
+/**
+ * V-01 (v0.8.0): True box/area-average downsampling (replaces nearest-neighbor aliasing that destroys fine hair).
+ * Falls back to bilinear interpolation when upsampling.
+ */
+export function downsampleRgbaAreaAverage(
   src: Uint8ClampedArray,
   srcW: number,
   srcH: number,
@@ -42,23 +58,195 @@ export function downsampleRgba(
 ): Uint8ClampedArray {
   if (srcW === dstW && srcH === dstH) return src;
   const out = new Uint8ClampedArray(dstW * dstH * 4);
-  const stepX = srcW / dstW;
-  const stepY = srcH / dstH;
+
+  // Upsampling branch (bilinear)
+  if (dstW >= srcW || dstH >= srcH) {
+    const scaleX = srcW / dstW;
+    const scaleY = srcH / dstH;
+    for (let y = 0; y < dstH; y += 1) {
+      const fy = (y + 0.5) * scaleY - 0.5;
+      const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(fy)));
+      const y1 = Math.min(srcH - 1, y0 + 1);
+      const wy = Math.max(0, Math.min(1, fy - y0));
+      const r0 = y0 * srcW;
+      const r1 = y1 * srcW;
+      for (let x = 0; x < dstW; x += 1) {
+        const fx = (x + 0.5) * scaleX - 0.5;
+        const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(fx)));
+        const x1 = Math.min(srcW - 1, x0 + 1);
+        const wx = Math.max(0, Math.min(1, fx - x0));
+        const p00 = (r0 + x0) * 4;
+        const p10 = (r0 + x1) * 4;
+        const p01 = (r1 + x0) * 4;
+        const p11 = (r1 + x1) * 4;
+        const dp = (y * dstW + x) * 4;
+        for (let c = 0; c < 3; c += 1) {
+          const top = src[p00 + c] + (src[p10 + c] - src[p00 + c]) * wx;
+          const bot = src[p01 + c] + (src[p11 + c] - src[p01 + c]) * wx;
+          out[dp + c] = Math.round(top + (bot - top) * wy);
+        }
+        out[dp + 3] = 255;
+      }
+    }
+    return out;
+  }
+
+  // True area-average downsampling
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
   for (let y = 0; y < dstH; y += 1) {
-    const sy = Math.min(srcH - 1, Math.floor((y + 0.5) * stepY));
-    const sRow = sy * srcW;
-    const dRow = y * dstW;
+    const sy0 = Math.floor(y * scaleY);
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.ceil((y + 1) * scaleY)));
     for (let x = 0; x < dstW; x += 1) {
-      const sx = Math.min(srcW - 1, Math.floor((x + 0.5) * stepX));
-      const sp = (sRow + sx) * 4;
-      const dp = (dRow + x) * 4;
-      out[dp] = src[sp];
-      out[dp + 1] = src[sp + 1];
-      out[dp + 2] = src[sp + 2];
+      const sx0 = Math.floor(x * scaleX);
+      const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.ceil((x + 1) * scaleX)));
+      let sR = 0;
+      let sG = 0;
+      let sB = 0;
+      let count = 0;
+      for (let sy = sy0; sy < sy1; sy += 1) {
+        const row = sy * srcW;
+        for (let sx = sx0; sx < sx1; sx += 1) {
+          const sp = (row + sx) * 4;
+          sR += src[sp];
+          sG += src[sp + 1];
+          sB += src[sp + 2];
+          count += 1;
+        }
+      }
+      const dp = (y * dstW + x) * 4;
+      const inv = count > 0 ? 1 / count : 1;
+      out[dp] = Math.round(sR * inv);
+      out[dp + 1] = Math.round(sG * inv);
+      out[dp + 2] = Math.round(sB * inv);
       out[dp + 3] = 255;
     }
   }
   return out;
+}
+
+export function downsampleRgba(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number
+): Uint8ClampedArray {
+  return downsampleRgbaAreaAverage(src, srcW, srcH, dstW, dstH);
+}
+
+/**
+ * V-01 (v0.8.0): Edge-band Joint Bilateral Mask Refinement in float precision!
+ * Uses the original un-modified RGB frame as a guide ONLY within uncertain boundary bands
+ * (`0.03 < alpha < 0.97` or local spatial gradient present) so solid foreground/background
+ * interiors stay untouched while hair, ears, jaw, shoulders, and glasses align crisply to true image edges!
+ */
+export function refineMaskJointBilateralFloat(params: {
+  srcMask: Uint8ClampedArray;
+  srcW: number;
+  srcH: number;
+  guideRgba: Uint8ClampedArray;
+  dstW: number;
+  dstH: number;
+  radius?: number;
+  sigmaColor?: number;
+}): Float32Array {
+  const { srcMask, srcW, srcH, guideRgba, dstW, dstH } = params;
+  const radius = Math.max(1, Math.min(3, params.radius ?? 2));
+  const sigmaColor = params.sigmaColor ?? 20;
+  const invTwoSigmaColorSq = 1 / (2 * sigmaColor * sigmaColor);
+
+  const count = dstW * dstH;
+  const coarse = new Float32Array(count);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+
+  // Step 1: Bilinear float upsample
+  for (let y = 0; y < dstH; y += 1) {
+    const fy = (y + 0.5) * scaleY - 0.5;
+    const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(fy)));
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const wy = Math.max(0, Math.min(1, fy - y0));
+    const r0 = y0 * srcW;
+    const r1 = y1 * srcW;
+    for (let x = 0; x < dstW; x += 1) {
+      const fx = (x + 0.5) * scaleX - 0.5;
+      const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(fx)));
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const wx = Math.max(0, Math.min(1, fx - x0));
+      const top = srcMask[r0 + x0] + (srcMask[r0 + x1] - srcMask[r0 + x0]) * wx;
+      const bot = srcMask[r1 + x0] + (srcMask[r1 + x1] - srcMask[r1 + x0]) * wx;
+      coarse[y * dstW + x] = (top + (bot - top) * wy) / 255;
+    }
+  }
+
+  // Step 2: Joint bilateral snap ONLY along uncertain edge pixels
+  const refined = new Float32Array(coarse);
+  for (let y = radius; y < dstH - radius; y += 1) {
+    for (let x = radius; x < dstW - radius; x += 1) {
+      const idx = y * dstW + x;
+      const cA = coarse[idx];
+      // Fast interior/exterior skip (preserves solid foreground/background, saves CPU!)
+      if (cA <= 0.02 || cA >= 0.98) {
+        const edgeCheck =
+          Math.abs(coarse[idx - 1] - cA) +
+          Math.abs(coarse[idx + 1] - cA) +
+          Math.abs(coarse[idx - dstW] - cA) +
+          Math.abs(coarse[idx + dstW] - cA);
+        if (edgeCheck < 0.05) continue;
+      }
+
+      const cp = idx * 4;
+      const cR = guideRgba[cp];
+      const cG = guideRgba[cp + 1];
+      const cB = guideRgba[cp + 2];
+      let sumA = 0;
+      let sumW = 0;
+
+      for (let ky = -radius; ky <= radius; ky += 1) {
+        const row = (y + ky) * dstW;
+        for (let kx = -radius; kx <= radius; kx += 1) {
+          const nIdx = row + (x + kx);
+          const np = nIdx * 4;
+          const dR = guideRgba[np] - cR;
+          const dG = guideRgba[np + 1] - cG;
+          const dB = guideRgba[np + 2] - cB;
+          const distSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
+          const spatialW = Math.exp(-(kx * kx + ky * ky) / (2 * radius * radius));
+          const w = spatialW * Math.exp(-distSq * invTwoSigmaColorSq);
+          sumA += coarse[nIdx] * w;
+          sumW += w;
+        }
+      }
+      refined[idx] = sumW > 1e-6 ? Math.max(0, Math.min(1, sumA / sumW)) : cA;
+    }
+  }
+  return refined;
+}
+
+/**
+ * V-01 (v0.8.0): Subtle foreground edge decontamination suppressing residual background color bleed
+ * strictly inside semi-transparent hair/boundary bands (`0.08 < a < 0.92`).
+ */
+export function decontaminateEdgeForegroundRgba(
+  fgRgba: Uint8ClampedArray,
+  bgRgba: Uint8ClampedArray,
+  alphaFloat: Float32Array,
+  strength = 0.28
+): void {
+  const count = alphaFloat.length;
+  for (let i = 0; i < count; i += 1) {
+    const a = alphaFloat[i];
+    if (a <= 0.08 || a >= 0.92) continue;
+    const p = i * 4;
+    const edgeW = Math.sin(Math.PI * a) * strength;
+    const invA = 1 / Math.max(0.25, a);
+    for (let c = 0; c < 3; c += 1) {
+      const estimatedFg = (fgRgba[p + c] - bgRgba[p + c] * (1 - a)) * invA;
+      const clamped = Math.max(0, Math.min(255, estimatedFg));
+      fgRgba[p + c] = Math.round(fgRgba[p + c] + (clamped - fgRgba[p + c]) * edgeW);
+    }
+  }
 }
 
 export function compositeVideoFrameRgba(params: {
@@ -70,53 +258,145 @@ export function compositeVideoFrameRgba(params: {
   aiMaskWidth?: number;
   aiMaskHeight?: number;
   backgroundRgba?: Uint8ClampedArray | null;
+  faces?: ReadonlyArray<TrackedFaceRegion>;
+  lowLightEnhancer?: LowLightEnhancer | null;
+  crop?: CropRectNormalized | null;
+  edgeRefineRadius?: number;
+  applyAppearanceThisFrame?: boolean;
   postProcessors?: ReadonlyArray<VideoEffectPostProcessor>;
 }): Uint8ClampedArray {
   const { foregroundRgba, width, height, settings } = params;
   const pixelCount = width * height;
-  const fg = new Uint8ClampedArray(foregroundRgba);
+  const hasBgPrivacy = needsBackgroundPrivacy(settings);
+  const fgWorking = new Uint8ClampedArray(foregroundRgba);
 
-  let fullMask: Uint8ClampedArray;
-  if (settings.detectionMode === "chroma_key") {
-    fullMask = computeChromaKeyMask(foregroundRgba, width, height, settings.chromaKey, undefined, fg);
-  } else {
-    if (!params.aiMask || !params.aiMaskWidth || !params.aiMaskHeight) {
-      throw new Error("AI segmentation mask is unavailable (fail-closed).");
+  // 1. Obtain high-precision alpha mask from RAW un-color-corrected image!
+  let maskFloat: Float32Array | null = null;
+  let maskUint8ForAux: Uint8ClampedArray | null = null;
+
+  if (hasBgPrivacy) {
+    if (settings.detectionMode === "chroma_key") {
+      const chromaMask = computeChromaKeyMask(foregroundRgba, width, height, settings.chromaKey, undefined, fgWorking);
+      maskUint8ForAux = chromaMask;
+      maskFloat = new Float32Array(pixelCount);
+      for (let i = 0; i < pixelCount; i += 1) maskFloat[i] = chromaMask[i] / 255;
+    } else {
+      if (!params.aiMask || !params.aiMaskWidth || !params.aiMaskHeight) {
+        throw new Error("AI segmentation mask is unavailable (fail-closed).");
+      }
+      maskFloat = refineMaskJointBilateralFloat({
+        srcMask: params.aiMask,
+        srcW: params.aiMaskWidth,
+        srcH: params.aiMaskHeight,
+        guideRgba: foregroundRgba,
+        dstW: width,
+        dstH: height,
+        radius: params.edgeRefineRadius ?? 2,
+      });
+      maskUint8ForAux = new Uint8ClampedArray(pixelCount);
+      for (let i = 0; i < pixelCount; i += 1) maskUint8ForAux[i] = Math.round(maskFloat[i] * 255);
     }
-    fullMask = upsampleMaskBilinear(params.aiMask, params.aiMaskWidth, params.aiMaskHeight, width, height);
   }
 
+  // 2. V-02: Apply natural landmark-protected appearance smoothing ONLY to foreground face skin
+  let fgEnhanced: Uint8ClampedArray = fgWorking;
+  if (
+    needsAppearanceEnhancement(settings) &&
+    params.applyAppearanceThisFrame !== false &&
+    params.faces &&
+    params.faces.length > 0
+  ) {
+    fgEnhanced = applyAppearanceEnhancementRgba({
+      rgba: fgEnhanced,
+      width,
+      height,
+      strength: settings.appearance.strength,
+      faces: params.faces,
+    });
+  }
+
+  // 3. V-03: Apply temporally stabilized low-light enhancement to foreground only (never virtual bg!)
+  if (needsLowLightEnhancement(settings) && params.lowLightEnhancer) {
+    fgEnhanced = params.lowLightEnhancer.enhanceFrameRgba({
+      rgba: fgEnhanced,
+      width,
+      height,
+      settings: settings.lowLight,
+      foregroundMask: maskUint8ForAux,
+    });
+  }
+
+  // 4. V-04: Apply EXACT SAME uniform crop/zoom transform to foreground, raw blur source, and masks!
+  const crop = params.crop ?? FULL_FRAME_CROP;
+  const doCrop = !isFullFrameCrop(crop);
+  const finalFg = doCrop ? cropRgbaBilinear(fgEnhanced, width, height, crop) : fgEnhanced;
+  const finalBlurSrc = doCrop ? cropRgbaBilinear(foregroundRgba, width, height, crop) : foregroundRgba;
+  const finalMaskFloat = maskFloat ? (doCrop ? cropMaskFloatBilinear(maskFloat, width, height, crop) : maskFloat) : null;
+
+  // No background effect (appearance / lowLight / autoFraming only)
+  if (!hasBgPrivacy || !finalMaskFloat) {
+    const out = new Uint8ClampedArray(finalFg);
+    if (params.postProcessors && params.postProcessors.length > 0) {
+      for (const proc of params.postProcessors) {
+        proc.processFrame(out, width, height, null);
+      }
+    }
+    return out;
+  }
+
+  // 5. Build background (mask-weighted normalized blur prevents halo; virtual bg stays un-cropped/un-brightened!)
   let bgRgba: Uint8ClampedArray;
   if (settings.effect === "blur") {
     const bw = Math.max(16, Math.floor(width / 2));
     const bh = Math.max(16, Math.floor(height / 2));
-    const down = downsampleRgba(foregroundRgba, width, height, bw, bh);
+    const down = downsampleRgbaAreaAverage(finalBlurSrc, width, height, bw, bh);
     const radius = blurRadiusForIntensity(settings.blurIntensity, bw);
-    const blurredSmall = applySeparableBoxBlur(down, bw, bh, radius, 2);
-    bgRgba = downsampleRgba(blurredSmall, bw, bh, width, height);
+    const smallMask = new Float32Array(bw * bh);
+    const sx = width / bw;
+    const sy = height / bh;
+    for (let y = 0; y < bh; y += 1) {
+      const py = Math.min(height - 1, Math.floor((y + 0.5) * sy));
+      for (let x = 0; x < bw; x += 1) {
+        const px = Math.min(width - 1, Math.floor((x + 0.5) * sx));
+        smallMask[y * bw + x] = finalMaskFloat[py * width + px];
+      }
+    }
+    const blurredSmall =
+      settings.detectionMode === "ai"
+        ? applyMaskWeightedBoxBlur(down, smallMask, bw, bh, radius, 2)
+        : applySeparableBoxBlur(down, bw, bh, radius, 2);
+    bgRgba = downsampleRgbaAreaAverage(blurredSmall, bw, bh, width, height);
   } else if (settings.effect === "virtual_background") {
     if (!params.backgroundRgba || params.backgroundRgba.length !== pixelCount * 4) {
       throw new Error("Virtual background image buffer is unavailable (fail-closed).");
     }
     bgRgba = params.backgroundRgba;
   } else {
-    bgRgba = fg;
+    bgRgba = finalFg;
+  }
+
+  // 6. Subtle foreground edge color decontamination on AI semi-transparent bands
+  const compositeFg = new Uint8ClampedArray(finalFg);
+  if (settings.detectionMode === "ai") {
+    decontaminateEdgeForegroundRgba(compositeFg, bgRgba, finalMaskFloat, 0.24);
   }
 
   const out = new Uint8ClampedArray(pixelCount * 4);
   for (let i = 0; i < pixelCount; i += 1) {
-    const a = fullMask[i] / 255;
+    const a = finalMaskFloat[i];
     const invA = 1 - a;
     const p = i * 4;
-    out[p] = Math.round(fg[p] * a + bgRgba[p] * invA);
-    out[p + 1] = Math.round(fg[p + 1] * a + bgRgba[p + 1] * invA);
-    out[p + 2] = Math.round(fg[p + 2] * a + bgRgba[p + 2] * invA);
+    out[p] = Math.round(compositeFg[p] * a + bgRgba[p] * invA);
+    out[p + 1] = Math.round(compositeFg[p + 1] * a + bgRgba[p + 1] * invA);
+    out[p + 2] = Math.round(compositeFg[p + 2] * a + bgRgba[p + 2] * invA);
     out[p + 3] = 255;
   }
 
   if (params.postProcessors && params.postProcessors.length > 0) {
+    const finalMaskU8 = new Uint8ClampedArray(pixelCount);
+    for (let i = 0; i < pixelCount; i += 1) finalMaskU8[i] = Math.round(finalMaskFloat[i] * 255);
     for (const proc of params.postProcessors) {
-      proc.processFrame(out, width, height, fullMask);
+      proc.processFrame(out, width, height, finalMaskU8);
     }
   }
   return out;

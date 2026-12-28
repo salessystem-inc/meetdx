@@ -2729,3 +2729,66 @@ button.net-mode-card.is-selected.is-closed {
     padding: 8px;
   }
 }
+
+
+/* MeetDX v0.8.0 Media Quality Controls */
+.effects-tab-bar {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  margin-left: auto;
+  margin-right: 12px;
+}
+
+.v08-feature-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, #d7dee8);
+  background: var(--surface-subtle, rgba(148, 163, 184, 0.08));
+  margin-bottom: 10px;
+}
+
+.v08-audio-mode-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+
+.v08-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #cbd5e1);
+  background: var(--surface, rgba(255, 255, 255, 0.72));
+  margin-bottom: 10px;
+  font-size: 12.5px;
+}
+
+.v08-mic-playback {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.v08-mic-playback audio {
+  width: 100%;
+  height: 34px;
+}
+
+.effects-compare-btn {
+  align-self: flex-start;
+  margin-top: 8px;
+}
+
+.v08-reset-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

@@ -14,8 +14,10 @@ export interface SegmentationBackend {
   segment(
     rgba: Uint8ClampedArray,
     width: number,
-    height: number
+    height: number,
+    options?: { temporalAlpha?: number; frameDeltaMs?: number }
   ): Promise<Uint8ClampedArray | null> | Uint8ClampedArray | null;
+  resetHistory?(): void;
   dispose(): void;
 }
 
@@ -165,6 +167,10 @@ export function selectPersonMaskIndex(
   return 1;
 }
 
+/**
+ * V-01 (v0.8.0): Bilinear float confidence resampling with gentler hair-preserving alpha curve,
+ * motion- and frame-interval-adaptive temporal stabilization, and zero premature hard binarization.
+ */
 export function refineConfidenceMaskToUint8(params: {
   confidence: Float32Array;
   srcW: number;
@@ -173,9 +179,17 @@ export function refineConfidenceMaskToUint8(params: {
   dstH: number;
   prevMask: Float32Array | null;
   temporalAlpha?: number;
+  frameDeltaMs?: number;
 }): { mask: Uint8ClampedArray; nextPrev: Float32Array } {
   const { confidence, srcW, srcH, dstW, dstH, prevMask } = params;
-  const temporalAlpha = params.temporalAlpha ?? 0.55;
+  const baseAlpha = Math.max(0.15, Math.min(0.95, params.temporalAlpha ?? 0.46));
+  // Adapt smoothing strength to real frame interval (longer delta => trust new frame more, reducing ghosting)
+  const dtScale =
+    typeof params.frameDeltaMs === "number" && Number.isFinite(params.frameDeltaMs) && params.frameDeltaMs > 0
+      ? Math.max(0.7, Math.min(1.6, params.frameDeltaMs / 33.3))
+      : 1.0;
+  const adaptiveBaseAlpha = Math.min(0.92, baseAlpha * dtScale);
+
   const total = dstW * dstH;
   const out = new Uint8ClampedArray(total);
   const nextPrev = new Float32Array(total);
@@ -184,28 +198,54 @@ export function refineConfidenceMaskToUint8(params: {
   const scaleY = srcH / dstH;
 
   for (let y = 0; y < dstH; y += 1) {
-    const sy = Math.min(srcH - 1, Math.floor((y + 0.5) * scaleY));
-    const sRow = sy * srcW;
+    const fy = (y + 0.5) * scaleY - 0.5;
+    const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(fy)));
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const wy = Math.max(0, Math.min(1, fy - y0));
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
     const dRow = y * dstW;
     for (let x = 0; x < dstW; x += 1) {
-      const sx = Math.min(srcW - 1, Math.floor((x + 0.5) * scaleX));
-      const rawP = confidence[sRow + sx];
-      const clampedP = Number.isFinite(rawP) ? Math.max(0, Math.min(1, rawP)) : 0;
+      const fx = (x + 0.5) * scaleX - 0.5;
+      const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(fx)));
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const wx = Math.max(0, Math.min(1, fx - x0));
+
+      const p00 = confidence[row0 + x0];
+      const p10 = confidence[row0 + x1];
+      const p01 = confidence[row1 + x0];
+      const p11 = confidence[row1 + x1];
+      const c00 = Number.isFinite(p00) ? Math.max(0, Math.min(1, p00)) : 0;
+      const c10 = Number.isFinite(p10) ? Math.max(0, Math.min(1, p10)) : 0;
+      const c01 = Number.isFinite(p01) ? Math.max(0, Math.min(1, p01)) : 0;
+      const c11 = Number.isFinite(p11) ? Math.max(0, Math.min(1, p11)) : 0;
+      const top = c00 + (c10 - c00) * wx;
+      const bot = c01 + (c11 - c01) * wx;
+      const clampedP = top + (bot - top) * wy;
+
+      // Preserve soft hair/translucent edges (0.08..0.94) while keeping empty scenes (<=0.08) cleanly 0
       const shaped =
-        clampedP <= 0.15
+        clampedP <= 0.08
           ? 0
-          : clampedP >= 0.85
+          : clampedP >= 0.94
             ? 1
             : (() => {
-                const t = (clampedP - 0.15) / 0.7;
+                const t = (clampedP - 0.08) / 0.86;
                 return t * t * (3 - 2 * t);
               })();
+
       const idx = dRow + x;
       let finalP = shaped;
       if (usePrev && prevMask) {
         const prev = prevMask[idx];
         const motion = Math.abs(shaped - prev);
-        const alpha = motion > 0.35 ? Math.min(0.88, temporalAlpha + 0.3) : temporalAlpha;
+        // Stronger smoothing on tiny flicker (<0.08), rapid response on real motion (>0.25)
+        const alpha =
+          motion > 0.25
+            ? Math.min(0.92, adaptiveBaseAlpha + 0.34)
+            : motion < 0.08
+              ? Math.max(0.22, adaptiveBaseAlpha * 0.7)
+              : adaptiveBaseAlpha;
         finalP = prev * (1 - alpha) + shaped * alpha;
       }
       nextPrev[idx] = finalP;
@@ -356,13 +396,25 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     this.lastTimestampMs = 0;
   }
 
-  public segment(rgba: Uint8ClampedArray, width: number, height: number): Uint8ClampedArray {
+  public resetHistory(): void {
+    this.prevMask = null;
+  }
+
+  public segment(
+    rgba: Uint8ClampedArray,
+    width: number,
+    height: number,
+    options?: { temporalAlpha?: number; frameDeltaMs?: number }
+  ): Uint8ClampedArray {
     if (this.disposed || !this.segmenter) throw new Error("MediaPipe ImageSegmenter is not initialized.");
     if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
       throw new Error("Invalid RGBA frame buffer passed to MediaPipe segmenter.");
     }
     const inputSource = this.prepareInputSource(rgba, width, height);
-    const nowMs = Math.max(this.lastTimestampMs + 1, Math.round(performance.now()));
+    const rawNow = Math.round(performance.now());
+    const frameDeltaMs =
+      this.lastTimestampMs > 0 ? Math.max(1, rawNow - this.lastTimestampMs) : (options?.frameDeltaMs ?? 33);
+    const nowMs = Math.max(this.lastTimestampMs + 1, rawNow);
     this.lastTimestampMs = nowMs;
 
     const result = this.segmenter.segmentForVideo(inputSource, nowMs);
@@ -383,6 +435,8 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
         dstW: width,
         dstH: height,
         prevMask: this.prevMask,
+        temporalAlpha: options?.temporalAlpha,
+        frameDeltaMs: options?.frameDeltaMs ?? frameDeltaMs,
       });
       this.prevMask = nextPrev;
       return mask;
@@ -594,7 +648,7 @@ export class BackgroundSegmenter {
     signal?: AbortSignal
   ): Promise<Uint8ClampedArray> {
     await this.ensureInitialized(signal);
-    const mask = await this.backend.segment(rgba, width, height);
+    const mask = await this.backend.segment(rgba, width, height, options);
     if (!mask || mask.length !== width * height) {
       throw new Error("Segmentation mask unavailable or invalid dimensions.");
     }

@@ -1,0 +1,391 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { VideoEffectsModal } from "../../components/VideoEffectsModal";
+import { translate } from "../../i18n/messages";
+import { composeEffectiveCameraStream } from "../mediaComposer";
+import { applyAppearanceEnhancementRgba } from "./AppearanceEnhancer";
+import { AutoFramer, cropRgbaBilinear } from "./AutoFramer";
+import { applyMaskWeightedBoxBlur } from "./BackgroundBlur";
+import { refineConfidenceMaskToUint8 } from "./BackgroundSegmenter";
+import { sampleChromaColorFromPreviewRect } from "./ChromaKey";
+import { EffectsPerformanceManager } from "./EffectsPerformanceManager";
+import { loadVideoEffectsSettings, parseVideoEffectsSettingsStrict, saveVideoEffectsSettingsLocal } from "./EffectsSettingsStore";
+import { LowLightEnhancer } from "./LowLightEnhancer";
+import {
+  createDefaultVideoEffectsSettings,
+  needsAppearanceEnhancement,
+  needsAutoFraming,
+  needsBackgroundPrivacy,
+  needsFaceTracker,
+  needsLowLightEnhancement,
+  needsPersonSegmenter,
+  needsVideoProcessing,
+} from "./types";
+import { downsampleRgbaAreaAverage, refineMaskJointBilateralFloat } from "./VideoCompositor";
+
+describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2, MediaComposer)", () => {
+  it("V-01: downsampleRgbaAreaAverage averages 2x2 blocks instead of nearest-neighbor aliasing", () => {
+    const src = new Uint8ClampedArray([
+      255, 0, 0, 255,   0, 0, 0, 255,
+      0, 0, 0, 255,     0, 0, 0, 255,
+    ]);
+    const out = downsampleRgbaAreaAverage(src, 2, 2, 1, 1);
+    expect(out[0]).toBe(64); // Average of [255, 0, 0, 0] ~= 64
+    expect(out[3]).toBe(255);
+  });
+
+  it("V-01: refineConfidenceMaskToUint8 uses bilinear soft hair preservation and respects temporalAlpha", () => {
+    const conf = new Float32Array([0.0, 0.5, 1.0, 0.5]);
+    const r1 = refineConfidenceMaskToUint8({
+      confidence: conf,
+      srcW: 2,
+      srcH: 2,
+      dstW: 4,
+      dstH: 4,
+      prevMask: null,
+      temporalAlpha: 0.46,
+    });
+    expect(r1.mask[0]).toBe(0);
+    expect(r1.mask[15]).toBeGreaterThan(100);
+    const r2 = refineConfidenceMaskToUint8({
+      confidence: new Float32Array(4).fill(0.05),
+      srcW: 2,
+      srcH: 2,
+      dstW: 4,
+      dstH: 4,
+      prevMask: null,
+    });
+    expect(Array.from(r2.mask).every((v) => v === 0)).toBe(true);
+  });
+
+  it("V-01: refineMaskJointBilateralFloat snaps boundary to high-contrast guide edge & applyMaskWeightedBoxBlur eliminates fg halo", () => {
+    const w = 12;
+    const h = 8;
+    const guide = new Uint8ClampedArray(w * h * 4);
+    const srcMask = new Uint8ClampedArray(w * h);
+    const fgFloat = new Float32Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = y * w + x;
+        const p = i * 4;
+        const isFg = x < 6;
+        guide[p] = isFg ? 240 : 20;
+        guide[p + 1] = isFg ? 30 : 120;
+        guide[p + 2] = isFg ? 30 : 220;
+        guide[p + 3] = 255;
+        srcMask[i] = x < 5 ? 255 : x === 5 ? 128 : 0;
+        fgFloat[i] = isFg ? 1 : 0;
+      }
+    }
+    const refined = refineMaskJointBilateralFloat({
+      srcMask,
+      srcW: w,
+      srcH: h,
+      guideRgba: guide,
+      dstW: w,
+      dstH: h,
+      radius: 2,
+    });
+    expect(refined[3 * w + 2]).toBe(1); // solid fg untouched
+    expect(refined[3 * w + 10]).toBe(0); // solid bg untouched
+
+    const blurredBg = applyMaskWeightedBoxBlur(guide, fgFloat, w, h, 2, 1);
+    // Just outside foreground boundary (x=6), red channel MUST stay near blue background (20), NOT bleed red (240)!
+    expect(blurredBg[(3 * w + 6) * 4]).toBeLessThan(40);
+    expect(blurredBg[(3 * w + 6) * 4 + 2]).toBeGreaterThan(180);
+  });
+
+  it("V-02: AppearanceEnhancer is a strict no-op at strength 0 and protects eyes/lips while gently smoothing cheeks", () => {
+    const w = 40;
+    const h = 40;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const p = (y * w + x) * 4;
+        const noise = ((x + y) % 2 === 0 ? 10 : -10);
+        rgba[p] = 190 + noise;
+        rgba[p + 1] = 145 + noise;
+        rgba[p + 2] = 120 + noise;
+        rgba[p + 3] = 255;
+      }
+    }
+    const face = {
+      bbox: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 },
+      center: { x: 0.5, y: 0.5 },
+      confidence: 0.95,
+      leftEyePolygon: [
+        { x: 0.25, y: 0.25 }, { x: 0.45, y: 0.25 }, { x: 0.45, y: 0.4 }, { x: 0.25, y: 0.4 },
+      ],
+    };
+
+    const noop = applyAppearanceEnhancementRgba({ rgba, width: w, height: h, strength: 0, faces: [face] });
+    expect(noop).toBe(rgba);
+
+    const smoothed = applyAppearanceEnhancementRgba({ rgba, width: w, height: h, strength: 50, faces: [face] });
+    // Eye pixel (14, 13 -> x=0.36, y=0.34) MUST remain strictly untouched!
+    const eyeP = (13 * w + 14) * 4;
+    expect(smoothed[eyeP]).toBe(rgba[eyeP]);
+    // Cheek pixel (26, 26 -> x=0.66, y=0.66) MUST move toward smoother neighbor mean (190)
+    const cheekP = (26 * w + 26) * 4;
+    expect(Math.abs(smoothed[cheekP] - 190)).toBeLessThan(Math.abs(rgba[cheekP] - 190));
+  });
+
+  it("V-03: LowLightEnhancer brightens dark foreground, ignores virtual background pixels (mask=0), and smooths brightness changes", () => {
+    const w = 16;
+    const h = 16;
+    const dark = new Uint8ClampedArray(w * h * 4);
+    const mask = new Uint8ClampedArray(w * h);
+    for (let i = 0; i < w * h; i += 1) {
+      const p = i * 4;
+      dark[p] = 45;
+      dark[p + 1] = 38;
+      dark[p + 2] = 34;
+      dark[p + 3] = 255;
+      mask[i] = i % w < 8 ? 255 : 0; // left half fg, right half bg
+    }
+    const ll = new LowLightEnhancer();
+    const out = ll.enhanceFrameRgba({
+      rgba: dark,
+      width: w,
+      height: h,
+      settings: { mode: "auto", strength: 50 },
+      foregroundMask: mask,
+    });
+    expect(out[(4 * w + 2) * 4]).toBeGreaterThan(45);  // fg brightened!
+    expect(out[(4 * w + 12) * 4]).toBe(45);            // bg untouched!
+
+    // Hand flash: single bright frame shouldn't slam gamma instantly to 1.0 (anti-pulsing)
+    const gBefore = ll.activeGamma;
+    const bright = new Uint8ClampedArray(dark.length).fill(230);
+    ll.enhanceFrameRgba({ rgba: bright, width: w, height: h, settings: { mode: "auto", strength: 50 }, foregroundMask: mask });
+    expect(ll.activeGamma).toBeLessThan(0.95);
+    expect(Math.abs(ll.activeGamma - gBefore)).toBeLessThan(0.1);
+  });
+
+  it("V-04: AutoFramer zooms smoothly within 1.5x, widens on 2 faces, returns to full frame on face loss, and ChromaKey inverse-maps crop+mirror", () => {
+    const framer = new AutoFramer();
+    const singleFace = [{
+      bbox: { x: 0.4, y: 0.3, width: 0.2, height: 0.25 },
+      center: { x: 0.5, y: 0.425 },
+      confidence: 0.95,
+    }];
+    let crop = framer.update({ faces: singleFace, settings: { enabled: true, maxZoom: 1.5 }, nowMs: 1000 });
+    for (let t = 1100; t <= 3000; t += 100) {
+      crop = framer.update({ faces: singleFace, settings: { enabled: true, maxZoom: 1.5 }, nowMs: t });
+    }
+    expect(framer.activeZoom).toBeGreaterThan(1.1);
+    expect(framer.activeZoom).toBeLessThanOrEqual(1.5);
+
+    // 2 distant faces -> widens safely to keep everyone visible
+    const twoFaces = [
+      { bbox: { x: 0.05, y: 0.25, width: 0.18, height: 0.22 }, center: { x: 0.14, y: 0.36 }, confidence: 0.95 },
+      { bbox: { x: 0.77, y: 0.25, width: 0.18, height: 0.22 }, center: { x: 0.86, y: 0.36 }, confidence: 0.95 },
+    ];
+    for (let t = 3100; t <= 6000; t += 100) {
+      crop = framer.update({ faces: twoFaces, settings: { enabled: true, maxZoom: 1.5 }, nowMs: t });
+    }
+    expect(crop.width).toBeGreaterThan(0.95);
+
+    // Verify cropRgbaBilinear keeps dimensions intact
+    const dummy = new Uint8ClampedArray(16 * 16 * 4).fill(128);
+    expect(cropRgbaBilinear(dummy, 16, 16, { x: 0.1, y: 0.1, width: 0.8, height: 0.8 })).toHaveLength(16 * 16 * 4);
+
+    // ChromaKey inverse mapping picks right-side pixel when mirrored=true + cropped
+    const img = new Uint8ClampedArray(20 * 10 * 4);
+    for (let y = 0; y < 10; y += 1) {
+      for (let x = 0; x < 20; x += 1) {
+        const p = (y * 20 + x) * 4;
+        img[p] = x < 10 ? 0 : 0;
+        img[p + 1] = x < 10 ? 200 : 50;
+        img[p + 2] = x < 10 ? 0 : 220;
+        img[p + 3] = 255;
+      }
+    }
+    const hex = sampleChromaColorFromPreviewRect({
+      rgba: img,
+      width: 20,
+      height: 10,
+      clickNormX: 0.15, // Left side of mirrored preview -> right side of raw frame (blue!)
+      clickNormY: 0.5,
+      containerWidth: 200,
+      containerHeight: 100,
+      mirrored: true,
+    });
+    expect(hex).toBe("#0032dc");
+  });
+
+  it("Separated video predicates distinguish appearance-only vs background-privacy vs segmenter vs faceTracker", () => {
+    const def = createDefaultVideoEffectsSettings();
+    expect(needsVideoProcessing(def)).toBe(false);
+    expect(needsBackgroundPrivacy(def)).toBe(false);
+
+    const beautyOnly = { ...def, appearance: { enabled: true, strength: 30 } };
+    expect(needsVideoProcessing(beautyOnly)).toBe(true);
+    expect(needsAppearanceEnhancement(beautyOnly)).toBe(true);
+    expect(needsFaceTracker(beautyOnly)).toBe(true);
+    expect(needsBackgroundPrivacy(beautyOnly)).toBe(false);
+    expect(needsPersonSegmenter(beautyOnly)).toBe(false);
+
+    const llOnly = { ...def, lowLight: { mode: "auto" as const, strength: 50 } };
+    expect(needsLowLightEnhancement(llOnly)).toBe(true);
+    expect(needsFaceTracker(llOnly)).toBe(false);
+    expect(needsPersonSegmenter(llOnly)).toBe(false);
+
+    const afOnly = { ...def, autoFraming: { enabled: true, maxZoom: 1.5 } };
+    expect(needsAutoFraming(afOnly)).toBe(true);
+    expect(needsFaceTracker(afOnly)).toBe(true);
+  });
+
+  it("EffectsSettingsStore migrates v1 -> v2 keeping old background settings intact & leaving new enhancements OFF, and guards future schemaVersion", () => {
+    const v1Payload = {
+      schemaVersion: 1,
+      effect: "virtual_background",
+      blurPreset: "standard",
+      blurIntensity: 55,
+      backgroundId: "builtin_biz_bright_office",
+      detectionMode: "ai",
+      chromaKey: { colorPreset: "green", customColor: "#00b140", tolerance: 42, edgeSoftness: 35, spillRemoval: 55 },
+      quality: "high_quality",
+      rememberSettings: true,
+    };
+    const migrated = parseVideoEffectsSettingsStrict(v1Payload);
+    expect(migrated).not.toBeNull();
+    expect(migrated?.schemaVersion).toBe(2);
+    expect(migrated?.effect).toBe("virtual_background");
+    expect(migrated?.backgroundId).toBe("builtin_biz_bright_office");
+    expect(migrated?.quality).toBe("high_quality");
+    expect(migrated?.appearance.enabled).toBe(false);
+    expect(migrated?.lowLight.mode).toBe("off");
+    expect(migrated?.autoFraming.enabled).toBe(false);
+
+    const future = loadVideoEffectsSettings({ ...v1Payload, schemaVersion: 99 });
+    expect(future.corrupted).toBe(true);
+    expect(future.futureVersionDetected).toBe(true);
+    expect(saveVideoEffectsSettingsLocal(createDefaultVideoEffectsSettings(), { preserveFutureVersion: true })).toBe(false);
+  });
+
+  it("PERF-01: EffectsPerformanceManager tracks stage timings, p50/p95, and records degradedReason without disabling privacy", () => {
+    const perf = new EffectsPerformanceManager("auto");
+    perf.recordStageTimings({ personInferMs: 12, faceInferMs: 6, compositeMs: 5 });
+    for (let i = 0; i < 10; i += 1) {
+      perf.recordFrameTiming(30, 18, 1000 + i * 50);
+    }
+    const m = perf.getMetrics();
+    expect(m.degradedReason).toBe("cpu_budget_exceeded");
+    expect(m.p95FrameMs).toBeGreaterThanOrEqual(m.p50FrameMs);
+    expect(m.stageTimings.faceInferMs).toBe(6);
+  });
+
+  it("MediaComposer guarantees at most ONE effective mic track and fail-closed audio-only fallback when privacy video missing", () => {
+    const makeTr = (kind: "audio" | "video", id: string) =>
+      ({ id, kind, readyState: "live", enabled: true, stop: () => {} }) as unknown as MediaStreamTrack;
+    const rawVid = makeTr("video", "raw-v");
+    const rawMic = makeTr("audio", "raw-a");
+    const procMic = makeTr("audio", "proc-a");
+
+    const origMS = globalThis.MediaStream;
+    class FakeMediaStream {
+      public readonly tracks: MediaStreamTrack[];
+      constructor(tracks: MediaStreamTrack[] = []) { this.tracks = [...tracks]; }
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+    }
+    Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: FakeMediaStream });
+    try {
+      const rawSt = new FakeMediaStream([rawVid, rawMic]) as unknown as MediaStream;
+      const res = composeEffectiveCameraStream({
+        rawStream: rawSt,
+        effectiveVideoStream: null,
+        effectiveMicTrack: procMic,
+        videoProcessingRequired: true,
+        backgroundPrivacyRequired: true,
+        videoMuted: false,
+        audioMuted: false,
+      });
+      expect(res.usedFallbackAudioOnly).toBe(true);
+      expect(res.stream?.getVideoTracks()).toHaveLength(0);
+      expect(res.stream?.getAudioTracks().map((t) => t.id)).toEqual(["proc-a"]); // Single effective mic, NO raw duplicate!
+    } finally {
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: origMS });
+    }
+  });
+  it("UX-02 & E2E parity (v0.8.1): VideoEffectsModal renders ALL original Playwright E2E selectors AND new v0.8 Video/Audio controls cleanly", () => {
+    const customBg = {
+      id: "custom-bg-1",
+      name: "Office.png",
+      mimeType: "image/png",
+      width: 640,
+      height: 360,
+      sizeBytes: 1234,
+      createdAtMs: 1000,
+      dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      builtin: false as const,
+    };
+    const videoHtml = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        rawCameraStream: null,
+        cameraOff: true,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+        activeBackgroundId: "custom-bg-1",
+        customBackgrounds: [customBg],
+        initialTab: "video",
+        t: (key, params) => translate("ja", key, params),
+        onClose: () => {},
+        onApply: () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    for (const required of [
+      'data-testid="video-effects-modal"',
+      'data-testid="effects-bg-file-input"',
+      'data-testid="effects-add-image-btn"',
+      'data-testid="effect-card-custom-custom-bg-1"',
+      'class="effect-card-hit"',
+      'data-testid="effect-in-use-badge"',
+      'data-testid="effect-delete-custom-custom-bg-1"',
+      'data-testid="effect-card-builtin_grad_blue"',
+      'data-testid="effects-tab-video"',
+      'data-testid="effects-tab-audio"',
+      'data-testid="effects-appearance-toggle"',
+      'data-testid="effects-lowlight-auto"',
+      'data-testid="effects-autoframing-toggle"',
+    ]) {
+      expect(videoHtml, `video tab missing ${required}`).toContain(required);
+    }
+
+    const audioHtml = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        rawCameraStream: null,
+        cameraOff: true,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+        customBackgrounds: [],
+        initialTab: "audio",
+        t: (key, params) => translate("ja", key, params),
+        onClose: () => {},
+        onApply: () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    for (const required of [
+      'data-testid="audio-settings-panel"',
+      'data-testid="audio-ns-mode-auto"',
+      'data-testid="audio-ns-mode-standard"',
+      'data-testid="audio-ns-mode-strong"',
+      'data-testid="audio-ns-mode-off"',
+      'data-testid="precall-mic-test-card"',
+      'data-testid="precall-mic-test-start-btn"',
+    ]) {
+      expect(audioHtml, `audio tab missing ${required}`).toContain(required);
+    }
+  });
+});

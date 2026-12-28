@@ -1,4 +1,4 @@
-import type { ProcessingQualityMode } from "./types";
+import type { ProcessingQualityMode, StageTimingBreakdown } from "./types";
 
 export interface PerformanceProfile {
   maskWidth: number;
@@ -6,14 +6,18 @@ export interface PerformanceProfile {
   frameSkip: number;
   targetFps: number;
   temporalAlpha: number;
+  edgeRefineRadius: number;
+  beautyInterval: number;
 }
 
 const PROFILES: ReadonlyArray<PerformanceProfile> = [
-  { maskWidth: 256, maskHeight: 144, frameSkip: 1, targetFps: 30, temporalAlpha: 0.48 },
-  { maskWidth: 192, maskHeight: 108, frameSkip: 1, targetFps: 24, temporalAlpha: 0.42 },
-  { maskWidth: 144, maskHeight: 81, frameSkip: 2, targetFps: 20, temporalAlpha: 0.36 },
-  { maskWidth: 112, maskHeight: 63, frameSkip: 3, targetFps: 15, temporalAlpha: 0.32 },
+  { maskWidth: 256, maskHeight: 144, frameSkip: 1, targetFps: 30, temporalAlpha: 0.52, edgeRefineRadius: 3, beautyInterval: 1 },
+  { maskWidth: 192, maskHeight: 108, frameSkip: 1, targetFps: 24, temporalAlpha: 0.46, edgeRefineRadius: 2, beautyInterval: 1 },
+  { maskWidth: 144, maskHeight: 81, frameSkip: 2, targetFps: 20, temporalAlpha: 0.38, edgeRefineRadius: 2, beautyInterval: 2 },
+  { maskWidth: 112, maskHeight: 63, frameSkip: 3, targetFps: 15, temporalAlpha: 0.32, edgeRefineRadius: 1, beautyInterval: 3 },
 ];
+
+const MAX_TIMING_SAMPLES = 120;
 
 export class EffectsPerformanceManager {
   private qualityMode: ProcessingQualityMode;
@@ -26,6 +30,19 @@ export class EffectsPerformanceManager {
   private effectiveFps = 0;
   private consecutiveSlowFrames = 0;
   private consecutiveFastFrames = 0;
+  private lastTierChangeMs = 0;
+  private degradedReason: string | null = null;
+  private frameSamplesMs: number[] = [];
+  private lastStageTimings: StageTimingBreakdown = {
+    captureMs: 0,
+    personInferMs: 0,
+    faceInferMs: 0,
+    edgeRefineMs: 0,
+    appearanceMs: 0,
+    lowLightMs: 0,
+    cropMs: 0,
+    compositeMs: 0,
+  };
 
   constructor(qualityMode: ProcessingQualityMode = "auto") {
     this.qualityMode = qualityMode;
@@ -43,10 +60,26 @@ export class EffectsPerformanceManager {
     this.tierIndex = this.defaultTierForMode(mode);
     this.consecutiveSlowFrames = 0;
     this.consecutiveFastFrames = 0;
+    this.degradedReason = null;
   }
 
   public get profile(): PerformanceProfile {
     return PROFILES[this.tierIndex] ?? PROFILES[1];
+  }
+
+  public get currentTierIndex(): number {
+    return this.tierIndex;
+  }
+
+  public get currentDegradedReason(): string | null {
+    return this.degradedReason;
+  }
+
+  public recordStageTimings(timings: Partial<StageTimingBreakdown>): void {
+    this.lastStageTimings = {
+      ...this.lastStageTimings,
+      ...timings,
+    };
   }
 
   public recordFrameTiming(inferenceMs: number, compositeMs: number, nowMs = Date.now()): void {
@@ -57,6 +90,12 @@ export class EffectsPerformanceManager {
       this.processedFrames === 0 ? compositeMs : this.avgCompositeMs * (1 - alpha) + compositeMs * alpha;
     this.processedFrames += 1;
 
+    const totalMs = inferenceMs + compositeMs;
+    this.frameSamplesMs.push(totalMs);
+    if (this.frameSamplesMs.length > MAX_TIMING_SAMPLES) {
+      this.frameSamplesMs.shift();
+    }
+
     const elapsed = nowMs - this.windowStartMs;
     if (elapsed >= 1000) {
       this.effectiveFps = Math.round((this.processedFrames * 1000) / elapsed);
@@ -66,22 +105,28 @@ export class EffectsPerformanceManager {
 
     if (this.qualityMode !== "auto") return;
 
-    const totalMs = inferenceMs + compositeMs;
     const budgetMs = 1000 / this.profile.targetFps;
-
+    // Allow immediate downgrade after 8 slow frames; enforce cooldown on upgrades to avoid oscillation
     if (totalMs > budgetMs * 0.85) {
       this.consecutiveSlowFrames += 1;
       this.consecutiveFastFrames = 0;
       if (this.consecutiveSlowFrames >= 8 && this.tierIndex < PROFILES.length - 1) {
         this.tierIndex += 1;
         this.consecutiveSlowFrames = 0;
+        this.lastTierChangeMs = nowMs;
+        this.degradedReason = "cpu_budget_exceeded";
       }
     } else if (totalMs < budgetMs * 0.4) {
       this.consecutiveFastFrames += 1;
       this.consecutiveSlowFrames = 0;
-      if (this.consecutiveFastFrames >= 45 && this.tierIndex > 0) {
+      const cooldownOk = this.lastTierChangeMs === 0 || nowMs - this.lastTierChangeMs >= 2000 || this.consecutiveFastFrames >= 45;
+      if (this.consecutiveFastFrames >= 45 && cooldownOk && this.tierIndex > 0) {
         this.tierIndex -= 1;
         this.consecutiveFastFrames = 0;
+        this.lastTierChangeMs = nowMs;
+        if (this.tierIndex <= this.defaultTierForMode("auto")) {
+          this.degradedReason = null;
+        }
       }
     } else {
       this.consecutiveSlowFrames = 0;
@@ -96,21 +141,39 @@ export class EffectsPerformanceManager {
       if (this.consecutiveSlowFrames >= 8 && this.tierIndex < PROFILES.length - 1) {
         this.tierIndex += 1;
         this.consecutiveSlowFrames = 0;
+        this.degradedReason = "dropped_frames";
       }
     }
+  }
+
+  private computePercentile(sorted: number[], p: number): number {
+    if (sorted.length === 0) return 0;
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+    return Math.round(sorted[idx] * 10) / 10;
   }
 
   public getMetrics(): {
     effectiveFps: number;
     avgInferenceMs: number;
     avgCompositeMs: number;
+    p50FrameMs: number;
+    p95FrameMs: number;
     droppedFrames: number;
+    tierIndex: number;
+    degradedReason: string | null;
+    stageTimings: StageTimingBreakdown;
   } {
+    const sorted = [...this.frameSamplesMs].sort((a, b) => a - b);
     return {
       effectiveFps: this.effectiveFps,
       avgInferenceMs: Math.round(this.avgInferenceMs * 10) / 10,
       avgCompositeMs: Math.round(this.avgCompositeMs * 10) / 10,
+      p50FrameMs: this.computePercentile(sorted, 0.5),
+      p95FrameMs: this.computePercentile(sorted, 0.95),
       droppedFrames: this.droppedFrames,
+      tierIndex: this.tierIndex,
+      degradedReason: this.degradedReason,
+      stageTimings: { ...this.lastStageTimings },
     };
   }
 
@@ -123,6 +186,19 @@ export class EffectsPerformanceManager {
     this.effectiveFps = 0;
     this.consecutiveSlowFrames = 0;
     this.consecutiveFastFrames = 0;
+    this.lastTierChangeMs = 0;
+    this.degradedReason = null;
+    this.frameSamplesMs = [];
+    this.lastStageTimings = {
+      captureMs: 0,
+      personInferMs: 0,
+      faceInferMs: 0,
+      edgeRefineMs: 0,
+      appearanceMs: 0,
+      lowLightMs: 0,
+      cropMs: 0,
+      compositeMs: 0,
+    };
     this.windowStartMs = Date.now();
   }
 }

@@ -73,6 +73,10 @@ jobs:
             echo "::error::Production Web build did not emit any .wasm asset in dist/assets/"
             exit 1
           }
+          test -s dist/worklets/mdxa-rnnoise-processor.js || {
+            echo "::error::Missing bundled microphone denoiser Worklet: dist/worklets/mdxa-rnnoise-processor.js"
+            exit 1
+          }
           for f in \
             dist/models/mediapipe/selfie_segmenter.tflite \
             dist/models/mediapipe/LICENSE.txt \
@@ -108,7 +112,8 @@ jobs:
             "meetdx-web/api/preflight.php" \
             "meetdx-web/api/SignalingService.php" \
             "meetdx-web/config.example.php" \
-            "meetdx-web/nginx.meetdx.conf.example"; do
+            "meetdx-web/nginx.meetdx.conf.example" \
+            "meetdx-web/worklets/mdxa-rnnoise-processor.js"; do
             echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }
           done
 

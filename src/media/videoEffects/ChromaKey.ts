@@ -1,4 +1,4 @@
-import { getActiveChromaHex, type ChromaKeySettings } from "./types";
+import { FULL_FRAME_CROP, getActiveChromaHex, type ChromaKeySettings, type CropRectNormalized } from "./types";
 
 export interface RgbColor {
   r: number;
@@ -60,6 +60,62 @@ export function sampleChromaColorFromRgba(
     }
   }
   return count === 0 ? "#00b140" : rgbToHex(sumR / count, sumG / count, sumB / count);
+}
+
+/**
+ * V-04 (v0.8.0): Inverse-maps a click inside a letterboxed/mirrored/cropped preview element
+ * back onto the raw pre-color-correction camera image coordinates.
+ */
+export function sampleChromaColorFromPreviewRect(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  clickNormX: number;
+  clickNormY: number;
+  containerWidth: number;
+  containerHeight: number;
+  mirrored: boolean;
+  crop?: CropRectNormalized;
+  objectFit?: "contain" | "cover";
+}): string | null {
+  const { rgba, width, height, containerWidth, containerHeight } = params;
+  if (width <= 0 || height <= 0 || containerWidth <= 0 || containerHeight <= 0) return null;
+
+  const vidAspect = width / height;
+  const boxAspect = containerWidth / containerHeight;
+  let contentNormX = params.clickNormX;
+  let contentNormY = params.clickNormY;
+
+  if (params.objectFit === "cover") {
+    if (vidAspect > boxAspect) {
+      const visibleFrac = boxAspect / vidAspect;
+      const pad = (1 - visibleFrac) / 2;
+      contentNormX = pad + params.clickNormX * visibleFrac;
+    } else {
+      const visibleFrac = vidAspect / boxAspect;
+      const pad = (1 - visibleFrac) / 2;
+      contentNormY = pad + params.clickNormY * visibleFrac;
+    }
+  } else {
+    // Default "contain" letterbox/pillarbox mapping
+    if (vidAspect > boxAspect) {
+      const drawFracH = boxAspect / vidAspect;
+      const padY = (1 - drawFracH) / 2;
+      if (params.clickNormY < padY || params.clickNormY > 1 - padY) return null;
+      contentNormY = (params.clickNormY - padY) / drawFracH;
+    } else {
+      const drawFracW = vidAspect / boxAspect;
+      const padX = (1 - drawFracW) / 2;
+      if (params.clickNormX < padX || params.clickNormX > 1 - padX) return null;
+      contentNormX = (params.clickNormX - padX) / drawFracW;
+    }
+  }
+
+  const unMirroredX = params.mirrored ? 1 - contentNormX : contentNormX;
+  const crop = params.crop ?? FULL_FRAME_CROP;
+  const rawX = crop.x + Math.max(0, Math.min(1, unMirroredX)) * crop.width;
+  const rawY = crop.y + Math.max(0, Math.min(1, contentNormY)) * crop.height;
+  return sampleChromaColorFromRgba(rgba, width, height, rawX, rawY, false);
 }
 
 export function computeChromaKeyMask(

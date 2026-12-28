@@ -1,3 +1,4 @@
+import type { NoiseSuppressionMode } from "./audio/audioTypes";
 import {
   DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS,
   extractStreamDeviceIds,
@@ -69,6 +70,8 @@ export interface CallMediaControllerDeps {
   deviceAcquireTimeoutMs?: number;
   /** P2-03 (v0.6.0): Hard timeout (ms) for post-acquire background transform + WebRTC track replacement */
   deviceSwitchCommitTimeoutMs?: number;
+  /** A-01 (v0.8.1): Supplies requested noise suppression mode for initial getUserMedia constraints */
+  getNoiseSuppressionMode?: () => NoiseSuppressionMode;
 }
 
 interface DeferredStreamLease {
@@ -107,6 +110,7 @@ export class CallMediaController {
     sel: Partial<CameraMicSelection>,
     options?: OpenMediaOptions
   ) => Promise<MediaStream | null>;
+  private readonly getNoiseSuppressionModeFn?: () => NoiseSuppressionMode;
 
   private phase: MediaLifecyclePhase = "lobby";
   private callEpoch = 0;
@@ -158,6 +162,7 @@ export class CallMediaController {
     this.deviceAcquireTimeoutMs = Math.max(20, deps.deviceAcquireTimeoutMs ?? DEFAULT_MEDIA_ACQUIRE_TIMEOUT_MS);
     this.deviceSwitchCommitTimeoutMs = Math.max(20, deps.deviceSwitchCommitTimeoutMs ?? 12_000);
     this.openStreamFn = deps.openStream ?? openCameraMicStream;
+    this.getNoiseSuppressionModeFn = deps.getNoiseSuppressionMode;
   }
 
   public get currentPhase(): MediaLifecyclePhase {
@@ -671,7 +676,11 @@ export class CallMediaController {
 
       let rawPromise: Promise<MediaStream | null>;
       try {
-        rawPromise = this.openStreamFn(sel, {
+        const effectiveSel: Partial<CameraMicSelection> =
+          sel.noiseSuppressionMode === undefined && this.getNoiseSuppressionModeFn
+            ? { ...sel, noiseSuppressionMode: this.getNoiseSuppressionModeFn() }
+            : sel;
+        rawPromise = this.openStreamFn(effectiveSel, {
           ...options,
           signal: opAbort.signal,
           timeoutMs,
