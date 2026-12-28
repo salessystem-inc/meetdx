@@ -4,6 +4,19 @@
 
 # Changelog
 
+## v0.7.28 (2026-12-28)
+**v0.7.28 Collaboration Failure Recovery & Retry Lifecycle** — Resolved all **2 P2 findings (M27-01, M27-02)** and **1 P2 static candidate (S27-C2)** from the v0.7.27 thorough review.
+
+### P2 Fixes
+- **M27-01 Release active send slots on transfer/batch timeout while preserving recovery data (`collabBoardEngine.ts`, `transfer.ts`)**: Added `legacyFallbackTransferIdByPeer` and `settleOutboundRestoreBatch()`, restricted `countActiveLegacyFallbackTransfers()` and `pumpQueuedLegacyFallbacks()` to live transfers on `pending` batches, and freed slots on 30s transfer / 60s batch expiry so queued peers and subsequent restores proceed cleanly.
+- **M27-02 Rehydrate incomplete detached handoffs from recovered `meetdx_ovf_*` spill segments (`collabBoardEngine.ts`, `collabSessionHelpers.ts`, `App.tsx`)**: Recorded `unreadableSpillSegments` / `pendingSpillSegments` on incomplete detached entries and ran `rehydrateDetachedOverflowEntry()` on Save UI retry, cleaning up recovered spill keys after confirmed save or dismissal.
+
+### Static Candidate Fix
+- **S27-C2 Enforce strict 3-retry & byte-budget cap on legacy `missing_key_or_receipt` retries (`collabBoardEngine.ts`, `transfer.ts`)**: Split persistent retry-count & byte-budget maps from transient `deferredLegacyRetryAtByPeer` schedules and released old rejected transfers immediately.
+
+### Automated Tests (470 Representative-OS Tests / +4)
+- Added 4 dedicated Vitest regression tests covering M27-01 (17-peer timeout recovery + 8-peer repeated timeouts), M27-02 (temporary spill read failure -> storage recovery -> 4,000-shape rehydration & spill cleanup), and S27-C2 (strict 3-retry ceiling on legacy `missing_key_or_receipt` NACKs). All existing 323 unit, 77 PHP, 40 Tauri, 7 Core, and 19 E2E tests preserved.
+
 ## v0.7.27 (2026-12-28)
 **v0.7.27 Collaboration Legacy Dispatch & Transfer Lifecycle** — Resolved all **2 P2 findings (M26-01, M26-02)** plus **S26-C2 (deferred snapshot late-ACK lifecycle)** and **S26-P3-01 (`meetdx_ovf_*` spill cleanup)** from the v0.7.26 thorough review.
 

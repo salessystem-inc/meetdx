@@ -513,6 +513,10 @@ export class CollabTransferManager {
     }
   }
 
+  public deleteOutboundTransfer(transferId: string): void {
+    this.outboundTransfers.delete(transferId);
+  }
+
   public recordOutboundAck(transferId: string, fromPeerId: string): void {
     const tx = this.outboundTransfers.get(transferId);
     if (!tx) return;

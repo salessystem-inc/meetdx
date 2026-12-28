@@ -1,4 +1,11 @@
 import type { CollabReceiptWire } from "../rtc/types";
+import { sanitizeLabel, sanitizeShape } from "./state";
+import { decodeSnapshotWire } from "./transfer";
+import {
+  BOARD_EXPORT_FORMAT,
+  BOARD_EXPORT_VERSION,
+  type BoardShapeItem,
+} from "./types";
 
 /**
  * M20-03 (v0.7.21): Tracks contiguous server receipt history (`1..contiguousSeq`) separately
@@ -234,6 +241,11 @@ export class ScreenShareRegistrationController {
   }
 }
 
+export interface DetachedSpillSegmentRef {
+  key: string;
+  count: number;
+}
+
 export interface DetachedOverflowArchiveEntry {
   id: string;
   targetId: string;
@@ -245,6 +257,8 @@ export interface DetachedOverflowArchiveEntry {
   /** True if all expected segments were intact when captured (M22-01) */
   complete?: boolean;
   missingCount?: number;
+  /** M27-02 (v0.7.28): External `meetdx_ovf_*` spill segment refs retained on incomplete handoff for retry recovery */
+  pendingSpillSegments?: DetachedSpillSegmentRef[];
   createdAtMs: number;
 }
 
@@ -285,20 +299,162 @@ export function resolveDetachedOverflowJson(entry: DetachedOverflowArchiveEntry)
   return "";
 }
 
-export function clearDetachedOverflowStorageKeys(entries: DetachedOverflowArchiveEntry[]): void {
-  try {
-    if (typeof sessionStorage === "undefined") return;
-    for (const item of entries) {
-      if (item.storageKey) {
-        sessionStorage.removeItem(item.storageKey);
+/**
+ * M27-02 (v0.7.28): Re-reads any previously unreadable `meetdx_ovf_*` spill segments recorded on an
+ * incomplete detached archive entry and merges recovered shapes into a complete export JSON!
+ * Caller should delete `recoveredSpillKeys` only after confirming the complete save/export succeeded.
+ */
+export function rehydrateDetachedOverflowEntry(
+  entry: DetachedOverflowArchiveEntry,
+  readSegmentFn?: (key: string) => string | null
+): {
+  entry: DetachedOverflowArchiveEntry;
+  recoveredSpillKeys: string[];
+  recoveredShapeCount: number;
+  complete: boolean;
+} {
+  const baseJson = resolveDetachedOverflowJson(entry);
+  const pendingSegs = entry.pendingSpillSegments ?? [];
+  if (entry.complete !== false || pendingSegs.length === 0) {
+    return {
+      entry,
+      recoveredSpillKeys: [],
+      recoveredShapeCount: 0,
+      complete: entry.complete !== false && Boolean(baseJson),
+    };
+  }
+
+  const readSeg = (key: string): string | null => {
+    try {
+      if (readSegmentFn) return readSegmentFn(key);
+      return typeof sessionStorage !== "undefined" ? sessionStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let baseObj: Record<string, unknown> = {
+    version: BOARD_EXPORT_VERSION,
+    format: BOARD_EXPORT_FORMAT,
+    targetId: entry.targetId,
+    clearEpoch: 1,
+    pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+    activePageId: "page-1",
+    shapes: [],
+  };
+  if (baseJson) {
+    try {
+      const parsed = JSON.parse(baseJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        baseObj = parsed as Record<string, unknown>;
       }
-      // M24-03 (v0.7.25): Always remove derived per-entry key even for newly created React entries without `storageKey`!
-      if (item.id) {
-        sessionStorage.removeItem(deriveDetachedOverflowStorageKey(item.id));
+    } catch {
+      // keep default wrapper
+    }
+  }
+
+  const byId = new Map<string, BoardShapeItem>();
+  if (Array.isArray(baseObj.shapes)) {
+    for (const rawSh of baseObj.shapes) {
+      if (!rawSh || typeof rawSh !== "object") continue;
+      const author = sanitizeLabel((rawSh as Record<string, unknown>).authorPeerId, 64) || "local";
+      const clean = sanitizeShape(rawSh, author);
+      if (clean) byId.set(clean.id, clean);
+    }
+  }
+
+  const recoveredSpillKeys: string[] = [];
+  const remainingSegments: DetachedSpillSegmentRef[] = [];
+  let remainingMissing = 0;
+  let recoveredShapeCount = 0;
+
+  for (const seg of pendingSegs) {
+    const raw = readSeg(seg.key);
+    const decoded = raw ? decodeSnapshotWire(raw, "compact_v1") : null;
+    const rawShapes =
+      decoded && typeof decoded === "object" && Array.isArray((decoded as Record<string, unknown>).shapes)
+        ? ((decoded as Record<string, unknown>).shapes as unknown[])
+        : [];
+    const segShapes: BoardShapeItem[] = [];
+    for (const rawSh of rawShapes) {
+      if (!rawSh || typeof rawSh !== "object") continue;
+      const author = sanitizeLabel((rawSh as Record<string, unknown>).authorPeerId, 64) || "local";
+      const clean = sanitizeShape(rawSh, author);
+      if (clean) segShapes.push(clean);
+    }
+    for (const sh of segShapes) {
+      if (!byId.has(sh.id)) {
+        byId.set(sh.id, sh);
+        recoveredShapeCount += 1;
       }
     }
-  } catch {
-    // ignore
+    if (segShapes.length >= seg.count) {
+      recoveredSpillKeys.push(seg.key);
+    } else {
+      remainingSegments.push(seg);
+      remainingMissing += Math.max(1, seg.count - segShapes.length);
+    }
+  }
+
+  const mergedShapes = Array.from(byId.values());
+  const isNowComplete = remainingSegments.length === 0 && remainingMissing === 0;
+  const mergedJson = JSON.stringify(
+    {
+      ...baseObj,
+      shapes: mergedShapes,
+    },
+    null,
+    2
+  );
+
+  const nextEntry: DetachedOverflowArchiveEntry = {
+    ...entry,
+    json: mergedJson,
+    count: Math.max(mergedShapes.length, mergedShapes.length + remainingMissing),
+    complete: isNowComplete,
+    missingCount: remainingMissing,
+    ...(remainingSegments.length > 0 ? { pendingSpillSegments: remainingSegments } : { pendingSpillSegments: undefined }),
+  };
+
+  return {
+    entry: nextEntry,
+    recoveredSpillKeys,
+    recoveredShapeCount,
+    complete: isNowComplete,
+  };
+}
+
+export function clearDetachedOverflowStorageKeys(
+  entries: DetachedOverflowArchiveEntry[],
+  deleteSegmentFn?: (key: string) => void
+): void {
+  const del = (key: string): void => {
+    try {
+      if (deleteSegmentFn) {
+        deleteSegmentFn(key);
+        return;
+      }
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.removeItem(key);
+      }
+    } catch {
+      // ignore
+    }
+  };
+  for (const item of entries) {
+    if (item.storageKey) {
+      del(item.storageKey);
+    }
+    // M24-03 (v0.7.25): Always remove derived per-entry key even for newly created React entries without `storageKey`!
+    if (item.id) {
+      del(deriveDetachedOverflowStorageKey(item.id));
+    }
+    // M27-02 (v0.7.28): Also release any pending `meetdx_ovf_*` spill segments referenced by this entry!
+    if (Array.isArray(item.pendingSpillSegments)) {
+      for (const seg of item.pendingSpillSegments) {
+        if (seg.key) del(seg.key);
+      }
+    }
   }
 }
 
@@ -318,6 +474,7 @@ export function persistDetachedOverflowArchives(entries: DetachedOverflowArchive
       json?: string;
       complete?: boolean;
       missingCount?: number;
+      pendingSpillSegments?: DetachedSpillSegmentRef[];
       createdAtMs: number;
     }> = [];
     for (const item of entries) {
@@ -339,6 +496,9 @@ export function persistDetachedOverflowArchives(entries: DetachedOverflowArchive
         ...(savedSeparately ? { storageKey: itemKey } : { json: payload }),
         complete: item.complete,
         missingCount: item.missingCount,
+        ...(item.pendingSpillSegments && item.pendingSpillSegments.length > 0
+          ? { pendingSpillSegments: item.pendingSpillSegments }
+          : {}),
         createdAtMs: item.createdAtMs,
       });
     }
@@ -372,6 +532,17 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
         json = sessionStorage.getItem(storageKey) ?? "";
       }
       if (!json) continue;
+      const pendingSpillSegments: DetachedSpillSegmentRef[] | undefined = Array.isArray(item.pendingSpillSegments)
+        ? item.pendingSpillSegments.filter(
+            (seg: unknown): seg is DetachedSpillSegmentRef =>
+              Boolean(
+                seg &&
+                  typeof seg === "object" &&
+                  typeof (seg as Record<string, unknown>).key === "string" &&
+                  typeof (seg as Record<string, unknown>).count === "number"
+              )
+          )
+        : undefined;
       out.push({
         id: item.id,
         targetId: item.targetId,
@@ -380,6 +551,7 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
         ...(storageKey ? { storageKey } : {}),
         complete: typeof item.complete === "boolean" ? item.complete : true,
         missingCount: typeof item.missingCount === "number" ? item.missingCount : 0,
+        ...(pendingSpillSegments && pendingSpillSegments.length > 0 ? { pendingSpillSegments } : {}),
         createdAtMs: typeof item.createdAtMs === "number" ? item.createdAtMs : Date.now(),
       });
     }

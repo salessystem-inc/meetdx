@@ -38,6 +38,7 @@ import {
   clearDetachedOverflowStorageKeys,
   loadDetachedOverflowArchives,
   persistDetachedOverflowArchives,
+  rehydrateDetachedOverflowEntry,
   resolveDetachedOverflowJson,
   type DetachedOverflowArchiveEntry,
 } from "./collab/collabSessionHelpers";
@@ -474,6 +475,9 @@ export const App: React.FC = () => {
         json: pkg.json,
         complete: pkg.complete,
         missingCount: pkg.missingCount,
+        ...(pkg.unreadableSpillSegments.length > 0
+          ? { pendingSpillSegments: pkg.unreadableSpillSegments }
+          : {}),
         createdAtMs: Date.now(),
       };
       // M22-06 (v0.7.23): NEVER silently drop older unsaved archives!
@@ -3313,16 +3317,31 @@ export const App: React.FC = () => {
             className="small-btn primary"
             data-testid="save-detached-overflow-btn"
             onClick={() => {
+              // M27-02 (v0.7.28): Re-read any pending `meetdx_ovf_*` spill segments before evaluating completeness!
+              const rehydratedEntries: DetachedOverflowArchiveEntry[] = [];
+              const recoveredSpillKeys: string[] = [];
               let anyIncomplete = false;
               let anyLarge = false;
               let totalMissing = 0;
-              for (const item of detachedOverflowArchives) {
-                const payload = resolveDetachedOverflowJson(item);
-                if (!payload || item.complete === false) {
+              for (const origItem of detachedOverflowArchives) {
+                const rehydrated = rehydrateDetachedOverflowEntry(
+                  origItem,
+                  browserOverflowStorageRef.current.readSegment
+                );
+                rehydratedEntries.push(rehydrated.entry);
+                recoveredSpillKeys.push(...rehydrated.recoveredSpillKeys);
+                const payload = resolveDetachedOverflowJson(rehydrated.entry);
+                if (!payload || !rehydrated.complete) {
                   anyIncomplete = true;
-                  totalMissing += Math.max(1, item.missingCount ?? item.count);
-                  continue;
+                  totalMissing += Math.max(1, rehydrated.entry.missingCount ?? rehydrated.entry.count);
                 }
+              }
+              if (anyIncomplete) {
+                setNotice(t("collabExportOverflowIncomplete", { missing: totalMissing }));
+                return;
+              }
+              for (const item of rehydratedEntries) {
+                const payload = resolveDetachedOverflowJson(item);
                 if (utf8ByteLength(payload) > MAX_BOARD_IMPORT_BYTES) {
                   anyLarge = true;
                 }
@@ -3334,11 +3353,13 @@ export const App: React.FC = () => {
                 a.click();
                 window.setTimeout(() => URL.revokeObjectURL(url), 5000);
               }
-              if (anyIncomplete) {
-                setNotice(t("collabExportOverflowIncomplete", { missing: totalMissing }));
-                return;
+              clearDetachedOverflowStorageKeys(
+                detachedOverflowArchives,
+                browserOverflowStorageRef.current.deleteSegment
+              );
+              for (const spillKey of recoveredSpillKeys) {
+                browserOverflowStorageRef.current.deleteSegment(spillKey);
               }
-              clearDetachedOverflowStorageKeys(detachedOverflowArchives);
               setDetachedOverflowArchives([]);
               setNotice(anyLarge ? t("collabExportedOverflowLargeWarning") : t("collabExportedOverflow"));
             }}
@@ -3350,7 +3371,10 @@ export const App: React.FC = () => {
             className="small-btn"
             data-testid="dismiss-detached-overflow-btn"
             onClick={() => {
-              clearDetachedOverflowStorageKeys(detachedOverflowArchives);
+              clearDetachedOverflowStorageKeys(
+                detachedOverflowArchives,
+                browserOverflowStorageRef.current.deleteSegment
+              );
               setDetachedOverflowArchives([]);
             }}
           >

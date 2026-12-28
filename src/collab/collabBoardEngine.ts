@@ -39,6 +39,8 @@ import {
 } from "./state";
 import {
   CollabTransferManager,
+  MAX_LOGICAL_SESSION_BYTES_BUDGET,
+  MAX_NACK_RECOVERY_ATTEMPTS,
   decodeSnapshotWire,
   encodeSnapshotCompact,
   isRetryableSyncRejectionReason,
@@ -322,11 +324,15 @@ interface OutboundRestoreBatch {
   legacyFallbackPeers: Set<string>;
   /** S24-C1 (v0.7.25): Exact fallback snapshot logicalSessionId bound per legacy peer */
   legacyFallbackSessionByPeer: Map<string, string>;
+  /** M27-01 (v0.7.28): Currently live outbound transferId per active legacy peer (for exact slot & timeout tracking) */
+  legacyFallbackTransferIdByPeer: Map<string, string>;
   /** M26-02 (v0.7.27): Queued legacy peers awaiting a free active transfer slot (<=12 concurrent) */
   queuedLegacyPeers: string[];
   fallbackSnapshot?: CollabBoardSnapshot;
-  /** S26-C2 (v0.7.27): Delayed retry schedule for legacy v0.7.20 missing_key_or_receipt responses */
-  deferredLegacyRetryAtByPeer: Map<string, { nextRetryAtMs: number; attempts: number }>;
+  /** S27-C2 (v0.7.28): Transient retry schedule separated from persistent per-peer attempt & byte budget counters */
+  deferredLegacyRetryAtByPeer: Map<string, number>;
+  deferredLegacyRetryCountByPeer: Map<string, number>;
+  deferredLegacyBytesSentByPeer: Map<string, number>;
   status: "pending" | "failed";
   errorNotified: boolean;
   createdAtMs: number;
@@ -351,6 +357,11 @@ export interface OverflowStorageAdapter {
   deleteSegment: (key: string) => void;
 }
 
+export interface SpillSegmentDescriptor {
+  key: string;
+  count: number;
+}
+
 export interface OverflowExportPackage {
   json: string;
   shapeCount: number;
@@ -358,6 +369,8 @@ export interface OverflowExportPackage {
   missingCount: number;
   complete: boolean;
   exceedsImportLimit: boolean;
+  /** M27-02 (v0.7.28): Unreadable external spill segment descriptors retained for detached UI retry */
+  unreadableSpillSegments: SpillSegmentDescriptor[];
 }
 
 /** M24-01 (v0.7.25): Lightweight recovery state summary for UI without serializing full JSON */
@@ -797,11 +810,13 @@ export class CollabBoardEngine {
   public exportOverflowPackage(): OverflowExportPackage {
     const byId = new Map<string, BoardShapeItem>();
     let missingCount = 0;
+    const unreadableSpillSegments: SpillSegmentDescriptor[] = [];
 
     for (const seg of this.overflowSpillSegments) {
       const readRes = this.readSpilledSegmentShapes(seg);
       if (!readRes.ok) {
         missingCount += Math.max(0, seg.count - readRes.shapes.length);
+        unreadableSpillSegments.push({ key: seg.key, count: seg.count });
       }
       for (const sh of readRes.shapes) {
         byId.set(sh.id, sh);
@@ -842,6 +857,7 @@ export class CollabBoardEngine {
       missingCount,
       complete: missingCount === 0,
       exceedsImportLimit: utf8ByteLength(json) > MAX_BOARD_IMPORT_BYTES,
+      unreadableSpillSegments,
     };
   }
 
@@ -882,11 +898,17 @@ export class CollabBoardEngine {
    * (<=25 shapes & <=20 KiB per message, well under rate limits) with `shape_batch_ack` tracking
    * and automatic retry — never loses shapes to 120 ops/s rate limiting!
    */
+  /**
+   * M27-01 (v0.7.28): Counts ONLY live, unacknowledged transfers belonging to `pending` batches.
+   * Failed batches and expired transfers NEVER occupy execution slots!
+   */
   private countActiveLegacyFallbackTransfers(): number {
     let active = 0;
     for (const batch of this.outboundRestoreBatches.values()) {
-      for (const pid of batch.legacyFallbackSessionByPeer.keys()) {
-        if (!batch.ackedPeers.has(pid) && !batch.failedPeers.has(pid)) {
+      if (batch.status !== "pending") continue;
+      for (const [pid, tid] of batch.legacyFallbackTransferIdByPeer.entries()) {
+        if (batch.ackedPeers.has(pid) || batch.failedPeers.has(pid)) continue;
+        if (this.transfer.getOutboundTransfer(tid)) {
           active += 1;
         }
       }
@@ -894,10 +916,52 @@ export class CollabBoardEngine {
     return active;
   }
 
+  /**
+   * M27-01 (v0.7.28): Settles a pending restore batch once all targeted peers have either ACKed or failed,
+   * deleting it if 100% succeeded, or transitioning to `failed` (preserving recovery chunks with 0 active slots).
+   */
+  private settleOutboundRestoreBatch(bid: string, batch: OutboundRestoreBatch): void {
+    if (batch.status !== "pending") return;
+    if (batch.expectedPeers.size === 0 && batch.legacyFallbackPeers.size === 0) return;
+
+    const hasPendingExpected = Array.from(batch.expectedPeers).some(
+      (pid) => !batch.ackedPeers.has(pid) && !batch.failedPeers.has(pid)
+    );
+    const hasPendingLegacy =
+      batch.queuedLegacyPeers.length > 0 ||
+      batch.deferredLegacyRetryAtByPeer.size > 0 ||
+      Array.from(batch.legacyFallbackPeers).some(
+        (pid) => !batch.ackedPeers.has(pid) && !batch.failedPeers.has(pid)
+      );
+    if (hasPendingExpected || hasPendingLegacy) return;
+
+    if (batch.failedPeers.size === 0) {
+      this.outboundRestoreBatches.delete(bid);
+    } else {
+      for (const tid of batch.legacyFallbackTransferIdByPeer.values()) {
+        this.transfer.releaseProtectedOutboundTransfer(tid);
+        this.transfer.deleteOutboundTransfer(tid);
+      }
+      batch.legacyFallbackTransferIdByPeer.clear();
+      batch.queuedLegacyPeers = [];
+      batch.deferredLegacyRetryAtByPeer.clear();
+      batch.status = "failed";
+    }
+  }
+
   private dispatchLegacyFallbackForPeer(
     batch: OutboundRestoreBatch,
     legacyPid: string
   ): { legacyUpgradeRequired: boolean } {
+    if (batch.status !== "pending") return { legacyUpgradeRequired: false };
+    // Release any previous transfer record for this peer before creating a replacement transfer
+    const prevTid = batch.legacyFallbackTransferIdByPeer.get(legacyPid);
+    if (prevTid) {
+      this.transfer.releaseProtectedOutboundTransfer(prevTid);
+      this.transfer.deleteOutboundTransfer(prevTid);
+      batch.legacyFallbackTransferIdByPeer.delete(legacyPid);
+    }
+
     const snap = batch.fallbackSnapshot ?? this.exportSnapshot();
     const fallbackSessionId = `restore_${batch.batchId}_${legacyPid}`;
     const txRes = this.transmitSnapshot(snap, {
@@ -906,28 +970,36 @@ export class CollabBoardEngine {
       forceChunked: true,
       protectedForRestore: true,
     });
-    if (txRes.mode === "chunked" && txRes.logicalSessionId && !txRes.sendFailed) {
+    if (txRes.mode === "chunked" && txRes.logicalSessionId && txRes.transferId && !txRes.sendFailed) {
       batch.legacyFallbackSessionByPeer.set(legacyPid, txRes.logicalSessionId);
+      batch.legacyFallbackTransferIdByPeer.set(legacyPid, txRes.transferId);
       return { legacyUpgradeRequired: false };
+    }
+    if (txRes.transferId) {
+      this.transfer.releaseProtectedOutboundTransfer(txRes.transferId);
+      this.transfer.deleteOutboundTransfer(txRes.transferId);
     }
     const reason = txRes.sendFailed
       ? "legacy_peer_snapshot_send_failed"
       : "legacy_peer_upgrade_required_for_large_board";
     batch.failedPeers.set(legacyPid, reason);
-    batch.status = "failed";
+    batch.deferredLegacyRetryAtByPeer.delete(legacyPid);
     batch.errorNotified = true;
+    this.settleOutboundRestoreBatch(batch.batchId, batch);
     this.onSyncErrorFn?.(legacyPid, reason, Boolean(txRes.sendFailed));
     return { legacyUpgradeRequired: !txRes.sendFailed };
   }
 
   /**
-   * M26-02 (v0.7.27): Drains queued legacy fallback peers into active protected outbound slots
-   * (<= MAX_CONCURRENT_LEGACY_FALLBACK_TRANSFERS = 12) so 17..32+ peer restores never evict active transfers!
+   * M26-02 & M27-01 (v0.7.28): Drains queued legacy fallback peers ONLY for `pending` batches
+   * into active protected outbound slots (<= MAX_CONCURRENT_LEGACY_FALLBACK_TRANSFERS = 12).
    */
   private pumpQueuedLegacyFallbacks(): { legacyUpgradeRequired: boolean } {
     let anyUpgradeRequired = false;
-    for (const batch of this.outboundRestoreBatches.values()) {
+    for (const batch of Array.from(this.outboundRestoreBatches.values())) {
+      if (batch.status !== "pending") continue;
       while (
+        batch.status === "pending" &&
         batch.queuedLegacyPeers.length > 0 &&
         this.countActiveLegacyFallbackTransfers() < MAX_CONCURRENT_LEGACY_FALLBACK_TRANSFERS
       ) {
@@ -1065,8 +1137,11 @@ export class CollabBoardEngine {
       failedPeers: new Map(),
       legacyFallbackPeers: new Set(),
       legacyFallbackSessionByPeer: new Map(),
+      legacyFallbackTransferIdByPeer: new Map(),
       queuedLegacyPeers: [],
       deferredLegacyRetryAtByPeer: new Map(),
+      deferredLegacyRetryCountByPeer: new Map(),
+      deferredLegacyBytesSentByPeer: new Map(),
       status: "pending",
       errorNotified: false,
       createdAtMs: now,
@@ -1462,29 +1537,22 @@ export class CollabBoardEngine {
       const removedExp = out.expectedPeers.delete(peerId);
       const removedLeg = out.legacyFallbackPeers.delete(peerId);
       out.legacyFallbackSessionByPeer.delete(peerId);
+      const liveTid = out.legacyFallbackTransferIdByPeer.get(peerId);
+      if (liveTid) {
+        this.transfer.releaseProtectedOutboundTransfer(liveTid);
+        this.transfer.deleteOutboundTransfer(liveTid);
+        out.legacyFallbackTransferIdByPeer.delete(peerId);
+      }
       out.deferredLegacyRetryAtByPeer.delete(peerId);
+      out.deferredLegacyRetryCountByPeer.delete(peerId);
+      out.deferredLegacyBytesSentByPeer.delete(peerId);
       const prevQLen = out.queuedLegacyPeers.length;
       if (prevQLen > 0) {
         out.queuedLegacyPeers = out.queuedLegacyPeers.filter((p) => p !== peerId);
       }
-      if (removedExp || removedLeg || out.queuedLegacyPeers.length !== prevQLen) {
+      if (removedExp || removedLeg || liveTid || out.queuedLegacyPeers.length !== prevQLen) {
         batchChanged = true;
-        const allExpDone =
-          out.expectedPeers.size === 0 ||
-          Array.from(out.expectedPeers).every((pid) => out.ackedPeers.has(pid));
-        const allLegDone =
-          out.legacyFallbackPeers.size === 0 ||
-          Array.from(out.legacyFallbackPeers).every((pid) => out.ackedPeers.has(pid));
-        if (
-          out.status === "pending" &&
-          out.failedPeers.size === 0 &&
-          out.queuedLegacyPeers.length === 0 &&
-          (out.expectedPeers.size > 0 || out.legacyFallbackPeers.size > 0) &&
-          allExpDone &&
-          allLegDone
-        ) {
-          this.outboundRestoreBatches.delete(bid);
-        }
+        this.settleOutboundRestoreBatch(bid, out);
       }
     }
     this.pumpQueuedLegacyFallbacks();
@@ -1509,15 +1577,57 @@ export class CollabBoardEngine {
         this.incomingRestoreBatches.delete(k);
       }
     }
-    // M22-03 (v0.7.23): NEVER silently drop an unacknowledged restore batch on timeout!
-    // Transition to `status: "failed"`, alert via `onSyncError`, and keep shapes recoverable for export!
-    for (const out of this.outboundRestoreBatches.values()) {
-      if (out.status === "pending" && now - out.createdAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS * 4) {
+    // M22-03 & M27-01 (v0.7.28): Separate execution slot lifetime from recovery data lifetime!
+    // Release expired transfers/slots cleanly while preserving unconfirmed shapes for export!
+    for (const [bid, out] of Array.from(this.outboundRestoreBatches.entries())) {
+      if (out.status !== "pending") continue;
+
+      if (now - out.createdAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS * 4) {
+        for (const tid of out.legacyFallbackTransferIdByPeer.values()) {
+          this.transfer.releaseProtectedOutboundTransfer(tid);
+          this.transfer.deleteOutboundTransfer(tid);
+        }
+        for (const pid of out.expectedPeers) {
+          if (!out.ackedPeers.has(pid) && !out.failedPeers.has(pid)) {
+            out.failedPeers.set(pid, "restore_batch_delivery_timeout");
+          }
+        }
+        for (const pid of out.legacyFallbackPeers) {
+          if (!out.ackedPeers.has(pid) && !out.failedPeers.has(pid)) {
+            out.failedPeers.set(pid, "restore_batch_delivery_timeout");
+          }
+        }
+        out.legacyFallbackTransferIdByPeer.clear();
+        out.queuedLegacyPeers = [];
+        out.deferredLegacyRetryAtByPeer.clear();
         out.status = "failed";
         if (!out.errorNotified) {
           out.errorNotified = true;
           this.onSyncErrorFn?.("*", "restore_batch_delivery_timeout", true);
         }
+        this.onChangeFn?.();
+        continue;
+      }
+
+      // Check individual legacy fallback transfers whose 30s transfer lease expired -> free their slots!
+      let peerTimedOut = false;
+      for (const [pid, tid] of Array.from(out.legacyFallbackTransferIdByPeer.entries())) {
+        if (out.ackedPeers.has(pid) || out.failedPeers.has(pid)) {
+          out.legacyFallbackTransferIdByPeer.delete(pid);
+          continue;
+        }
+        if (!this.transfer.getOutboundTransfer(tid) && !out.deferredLegacyRetryAtByPeer.has(pid)) {
+          out.legacyFallbackTransferIdByPeer.delete(pid);
+          out.failedPeers.set(pid, "legacy_peer_transfer_timeout");
+          peerTimedOut = true;
+          if (!out.errorNotified) {
+            out.errorNotified = true;
+            this.onSyncErrorFn?.(pid, "legacy_peer_transfer_timeout", true);
+          }
+        }
+      }
+      if (peerTimedOut) {
+        this.settleOutboundRestoreBatch(bid, out);
         this.onChangeFn?.();
       }
     }
@@ -1585,20 +1695,24 @@ export class CollabBoardEngine {
         sent += 1;
       }
     }
-    // M26-02 (v0.7.27): Ensure any free active transfer slots dispatch queued legacy peers
-    this.pumpQueuedLegacyFallbacks();
-
-    // S26-C2 (v0.7.27): Process delayed legacy v0.7.20 `missing_key_or_receipt` retries
+    // S27-C2 (v0.7.28): Process due delayed legacy `missing_key_or_receipt` retries WITHOUT erasing persistent attempt count!
     for (const batch of Array.from(this.outboundRestoreBatches.values())) {
       if (batch.status !== "pending") continue;
-      for (const [pid, sched] of Array.from(batch.deferredLegacyRetryAtByPeer.entries())) {
-        if (now >= sched.nextRetryAtMs && !batch.ackedPeers.has(pid) && !batch.failedPeers.has(pid)) {
+      for (const [pid, nextRetryAtMs] of Array.from(batch.deferredLegacyRetryAtByPeer.entries())) {
+        if (now >= nextRetryAtMs && !batch.ackedPeers.has(pid) && !batch.failedPeers.has(pid)) {
           batch.deferredLegacyRetryAtByPeer.delete(pid);
-          this.dispatchLegacyFallbackForPeer(batch, pid);
-          sent += 1;
+          if (this.countActiveLegacyFallbackTransfers() < MAX_CONCURRENT_LEGACY_FALLBACK_TRANSFERS) {
+            this.dispatchLegacyFallbackForPeer(batch, pid);
+            sent += 1;
+          } else if (!batch.queuedLegacyPeers.includes(pid)) {
+            batch.queuedLegacyPeers.push(pid);
+          }
         }
       }
     }
+
+    // M26-02 & M27-01 (v0.7.28): Dispatch queued legacy peers into any freed active transfer slots
+    this.pumpQueuedLegacyFallbacks();
 
     // M20-04 & M22-03 (v0.7.23): Bounded per-peer retry for unacknowledged restore batches!
     for (const batch of Array.from(this.outboundRestoreBatches.values())) {
@@ -3109,25 +3223,17 @@ export class CollabBoardEngine {
       if (!outTx) return true;
       if (msg.complete) {
         this.transfer.recordOutboundAck(msg.transferId, fromPeerId);
-        // S24-C1 (v0.7.25): Only complete a legacy fallback peer when the ACK'd transfer's
-        // `logicalSessionId` matches the exact fallback transfer registered for THIS restore batch!
+        // S24-C1 & M27-01 (v0.7.28): Only complete a legacy fallback peer when `logicalSessionId` matches!
         for (const [bid, outBatch] of Array.from(this.outboundRestoreBatches.entries())) {
           if (
             outBatch.legacyFallbackPeers.has(fromPeerId) &&
             outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId
           ) {
             outBatch.ackedPeers.add(fromPeerId);
+            outBatch.legacyFallbackTransferIdByPeer.delete(fromPeerId);
             outBatch.deferredLegacyRetryAtByPeer.delete(fromPeerId);
-            const allExpectedAcked =
-              outBatch.expectedPeers.size === 0 ||
-              Array.from(outBatch.expectedPeers).every((pid) => outBatch.ackedPeers.has(pid));
-            const allLegacyAcked =
-              outBatch.queuedLegacyPeers.length === 0 &&
-              Array.from(outBatch.legacyFallbackPeers).every((pid) => outBatch.ackedPeers.has(pid));
-            if (allExpectedAcked && allLegacyAcked && outBatch.failedPeers.size === 0) {
-              this.outboundRestoreBatches.delete(bid);
-              this.onChangeFn?.();
-            }
+            this.settleOutboundRestoreBatch(bid, outBatch);
+            this.onChangeFn?.();
           }
         }
         // M26-02 (v0.7.27): Free active slot immediately dispatches next queued legacy peer!
@@ -3146,49 +3252,69 @@ export class CollabBoardEngine {
       }
       if (msg.rejected) {
         const reason = msg.reason ?? "rejected";
-        // S26-C2 (v0.7.27): Legacy v0.7.20 receivers send `rejected: true, reason: "missing_key_or_receipt"` when deferring.
-        // Keep transfer alive and schedule bounded delayed retry (<=3 attempts) instead of permanent immediate failure!
+        // S27-C2 (v0.7.28): Legacy v0.7.20 `missing_key_or_receipt` retry with persistent attempt & byte budget!
         if (reason === "missing_key_or_receipt") {
           let handledAsDeferredRetry = false;
           for (const outBatch of this.outboundRestoreBatches.values()) {
-            if (outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId) {
-              const prev = outBatch.deferredLegacyRetryAtByPeer.get(fromPeerId);
-              const nextAttempts = (prev?.attempts ?? 0) + 1;
-              if (nextAttempts <= 3) {
-                this.transfer.extendOutboundTransferLease(msg.transferId, now);
+            if (
+              outBatch.status === "pending" &&
+              outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId
+            ) {
+              const nextAttempts = (outBatch.deferredLegacyRetryCountByPeer.get(fromPeerId) ?? 0) + 1;
+              const nextBytes =
+                (outBatch.deferredLegacyBytesSentByPeer.get(fromPeerId) ?? outTx.totalBytes) + outTx.totalBytes;
+              // Always release & remove the rejected old transfer so active slots & cache never leak!
+              this.transfer.releaseProtectedOutboundTransfer(msg.transferId);
+              this.transfer.deleteOutboundTransfer(msg.transferId);
+              outBatch.legacyFallbackTransferIdByPeer.delete(fromPeerId);
+              if (
+                nextAttempts <= MAX_NACK_RECOVERY_ATTEMPTS &&
+                nextBytes <= MAX_LOGICAL_SESSION_BYTES_BUDGET
+              ) {
+                outBatch.deferredLegacyRetryCountByPeer.set(fromPeerId, nextAttempts);
+                outBatch.deferredLegacyBytesSentByPeer.set(fromPeerId, nextBytes);
+                outBatch.deferredLegacyRetryAtByPeer.set(fromPeerId, now + 2000);
                 outBatch.lastSentAtMs = now;
-                outBatch.deferredLegacyRetryAtByPeer.set(fromPeerId, {
-                  nextRetryAtMs: now + 2000,
-                  attempts: nextAttempts,
-                });
                 handledAsDeferredRetry = true;
               }
             }
           }
-          if (handledAsDeferredRetry) return true;
+          if (handledAsDeferredRetry) {
+            this.pumpQueuedLegacyFallbacks();
+            return true;
+          }
         }
         // P2-03 (v0.7.17): Enforce retry ceiling across the stable logicalSessionId!
         const nackRes = this.transfer.recordOutboundNack(msg.transferId, fromPeerId, reason, now);
         if (nackRes.shouldRetransmit) {
-          const isRestoreFallback = Array.from(this.outboundRestoreBatches.values()).some(
-            (b) => b.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId
+          const matchingBatch = Array.from(this.outboundRestoreBatches.values()).find(
+            (b) => b.status === "pending" && b.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId
           );
-          this.transmitSnapshot(this.exportSnapshot(), {
-            inReplyToRequestId: outTx.inReplyToRequestId,
-            isBoardReplace: outTx.isBoardReplace,
-            targetPeerId: fromPeerId,
-            logicalSessionId: nackRes.logicalSessionId,
-            forceChunked: isRestoreFallback,
-            protectedForRestore: isRestoreFallback,
-          });
+          const isRestoreFallback = Boolean(matchingBatch);
+          const txRes = this.transmitSnapshot(
+            matchingBatch?.fallbackSnapshot ?? this.exportSnapshot(),
+            {
+              inReplyToRequestId: outTx.inReplyToRequestId,
+              isBoardReplace: outTx.isBoardReplace,
+              targetPeerId: fromPeerId,
+              logicalSessionId: nackRes.logicalSessionId,
+              forceChunked: isRestoreFallback,
+              protectedForRestore: isRestoreFallback,
+            }
+          );
+          if (matchingBatch && txRes.transferId) {
+            matchingBatch.legacyFallbackTransferIdByPeer.set(fromPeerId, txRes.transferId);
+          }
         } else {
           this.transfer.releaseProtectedOutboundTransfer(msg.transferId);
-          for (const outBatch of this.outboundRestoreBatches.values()) {
+          this.transfer.deleteOutboundTransfer(msg.transferId);
+          for (const [bid, outBatch] of Array.from(this.outboundRestoreBatches.entries())) {
             if (outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId) {
               outBatch.failedPeers.set(fromPeerId, reason);
+              outBatch.legacyFallbackTransferIdByPeer.delete(fromPeerId);
               outBatch.deferredLegacyRetryAtByPeer.delete(fromPeerId);
-              outBatch.status = "failed";
               outBatch.errorNotified = true;
+              this.settleOutboundRestoreBatch(bid, outBatch);
               this.onChangeFn?.();
             }
           }

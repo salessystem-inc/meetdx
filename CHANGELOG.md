@@ -4,6 +4,19 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.28 (2026-12-28)
+**v0.7.28 Collaboration Failure Recovery & Retry Lifecycle** — v0.7.27 徹底レビューで指摘された **P2 全 2 件（M27-01・M27-02）** および **静的解析候補 P2: 1 件（S27-C2）** の計 3 件を一括修正しました。
+
+### P2（重要）修正
+- **M27-01 期限切れの旧版復元が 12 送信枠を占有し続け後続復元を阻害する不具合を修正 (`src/collab/collabBoardEngine.ts`, `src/collab/transfer.ts`)**: `OutboundRestoreBatch` に実転送 ID 追跡 `legacyFallbackTransferIdByPeer` と収束判定 `settleOutboundRestoreBatch()` を導入し、`countActiveLegacyFallbackTransfers()` が `pending` バッチかつキャッシュ生存中の転送のみ計数するよう改修。30 秒の転送期限切れ・60 秒のバッチ期限切れで枠を解放して待機先および後続復元を進行させつつ、回収用図形は保護維持。`pumpQueuedLegacyFallbacks()` も `failed` バッチを除外。
+- **M27-02 終了時の一時的なストレージ読込失敗で不完全引き継ぎとなった後に保存 UI から再回収できない不具合を修正 (`src/collab/collabBoardEngine.ts`, `src/collab/collabSessionHelpers.ts`, `src/App.tsx`)**: `OverflowExportPackage.unreadableSpillSegments` と `DetachedOverflowArchiveEntry.pendingSpillSegments` へ元の `meetdx_ovf_*` セグメント記述を保持し、保存ボタン再実行時に `rehydrateDetachedOverflowEntry()` で読込復旧した元セグメントを再統合して完全 JSON を出力。完全保存・明示破棄後に元の `meetdx_ovf_*` キーも清掃。
+
+### 静的解析候補（P2 相当）修正
+- **S27-C2 旧版 `missing_key_or_receipt` 遅延再送の最大 3 回制限が機能しない問題を修正 (`src/collab/collabBoardEngine.ts`, `src/collab/transfer.ts`)**: 再送予定時刻（`deferredLegacyRetryAtByPeer`）から試行回数・総送信量カウンタ（`deferredLegacyRetryCountByPeer` / `deferredLegacyBytesSentByPeer`）を分離し、旧転送を即座に解放しつつ最大 3 回（計 4 転送）・総送信量上限を厳密適用。
+
+### 自動テスト拡充（代表 OS 計 470 件 / +4 件）
+- **Vitest ユニットテスト 327 件（+4 件）**: **M27-01 (1/2)**（旧版 17 人無 ACK の 31 秒待機送出→61 秒枠全解放→後続復元 12 転送即送出）、**M27-01 (2/2)**（既定 8 人・旧版 7 人で 3 回連続タイムアウトしても毎回 7 転送＆回収 15 件保持）、**M27-02**（一時読込障害での不完全引き継ぎ→読込復旧後の `rehydrateDetachedOverflowEntry()` 4,000 件再回収＆元スピルキー清掃）、および **S27-C2**（旧版 `missing_key_or_receipt` が厳密に 3 回再送後の 4 回目 NACK で停止・失敗遷移）を追加（既存 323 単体・77 PHP・40 Tauri・7 Core・19 E2E をすべて維持）。
+
 ## v0.7.27 (2026-12-28)
 **v0.7.27 Collaboration Legacy Dispatch & Transfer Lifecycle** — v0.7.26 徹底レビューで指摘された **P2 全 2 件（M26-01・M26-02）**、**静的解析候補 P2: 1 件（S26-C2）**、および **静的解析候補 P3: 1 件（S26-P3-01）** の計 4 件を一括修正しました。
 
