@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.13 (2026-12-29)
+**v0.8.13 Recording Mute Race Fix (V812-01) & Ownership Hardening (A812-C1)** — v0.8.12 徹底レビューで指摘された **P2 `V812-01`** を修正し、条件付き候補 **`A812-C1`** の防御的所有権ガードおよび実エンジン回帰テストを追加しました。
+
+### P2 修正・所有権ガード
+- **V812-01 録画中の映像処理初期化完了とカメラ OFF／ホスト制限が競合した際に共有録画トラックが終了する不具合を修正 (`src/App.tsx`)**: 本番映像 `useEffect` の `engine.configure()` 完了コールバックおよび `handleApplyVideoEffects()` 完了後の最新カメラミュート判定で、カメラ録画ロック中（`recCtrlRef.current?.isCameraRecordingLocked`）かつ効果有効時は `engine.stop()` を呼ばず `updatePendingSettingsWhilePaused()` + `pauseForCameraOff()` で同一 `outputVideoTrack` を `live` 維持したままカメラ OFF プライバシーフレームへ移行するよう修正（非録画時は従来どおり停止・資源解放）。
+- **A812-C1 防御的所有権ガードの追加 (`src/App.tsx`)**: `enterCallWithAdmittedSession()` の旧 `joinEpoch` 離脱時は、当該入室処理が依然として共有エンジンの所有世代（`effectsApplySeqRef.current === myJoinEffectsSeq`）かつ非録画ロック時のみ `eng.stop()` を実行するよう限定し、`await client.joinWithSession()` 完了直後にも `joinEpoch` / `joining` 整合チェックを先置。
+
+### 回帰テスト追加（代表 OS 計 523 件 / +2 件）＆完全パッケージ整備
+- **Vitest 376 件（+2 件）**: `videoEffects.test.ts` に `V812-01 [REC-01..REC-07]`（録画ロック中ホスト制限／ローカル OFF の先行完了→同一トラック `live`・`stop=0`・OFF フレーム描画→ON 同一トラック復帰・非録画停止・`dispose` 非復活）を追加、`v080MediaQuality.test.ts` に実 `VideoEffectsEngine` による `V88-01`（GPU 実行時失敗→CPU 待機中スライダー 30→80 および背景ぼかし維持の肌 OFF→ON 両経路）を追加。
+- 同期済み `package-lock.json`（`0.8.13`）をアーカイブへ同梱。
+
 ## v0.8.12 (2026-12-28)
 - **`V87-02` 低コントラスト Δ12 ユニットテストの解像度・マスク取得方式を実合成経路へ統一 (`src/media/videoEffects/v080MediaQuality.test.ts`)**: `160×90` の 2 値マスク最近傍アップサンプルによる 1 画素の境界量子化誤差を解消し、題名どおりの実寸 `320×180`＋スーパーサンプリング（`truth=2x` / `confidence=3x`）と実 `VideoCompositor` の `postProcessors` 最終マスク検証、および全 30 移動フレームでの最新推論実行（`segCalls === 30`）検証へ更新。
 

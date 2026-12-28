@@ -300,6 +300,7 @@ export interface VideoEffectsEngineOptions {
   callbacks?: VideoEffectsEngineCallbacks;
   segmenterBackend?: SegmentationBackend;
   faceTrackerBackend?: FaceTrackerBackend;
+  faceTrackerBackendFactory?: () => FaceTrackerBackend;
   localModelUrl?: string;
   localFaceModelUrl?: string;
   localWasmDirUrl?: string;
@@ -314,6 +315,7 @@ export class VideoEffectsEngine {
   private readonly callbacks: VideoEffectsEngineCallbacks;
   private readonly segmenterBackend?: SegmentationBackend;
   private readonly faceTrackerBackend?: FaceTrackerBackend;
+  private readonly faceTrackerBackendFactory?: () => FaceTrackerBackend;
   private readonly localModelUrl?: string;
   private readonly localFaceModelUrl?: string;
   private readonly localWasmDirUrl?: string;
@@ -383,6 +385,7 @@ export class VideoEffectsEngine {
     this.callbacks = options.callbacks ?? {};
     this.segmenterBackend = options.segmenterBackend;
     this.faceTrackerBackend = options.faceTrackerBackend;
+    this.faceTrackerBackendFactory = options.faceTrackerBackendFactory;
     this.localModelUrl = options.localModelUrl;
     this.localFaceModelUrl = options.localFaceModelUrl;
     this.localWasmDirUrl = options.localWasmDirUrl;
@@ -721,7 +724,7 @@ export class VideoEffectsEngine {
       try {
         if (!this.faceTracker) {
           this.faceTracker = new FaceTracker({
-            backend: this.faceTrackerBackend,
+            backend: this.faceTrackerBackend ?? this.faceTrackerBackendFactory?.(),
             modelAssetPath: this.localFaceModelUrl,
             wasmDirUrl: this.localWasmDirUrl,
           });
@@ -980,11 +983,13 @@ export class VideoEffectsEngine {
         this.faceTrackerUnavailableReason = reason;
         this.callbacks.onOptionalStageDegraded?.({ stage: "face_tracker", reason });
         // Attempt one-time automatic CPU fallback if GPU delegate failed mid-stream!
-        if (!this.faceCpuFallbackAttempted && this.faceTracker.currentDelegate === "GPU" && !this.faceTrackerBackend) {
+        const canCreateCpuFallback = !this.faceTrackerBackend || Boolean(this.faceTrackerBackendFactory);
+        if (!this.faceCpuFallbackAttempted && this.faceTracker.currentDelegate === "GPU" && canCreateCpuFallback) {
           this.faceCpuFallbackAttempted = true;
           this.facePreferCpu = true;
           this.faceTracker.dispose();
           const cpuTracker = new FaceTracker({
+            backend: this.faceTrackerBackendFactory?.(),
             modelAssetPath: this.localFaceModelUrl,
             wasmDirUrl: this.localWasmDirUrl,
           });

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.13 (2026-12-29)
+**v0.8.13 Recording Mute Race Fix (V812-01) & Ownership Hardening (A812-C1)** — Fixed `V812-01` in `src/App.tsx` so camera OFF / host restriction completing ahead of the next React effect during an active camera recording preserves the shared `outputVideoTrack` via `pauseForCameraOff()` instead of calling `engine.stop()`, added defensive `A812-C1` ownership guards on stale join epochs, added full-engine Vitest regressions for `V812-01` (`REC-01..REC-07`) and `V88-01` (GPU->CPU fallback across slider-during-init and blur-kept appearance OFF->ON), and bundled synchronized `package-lock.json` (523 representative-OS tests total).
+
 ## v0.8.12 (2026-12-28)
 - **Align `V87-02` low-contrast Δ12 unit test to true 320×180 supersampled geometry & compositor final mask (`src/media/videoEffects/v080MediaQuality.test.ts`)**: Replaced the `160×90` binary nearest-neighbor mock mask copy (which caused a 1-pixel quantization mismatch even on fresh frames) with true `320×180` supersampled inputs (`truth=2x`, `confidence=3x`), real compositor `postProcessors` final-mask inspection, and explicit `segCalls === 30` + `worstExposed === 0` assertions.
 

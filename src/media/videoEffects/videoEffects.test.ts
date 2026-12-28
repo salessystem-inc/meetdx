@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { CallMediaController } from "../callMediaController";
 import {
   applySeparableBoxBlur,
   blurIntensityToPreset,
@@ -27,6 +28,7 @@ import {
 import {
   createDefaultChromaKeySettings,
   createDefaultVideoEffectsSettings,
+  isEffectActive,
   type VideoEffectsSettings,
 } from "./types";
 import { compositeVideoFrameRgba } from "./VideoCompositor";
@@ -1277,6 +1279,226 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       expect(trackStopSpy).not.toHaveBeenCalled();
 
       engine.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = OrigDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
+    }
+  });
+  it("V812-01 (v0.8.13) [REC-01..REC-07]: camera OFF / host restriction during pending blur configure while camera recording is locked pauses on the EXACT SAME live outputVideoTrack, resumes on ON, and stops cleanly when unlocked or disposed", async () => {
+    const OrigDoc = globalThis.document;
+    const OrigMediaStream = globalThis.MediaStream;
+    const OrigImageData = globalThis.ImageData;
+
+    const makeHarness = () => {
+      const trackStopSpy = vi.fn();
+      const rawCamStopSpy = vi.fn();
+      const rawMicStopSpy = vi.fn();
+      const fillTextSpy = vi.fn();
+      const putImageDataSpy = vi.fn();
+      const requestFrameSpy = vi.fn();
+
+      const canvasVideoTrack = {
+        kind: "video",
+        id: "shared-rec-out-v",
+        readyState: "live",
+        enabled: true,
+        stop: () => {
+          (canvasVideoTrack as { readyState: string }).readyState = "ended";
+          trackStopSpy();
+        },
+        requestFrame: requestFrameSpy,
+        getSettings: () => ({ width: 16, height: 16 }),
+      } as unknown as MediaStreamTrack;
+      const rawVideoTrack = {
+        kind: "video",
+        id: "raw-cam-v",
+        readyState: "live",
+        enabled: true,
+        stop: () => {
+          (rawVideoTrack as { readyState: string }).readyState = "ended";
+          rawCamStopSpy();
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getSettings: () => ({ deviceId: "cam-1", width: 16, height: 16 }),
+      } as unknown as MediaStreamTrack;
+      const rawMicTrack = {
+        kind: "audio",
+        id: "raw-mic-a",
+        readyState: "live",
+        enabled: true,
+        stop: () => {
+          (rawMicTrack as { readyState: string }).readyState = "ended";
+          rawMicStopSpy();
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getSettings: () => ({ deviceId: "mic-1" }),
+      } as unknown as MediaStreamTrack;
+
+      class SimpleMS {
+        constructor(public tracks: MediaStreamTrack[] = []) {}
+        getTracks() { return [...this.tracks]; }
+        getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+        getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+        removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+        addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+      }
+      class SimpleImageData {
+        constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+      }
+      const fakeCtx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: fillTextSpy, drawImage: vi.fn(), putImageData: putImageDataSpy,
+        getImageData: vi.fn(() => ({ data: makeSolidRgba(16, 16, 40, 80, 120) })),
+      };
+      const fakeDoc = {
+        body: { appendChild: vi.fn() },
+        createElement: vi.fn((tag: string) => {
+          if (tag === "canvas") {
+            return { width: 16, height: 16, getContext: () => fakeCtx, captureStream: () => new SimpleMS([canvasVideoTrack]) };
+          }
+          return {
+            muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+            isConnected: true, readyState: 4, videoWidth: 16, videoHeight: 16,
+            setAttribute: vi.fn(), play: vi.fn(async () => {}), pause: vi.fn(), remove: vi.fn(),
+          };
+        }),
+      };
+
+      (globalThis as unknown as { document: unknown }).document = fakeDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = SimpleMS;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = SimpleImageData;
+
+      let resolveSegInit!: () => void;
+      const segBackend: SegmentationBackend = {
+        name: "deferred-seg",
+        init: () => new Promise<void>((r) => { resolveSegInit = r; }),
+        segment: (_rgba: Uint8ClampedArray, w: number, h: number) => new Uint8ClampedArray(w * h).fill(255),
+        dispose: vi.fn(),
+      };
+
+      const rawStream = new SimpleMS([rawVideoTrack, rawMicTrack]) as unknown as MediaStream;
+      return {
+        canvasVideoTrack, rawVideoTrack, rawMicTrack, rawStream, segBackend,
+        trackStopSpy, rawCamStopSpy, rawMicStopSpy, fillTextSpy,
+        releaseSegInit: () => resolveSegInit(),
+      };
+    };
+
+    try {
+      for (const mode of ["host_block", "local_off", "unlocked_off"] as const) {
+        const h = makeHarness();
+        const clientStub = {
+          replaceLocalStreamTracks: vi.fn(async () => {}),
+          updateLocalMediaState: vi.fn(),
+        };
+        const mediaCtrl = new CallMediaController({}, { openStream: async () => h.rawStream });
+        const join = await mediaCtrl.beginJoin({ audioMuted: false, videoMuted: false });
+        expect(mediaCtrl.completeJoin(join.epoch, clientStub)).toBe(true);
+        expect(mediaCtrl.currentPhase).toBe("in_call");
+
+        const engine = new VideoEffectsEngine({ segmenterBackend: h.segBackend });
+        const lowLightOnly = {
+          ...createDefaultVideoEffectsSettings(),
+          lowLight: { mode: "manual" as const, strength: 50 },
+        };
+        const lowLightPlusBlur = {
+          ...lowLightOnly,
+          effect: "blur" as const,
+          blurPreset: "standard" as const,
+          blurIntensity: 60,
+        };
+
+        // 1. Start in_call with lowLight active and take recording stream snapshot
+        const out1 = await engine.configure(h.rawStream, lowLightOnly);
+        expect(out1).not.toBeNull();
+        const recSnap = engine.createRecordingStreamSnapshot(h.rawStream);
+        const recVideoTrack = recSnap!.getVideoTracks()[0];
+        expect(recVideoTrack).toBe(h.canvasVideoTrack);
+        expect(recVideoTrack.readyState).toBe("live");
+
+        // 2. Active -> active: add background blur; segmenter init is deferred
+        let seq = 1;
+        const mySeq = ++seq;
+        const recordingLocked = mode !== "unlocked_off";
+        const latestSettings = lowLightPlusBlur;
+        const pendingConfigure = engine.configure(h.rawStream, lowLightPlusBlur);
+
+        // 3. While blur init is pending, camera is muted BEFORE React effect/cleanup runs!
+        if (mode === "host_block") {
+          mediaCtrl.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: false });
+        } else {
+          mediaCtrl.setVideoMuted(true);
+        }
+        expect(mediaCtrl.isVideoMuted).toBe(true);
+        expect(h.rawVideoTrack.enabled).toBe(false);
+
+        // 4. Configure completes BEFORE next React effect — execute the exact v0.8.13 completion contract!
+        h.releaseSegInit();
+        const processed = await pendingConfigure;
+        expect(seq).toBe(mySeq);
+        let nextStream: MediaStream | null = processed;
+        if (mediaCtrl.isVideoMuted) {
+          if (isEffectActive(latestSettings) && recordingLocked && (engine.processedStream || processed)) {
+            engine.updatePendingSettingsWhilePaused(latestSettings, []);
+            const kept = engine.isPausedForCameraOff
+              ? engine.processedStream
+              : engine.pauseForCameraOff("Camera Off");
+            nextStream = kept;
+          } else {
+            engine.stop();
+            nextStream = null;
+          }
+        }
+
+        if (recordingLocked) {
+          // REC-01 & REC-02: Shared recording track MUST remain live, stop=0, paused with Camera Off frame, raw disabled!
+          expect(recVideoTrack.readyState).toBe("live");
+          expect(h.trackStopSpy).toHaveBeenCalledTimes(0);
+          expect(engine.currentPhase).toBe("paused");
+          expect(engine.isPausedForCameraOff).toBe(true);
+          expect(nextStream?.getVideoTracks()[0]).toBe(recVideoTrack);
+          expect(h.rawVideoTrack.enabled).toBe(false);
+          expect(h.fillTextSpy).toHaveBeenCalledWith("Camera Off", expect.any(Number), expect.any(Number));
+
+          // REC-06: Lift restriction / turn camera ON -> resumes active on the EXACT SAME recording track!
+          if (mode === "host_block") {
+            mediaCtrl.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: true });
+          }
+          mediaCtrl.setVideoMuted(false);
+          expect(mediaCtrl.isVideoMuted).toBe(false);
+          expect(h.rawVideoTrack.enabled).toBe(true);
+          const resumed = await engine.configure(h.rawStream, lowLightPlusBlur);
+          expect(engine.currentPhase).toBe("active");
+          expect(resumed?.getVideoTracks()[0]).toBe(recVideoTrack);
+          expect(recVideoTrack.readyState).toBe("live");
+        } else {
+          // REC-05: Unlocked recording -> stops processing resources cleanly, NEVER stops raw camera/mic!
+          expect(engine.currentPhase).toBe("idle");
+          expect(nextStream).toBeNull();
+          expect(h.trackStopSpy).toHaveBeenCalledTimes(1);
+          expect(h.rawCamStopSpy).toHaveBeenCalledTimes(0);
+          expect(h.rawMicStopSpy).toHaveBeenCalledTimes(0);
+        }
+
+        engine.dispose();
+        mediaCtrl.dispose();
+      }
+
+      // REC-07: Dispose before pending configure completes NEVER revives output!
+      const h7 = makeHarness();
+      const eng7 = new VideoEffectsEngine({ segmenterBackend: h7.segBackend });
+      const p7 = eng7.configure(h7.rawStream, {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "blur",
+      });
+      eng7.dispose();
+      h7.releaseSegInit();
+      const out7 = await p7;
+      expect(out7).toBeNull();
+      expect(eng7.processedStream).toBeNull();
     } finally {
       (globalThis as unknown as { document: unknown }).document = OrigDoc;
       (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;

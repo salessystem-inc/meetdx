@@ -1901,6 +1901,25 @@ export const App: React.FC = () => {
           ? Boolean(mediaCtrlRef.current?.isVideoMuted)
           : joinMutedVideoRef.current;
         if (camMutedNow) {
+          // V812-01 (v0.8.13): Keep shared recording outputVideoTrack alive via pauseForCameraOff()
+          // when camera recording lock is active; NEVER end the shared recording track on mute!
+          if (
+            isEffectActive(videoEffectsSettingsRef.current) &&
+            recCtrlRef.current?.isCameraRecordingLocked &&
+            (engine.processedStream || processed)
+          ) {
+            engine.updatePendingSettingsWhilePaused(
+              videoEffectsSettingsRef.current,
+              customBackgrounds
+            );
+            const keptStream = engine.isPausedForCameraOff
+              ? engine.processedStream
+              : engine.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
+            if (keptStream) {
+              setProcessedCameraStream(keptStream);
+              return;
+            }
+          }
           engine.stop();
           setProcessedCameraStream(null);
           return;
@@ -2062,6 +2081,28 @@ export const App: React.FC = () => {
     const engine = ensureProductionEffectsEngine();
     const processed = await engine.configure(raw, normalized, customBackgroundsRef.current);
     if (effectsApplySeqRef.current !== mySeq) return;
+    const camMutedAfterApply = inCall
+      ? Boolean(mediaCtrlRef.current?.isVideoMuted)
+      : joinMutedVideoRef.current;
+    if (camMutedAfterApply) {
+      if (
+        willBeActive &&
+        recCtrlRef.current?.isCameraRecordingLocked &&
+        (engine.processedStream || processed)
+      ) {
+        engine.updatePendingSettingsWhilePaused(normalized, customBackgroundsRef.current);
+        const keptStream = engine.isPausedForCameraOff
+          ? engine.processedStream
+          : engine.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
+        if (keptStream) {
+          setProcessedCameraStream(keptStream);
+          return;
+        }
+      }
+      engine.stop();
+      setProcessedCameraStream(null);
+      return;
+    }
     if (processed) {
       clientRef.current?.registerProcessedCameraStream(processed);
     }
@@ -2403,17 +2444,28 @@ export const App: React.FC = () => {
           customBackgroundsRef.current
         );
         if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
-          eng.stop();
-          setProcessedCameraStream(null);
+          // A812-C1 (v0.8.13): Only stop shared engine if THIS join still owns effectsApplySeqRef and recording is not locked!
+          if (
+            effectsApplySeqRef.current === myJoinEffectsSeq &&
+            !recCtrlRef.current?.isCameraRecordingLocked
+          ) {
+            eng.stop();
+            setProcessedCameraStream(null);
+          }
           return;
         }
         const postEffectSynced = syncJoinMuteToController();
         micProcessorRef.current?.setMuted(postEffectSynced.audioMuted);
         if (postEffectSynced.videoMuted) {
-          // V89-01: User turned camera OFF while video effects were initializing -> halt engine & emit muted stream!
-          effectsApplySeqRef.current += 1;
-          eng.stop();
-          setProcessedCameraStream(null);
+          // V89-01 & A812-C1: User turned camera OFF while video effects were initializing -> halt owned engine & emit muted stream!
+          if (
+            effectsApplySeqRef.current === myJoinEffectsSeq &&
+            !recCtrlRef.current?.isCameraRecordingLocked
+          ) {
+            effectsApplySeqRef.current += 1;
+            eng.stop();
+            setProcessedCameraStream(null);
+          }
           outboundJoinStream = composeEffectiveCameraStream({
             rawStream: camStream,
             effectiveVideoStream: null,
@@ -2803,10 +2855,18 @@ export const App: React.FC = () => {
         },
       });
 
+      if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
+        mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
+        fileTransferRef.current?.dispose();
+        fileTransferRef.current = null;
+        await client.leave().catch(() => {});
+        return;
+      }
+
       // V89-01 & A88-01 (v0.8.10): Sync any lobby audio/video toggles made during joinWithSession BEFORE completeJoin!
       const preCompleteSynced = syncJoinMuteToController();
       micProcessorRef.current?.setMuted(preCompleteSynced.audioMuted);
-      if (preCompleteSynced.videoMuted) {
+      if (preCompleteSynced.videoMuted && !recCtrlRef.current?.isCameraRecordingLocked) {
         effectsApplySeqRef.current += 1;
         effectsEngineRef.current?.stop();
         setProcessedCameraStream(null);

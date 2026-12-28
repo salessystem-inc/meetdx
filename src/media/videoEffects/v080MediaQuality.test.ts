@@ -1,6 +1,6 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { VideoEffectsModal } from "../../components/VideoEffectsModal";
 import { translate } from "../../i18n/messages";
 import { composeEffectiveCameraStream } from "../mediaComposer";
@@ -1054,5 +1054,217 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     await t2.ensureInitialized(undefined, { preferCpu: true });
     t2.dispose();
     expect(requested).toEqual(["GPU", "CPU"]);
+  });
+  it("V88-01 (v0.8.13): full VideoEffectsEngine GPU runtime failure -> CPU fallback preserves CPU delegate across slider-during-CPU-init AND blur-kept appearance OFF->ON", async () => {
+    const OrigDoc = globalThis.document;
+    const OrigMediaStream = globalThis.MediaStream;
+    const OrigImageData = globalThis.ImageData;
+
+    const w = 64;
+    const h = 36;
+    const makeChecker = () => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const p = (y * w + x) * 4;
+          const v = ((x + y) % 2 === 0) ? 14 : -14;
+          data[p] = 190 + v;
+          data[p + 1] = 148 + v;
+          data[p + 2] = 122 + v;
+          data[p + 3] = 255;
+        }
+      }
+      return data;
+    };
+    const rawChecker = makeChecker();
+
+    const makeBrowserStub = () => {
+      const outTrack = {
+        kind: "video",
+        id: "v88-out-v",
+        readyState: "live",
+        enabled: true,
+        stop: () => { (outTrack as { readyState: string }).readyState = "ended"; },
+        requestFrame: vi.fn(),
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const rawTrack = {
+        kind: "video",
+        id: "v88-raw-v",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+
+      class SimpleMS {
+        constructor(public tracks: MediaStreamTrack[] = []) {}
+        getTracks() { return [...this.tracks]; }
+        getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+        getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+        removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+        addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+      }
+      class SimpleImageData {
+        constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+      }
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(),
+        getImageData: () => ({ data: new Uint8ClampedArray(rawChecker) }),
+        putImageData: vi.fn(),
+      };
+      const fakeDoc = {
+        body: { appendChild: vi.fn() },
+        createElement: (tag: string) => {
+          if (tag === "canvas") {
+            return { width: w, height: h, getContext: () => ctx, captureStream: () => new SimpleMS([outTrack]) };
+          }
+          return {
+            muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+            isConnected: true, readyState: 4, videoWidth: w, videoHeight: h,
+            setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn(),
+          };
+        },
+      };
+      (globalThis as unknown as { document: unknown }).document = fakeDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = SimpleMS;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = SimpleImageData;
+      return { rawStream: new SimpleMS([rawTrack]) as unknown as MediaStream };
+    };
+
+    const countChanged = (a: Uint8ClampedArray, b: Uint8ClampedArray | null) => {
+      if (!b) return 0;
+      let changed = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) changed += 1;
+      }
+      return changed;
+    };
+
+    const mockFace = {
+      bbox: { x: 0.2, y: 0.15, width: 0.6, height: 0.7 },
+      center: { x: 0.5, y: 0.5 },
+      confidence: 0.95,
+    };
+
+    try {
+      // Path A: GPU runtime fails -> CPU init deferred -> slider changes 30 -> 80 during CPU init -> stays on CPU!
+      const envA = makeBrowserStub();
+      const createdDelegatesA: Array<"GPU" | "CPU"> = [];
+      let failGpuA = false;
+      let resolveCpuInitA!: () => void;
+
+      const engA = new VideoEffectsEngine({
+        faceTrackerBackendFactory: () => {
+          let delegate: "GPU" | "CPU" | null = null;
+          return {
+            name: "mock-gpu-cpu-factory-A",
+            get currentDelegate() { return delegate; },
+            init: async (_sig, opts) => {
+              const chosen: "GPU" | "CPU" = opts?.preferCpu ? "CPU" : "GPU";
+              createdDelegatesA.push(chosen);
+              if (chosen === "CPU") {
+                await new Promise<void>((r) => { resolveCpuInitA = r; });
+              }
+              delegate = chosen;
+            },
+            detect: () => {
+              if (delegate === "GPU" && failGpuA) {
+                throw new Error("GPU_RUNTIME_FAILURE");
+              }
+              return [mockFace];
+            },
+            dispose: () => { delegate = null; },
+          };
+        },
+      });
+
+      const s30 = { ...createDefaultVideoEffectsSettings(), appearance: { enabled: true, strength: 30 } };
+      const s80 = { ...createDefaultVideoEffectsSettings(), appearance: { enabled: true, strength: 80 } };
+      await engA.configure(envA.rawStream, s30);
+      expect(createdDelegatesA).toEqual(["GPU"]);
+
+      // Trigger GPU runtime failure -> starts deferred CPU fallback
+      failGpuA = true;
+      await engA.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
+      await Promise.resolve();
+      expect(createdDelegatesA).toEqual(["GPU", "CPU"]);
+
+      // Slider moves 30 -> 80 WHILE CPU init is still pending!
+      await engA.configure(envA.rawStream, s80);
+      expect(createdDelegatesA).toEqual(["GPU", "CPU"]); // MUST NOT recreate GPU!
+
+      // Complete CPU init -> engine processes frame with CPU & produces visible pixel smoothing!
+      resolveCpuInitA();
+      await Promise.resolve();
+      await Promise.resolve();
+      const outA = await engA.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
+      expect(engA.currentAppearanceStatus).toBe("active");
+      expect(countChanged(rawChecker, outA)).toBeGreaterThan(100);
+      engA.dispose();
+
+      // Path B: After CPU recovery with blur active, appearance OFF -> ON stays on CPU (never reverts to GPU)!
+      const envB = makeBrowserStub();
+      const createdDelegatesB: Array<"GPU" | "CPU"> = [];
+      let failGpuB = false;
+
+      const engB = new VideoEffectsEngine({
+        segmenterBackend: {
+          name: "mock-all-fg-seg",
+          init: async () => {},
+          segment: (_r, mw, mh) => new Uint8ClampedArray(mw * mh).fill(255),
+          dispose: () => {},
+        },
+        faceTrackerBackendFactory: () => {
+          let delegate: "GPU" | "CPU" | null = null;
+          return {
+            name: "mock-gpu-cpu-factory-B",
+            get currentDelegate() { return delegate; },
+            init: async (_sig, opts) => {
+              const chosen: "GPU" | "CPU" = opts?.preferCpu ? "CPU" : "GPU";
+              createdDelegatesB.push(chosen);
+              delegate = chosen;
+            },
+            detect: () => {
+              if (delegate === "GPU" && failGpuB) {
+                throw new Error("GPU_RUNTIME_FAILURE");
+              }
+              return [mockFace];
+            },
+            dispose: () => { delegate = null; },
+          };
+        },
+      });
+
+      const blurAndApp = {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "blur" as const,
+        appearance: { enabled: true, strength: 100 },
+      };
+      const blurOnly = {
+        ...blurAndApp,
+        appearance: { enabled: false, strength: 100 },
+      };
+
+      await engB.configure(envB.rawStream, blurAndApp);
+      failGpuB = true;
+      await engB.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(createdDelegatesB).toEqual(["GPU", "CPU"]);
+
+      // Toggle appearance OFF while blur stays active, then ON again -> MUST initialize CPU directly!
+      await engB.configure(envB.rawStream, blurOnly);
+      await engB.configure(envB.rawStream, blurAndApp);
+      expect(createdDelegatesB).toEqual(["GPU", "CPU", "CPU"]);
+      const outB = await engB.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
+      expect(engB.currentAppearanceStatus).toBe("active");
+      expect(countChanged(rawChecker, outB)).toBeGreaterThan(100);
+      engB.dispose();
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = OrigDoc;
+      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
+      (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
+    }
   });
 });
