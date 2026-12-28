@@ -1931,4 +1931,76 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
 
     ctrl.dispose();
   });
+  it("V89-01 (v0.8.10): toggling camera ON->OFF, OFF->ON, and ON->OFF->ON during joining is preserved across completeJoin while host camera block wins", async () => {
+    const makeMockTrack = (kind: "audio" | "video", id: string) =>
+      ({
+        id,
+        kind,
+        readyState: "live",
+        enabled: true,
+        stop: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getSettings: () => ({ deviceId: `${kind}-dev-1`, width: 640, height: 360 }),
+      }) as unknown as MediaStreamTrack;
+
+    const makeMockStream = (tracks: MediaStreamTrack[]) =>
+      ({
+        id: `stream-${tracks.map((t) => t.id).join("-")}`,
+        getTracks: () => tracks,
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+      }) as unknown as MediaStream;
+
+    const clientStub = {
+      replaceLocalStreamTracks: vi.fn(async () => {}),
+      updateLocalMediaState: vi.fn(),
+    };
+
+    // Case 1: Start joining with camera ON -> toggle OFF during joining -> completeJoin MUST keep videoMuted=true & track.enabled=false!
+    const v1 = makeMockTrack("video", "cam-1");
+    const a1 = makeMockTrack("audio", "mic-1");
+    const muteUpdates1: Array<{ audioMuted: boolean; videoMuted: boolean }> = [];
+    const ctrl1 = new CallMediaController(
+      { onMuteChange: (st) => muteUpdates1.push(st) },
+      { openStream: async () => makeMockStream([a1, v1]) }
+    );
+    const join1 = await ctrl1.beginJoin({ audioMuted: false, videoMuted: false });
+    expect(ctrl1.currentPhase).toBe("joining");
+    expect(ctrl1.isVideoMuted).toBe(false);
+    // User turns camera OFF during joining wait!
+    ctrl1.setVideoMuted(true);
+    expect(ctrl1.isVideoMuted).toBe(true);
+    expect(v1.enabled).toBe(false);
+    // Complete join -> MUST preserve videoMuted=true and v1.enabled=false!
+    expect(ctrl1.completeJoin(join1.epoch, clientStub)).toBe(true);
+    expect(ctrl1.isVideoMuted).toBe(true);
+    expect(v1.enabled).toBe(false);
+    expect(muteUpdates1.at(-1)?.videoMuted).toBe(true);
+    ctrl1.dispose();
+
+    // Case 2: Start joining with camera OFF -> toggle ON during joining (allowed) -> completeJoin MUST keep videoMuted=false & track.enabled=true!
+    const v2 = makeMockTrack("video", "cam-2");
+    const a2 = makeMockTrack("audio", "mic-2");
+    const ctrl2 = new CallMediaController(
+      {},
+      { openStream: async () => makeMockStream([a2, v2]) }
+    );
+    const join2 = await ctrl2.beginJoin({ audioMuted: false, videoMuted: true });
+    expect(ctrl2.isVideoMuted).toBe(true);
+    expect(v2.enabled).toBe(false);
+    // User toggles OFF -> ON during joining wait!
+    ctrl2.setVideoMuted(false);
+    expect(ctrl2.completeJoin(join2.epoch, clientStub)).toBe(true);
+    expect(ctrl2.isVideoMuted).toBe(false);
+    expect(v2.enabled).toBe(true);
+    // Host camera block overrides ON immediately and blocks re-enabling!
+    ctrl2.applyModerationPolicy({ canSelfUnmute: true, canCamera: false });
+    expect(ctrl2.isVideoMuted).toBe(true);
+    expect(v2.enabled).toBe(false);
+    ctrl2.setVideoMuted(false);
+    expect(ctrl2.isVideoMuted).toBe(true);
+    expect(v2.enabled).toBe(false);
+    ctrl2.dispose();
+  });
 });

@@ -68,40 +68,56 @@ export function computeFrameMotionScore(
     ? Math.max(2, Math.floor(Math.min(width, height) / 60))
     : Math.max(4, Math.floor(Math.min(width, height) / 36));
 
-  let globalSum = 0;
-  let globalCount = 0;
-  let fgSum = 0;
-  let fgChanged = 0;
-  let fgCount = 0;
-  let edgeSum = 0;
-  let edgeChanged = 0;
-  let edgeCount = 0;
-
   const mask = hasMask && maskInfo ? maskInfo.mask : null;
   const mw = hasMask && maskInfo ? maskInfo.width : 0;
   const mh = hasMask && maskInfo ? maskInfo.height : 0;
 
+  // Pass 1 (with mask): estimate background sensor-noise floor from pure background pixels
+  // so low-contrast person/contour shifts (e.g. Δ8..Δ12/255) stand out clearly while static
+  // sensor noise (+/-2..+/-5/255) stays cleanly below the re-inference threshold!
+  let globalSum = 0;
+  let globalCount = 0;
+  let pureBgSum = 0;
+  let pureBgCount = 0;
+
+  if (!mask) {
+    for (let y = 0; y < height; y += stride) {
+      const row = y * width;
+      for (let x = 0; x < width; x += stride) {
+        const p = (row + x) * 4;
+        const d =
+          (Math.abs(currRgba[p] - prevRgba[p]) +
+            Math.abs(currRgba[p + 1] - prevRgba[p + 1]) +
+            Math.abs(currRgba[p + 2] - prevRgba[p + 2])) /
+          (3 * 255);
+        globalSum += d;
+        globalCount += 1;
+      }
+    }
+    return globalCount > 0 ? globalSum / globalCount : 1;
+  }
+
   for (let y = 0; y < height; y += stride) {
     const row = y * width;
-    const my = mask ? Math.min(mh - 1, Math.floor((y * mh) / height)) : 0;
-    const myU = mask ? Math.max(0, my - 2) : 0;
-    const myD = mask ? Math.min(mh - 1, my + 2) : 0;
+    const my = Math.min(mh - 1, Math.floor((y * mh) / height));
+    const myU = Math.max(0, my - 2);
+    const myD = Math.min(mh - 1, my + 2);
     const mRow = my * mw;
     const mRowU = myU * mw;
     const mRowD = myD * mw;
-
     for (let x = 0; x < width; x += stride) {
       const p = (row + x) * 4;
-      const dr = Math.abs(currRgba[p] - prevRgba[p]);
-      const dg = Math.abs(currRgba[p + 1] - prevRgba[p + 1]);
-      const db = Math.abs(currRgba[p + 2] - prevRgba[p + 2]);
-      const d = (dr + dg + db) / (3 * 255);
+      const d =
+        (Math.abs(currRgba[p] - prevRgba[p]) +
+          Math.abs(currRgba[p + 1] - prevRgba[p + 1]) +
+          Math.abs(currRgba[p + 2] - prevRgba[p + 2])) /
+        (3 * 255);
       globalSum += d;
       globalCount += 1;
 
-      if (mask) {
-        const mx = Math.min(mw - 1, Math.floor((x * mw) / width));
-        const mVal = mask[mRow + mx];
+      const mx = Math.min(mw - 1, Math.floor((x * mw) / width));
+      const mVal = mask[mRow + mx];
+      if (mVal <= 8) {
         const mxL = Math.max(0, mx - 2);
         const mxR = Math.min(mw - 1, mx + 2);
         const mDiff = Math.max(
@@ -110,32 +126,79 @@ export function computeFrameMotionScore(
           Math.abs(mVal - mask[mRowU + mx]),
           Math.abs(mVal - mask[mRowD + mx])
         );
-        const isFg = mVal >= 32;
-        const isEdge = (mVal >= 10 && mVal <= 245) || mDiff >= 64;
-        const pixelChanged = d > 0.055; // > ~14/255 (well above typical camera sensor noise)
-
-        if (isFg) {
-          fgSum += d;
-          if (pixelChanged) fgChanged += 1;
-          fgCount += 1;
-        }
-        if (isEdge) {
-          edgeSum += d;
-          if (pixelChanged) edgeChanged += 1;
-          edgeCount += 1;
+        if (mDiff < 64) {
+          pureBgSum += d;
+          pureBgCount += 1;
         }
       }
     }
   }
 
   const globalMean = globalCount > 0 ? globalSum / globalCount : 1;
-  if (!mask) return globalMean;
+  const bgNoiseFloor = pureBgCount > 0 ? Math.min(0.025, pureBgSum / pureBgCount) : 0;
+  // Adaptive pixel-change cutoff: cleanly above sensor noise (~2.2x bg noise + 2/255 floor),
+  // yet sensitive enough to catch low-contrast Δ8..Δ12/255 silhouette edges!
+  const adaptivePixThresh = bgNoiseFloor * 2.2 + 0.008;
 
-  const fgMean = fgCount > 0 ? fgSum / fgCount : 0;
+  let fgSum = 0;
+  let fgChanged = 0;
+  let fgCount = 0;
+  let edgeSum = 0;
+  let edgeChanged = 0;
+  let edgeCount = 0;
+
+  for (let y = 0; y < height; y += stride) {
+    const row = y * width;
+    const my = Math.min(mh - 1, Math.floor((y * mh) / height));
+    const myU = Math.max(0, my - 2);
+    const myD = Math.min(mh - 1, my + 2);
+    const mRow = my * mw;
+    const mRowU = myU * mw;
+    const mRowD = myD * mw;
+
+    for (let x = 0; x < width; x += stride) {
+      const mx = Math.min(mw - 1, Math.floor((x * mw) / width));
+      const mVal = mask[mRow + mx];
+      const mxL = Math.max(0, mx - 2);
+      const mxR = Math.min(mw - 1, mx + 2);
+      const mDiff = Math.max(
+        Math.abs(mVal - mask[mRow + mxL]),
+        Math.abs(mVal - mask[mRow + mxR]),
+        Math.abs(mVal - mask[mRowU + mx]),
+        Math.abs(mVal - mask[mRowD + mx])
+      );
+      const isFg = mVal >= 32;
+      const isEdge = (mVal >= 10 && mVal <= 245) || mDiff >= 64;
+      if (!isFg && !isEdge) continue;
+
+      const p = (row + x) * 4;
+      const d =
+        (Math.abs(currRgba[p] - prevRgba[p]) +
+          Math.abs(currRgba[p + 1] - prevRgba[p + 1]) +
+          Math.abs(currRgba[p + 2] - prevRgba[p + 2])) /
+        (3 * 255);
+      const pixelChanged = d > adaptivePixThresh;
+
+      if (isFg) {
+        fgSum += d;
+        if (pixelChanged) fgChanged += 1;
+        fgCount += 1;
+      }
+      if (isEdge) {
+        edgeSum += d;
+        if (pixelChanged) edgeChanged += 1;
+        edgeCount += 1;
+      }
+    }
+  }
+
+  const fgExcessMean = fgCount > 0 ? Math.max(0, fgSum / fgCount - bgNoiseFloor * 1.15) : 0;
   const fgChangedRatio = fgCount > 0 ? fgChanged / fgCount : 0;
-  const edgeMean = edgeCount > 0 ? edgeSum / edgeCount : 0;
+  const edgeExcessMean = edgeCount > 0 ? Math.max(0, edgeSum / edgeCount - bgNoiseFloor * 1.15) : 0;
   const edgeChangedRatio = edgeCount > 0 ? edgeChanged / edgeCount : 0;
-  return Math.max(globalMean, fgMean, edgeMean, fgChangedRatio, edgeChangedRatio * 4.0);
+  const globalExcess = Math.max(0, globalMean - bgNoiseFloor * 1.15);
+
+  return Math.max(globalExcess, fgExcessMean, edgeExcessMean, fgChangedRatio, edgeChangedRatio * 4.0);
 }
 
 export function computeAspectPreservingDimensions(
@@ -287,6 +350,7 @@ export class VideoEffectsEngine {
   private cachedAiMaskAtMs = 0;
   private cachedAiMaskSourceCaptureMs = 0;
   private lastSegmentedRgba: Uint8ClampedArray | null = null;
+  private motionCooldownFrames = 0;
   private cachedFaces: TrackedFaceRegion[] = [];
   private cachedFacesAtMs = 0;
   private cachedFacesSourceCaptureMs = 0;
@@ -539,6 +603,7 @@ export class VideoEffectsEngine {
       this.cachedAiMask = null;
       this.cachedAiMaskSourceCaptureMs = 0;
       this.lastSegmentedRgba = null;
+      this.motionCooldownFrames = 0;
       this.cachedFaces = [];
       this.cachedFacesSourceCaptureMs = 0;
       this.faceCpuFallbackAttempted = false;
@@ -832,17 +897,30 @@ export class VideoEffectsEngine {
         this.cachedAiMaskW !== profile.maskWidth ||
         this.cachedAiMaskH !== profile.maskHeight ||
         this.frameCounter % profile.frameSkip === 0;
-      // Never reuse an older mask across a moved frame or beyond freshness cap!
-      const motionTriggered =
-        !scheduledCadenceHit &&
-        (maskSourceAgeBeforeMs > MAX_STALE_MASK_SOURCE_AGE_MS ||
-          computeFrameMotionScore(
+      // V87-02 (v0.8.10): Evaluate calibrated motion even on cadence frames so a 2-frame
+      // motion cooldown protects deceleration/turning-point frames from stale-mask leaks!
+      const frameMotionScore = this.lastSegmentedRgba
+        ? computeFrameMotionScore(
             rgba,
             this.lastSegmentedRgba,
             width,
             height,
-            this.cachedAiMask ? { mask: this.cachedAiMask, width: this.cachedAiMaskW, height: this.cachedAiMaskH } : null
-          ) > MOTION_REINFER_THRESHOLD);
+            this.cachedAiMask
+              ? { mask: this.cachedAiMask, width: this.cachedAiMaskW, height: this.cachedAiMaskH }
+              : null
+          )
+        : 1;
+      const hasDetectedMotion = frameMotionScore > MOTION_REINFER_THRESHOLD;
+      if (hasDetectedMotion) {
+        this.motionCooldownFrames = 2;
+      } else if (this.motionCooldownFrames > 0) {
+        this.motionCooldownFrames -= 1;
+      }
+      const motionTriggered =
+        !scheduledCadenceHit &&
+        (maskSourceAgeBeforeMs > MAX_STALE_MASK_SOURCE_AGE_MS ||
+          hasDetectedMotion ||
+          this.motionCooldownFrames > 0);
       const shouldRunInference = scheduledCadenceHit || motionTriggered;
 
       if (shouldRunInference) {
@@ -1343,6 +1421,7 @@ export class VideoEffectsEngine {
     this.cachedAiMaskAtMs = 0;
     this.cachedAiMaskSourceCaptureMs = 0;
     this.lastSegmentedRgba = null;
+    this.motionCooldownFrames = 0;
     this.cachedFaces = [];
     this.cachedFacesAtMs = 0;
     this.cachedFacesSourceCaptureMs = 0;

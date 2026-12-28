@@ -1897,6 +1897,14 @@ export const App: React.FC = () => {
       .configure(localCameraStream, videoEffectsSettings, customBackgrounds)
       .then(async (processed) => {
         if (effectsApplySeqRef.current !== mySeq) return;
+        const camMutedNow = inCall
+          ? Boolean(mediaCtrlRef.current?.isVideoMuted)
+          : joinMutedVideoRef.current;
+        if (camMutedNow) {
+          engine.stop();
+          setProcessedCameraStream(null);
+          return;
+        }
         if (processed) {
           clientRef.current?.registerProcessedCameraStream(processed);
         }
@@ -2148,6 +2156,19 @@ export const App: React.FC = () => {
     }
   }, [inCall, audioMuted, joinMutedAudio]);
 
+  // Synchronous camera mute propagation during in-flight join (V89-01)
+  useEffect(() => {
+    joinMutedVideoRef.current = joinMutedVideo;
+    if (!inCall && mediaCtrlRef.current?.currentPhase === "joining") {
+      mediaCtrlRef.current.setVideoMuted(joinMutedVideo);
+      if (joinMutedVideo) {
+        effectsApplySeqRef.current += 1;
+        effectsEngineRef.current?.stop();
+        setProcessedCameraStream(null);
+      }
+    }
+  }, [inCall, joinMutedVideo]);
+
   const handleApplyAudioSettings = async (nextAudio: AudioProcessingSettings) => {
     if (
       isCameraRecordingAudioModeToggleBlocked({
@@ -2305,13 +2326,26 @@ export const App: React.FC = () => {
         joined.meeting_control?.self_permissions.audio_moderation_state === "muted_by_host";
       const hostBlockedCamera =
         joined.meeting_control?.self_permissions.can_camera === false;
+      // V89-01 & A88-01 (v0.8.10): Host restrictions ALWAYS override user intent,
+      // while user ON/OFF toggles during join wait read the LATEST ref (never stuck on stale Controller mute!).
       const resolveLatestJoinMuteAudio = (): boolean =>
-        Boolean(hostForcedMuteAudio || joinMutedAudioRef.current || mediaCtrl.isAudioMuted);
+        Boolean(hostForcedMuteAudio || joinMutedAudioRef.current);
       const resolveLatestJoinMuteVideo = (): boolean =>
-        Boolean(hostBlockedCamera || joinMutedVideoRef.current || mediaCtrl.isVideoMuted);
+        Boolean(hostBlockedCamera || joinMutedVideoRef.current);
+      const syncJoinMuteToController = (): { audioMuted: boolean; videoMuted: boolean } => {
+        const nextAudioMuted = resolveLatestJoinMuteAudio();
+        const nextVideoMuted = resolveLatestJoinMuteVideo();
+        if (mediaCtrl.isAudioMuted !== nextAudioMuted) {
+          mediaCtrl.setAudioMuted(nextAudioMuted);
+        }
+        if (mediaCtrl.isVideoMuted !== nextVideoMuted) {
+          mediaCtrl.setVideoMuted(nextVideoMuted);
+        }
+        return { audioMuted: nextAudioMuted, videoMuted: nextVideoMuted };
+      };
 
-      const initialMuteAudio = Boolean(joinMutedAudio || joinMutedAudioRef.current || hostForcedMuteAudio);
-      const initialMuteVideo = Boolean(joinMutedVideo || joinMutedVideoRef.current || hostBlockedCamera);
+      const initialMuteAudio = resolveLatestJoinMuteAudio();
+      const initialMuteVideo = resolveLatestJoinMuteVideo();
 
       if (!existingMedia) {
         const joinMedia = await mediaCtrl.beginJoin({
@@ -2324,13 +2358,13 @@ export const App: React.FC = () => {
         camStream = joinMedia.stream;
         acquiredInJoin = joinMedia.acquiredInJoin;
       } else {
-        if (initialMuteAudio && !mediaCtrl.isAudioMuted) mediaCtrl.setAudioMuted(true);
-        if (initialMuteVideo && !mediaCtrl.isVideoMuted) mediaCtrl.setVideoMuted(true);
+        syncJoinMuteToController();
       }
 
       if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
         return;
       }
+      syncJoinMuteToController();
 
       let joinEffectiveMicTrack = effectiveMicTrackRef.current;
       if (camStream) {
@@ -2343,12 +2377,9 @@ export const App: React.FC = () => {
         if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
           return;
         }
-        // A88-01 (v0.8.9): Re-read latest user mute intent toggled while awaiting mic initialization!
-        const latestMuteAudioAfterMic = resolveLatestJoinMuteAudio();
-        if (mediaCtrl.isAudioMuted !== latestMuteAudioAfterMic) {
-          mediaCtrl.setAudioMuted(latestMuteAudioAfterMic);
-        }
-        micProc.setMuted(latestMuteAudioAfterMic);
+        // A88-01 & V89-01 (v0.8.10): Reconcile BOTH latest audio & video mute intent after awaiting mic init!
+        const syncedAfterMic = syncJoinMuteToController();
+        micProc.setMuted(syncedAfterMic.audioMuted);
         const joinRawAudioId = camStream.getAudioTracks().find((tr) => tr.readyState === "live")?.id ?? "";
         lastAudioConfigKeyRef.current = `${joinRawAudioId}:${audioSettingsRef.current.noiseSuppressionMode}`;
         joinEffectiveMicTrack = micRes.effectiveTrack;
@@ -2360,10 +2391,9 @@ export const App: React.FC = () => {
         setAudioRuntimeStatus(micRes.status);
       }
 
-      const effectiveJoinMuteAudio = resolveLatestJoinMuteAudio();
-      const effectiveJoinMuteVideo = resolveLatestJoinMuteVideo();
+      const preEffectSynced = syncJoinMuteToController();
       let outboundJoinStream: MediaStream | null = camStream;
-      if (camStream && !effectiveJoinMuteVideo && isEffectActive(videoEffectsSettingsRef.current)) {
+      if (camStream && !preEffectSynced.videoMuted && isEffectActive(videoEffectsSettingsRef.current)) {
         const myJoinEffectsSeq = ++effectsApplySeqRef.current;
         const eng = ensureProductionEffectsEngine();
         eng.setEffectiveMicTrack(joinEffectiveMicTrack);
@@ -2372,31 +2402,56 @@ export const App: React.FC = () => {
           videoEffectsSettingsRef.current,
           customBackgroundsRef.current
         );
-        if (effectsApplySeqRef.current === myJoinEffectsSeq) {
-          setProcessedCameraStream(processed);
+        if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
+          eng.stop();
+          setProcessedCameraStream(null);
+          return;
         }
-        const postEffectMuteAudio = resolveLatestJoinMuteAudio();
-        const postEffectMuteVideo = resolveLatestJoinMuteVideo();
-        micProcessorRef.current?.setMuted(postEffectMuteAudio);
-        outboundJoinStream = composeEffectiveCameraStream({
-          rawStream: camStream,
-          effectiveVideoStream: processed,
-          effectiveMicTrack: joinEffectiveMicTrack,
-          videoProcessingRequired: true,
-          backgroundPrivacyRequired: needsBackgroundPrivacy(videoEffectsSettingsRef.current),
-          videoMuted: postEffectMuteVideo,
-          audioMuted: postEffectMuteAudio,
-        }).stream;
+        const postEffectSynced = syncJoinMuteToController();
+        micProcessorRef.current?.setMuted(postEffectSynced.audioMuted);
+        if (postEffectSynced.videoMuted) {
+          // V89-01: User turned camera OFF while video effects were initializing -> halt engine & emit muted stream!
+          effectsApplySeqRef.current += 1;
+          eng.stop();
+          setProcessedCameraStream(null);
+          outboundJoinStream = composeEffectiveCameraStream({
+            rawStream: camStream,
+            effectiveVideoStream: null,
+            effectiveMicTrack: joinEffectiveMicTrack,
+            videoProcessingRequired: false,
+            backgroundPrivacyRequired: false,
+            videoMuted: true,
+            audioMuted: postEffectSynced.audioMuted,
+          }).stream;
+        } else {
+          if (effectsApplySeqRef.current === myJoinEffectsSeq) {
+            setProcessedCameraStream(processed);
+          }
+          outboundJoinStream = composeEffectiveCameraStream({
+            rawStream: camStream,
+            effectiveVideoStream: processed,
+            effectiveMicTrack: joinEffectiveMicTrack,
+            videoProcessingRequired: true,
+            backgroundPrivacyRequired: needsBackgroundPrivacy(videoEffectsSettingsRef.current),
+            videoMuted: false,
+            audioMuted: postEffectSynced.audioMuted,
+          }).stream;
+        }
       } else if (camStream) {
-        micProcessorRef.current?.setMuted(effectiveJoinMuteAudio);
+        if (preEffectSynced.videoMuted) {
+          effectsApplySeqRef.current += 1;
+          effectsEngineRef.current?.stop();
+          setProcessedCameraStream(null);
+        }
+        micProcessorRef.current?.setMuted(preEffectSynced.audioMuted);
         outboundJoinStream = composeEffectiveCameraStream({
           rawStream: camStream,
           effectiveVideoStream: null,
           effectiveMicTrack: joinEffectiveMicTrack,
           videoProcessingRequired: false,
           backgroundPrivacyRequired: false,
-          videoMuted: effectiveJoinMuteVideo,
-          audioMuted: effectiveJoinMuteAudio,
+          videoMuted: preEffectSynced.videoMuted,
+          audioMuted: preEffectSynced.audioMuted,
         }).stream;
       }
 
@@ -2746,6 +2801,19 @@ export const App: React.FC = () => {
           videoMuted: resolveLatestJoinMuteVideo(),
           screenSharing: false,
         },
+      });
+
+      // V89-01 & A88-01 (v0.8.10): Sync any lobby audio/video toggles made during joinWithSession BEFORE completeJoin!
+      const preCompleteSynced = syncJoinMuteToController();
+      micProcessorRef.current?.setMuted(preCompleteSynced.audioMuted);
+      if (preCompleteSynced.videoMuted) {
+        effectsApplySeqRef.current += 1;
+        effectsEngineRef.current?.stop();
+        setProcessedCameraStream(null);
+      }
+      client.updateLocalMediaState({
+        audioMuted: preCompleteSynced.audioMuted,
+        videoMuted: preCompleteSynced.videoMuted,
       });
 
       if (!mediaCtrl.completeJoin(joinEpoch, client)) {
@@ -3812,7 +3880,19 @@ export const App: React.FC = () => {
                   type="button"
                   className={`preview-quick-btn${joinMutedVideo ? " is-off" : ""}`}
                   title={joinMutedVideo ? t("camOn") : t("camOff")}
-                  onClick={() => setJoinMutedVideo((v) => !v)}
+                  onClick={() => {
+                    const next = !joinMutedVideoRef.current;
+                    joinMutedVideoRef.current = next;
+                    setJoinMutedVideo(next);
+                    if (mediaCtrlRef.current?.currentPhase === "joining") {
+                      mediaCtrlRef.current.setVideoMuted(next);
+                      if (next) {
+                        effectsApplySeqRef.current += 1;
+                        effectsEngineRef.current?.stop();
+                        setProcessedCameraStream(null);
+                      }
+                    }
+                  }}
                 >
                   {joinMutedVideo ? <VideoOffIcon size={15} /> : <VideoIcon size={15} />}
                 </button>
@@ -3929,7 +4009,19 @@ export const App: React.FC = () => {
                 <input
                   type="checkbox"
                   checked={joinMutedVideo}
-                  onChange={(e) => setJoinMutedVideo(e.target.checked)}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    joinMutedVideoRef.current = next;
+                    setJoinMutedVideo(next);
+                    if (mediaCtrlRef.current?.currentPhase === "joining") {
+                      mediaCtrlRef.current.setVideoMuted(next);
+                      if (next) {
+                        effectsApplySeqRef.current += 1;
+                        effectsEngineRef.current?.stop();
+                        setProcessedCameraStream(null);
+                      }
+                    }
+                  }}
                 />
                 <span>{t("joinMutedVideo")}</span>
               </label>

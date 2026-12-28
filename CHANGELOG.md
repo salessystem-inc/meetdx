@@ -4,6 +4,16 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.10 (2026-12-28)
+**v0.8.10 Review Remediation (V89-01 / V87-02)** — v0.8.9 徹底レビューで指摘された **P2 全 2 件** を修正し、前回修正済みの 3 件（V88-01・V88-02・A88-01）の回帰テストを強化しました。
+
+### P2 修正（2 件）
+- **V89-01 入室待機中に変更したカメラ ON/OFF が入室完了時に古い値へ戻る問題を修正 (`src/App.tsx`)**: ロビーのクイックカメラボタン・チェック欄・`useEffect` から `joining` 中の `CallMediaController.setVideoMuted()` および `VideoEffectsEngine.stop()` へ即時同期するよう統一。`resolveLatestJoinMuteAudio()` / `resolveLatestJoinMuteVideo()` から古い Controller 値を固定する `|| mediaCtrl.isVideoMuted` / `|| mediaCtrl.isAudioMuted` を除去（ホストによる禁止・強制ミュート優先は維持）し、`beginJoin`・マイク初期化・映像処理初期化・`joinWithSession` の各 `await` 後および `completeJoin()` 直前で `syncJoinMuteToController()` により全状態を一貫整合。
+- **V87-02 低コントラスト（色差 Δ12/255 等）移動時の古いマスク再利用による背景露出を解消 (`src/media/videoEffects/VideoEffectsEngine.ts`)**: `computeFrameMotionScore()` へ純背景画素からの自己校正ノイズフロア推定（`adaptivePixThresh = bgNoiseFloor * 2.2 + 0.008`）と 2 フレームの `motionCooldownFrames` を導入。同系色・低コントラスト（Δ8〜Δ12）・局所移動の連続出力で背景露出 0 画素を達成しつつ、静止ノイズ（±2〜±5/255）時の約 50% 推論スキップ省電力を維持。
+
+### 回帰テスト追加（代表 OS 計 521 件 / +3 件）
+- **Vitest 374 件（+3 件）**: `V89-01`（`CallMediaController` の `joining` 中 ON→OFF・OFF→ON・ホストカメラ禁止優先）、`V87-02`（色差 Δ12 低コントラスト連続出力 0 露出＋静止ノイズ対照スキップ維持）、`V88-01`（`FaceTracker` 破棄・再初期化での `preferCpu` 引き継ぎ）を追加。
+
 ## v0.8.9 (2026-12-28)
 **v0.8.9 Review Remediation (A88-01 / V87-02 / V88-01 / V88-02)** — v0.8.8 徹底レビューで指摘された **P2 全 4 件** を修正しました。
 

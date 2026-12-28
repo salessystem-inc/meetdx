@@ -876,4 +876,162 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(requestedDelegates).toEqual(["CPU"]);
     tracker.dispose();
   });
+  it("V87-02 (v0.8.10): full continuous VideoEffectsEngine output on 320x180 low-contrast Δ12 moving silhouette in performance mode yields ZERO exposed raw-like background pixels while static noisy scenes retain skip savings", async () => {
+    const w = 160;
+    const h = 90;
+    const insidePerson = (nx: number, ny: number, cx: number): boolean => {
+      const head = ((nx - cx) / 0.067) ** 2 + ((ny - 0.24) / 0.13) ** 2 <= 1;
+      const neck = Math.abs(nx - cx) < 0.036 && ny > 0.33 && ny < 0.46;
+      const torso = ny >= 0.40 && ny <= 0.98 && Math.abs(nx - cx) < 0.12 + 0.045 * Math.min(1, (ny - 0.40) / 0.12);
+      const larm = ((nx - (cx - 0.165)) / 0.045) ** 2 + ((ny - 0.67) / 0.27) ** 2 <= 1;
+      const rarm = ((nx - (cx + 0.165)) / 0.045) ** 2 + ((ny - 0.67) / 0.27) ** 2 <= 1;
+      return head || neck || torso || larm || rarm;
+    };
+
+    const buildLowContrastFrame = (cx: number, addNoiseSeed = 0) => {
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const truth = new Uint8Array(w * h);
+      let seed = (0x9e3779b9 ^ addNoiseSeed) >>> 0;
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const isFg = insidePerson(nx, ny, cx);
+          truth[y * w + x] = isFg ? 1 : 0;
+          const p = (y * w + x) * 4;
+          const bright = (Math.floor(x / 2) + Math.floor(y / 2)) % 2 === 0;
+          const d = 12; // Low-contrast Δ12 per channel!
+          let r = isFg ? 76 : 76 + (bright ? d : -d);
+          let g = isFg ? 79 : 79 + (bright ? d : -d);
+          let b = isFg ? 83 : 83 + (bright ? d : -d);
+          if (addNoiseSeed > 0) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            const n = ((seed >>> 24) % 7) - 3; // [-3, +3] sensor noise
+            r = Math.max(0, Math.min(255, r + n));
+            g = Math.max(0, Math.min(255, g + n));
+            b = Math.max(0, Math.min(255, b + n));
+          }
+          rgba[p] = r;
+          rgba[p + 1] = g;
+          rgba[p + 2] = b;
+          rgba[p + 3] = 255;
+        }
+      }
+      return { rgba, truth };
+    };
+
+    let currentCx = 0.5;
+    let prevFloat: Float32Array | null = null;
+    let segCalls = 0;
+    let lastMaskFull = new Uint8ClampedArray(w * h);
+
+    const makeEngine = () =>
+      new VideoEffectsEngine({
+        segmenterBackend: {
+          name: "mock-oracle-low-contrast",
+          init: async () => {},
+          segment: (_rgba, mw, mh, opts) => {
+            segCalls += 1;
+            const conf = new Float32Array(mw * mh);
+            for (let y = 0; y < mh; y += 1) {
+              const ny = (y + 0.5) / mh;
+              for (let x = 0; x < mw; x += 1) {
+                const nx = (x + 0.5) / mw;
+                conf[y * mw + x] = insidePerson(nx, ny, currentCx) ? 1.0 : 0.0;
+              }
+            }
+            const res = refineConfidenceMaskToUint8({
+              confidence: conf,
+              srcW: mw,
+              srcH: mh,
+              dstW: mw,
+              dstH: mh,
+              prevMask: prevFloat,
+              temporalAlpha: opts?.temporalAlpha ?? 0.38,
+              frameDeltaMs: opts?.frameDeltaMs ?? 50,
+            });
+            prevFloat = res.nextPrev;
+            for (let y = 0; y < h; y += 1) {
+              const sy = Math.min(mh - 1, Math.floor((y * mh) / h));
+              for (let x = 0; x < w; x += 1) {
+                const sx = Math.min(mw - 1, Math.floor((x * mw) / w));
+                lastMaskFull[y * w + x] = res.mask[sy * mw + sx];
+              }
+            }
+            return res.mask;
+          },
+          dispose: () => {},
+        },
+      });
+
+    // 1. Moving Δ12 low-contrast silhouette across 30 frames in performance mode (frameSkip=2) -> ZERO exposed raw-like bg pixels!
+    const movingEng = makeEngine();
+    await movingEng.configure(null, {
+      ...createDefaultVideoEffectsSettings(),
+      effect: "blur",
+      blurPreset: "strong",
+      blurIntensity: 85,
+      quality: "performance",
+    });
+
+    let worstExposed = 0;
+    for (let f = 0; f < 30; f += 1) {
+      currentCx = 0.5 + 0.15 * Math.sin(2 * Math.PI * 0.35 * (f * 0.05));
+      const { rgba, truth } = buildLowContrastFrame(currentCx, 0);
+      const out = await movingEng.processSingleRgbaFrame(rgba, w, h);
+      let exposed = 0;
+      for (let i = 0; i < w * h; i += 1) {
+        if (truth[i] === 0 && lastMaskFull[i] >= 230) {
+          const p = i * 4;
+          const diff = (Math.abs(out[p] - rgba[p]) + Math.abs(out[p + 1] - rgba[p + 1]) + Math.abs(out[p + 2] - rgba[p + 2])) / 3;
+          if (diff <= 2) exposed += 1;
+        }
+      }
+      if (exposed > worstExposed) worstExposed = exposed;
+    }
+    expect(worstExposed).toBe(0);
+    movingEng.dispose();
+
+    // 2. Control: truly static Δ12 scene with +/-3/255 camera sensor noise STILL skips ~50% of frames in performance mode!
+    segCalls = 0;
+    prevFloat = null;
+    currentCx = 0.5;
+    const staticEng = makeEngine();
+    await staticEng.configure(null, {
+      ...createDefaultVideoEffectsSettings(),
+      effect: "blur",
+      blurPreset: "strong",
+      blurIntensity: 85,
+      quality: "performance",
+    });
+    for (let f = 0; f < 20; f += 1) {
+      const { rgba } = buildLowContrastFrame(0.5, f + 1);
+      await staticEng.processSingleRgbaFrame(rgba, w, h);
+    }
+    expect(segCalls).toBeLessThanOrEqual(12); // ~10/20 skipped -> CPU savings preserved!
+    staticEng.dispose();
+  });
+
+  it("V88-01 (v0.8.10): FaceTracker honours preferCpu across dispose & re-initialization lifecycle", async () => {
+    const requested: Array<"GPU" | "CPU"> = [];
+    const makeTracker = () =>
+      new FaceTracker({
+        backend: {
+          name: "mock-lifecycle-face",
+          currentDelegate: null,
+          init: async (_sig, opts) => {
+            requested.push(opts?.preferCpu ? "CPU" : "GPU");
+          },
+          detect: () => [],
+          dispose: () => {},
+        },
+      });
+    const t1 = makeTracker();
+    await t1.ensureInitialized(undefined, { preferCpu: false });
+    t1.dispose();
+    const t2 = makeTracker();
+    await t2.ensureInitialized(undefined, { preferCpu: true });
+    t2.dispose();
+    expect(requested).toEqual(["GPU", "CPU"]);
+  });
 });

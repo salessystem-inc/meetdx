@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.10 (2026-12-28)
+**v0.8.10 Review Remediation (V89-01 / V87-02)** — Resolved both P2 findings from the v0.8.9 review: unified lobby camera ON/OFF synchronization into `CallMediaController` & `VideoEffectsEngine` across all join awaits and `completeJoin` (preserving host restrictions while allowing OFF->ON), upgraded `computeFrameMotionScore()` with background sensor-noise-floor calibration and a 2-frame motion cooldown to eliminate low-contrast Δ12 background exposure while keeping static-scene skip savings, and added 3 Vitest regression tests (521 representative-OS tests total).
+
 ## v0.8.9 (2026-12-28)
 **v0.8.9 Review Remediation (A88-01 / V87-02 / V88-01 / V88-02)** — Resolved all 4 P2 findings from the v0.8.8 review: preserved latest lobby mute toggles during coalesced join wait (`MicAudioProcessor.ts`, `App.tsx`), upgraded `computeFrameMotionScore()` with foreground/contour-band motion detection (`VideoEffectsEngine.ts`), preserved sticky `facePreferCpu` across appearance OFF->ON and in-place slider updates during CPU fallback init (`VideoEffectsEngine.ts`), separated explicit Reset intent from value equality for future/corrupted settings repair (`VideoEffectsModal.tsx`), aligned Appearance tests to real 640x360/1280x720 buffers, and expanded automated coverage to 518 representative-OS tests.
 
