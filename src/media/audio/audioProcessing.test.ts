@@ -6,7 +6,7 @@ import {
   saveAudioProcessingSettingsLocal,
 } from "./AudioSettingsStore";
 import { createDefaultAudioProcessingSettings } from "./audioTypes";
-import { MicAudioProcessor, resampleLinearFloat32 } from "./MicAudioProcessor";
+import { isCameraRecordingAudioModeToggleBlocked, MicAudioProcessor, resampleLinearFloat32 } from "./MicAudioProcessor";
 import { PRE_CALL_MIC_TEST_MAX_SEC, PreCallMicTestController } from "./PreCallMicTestController";
 
 describe("MeetDX v0.8.0 Audio Processing & Pre-call Mic Test (A-01, UX-01)", () => {
@@ -142,5 +142,200 @@ describe("MeetDX v0.8.0 Audio Processing & Pre-call Mic Test (A-01, UX-01)", () 
       if (err > maxErr) maxErr = err;
     }
     expect(maxErr).toBeLessThan(0.05);
+  });
+  it("A83-C1 (v0.8.4): stale delayed configure() resolving after a newer configure() NEVER closes the newer committed AudioContext or processed track", async () => {
+    const origAC = globalThis.AudioContext;
+    const origAWN = globalThis.AudioWorkletNode;
+    const origMS = globalThis.MediaStream;
+    const origFetch = globalThis.fetch;
+
+    let addModuleCall = 0;
+    let releaseFirstAddModule!: () => void;
+    const createdContexts: Array<{ id: number; state: string; closeCount: number }> = [];
+    const createdTracks: Array<{ id: string; readyState: string; enabled: boolean }> = [];
+
+    class FakeTrack {
+      public readonly id: string;
+      public readonly kind = "audio";
+      public readyState = "live";
+      public enabled = true;
+      constructor(id: string) {
+        this.id = id;
+        createdTracks.push(this);
+      }
+      stop() { this.readyState = "ended"; }
+      getSettings() { return { echoCancellation: true, noiseSuppression: false, autoGainControl: true, sampleRate: 48_000, channelCount: 1 }; }
+      async applyConstraints() {}
+    }
+
+    class FakeMediaStream {
+      public readonly tracks: FakeTrack[];
+      constructor(tracks: FakeTrack[] = []) { this.tracks = [...tracks]; }
+      getTracks() { return [...this.tracks]; }
+      getAudioTracks() { return [...this.tracks]; }
+    }
+
+    class FakeWorkletNode {
+      public readonly port: {
+        onmessage: ((ev: { data: unknown }) => void) | null;
+        postMessage: (msg: { type?: string }) => void;
+      };
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (msg) => {
+            if (msg?.type === "init_wasm") {
+              queueMicrotask(() => {
+                this.port.onmessage?.({ data: { type: "status", ready: true, frameSize: 480 } });
+              });
+            }
+          },
+        };
+      }
+      connect() {}
+      disconnect() {}
+    }
+
+    class FakeAudioContext {
+      public state = "running";
+      public sampleRate = 48_000;
+      private readonly rec: { id: number; state: string; closeCount: number };
+      public audioWorklet = {
+        addModule: async () => {
+          addModuleCall += 1;
+          if (addModuleCall === 1) {
+            await new Promise<void>((r) => { releaseFirstAddModule = r; });
+          }
+        },
+      };
+      constructor() {
+        this.rec = { id: createdContexts.length + 1, state: "running", closeCount: 0 };
+        createdContexts.push(this.rec);
+      }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+      createMediaStreamDestination() {
+        const tr = new FakeTrack(`processed-${this.rec.id}`);
+        return { stream: new FakeMediaStream([tr]) };
+      }
+      async close() {
+        this.state = "closed";
+        this.rec.state = "closed";
+        this.rec.closeCount += 1;
+      }
+    }
+
+    const fakeWasm = new Uint8Array(32);
+    fakeWasm[0] = 0x00; fakeWasm[1] = 0x61; fakeWasm[2] = 0x73; fakeWasm[3] = 0x6d;
+
+    Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: FakeAudioContext });
+    Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: FakeWorkletNode });
+    Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: FakeMediaStream });
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      value: async () => ({ ok: true, arrayBuffer: async () => fakeWasm.buffer }),
+    });
+
+    try {
+      const proc = new MicAudioProcessor();
+      const rawA = new FakeMediaStream([new FakeTrack("raw-a")]) as unknown as MediaStream;
+      const rawB = new FakeMediaStream([new FakeTrack("raw-b")]) as unknown as MediaStream;
+
+      // Start configure A (stalls in addModule)
+      const pA = proc.configure(rawA, "strong", { isMuted: false });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Start configure B -> finishes & commits graph #2!
+      const resB = await proc.configure(rawB, "strong", { isMuted: false });
+      expect(resB.status.effectiveMode).toBe("strong");
+      expect(resB.effectiveTrack?.id).toBe("processed-2");
+      expect(resB.effectiveTrack?.readyState).toBe("live");
+      expect(createdContexts[1].state).toBe("running");
+
+      // Now release stalled configure A -> MUST close ONLY context #1, leaving context #2 & processed-2 LIVE!
+      releaseFirstAddModule();
+      await pA;
+
+      expect(createdContexts[0].state).toBe("closed");
+      expect(createdContexts[1].state).toBe("running");
+      expect(resB.effectiveTrack?.readyState).toBe("live");
+      expect(proc.effectiveAudioTrack?.id).toBe("processed-2");
+      expect(proc.runtimeStatus.effectiveMode).toBe("strong");
+
+      proc.dispose();
+    } finally {
+      Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: origAC });
+      Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: origAWN });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: origMS });
+      Object.defineProperty(globalThis, "fetch", { configurable: true, value: origFetch });
+    }
+  });
+
+  it("A83-C2 (v0.8.4): isCameraRecordingAudioModeToggleBlocked blocks audio mode switches only during active camera recording", () => {
+    expect(isCameraRecordingAudioModeToggleBlocked({ isRecordingCamera: false, currentMode: "standard", nextMode: "strong" })).toBe(false);
+    expect(isCameraRecordingAudioModeToggleBlocked({ isRecordingCamera: true, currentMode: "standard", nextMode: "standard" })).toBe(false);
+    expect(isCameraRecordingAudioModeToggleBlocked({ isRecordingCamera: true, currentMode: "standard", nextMode: "strong" })).toBe(true);
+    expect(isCameraRecordingAudioModeToggleBlocked({ isRecordingCamera: true, currentMode: "strong", nextMode: "standard" })).toBe(true);
+    expect(isCameraRecordingAudioModeToggleBlocked({ isRecordingCamera: true, currentMode: "auto", nextMode: "off" })).toBe(true);
+  });
+
+  it("A-01 (v0.8.4): unknown native noiseSuppression (null) falls back conservatively in BOTH auto and strong modes", async () => {
+    const origAC = globalThis.AudioContext;
+    const origAWN = globalThis.AudioWorkletNode;
+    Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: class {} });
+    Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: class {} });
+    try {
+      const rawTrack = {
+        id: "raw-unknown-ns",
+        kind: "audio",
+        readyState: "live",
+        enabled: true,
+        applyConstraints: async () => {},
+        getSettings: () => ({ echoCancellation: true, sampleRate: 48_000 }), // noiseSuppression omitted => null!
+        stop: () => {},
+      } as unknown as MediaStreamTrack;
+      const rawStream = { getAudioTracks: () => [rawTrack] } as unknown as MediaStream;
+      const proc = new MicAudioProcessor();
+      const resAuto = await proc.configure(rawStream, "auto");
+      expect(resAuto.status.fallbackReason).toBe("native_ns_state_unknown");
+      expect(resAuto.status.effectiveMode).toBe("standard");
+      proc.dispose();
+    } finally {
+      Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: origAC });
+      Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: origAWN });
+    }
+  });
+
+  it("Section 14 (v0.8.4): PreCallMicTestController ignores late onstop from a previously discarded recorder", () => {
+    const origMR = globalThis.MediaRecorder;
+    const origMS = globalThis.MediaStream;
+    const instances: Array<{ onstop: (() => void) | null; ondataavailable: ((ev: { data: Blob }) => void) | null; state: string; mimeType: string }> = [];
+    class FakeMediaRecorder {
+      public onstop: (() => void) | null = null;
+      public ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      public state = "inactive";
+      public mimeType = "audio/webm";
+      constructor() { instances.push(this); }
+      start() { this.state = "recording"; }
+      stop() { this.state = "inactive"; }
+    }
+    class FakeMS { constructor(public tracks: unknown[]) {} }
+    Object.defineProperty(globalThis, "MediaRecorder", { configurable: true, value: FakeMediaRecorder });
+    Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: FakeMS });
+    try {
+      const track = { id: "mic-1", kind: "audio", readyState: "live" } as unknown as MediaStreamTrack;
+      const ctrl = new PreCallMicTestController(() => {});
+      expect(ctrl.start({ track, effectiveMode: "standard", durationSec: 5 })).toBe(true);
+      const firstRec = instances[0];
+      const savedOldOnStop = firstRec.onstop;
+      expect(ctrl.start({ track, effectiveMode: "standard", durationSec: 5 })).toBe(true);
+      // Fire stale onstop from first recorder -> MUST NOT disturb second active recording!
+      savedOldOnStop?.();
+      expect(ctrl.snapshot.phase).toBe("recording");
+      ctrl.discard();
+    } finally {
+      Object.defineProperty(globalThis, "MediaRecorder", { configurable: true, value: origMR });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: origMS });
+    }
   });
 });

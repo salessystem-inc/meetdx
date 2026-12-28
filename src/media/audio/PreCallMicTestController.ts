@@ -93,8 +93,8 @@ export class PreCallMicTestController {
         }
       };
       recorder.onstop = () => {
-        this.clearTimers();
         if (this.recorder !== recorder) return;
+        this.clearTimers();
         this.recorder = null;
         if (this.chunks.length === 0) {
           this.phase = "error";

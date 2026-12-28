@@ -38,6 +38,33 @@ const DEFAULT_OUTPUT_WIDTH = 640;
 const DEFAULT_OUTPUT_HEIGHT = 360;
 const FRAME_TIMEOUT_MS = 4000;
 
+export function computeAspectPreservingDimensions(
+  srcWidth: number | undefined,
+  srcHeight: number | undefined,
+  maxWidth = 1280,
+  maxHeight = 720
+): { width: number; height: number } {
+  if (
+    typeof srcWidth !== "number" ||
+    typeof srcHeight !== "number" ||
+    !Number.isFinite(srcWidth) ||
+    !Number.isFinite(srcHeight) ||
+    srcWidth < 90 ||
+    srcHeight < 90
+  ) {
+    return { width: DEFAULT_OUTPUT_WIDTH, height: DEFAULT_OUTPUT_HEIGHT };
+  }
+  const scale = Math.min(1, maxWidth / srcWidth, maxHeight / srcHeight);
+  const even = (v: number, maxCap: number): number => {
+    const rounded = Math.max(16, Math.round(v / 2) * 2);
+    return Math.min(maxCap, rounded);
+  };
+  return {
+    width: even(srcWidth * scale, maxWidth),
+    height: even(srcHeight * scale, maxHeight),
+  };
+}
+
 /**
  * P1-01 (v0.5.4) / v0.8.0: Authoritative Fail-Closed Outbound Stream Resolver.
  * Preserves backwards compatibility with existing callers; prefers `effectiveMicTrack` when provided.
@@ -335,7 +362,8 @@ export class VideoEffectsEngine {
       this.outputStream !== null &&
       this.outputVideoTrack !== null &&
       this.outputVideoTrack.readyState === "live" &&
-      areVideoEffectsSettingsEqual(this.settings, normalizedNext)
+      areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
+      (!needsFaceTracker(normalizedNext) || Boolean(this.faceTracker?.isInitialized))
     ) {
       this.syncAudioTracksFrom(rawStream);
       return this.outputStream;
@@ -400,14 +428,12 @@ export class VideoEffectsEngine {
 
     const trackSettings =
       typeof liveVideoTrack.getSettings === "function" ? liveVideoTrack.getSettings() : {};
-    const outW =
-      typeof trackSettings.width === "number" && trackSettings.width >= 160
-        ? Math.min(1280, trackSettings.width)
-        : DEFAULT_OUTPUT_WIDTH;
-    const outH =
-      typeof trackSettings.height === "number" && trackSettings.height >= 90
-        ? Math.min(720, trackSettings.height)
-        : DEFAULT_OUTPUT_HEIGHT;
+    const { width: outW, height: outH } = computeAspectPreservingDimensions(
+      trackSettings.width,
+      trackSettings.height,
+      1280,
+      720
+    );
 
     if (!this.ensureCanvasesAndOutputStream(outW, outH, rawStream)) {
       this.enterFailedClosed(

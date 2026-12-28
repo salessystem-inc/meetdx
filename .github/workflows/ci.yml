@@ -28,10 +28,14 @@ jobs:
       - name: Format check (advisory)
         continue-on-error: true
         run: cargo fmt --all -- --check
-      - name: Clippy check (meetdx-core)
-        run: cargo clippy -p meetdx-core --all-targets -- -D warnings
-      - name: Run unit & integration tests (meetdx-core)
-        run: cargo test -p meetdx-core --all-features
+      - name: Clippy check (meetdx-core & meetdx-rnnoise-wasm)
+        run: |
+          cargo clippy -p meetdx-core --all-targets -- -D warnings
+          cargo clippy -p meetdx-rnnoise-wasm --all-targets -- -D warnings
+      - name: Run unit & integration tests (meetdx-core & meetdx-rnnoise-wasm)
+        run: |
+          cargo test -p meetdx-core --all-features
+          cargo test -p meetdx-rnnoise-wasm
 
   wasm-and-frontend:
     name: WASM, TypeScript & Web FTP Package Verify
@@ -63,7 +67,9 @@ jobs:
         run: npm run typecheck
       - name: Run frontend unit tests
         run: npm test
-      - name: Stage local MediaPipe AI person segmentation WASM & TFLite model (build-time only)
+      - name: Build & smoke-test standalone local RNNoise WASM (Rust nnnoiseless, BSD-3-Clause)
+        run: npm run build:rnnoise:wasm
+      - name: Stage local MediaPipe AI segmentation + face landmarker models (build-time only)
         run: npm run prepare:models
       - name: Verify production Web build bundles Rust WASM & local AI segmentation model (P1-02 / P2-01)
         run: |
@@ -79,9 +85,13 @@ jobs:
           }
           for f in \
             dist/models/mediapipe/selfie_segmenter.tflite \
+            dist/models/mediapipe/face_landmarker.task \
             dist/models/mediapipe/LICENSE.txt \
             dist/models/mediapipe/NOTICE.txt \
-            dist/models/mediapipe/MODEL_INTEGRITY.json; do
+            dist/models/mediapipe/MODEL_INTEGRITY.json \
+            dist/models/audio/rnnoise.wasm \
+            dist/models/audio/NOTICE.txt \
+            dist/models/audio/AUDIO_INTEGRITY.json; do
             test -s "$f" || {
               echo "::error::Missing bundled local AI asset: $f"
               exit 1
@@ -123,9 +133,13 @@ jobs:
           }
           for reqm in \
             'meetdx-web/models/mediapipe/selfie_segmenter.tflite' \
+            'meetdx-web/models/mediapipe/face_landmarker.task' \
             'meetdx-web/models/mediapipe/LICENSE.txt' \
             'meetdx-web/models/mediapipe/NOTICE.txt' \
-            'meetdx-web/models/mediapipe/MODEL_INTEGRITY.json'; do
+            'meetdx-web/models/mediapipe/MODEL_INTEGRITY.json' \
+            'meetdx-web/models/audio/rnnoise.wasm' \
+            'meetdx-web/models/audio/NOTICE.txt' \
+            'meetdx-web/models/audio/AUDIO_INTEGRITY.json'; do
             echo "$LIST" | grep -Fxq "$reqm" || {
               echo "::error::Missing bundled MediaPipe asset inside Web FTP ZIP: $reqm"
               exit 1
@@ -341,6 +355,8 @@ jobs:
           name: web-wasm-bundle
           path: .
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
@@ -353,6 +369,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:rnnoise:wasm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run prepare:models
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
@@ -360,6 +378,9 @@ jobs:
           $wasmFiles = Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue
           if ($wasmFiles.Count -lt 1) {
             throw 'Production dist\assets\*.wasm missing before Tauri desktop build!'
+          }
+          foreach ($req in @('dist\models\mediapipe\face_landmarker.task', 'dist\models\audio\rnnoise.wasm', 'dist\worklets\mdxa-rnnoise-processor.js')) {
+            if (-not (Test-Path $req)) { throw "Missing required v0.8.4 desktop asset before Tauri build: $req" }
           }
       - name: Build Windows Tauri installers (NSIS & MSI)
         run: npx tauri build

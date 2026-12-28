@@ -1,6 +1,6 @@
 {
   "name": "meetdx",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,6 +11,7 @@
     "test:e2e": "playwright test",
     "build:wasm": "wasm-pack build crates/meetdx-core --target web --out-dir ../../src/wasm",
     "build:wasm:release": "wasm-pack build crates/meetdx-core --target web --release --out-dir ../../src/wasm",
+    "build:rnnoise:wasm": "node scripts/build-rnnoise-wasm.mjs",
     "prepare:models": "node scripts/prepare-mediapipe-assets.mjs",
     "build": "vite build",
     "tauri": "tauri"

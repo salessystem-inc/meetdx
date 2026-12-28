@@ -225,26 +225,98 @@ export function refineMaskJointBilateralFloat(params: {
 }
 
 /**
- * V-01 (v0.8.0): Subtle foreground edge decontamination suppressing residual background color bleed
- * strictly inside semi-transparent hair/boundary bands (`0.08 < a < 0.92`).
+ * V-01 & V83-01 (v0.8.4): Original-background color decontamination on semi-transparent boundary bands.
+ * Estimates the ORIGINAL camera background color `B_old` from nearby low-alpha (`<= 0.12`) camera pixels
+ * (and guards low-alpha extrapolation with nearby solid foreground pixels `>= 0.88`).
+ * NEVER uses the replacement virtual background color `B_new` as `B_old`!
  */
 export function decontaminateEdgeForegroundRgba(
   fgRgba: Uint8ClampedArray,
-  bgRgba: Uint8ClampedArray,
+  originalCameraRgba: Uint8ClampedArray,
   alphaFloat: Float32Array,
-  strength = 0.28
+  width: number,
+  height: number,
+  strength = 0.85
 ): void {
-  const count = alphaFloat.length;
-  for (let i = 0; i < count; i += 1) {
-    const a = alphaFloat[i];
-    if (a <= 0.08 || a >= 0.92) continue;
-    const p = i * 4;
-    const edgeW = Math.sin(Math.PI * a) * strength;
-    const invA = 1 / Math.max(0.25, a);
-    for (let c = 0; c < 3; c += 1) {
-      const estimatedFg = (fgRgba[p + c] - bgRgba[p + c] * (1 - a)) * invA;
-      const clamped = Math.max(0, Math.min(255, estimatedFg));
-      fgRgba[p + c] = Math.round(fgRgba[p + c] + (clamped - fgRgba[p + c]) * edgeW);
+  if (strength <= 0 || width <= 0 || height <= 0) return;
+  const clampedStrength = Math.max(0, Math.min(1, strength));
+  const radius = 4;
+
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const i = rowOff + x;
+      const a = alphaFloat[i];
+      if (a <= 0.05 || a >= 0.95) continue;
+
+      let bgR = 0;
+      let bgG = 0;
+      let bgB = 0;
+      let bgW = 0;
+      let fgR = 0;
+      let fgG = 0;
+      let fgB = 0;
+      let fgW = 0;
+
+      const yMin = Math.max(0, y - radius);
+      const yMax = Math.min(height - 1, y + radius);
+      const xMin = Math.max(0, x - radius);
+      const xMax = Math.min(width - 1, x + radius);
+
+      for (let ny = yMin; ny <= yMax; ny += 1) {
+        const dy = ny - y;
+        const nRow = ny * width;
+        for (let nx = xMin; nx <= xMax; nx += 1) {
+          const dx = nx - x;
+          const nIdx = nRow + nx;
+          const na = alphaFloat[nIdx];
+          if (na <= 0.12) {
+            const w = (1 - na) / (1 + (dx * dx + dy * dy) * 0.25);
+            const np = nIdx * 4;
+            bgR += originalCameraRgba[np] * w;
+            bgG += originalCameraRgba[np + 1] * w;
+            bgB += originalCameraRgba[np + 2] * w;
+            bgW += w;
+          } else if (na >= 0.88) {
+            const w = na / (1 + (dx * dx + dy * dy) * 0.25);
+            const np = nIdx * 4;
+            fgR += originalCameraRgba[np] * w;
+            fgG += originalCameraRgba[np + 1] * w;
+            fgB += originalCameraRgba[np + 2] * w;
+            fgW += w;
+          }
+        }
+      }
+
+      if (bgW < 0.15) continue;
+
+      const bOldR = bgR / bgW;
+      const bOldG = bgG / bgW;
+      const bOldB = bgB / bgW;
+      const hasNearFg = fgW >= 0.15;
+      const fNearR = hasNearFg ? fgR / fgW : 0;
+      const fNearG = hasNearFg ? fgG / fgW : 0;
+      const fNearB = hasNearFg ? fgB / fgW : 0;
+
+      const p = i * 4;
+      const invA = 1 / Math.max(0.22, a);
+      const oneMinusA = 1 - a;
+      const edgeW = Math.sin(Math.PI * a) * clampedStrength;
+
+      let estR = Math.max(0, Math.min(255, (fgRgba[p] - bOldR * oneMinusA) * invA));
+      let estG = Math.max(0, Math.min(255, (fgRgba[p + 1] - bOldG * oneMinusA) * invA));
+      let estB = Math.max(0, Math.min(255, (fgRgba[p + 2] - bOldB * oneMinusA) * invA));
+
+      if (hasNearFg && a < 0.35) {
+        const pull = ((0.35 - a) / 0.35) * 0.5;
+        estR = estR * (1 - pull) + fNearR * pull;
+        estG = estG * (1 - pull) + fNearG * pull;
+        estB = estB * (1 - pull) + fNearB * pull;
+      }
+
+      fgRgba[p] = Math.round(fgRgba[p] + (estR - fgRgba[p]) * edgeW);
+      fgRgba[p + 1] = Math.round(fgRgba[p + 1] + (estG - fgRgba[p + 1]) * edgeW);
+      fgRgba[p + 2] = Math.round(fgRgba[p + 2] + (estB - fgRgba[p + 2]) * edgeW);
     }
   }
 }
@@ -377,8 +449,8 @@ export function compositeVideoFrameRgba(params: {
 
   // 6. Subtle foreground edge color decontamination on AI semi-transparent bands
   const compositeFg = new Uint8ClampedArray(finalFg);
-  if (settings.detectionMode === "ai") {
-    decontaminateEdgeForegroundRgba(compositeFg, bgRgba, finalMaskFloat, 0.24);
+  if (settings.detectionMode === "ai" && settings.effect === "virtual_background") {
+    decontaminateEdgeForegroundRgba(compositeFg, finalBlurSrc, finalMaskFloat, width, height, 0.85);
   }
 
   const out = new Uint8ClampedArray(pixelCount * 4);

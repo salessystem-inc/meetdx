@@ -4,6 +4,23 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.4 (2026-12-28)
+**v0.8.4 Review Remediation & Full On-Device Asset Bundling** — v0.8.3 徹底レビューで指摘された **P1 全 1 件（R83-01）および P2 全 6 件（V83-01・V83-02・V83-03・V83-04・A83-C1・A83-C2）** と第 14 節の試聴競合を一括修正し、ローカル RNNoise WASM クレート・顔モデル同梱ゲート・Playwright E80 テストを追加しました。
+
+### P1（最優先）修正
+- **R83-01 顔モデル（`face_landmarker.task`）＆強力ノイズ除去 WASM（`rnnoise.wasm`）の正式同梱・CI/Release 必須ゲート化 (`crates/meetdx-rnnoise-wasm/`, `scripts/build-rnnoise-wasm.mjs`, `scripts/pin-face-model.mjs`, `scripts/prepare-mediapipe-assets.mjs`, `push_to_github.bat`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: Pure-Rust RNNoise クレート（`nnnoiseless` / BSD-3-Clause、外部 WASM import 0、`_initialize` 不要、実 480 サンプル >=6 dB 減衰スモーク検証付き）と MediaPipe `face_landmarker.task` の SHA-256 固定検証をビルド工程へ組み込み、`dist/`・`MeetDX-Web-FTP-*.zip`・Tauri 配布物の欠落時に CI/Release を失敗させます。
+
+### P2（重要）修正
+- **V83-01 境界色補正の元背景色推定へ刷新 (`src/media/videoEffects/VideoCompositor.ts`)**: 差し替え先 `bgRgba` を引いていた計算を廃止し、元カメラ映像の近傍低 alpha 画素から元背景色 $B_{old}$ を推定する方式へ変更。黒・白・青など元背景と異なる仮想背景でも halo を低減。
+- **V83-02 将来 schema の統合保存保護 (`src/App.tsx`)**: 未知の将来 schema を読み込んだ際、元ペイロードを保持してテーマ・言語等の通常保存（Web・Tauri 双方）で上書きされないよう保護。
+- **V83-03 縦横比維持リサイズ (`src/media/videoEffects/VideoEffectsEngine.ts`)**: `computeAspectPreservingDimensions()` により `1280x960 → 960x720`・`720x1280 → 406x720` のように単一スケールで入力比率を維持。
+- **V83-04 顔モデル初期化の waiter/世代分離 (`src/media/videoEffects/FaceTracker.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`)**: ロード中の設定変更で旧取消 Promise が新世代へ伝播しないよう分離し、同一設定での再試行と本番エンジンの `onOptionalStageDegraded` 通知を接続。
+- **A83-C1 音声グラフの世代別ローカル所有 (`src/media/audio/MicAudioProcessor.ts`, `src/App.tsx`)**: 古い `configure()` が中断・完了しても自身のローカル graph のみを閉じ、最新確定済み graph へ干渉しないよう修正。未知 native NS（`null`）も `auto`/`strong` 共通で安全縮退。
+- **A83-C2 カメラ録画中の音声モード切替ロック (`src/media/audio/MicAudioProcessor.ts`, `src/components/VideoEffectsModal.tsx`, `src/App.tsx`, `src/i18n/messages.ts`)**: 録画中の音声モード切替を明示案内付きでブロックし、録画トラック断・不整合を防止。あわせて `PreCallMicTestController` の旧 `onstop` 競合も修正。
+
+### 自動テスト拡充（代表 OS 計 508 件 / +11 件）
+- **Vitest 362 件（+8 件）**・**Rust Core+RNNoise 8 件（+1 件）**・**Playwright E2E 21 件（+2 件: E80-01/05 閉域ゼロ CDN 起動＋Chromium 実 RNNoise WASM >=6 dB 検証、E80-02/03/06 2 ブラウザ映像補正＋録画中音声ロック検証）** を追加。
+
 ## v0.8.3 (2026-12-28)
 - **時間平滑化の高速動作追従修正 (`src/media/videoEffects/BackgroundSegmenter.ts`)**: `refineConfidenceMaskToUint8()` で短間隔・連続フレーム（`frameDeltaMs` が小さい場合、例: 1 ms〜16 ms）における大きな変化（`motion > 0.25`）の追従係数 `alpha` が `dtScale = 0.7` で `0.662`（出力値 `169`）まで低下し残像・回帰を起こしていた問題を修正。高速動作時の下限係数を `0.85`（上限 `0.95`）へ引き上げ、`prev=0 → shaped=1` で v0.7.30 同様の `217` を即座に返す一方、微小揺れ（`motion < 0.08`）の時間平滑化は維持。回帰テスト `V-01 (v0.8.3)` を `v080MediaQuality.test.ts` に追加（Vitest 354 件・代表 OS 計 497 件）。
 

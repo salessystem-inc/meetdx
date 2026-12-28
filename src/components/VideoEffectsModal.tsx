@@ -7,6 +7,7 @@ import type {
   NoiseSuppressionMode,
 } from "../media/audio/audioTypes";
 import { createDefaultAudioProcessingSettings } from "../media/audio/audioTypes";
+import { isCameraRecordingAudioModeToggleBlocked } from "../media/audio/MicAudioProcessor";
 import {
   PRE_CALL_MIC_TEST_DEFAULT_SEC,
   PreCallMicTestController,
@@ -412,15 +413,25 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
   };
 
-  const recordingToggleBlocked = isCameraRecordingEffectToggleBlocked({
+  const videoRecordingToggleBlocked = isCameraRecordingEffectToggleBlocked({
     isRecordingCamera,
     currentSettings: appliedSettings,
     nextSettings: draft,
   });
+  const audioRecordingToggleBlocked = isCameraRecordingAudioModeToggleBlocked({
+    isRecordingCamera,
+    currentMode: effectiveAppliedAudio.noiseSuppressionMode,
+    nextMode: draftAudio.noiseSuppressionMode,
+  });
+  const recordingToggleBlocked = videoRecordingToggleBlocked || audioRecordingToggleBlocked;
 
   const handleApplyClick = async () => {
-    if (recordingToggleBlocked) {
+    if (videoRecordingToggleBlocked) {
       setLocalError(t("effectsRecordingToggleLocked"));
+      return;
+    }
+    if (audioRecordingToggleBlocked) {
+      setLocalError(t("audioRecordingToggleLocked"));
       return;
     }
     setLocalError("");
@@ -1136,7 +1147,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
         {isRecordingCamera && (
           <div className="banner info" data-testid="effects-recording-lock-banner">
-            {t("effectsRecordingToggleLocked")}
+            {activeTab === "audio" ? t("audioRecordingToggleLocked") : t("effectsRecordingToggleLocked")}
           </div>
         )}
         {localError && <div className="banner error">{localError}</div>}

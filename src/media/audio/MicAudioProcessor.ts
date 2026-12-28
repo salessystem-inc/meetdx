@@ -9,10 +9,15 @@ export const DEFAULT_RNNOISE_WORKLET_URL = "./worklets/mdxa-rnnoise-processor.js
 export const DEFAULT_RNNOISE_WASM_URL = "./models/audio/rnnoise.wasm";
 export const RNNOISE_TARGET_SAMPLE_RATE = 48_000;
 
-/**
- * Pure float32 linear resampler (also used by unit tests and fallback validation).
- * Guards against NaN/Infinity/clipping and preserves finite output lengths.
- */
+export function isCameraRecordingAudioModeToggleBlocked(params: {
+  isRecordingCamera: boolean;
+  currentMode: NoiseSuppressionMode;
+  nextMode: NoiseSuppressionMode;
+}): boolean {
+  if (!params.isRecordingCamera) return false;
+  return params.currentMode !== params.nextMode;
+}
+
 export function resampleLinearFloat32(
   input: Float32Array,
   fromRate: number,
@@ -49,6 +54,72 @@ export interface MicAudioProcessorOptions {
   onStatusChange?: (status: AudioProcessingRuntimeStatus) => void;
 }
 
+interface OwnedAudioGraph {
+  ctx: AudioContext;
+  source: MediaStreamAudioSourceNode | null;
+  worklet: AudioWorkletNode | null;
+  gain: GainNode | null;
+  dest: MediaStreamAudioDestinationNode | null;
+  track: MediaStreamTrack | null;
+}
+
+function disposeOwnedGraph(graph: OwnedAudioGraph | null): void {
+  if (!graph) return;
+  if (graph.worklet) {
+    try {
+      graph.worklet.port.onmessage = null;
+      graph.worklet.port.postMessage({ type: "dispose" });
+      graph.worklet.disconnect();
+    } catch {
+      // ignore
+    }
+    graph.worklet = null;
+  }
+  if (graph.source) {
+    try {
+      graph.source.disconnect();
+    } catch {
+      // ignore
+    }
+    graph.source = null;
+  }
+  if (graph.gain) {
+    try {
+      graph.gain.disconnect();
+    } catch {
+      // ignore
+    }
+    graph.gain = null;
+  }
+  if (graph.track) {
+    try {
+      graph.track.stop();
+    } catch {
+      // ignore
+    }
+    graph.track = null;
+  }
+  if (graph.dest) {
+    try {
+      for (const tr of graph.dest.stream.getTracks()) {
+        try {
+          tr.stop();
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+    graph.dest = null;
+  }
+  try {
+    void graph.ctx.close().catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
 function readTrackAudioSettings(track: MediaStreamTrack): {
   echoCancellation: boolean | null;
   noiseSuppression: boolean | null;
@@ -66,27 +137,12 @@ function readTrackAudioSettings(track: MediaStreamTrack): {
   };
 }
 
-/**
- * A-01 (v0.8.1): Manages the 4 microphone noise suppression modes (`auto` / `standard` / `strong` / `off`).
- * - Applies `applyConstraints({ echoCancellation: true, noiseSuppression, autoGainControl: true })`
- *   on explicit mode transitions AND when falling back from `strong`/`auto` to `standard`.
- * - Strictly separates requestedMode from actual effectiveMode & fallbackReason.
- * - Verifies `noiseSuppression === false` via `getSettings()` before engaging local RNNoise WASM
- *   so native NS and local NS are never stacked unconditionally.
- * - Synchronously zeroes gain and disables output track on mute/host-force-mute/leave, then clears DSP buffers.
- * - Leaves `echoCancellation: true` intact across all modes.
- */
 export class MicAudioProcessor {
   private readonly workletUrl: string;
   private readonly wasmUrl: string;
   private readonly onStatusChange?: (status: AudioProcessingRuntimeStatus) => void;
 
-  private audioCtx: AudioContext | null = null;
-  private sourceNode: MediaStreamAudioSourceNode | null = null;
-  private workletNode: AudioWorkletNode | null = null;
-  private muteGain: GainNode | null = null;
-  private destNode: MediaStreamAudioDestinationNode | null = null;
-  private processedTrack: MediaStreamTrack | null = null;
+  private activeGraph: OwnedAudioGraph | null = null;
   private boundRawTrack: MediaStreamTrack | null = null;
   private cachedWasmBytes: ArrayBuffer | null = null;
   private status: AudioProcessingRuntimeStatus = createInitialAudioRuntimeStatus("auto");
@@ -105,37 +161,33 @@ export class MicAudioProcessor {
   }
 
   public get effectiveAudioTrack(): MediaStreamTrack | null {
-    if (
-      this.processedTrack &&
-      this.processedTrack.readyState === "live" &&
-      this.status.effectiveMode === "strong"
-    ) {
-      return this.processedTrack;
+    const tr = this.activeGraph?.track ?? null;
+    if (tr && tr.readyState === "live" && this.status.effectiveMode === "strong") {
+      return tr;
     }
     return this.boundRawTrack;
   }
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
-    // Synchronous mute-first safety BEFORE async Worklet message!
-    if (this.muteGain) {
+    if (this.activeGraph?.gain) {
       try {
-        this.muteGain.gain.value = muted ? 0 : 1;
+        this.activeGraph.gain.gain.value = muted ? 0 : 1;
       } catch {
         // ignore
       }
     }
-    if (this.processedTrack) {
-      this.processedTrack.enabled = !muted;
+    if (this.activeGraph?.track) {
+      this.activeGraph.track.enabled = !muted;
     }
     if (this.boundRawTrack) {
       this.boundRawTrack.enabled = !muted;
     }
-    if (this.workletNode) {
+    if (this.activeGraph?.worklet) {
       try {
-        this.workletNode.port.postMessage({ type: "mute", muted });
+        this.activeGraph.worklet.port.postMessage({ type: "mute", muted });
         if (muted) {
-          this.workletNode.port.postMessage({ type: "clear" });
+          this.activeGraph.worklet.port.postMessage({ type: "clear" });
         }
       } catch {
         // ignore
@@ -155,7 +207,15 @@ export class MicAudioProcessor {
         autoGainControl: true,
       });
     } catch {
-      // Browser/OS may refuse dynamic constraint change; caller verifies via getSettings()
+      // ignore
+    }
+  }
+
+  private replaceActiveGraph(next: OwnedAudioGraph | null): void {
+    const prev = this.activeGraph;
+    this.activeGraph = next;
+    if (prev && prev !== next) {
+      disposeOwnedGraph(prev);
     }
   }
 
@@ -173,24 +233,24 @@ export class MicAudioProcessor {
 
     const rawTrack = rawStream?.getAudioTracks().find((tr) => tr.readyState === "live") ?? null;
 
-    // Idempotent fast-path: keep existing live RNNoise graph intact when track & mode are unchanged!
     if (
       rawTrack !== null &&
       rawTrack === this.boundRawTrack &&
       requestedMode === this.status.requestedMode &&
       this.status.effectiveMode === "strong" &&
-      this.processedTrack &&
-      this.processedTrack.readyState === "live"
+      this.activeGraph?.track &&
+      this.activeGraph.track.readyState === "live"
     ) {
       this.setMuted(this.muted);
-      return { effectiveTrack: this.processedTrack, status: this.runtimeStatus };
+      return { effectiveTrack: this.activeGraph.track, status: this.runtimeStatus };
     }
 
     const mySeq = ++this.configureSeq;
-    this.boundRawTrack = rawTrack;
+    const isStale = (): boolean => this.disposed || this.configureSeq !== mySeq;
 
     if (!rawTrack) {
-      this.teardownGraph();
+      this.boundRawTrack = null;
+      this.replaceActiveGraph(null);
       this.updateStatus({
         ...createInitialAudioRuntimeStatus(requestedMode),
         effectiveMode: requestedMode === "off" ? "off" : "unknown",
@@ -199,15 +259,15 @@ export class MicAudioProcessor {
       return { effectiveTrack: null, status: this.runtimeStatus };
     }
 
+    this.boundRawTrack = rawTrack;
     if (this.muted) {
       rawTrack.enabled = false;
     }
 
-    // Modes "off" and "standard" configure native constraints directly (no local Worklet needed!)
     if (requestedMode === "off" || requestedMode === "standard") {
-      this.teardownGraph();
+      this.replaceActiveGraph(null);
       await this.tryApplyNativeNoiseSuppression(rawTrack, requestedMode === "standard");
-      if (this.disposed || this.configureSeq !== mySeq) {
+      if (isStale()) {
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
       const s = readTrackAudioSettings(rawTrack);
@@ -233,11 +293,18 @@ export class MicAudioProcessor {
       return { effectiveTrack: rawTrack, status: this.runtimeStatus };
     }
 
-    // Helper: on fallback from `strong`/`auto` -> `standard`, RE-ENABLE native NS via applyConstraints!
-    const fallbackToStandard = async (reason: AudioFallbackReason, errorMsg?: string) => {
-      this.teardownGraph();
+    const fallbackToStandard = async (
+      localGraph: OwnedAudioGraph | null,
+      reason: AudioFallbackReason,
+      errorMsg?: string
+    ) => {
+      disposeOwnedGraph(localGraph);
+      if (isStale()) {
+        return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
+      }
+      this.replaceActiveGraph(null);
       await this.tryApplyNativeNoiseSuppression(rawTrack, true);
-      if (this.disposed || this.configureSeq !== mySeq) {
+      if (isStale()) {
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
       const s = readTrackAudioSettings(rawTrack);
@@ -261,51 +328,51 @@ export class MicAudioProcessor {
     };
 
     if (typeof AudioContext === "undefined") {
-      return fallbackToStandard("audiocontext_unavailable");
+      return fallbackToStandard(null, "audiocontext_unavailable");
     }
     if (typeof AudioWorkletNode === "undefined") {
-      return fallbackToStandard("worklet_unsupported");
+      return fallbackToStandard(null, "worklet_unsupported");
     }
 
-    // Attempt to disable native NS before engaging local RNNoise WASM (prevents double-processing!)
     await this.tryApplyNativeNoiseSuppression(rawTrack, false);
-    if (this.disposed || this.configureSeq !== mySeq) {
+    if (isStale()) {
       return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
     }
     const preSettings = readTrackAudioSettings(rawTrack);
     if (preSettings.noiseSuppression === true) {
-      return fallbackToStandard("native_ns_disable_unsupported");
+      return fallbackToStandard(null, "native_ns_disable_unsupported");
     }
-    if (preSettings.noiseSuppression === null && requestedMode === "strong") {
-      return fallbackToStandard("native_ns_state_unknown");
+    if (preSettings.noiseSuppression === null) {
+      return fallbackToStandard(null, "native_ns_state_unknown");
     }
 
     const wasmBytes = await this.loadLocalWasmBytes();
-    if (this.disposed || this.configureSeq !== mySeq) {
+    if (isStale()) {
       return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
     }
     if (!wasmBytes) {
-      return fallbackToStandard("wasm_unavailable", "Local RNNoise WASM binary is not bundled in this build.");
+      return fallbackToStandard(null, "wasm_unavailable", "Local RNNoise WASM binary is not bundled in this build.");
     }
 
+    let localGraph: OwnedAudioGraph | null = null;
     try {
-      this.teardownGraph();
       const ctx = new AudioContext();
-      this.audioCtx = ctx;
+      localGraph = { ctx, source: null, worklet: null, gain: null, dest: null, track: null };
+
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
       }
-      if (this.disposed || this.configureSeq !== mySeq) {
-        this.teardownGraph();
+      if (isStale()) {
+        disposeOwnedGraph(localGraph);
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
       if (ctx.state === "suspended") {
-        return fallbackToStandard("audiocontext_suspended", "AudioContext remained suspended.");
+        return fallbackToStandard(localGraph, "audiocontext_suspended", "AudioContext remained suspended.");
       }
 
       await ctx.audioWorklet.addModule(this.workletUrl);
-      if (this.disposed || this.configureSeq !== mySeq) {
-        this.teardownGraph();
+      if (isStale()) {
+        disposeOwnedGraph(localGraph);
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
 
@@ -323,11 +390,10 @@ export class MicAudioProcessor {
       node.connect(gain);
       gain.connect(dest);
 
-      // Register graph nodes IMMEDIATELY so teardownGraph() cleans up 100% of nodes on abort/timeout/failure!
-      this.sourceNode = source;
-      this.workletNode = node;
-      this.muteGain = gain;
-      this.destNode = dest;
+      localGraph.source = source;
+      localGraph.worklet = node;
+      localGraph.gain = gain;
+      localGraph.dest = dest;
 
       const readyOk = await new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => resolve(false), 3000);
@@ -342,7 +408,7 @@ export class MicAudioProcessor {
           if (msg?.type === "status") {
             clearTimeout(timer);
             resolve(Boolean(msg.ready));
-          } else if (msg?.type === "metrics") {
+          } else if (msg?.type === "metrics" && this.activeGraph === localGraph) {
             const fill = msg.bufferFillSamples ?? 0;
             this.status = {
               ...this.status,
@@ -357,21 +423,23 @@ export class MicAudioProcessor {
         node.port.postMessage({ type: "init_wasm", wasmBytes: wasmBytes.slice(0) });
       });
 
-      if (this.disposed || this.configureSeq !== mySeq) {
-        this.teardownGraph();
+      if (isStale()) {
+        disposeOwnedGraph(localGraph);
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
       if (!readyOk) {
-        return fallbackToStandard("wasm_init_failed", "RNNoise WASM failed to initialize in AudioWorklet.");
+        return fallbackToStandard(localGraph, "wasm_init_failed", "RNNoise WASM failed to initialize in AudioWorklet.");
       }
 
       const outTrack = dest.stream.getAudioTracks()[0] ?? null;
       if (!outTrack) {
-        return fallbackToStandard("audiocontext_unavailable", "Audio destination produced no output track.");
+        return fallbackToStandard(localGraph, "audiocontext_unavailable", "Audio destination produced no output track.");
       }
       outTrack.enabled = !this.muted;
-      this.processedTrack = outTrack;
+      localGraph.track = outTrack;
 
+      this.boundRawTrack = rawTrack;
+      this.replaceActiveGraph(localGraph);
       this.updateStatus({
         requestedMode,
         effectiveMode: "strong",
@@ -390,15 +458,14 @@ export class MicAudioProcessor {
       });
       return { effectiveTrack: outTrack, status: this.runtimeStatus };
     } catch (err) {
-      return fallbackToStandard("wasm_init_failed", err instanceof Error ? err.message : String(err));
+      return fallbackToStandard(localGraph, "wasm_init_failed", err instanceof Error ? err.message : String(err));
     }
   }
 
-  /** Stops the active audio graph cleanly on call leave while retaining cached WASM bytes for fast rejoin */
   public stop(): void {
     this.configureSeq += 1;
     this.setMuted(true);
-    this.teardownGraph();
+    this.replaceActiveGraph(null);
     this.boundRawTrack = null;
   }
 
@@ -411,7 +478,6 @@ export class MicAudioProcessor {
       const buf = await res.arrayBuffer();
       if (buf.byteLength < 16) return null;
       const view = new Uint8Array(buf, 0, 4);
-      // Verify `\0asm` magic bytes so HTML 404 fallback pages are rejected immediately!
       if (view[0] !== 0x00 || view[1] !== 0x61 || view[2] !== 0x73 || view[3] !== 0x6d) {
         return null;
       }
@@ -427,65 +493,11 @@ export class MicAudioProcessor {
     this.onStatusChange?.({ ...next });
   }
 
-  private teardownGraph(): void {
-    if (this.workletNode) {
-      try {
-        this.workletNode.port.postMessage({ type: "dispose" });
-        this.workletNode.disconnect();
-      } catch {
-        // ignore
-      }
-      this.workletNode = null;
-    }
-    if (this.sourceNode) {
-      try {
-        this.sourceNode.disconnect();
-      } catch {
-        // ignore
-      }
-      this.sourceNode = null;
-    }
-    if (this.muteGain) {
-      try {
-        this.muteGain.disconnect();
-      } catch {
-        // ignore
-      }
-      this.muteGain = null;
-    }
-    if (this.processedTrack) {
-      try {
-        this.processedTrack.stop();
-      } catch {
-        // ignore
-      }
-      this.processedTrack = null;
-    }
-    if (this.destNode) {
-      try {
-        for (const tr of this.destNode.stream.getTracks()) {
-          try {
-            tr.stop();
-          } catch {
-            // ignore
-          }
-        }
-      } catch {
-        // ignore
-      }
-      this.destNode = null;
-    }
-    if (this.audioCtx) {
-      void this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
-  }
-
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.configureSeq += 1;
-    this.teardownGraph();
+    this.replaceActiveGraph(null);
     this.boundRawTrack = null;
     this.cachedWasmBytes = null;
   }

@@ -17,6 +17,7 @@ src-tauri/gen/
 /languages/
 /backgrounds/
 /public/models/mediapipe/
+/public/models/audio/
 settings.json
 portable.flag
 meetdx.exe

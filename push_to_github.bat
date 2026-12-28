@@ -129,6 +129,9 @@ call npm install --package-lock-only --ignore-scripts
 if errorlevel 1 goto :fail
 
 :lockfile_ready
+echo [INFO] Ensuring MediaPipe face_landmarker.task SHA-256 pin is recorded...
+node scripts\pin-face-model.mjs
+if errorlevel 1 goto :fail
 node scripts\verify-release-metadata.mjs --tag "%TAG%" --check-lockfile
 if errorlevel 1 goto :fail
 

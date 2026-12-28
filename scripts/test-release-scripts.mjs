@@ -90,6 +90,7 @@ try {
   // 4. P2-01 (v0.5.8): Verify pinned MediaPipe model manifest, mandatory SHA-256 pin & same-size TFL3 tamper rejection!
   const {
     computeSha256Hex,
+    detectTaskBundleFormat,
     loadModelManifest,
     verifyModelBufferIntegrity,
   } = await import("./prepare-mediapipe-assets.mjs");
@@ -97,6 +98,9 @@ try {
   assert.equal(modelManifest.model.url.includes("/latest/"), false, "Model URL must NOT use /latest/");
   assert.equal(modelManifest.runtimePackage.version, "0.10.18", "MediaPipe runtime version must be pinned");
   assert.match(modelManifest.model.expectedSha256, /^[0-9a-f]{64}$/, "Model manifest MUST have a pinned 64-hex expectedSha256");
+  assert.ok(modelManifest.faceModel, "Model manifest MUST define faceModel for v0.8.4+");
+  assert.equal(modelManifest.faceModel.url.includes("/latest/"), false, "Face model URL must NOT use /latest/");
+  assert.match(modelManifest.faceModel.expectedSha256, /^[0-9a-f]{64}$/, "Face model manifest MUST have a pinned 64-hex expectedSha256");
 
   // Manifest with expectedSha256: null MUST be rejected by loadModelManifest()
   const nullPinManifestPath = path.join(tmpDir, "null-pin-manifest.json");
@@ -151,6 +155,19 @@ try {
     /TFL3/,
     "Non-TFLite payload MUST abort build"
   );
+
+  // Verify .task format detection supports ZIP, TFL3 FlatBuffer, and prepended-header embedded ZIP, while rejecting HTML
+  const taskZipBuf = Buffer.alloc(120_000, 0x00);
+  taskZipBuf.set([0x50, 0x4b, 0x03, 0x04], 0);
+  assert.equal(detectTaskBundleFormat(taskZipBuf), "task_zip");
+  const taskTfl3Buf = Buffer.alloc(120_000, 0x00);
+  taskTfl3Buf.set([0x54, 0x46, 0x4c, 0x33], 4);
+  assert.equal(detectTaskBundleFormat(taskTfl3Buf), "task_tflite_tfl3");
+  const taskEmbeddedZipBuf = Buffer.alloc(120_000, 0x00);
+  taskEmbeddedZipBuf.set([0x50, 0x4b, 0x03, 0x04], 1024);
+  taskEmbeddedZipBuf.set([0x50, 0x4b, 0x05, 0x06], 119_978);
+  assert.equal(detectTaskBundleFormat(taskEmbeddedZipBuf), "task_embedded_zip");
+  assert.equal(detectTaskBundleFormat(Buffer.from("<html>404</html>".repeat(10_000))), null);
 
   // 5. P2-03 (v0.5.11): Verify full official Apache-2.0 license text & strict lockfile checks!
   const { verifyFullApache2LicenseFile } = await import("./prepare-mediapipe-assets.mjs");

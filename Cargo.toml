@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/meetdx-core",
+    "crates/meetdx-rnnoise-wasm",
     "src-tauri",
 ]
 

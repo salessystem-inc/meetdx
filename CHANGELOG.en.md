@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.4 (2026-12-28)
+**v0.8.4 Review Remediation & Full On-Device Asset Bundling** — Resolved all 7 v0.8.3 review findings (**R83-01 P1**, **V83-01..04 P2**, **A83-C1/C2 P2**) plus the pre-call mic recorder race, added pure-Rust `crates/meetdx-rnnoise-wasm` (`nnnoiseless`, BSD-3-Clause) and pinned `face_landmarker.task` CI/Release bundling gates, and expanded automated coverage to **508 representative-OS tests** (Vitest 362, PHP 77, Rust 8, Tauri 40, Playwright E2E 21 incl. E80 zero-CDN & live Chromium RNNoise WASM checks).
+
 ## v0.8.3 (2026-12-28)
 - **Fix fast-motion temporal alpha floor on short frame intervals (`BackgroundSegmenter.ts`)**: In `refineConfidenceMaskToUint8()`, short/burst `frameDeltaMs` (e.g., 1 ms in consecutive frames) scaled `alpha` down to `0.662` (output `169`), causing lag and failing `videoEffects.test.ts:255` (`> 180`). Applied an unthrottled floor of `0.85` (cap `0.95`) for large motion (`motion > 0.25`), restoring immediate `217` response while preserving `dtScale` anti-flicker damping for tiny jitter (`motion < 0.08`). Added regression test `V-01 (v0.8.3)` (354 Vitest / 497 representative-OS tests).
 

@@ -143,7 +143,7 @@ import {
   loadAudioProcessingSettings,
   saveAudioProcessingSettingsLocal,
 } from "./media/audio/AudioSettingsStore";
-import { MicAudioProcessor } from "./media/audio/MicAudioProcessor";
+import { isCameraRecordingAudioModeToggleBlocked, MicAudioProcessor } from "./media/audio/MicAudioProcessor";
 import { composeEffectiveCameraStream } from "./media/mediaComposer";
 import {
   loadVideoEffectsSettings,
@@ -622,6 +622,9 @@ export const App: React.FC = () => {
   customBackgroundsRef.current = customBackgrounds;
   const videoFutureVersionRef = useRef(false);
   const audioFutureVersionRef = useRef(false);
+  const rawFutureVideoPayloadRef = useRef<unknown>(undefined);
+  const rawFutureAudioPayloadRef = useRef<unknown>(undefined);
+  const lastAudioConfigKeyRef = useRef<string>("");
   const [netSyncState, setNetSyncState] = useState<NetworkPolicySyncState>({
     policy: null,
     corruptInfo: null,
@@ -1120,6 +1123,7 @@ export const App: React.FC = () => {
     effectsEngineRef.current?.stop();
     setProcessedCameraStream(null);
     micProcessorRef.current?.stop();
+    lastAudioConfigKeyRef.current = "";
     effectiveMicTrackRef.current = null;
     effectiveMicStreamRef.current = null;
     mediaCtrlRef.current?.leaveCall();
@@ -1227,10 +1231,16 @@ export const App: React.FC = () => {
         preferred_audio_device_id: selectedMicId || null,
         preferred_video_device_id: selectedCameraId || null,
         preferred_speaker_device_id: selectedSpeakerId || null,
-        video_effects: videoEffectsSettingsRef.current.rememberSettings
-          ? videoEffectsSettingsRef.current
-          : { ...createDefaultVideoEffectsSettings(), rememberSettings: false },
-        audio_processing: audioSettingsRef.current,
+        video_effects:
+          videoFutureVersionRef.current && rawFutureVideoPayloadRef.current !== undefined
+            ? rawFutureVideoPayloadRef.current
+            : videoEffectsSettingsRef.current.rememberSettings
+              ? videoEffectsSettingsRef.current
+              : { ...createDefaultVideoEffectsSettings(), rememberSettings: false },
+        audio_processing:
+          audioFutureVersionRef.current && rawFutureAudioPayloadRef.current !== undefined
+            ? rawFutureAudioPayloadRef.current
+            : audioSettingsRef.current,
       });
     },
     [
@@ -1558,6 +1568,7 @@ export const App: React.FC = () => {
       const loadedAudio = loadAudioProcessingSettings(saved.audio_processing);
       if (loadedAudio.status === "future_version") {
         audioFutureVersionRef.current = true;
+        rawFutureAudioPayloadRef.current = saved.audio_processing;
       } else {
         audioSettingsRef.current = loadedAudio.settings;
         setAudioSettings(loadedAudio.settings);
@@ -1568,6 +1579,7 @@ export const App: React.FC = () => {
       const loadedEffects = loadVideoEffectsSettings(saved.video_effects);
       if (loadedEffects.futureVersionDetected) {
         videoFutureVersionRef.current = true;
+        rawFutureVideoPayloadRef.current = saved.video_effects;
       }
       if (loadedEffects.corrupted) {
         setJoinMutedVideo(true);
@@ -1808,6 +1820,11 @@ export const App: React.FC = () => {
         privacyPausedLabel: t("effectsFailClosedTitle"),
         callbacks: {
           onTelemetry: (tm) => setEffectsTelemetry(tm),
+          onOptionalStageDegraded: (info) => {
+            if (info.stage === "face_tracker") {
+              setNotice(t("effectsOptionalFaceUnavailable"));
+            }
+          },
           onFailure: (info) => {
             setEffectsFailure(info);
             const eng = effectsEngineRef.current;
@@ -1972,7 +1989,9 @@ export const App: React.FC = () => {
     videoEffectsSettingsRef.current = normalized;
     setVideoEffectsSettings(normalized);
     setEffectsFailure(null);
-    saveVideoEffectsSettingsLocal(normalized, { preserveFutureVersion: videoFutureVersionRef.current });
+    videoFutureVersionRef.current = false;
+    rawFutureVideoPayloadRef.current = undefined;
+    saveVideoEffectsSettingsLocal(normalized);
     persistCurrentSettings();
 
     const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
@@ -2064,6 +2083,12 @@ export const App: React.FC = () => {
   // A-01 (v0.8.1): Reconfigure MicAudioProcessor ONLY when raw stream or noiseSuppressionMode changes
   // (NEVER tear down AudioContext/Worklet on mute/unmute or camera toggle!)
   useEffect(() => {
+    const rawAudioId = localCameraStream?.getAudioTracks().find((tr) => tr.readyState === "live")?.id ?? "";
+    const cfgKey = `${rawAudioId}:${audioSettings.noiseSuppressionMode}`;
+    if (lastAudioConfigKeyRef.current === cfgKey) {
+      return;
+    }
+    lastAudioConfigKeyRef.current = cfgKey;
     let cancelled = false;
     const proc = ensureMicProcessor();
     const micMutedNow = Boolean(mediaCtrlRef.current?.isAudioMuted);
@@ -2113,16 +2138,29 @@ export const App: React.FC = () => {
   }, [inCall, audioMuted, joinMutedAudio]);
 
   const handleApplyAudioSettings = async (nextAudio: AudioProcessingSettings) => {
+    if (
+      isCameraRecordingAudioModeToggleBlocked({
+        isRecordingCamera,
+        currentMode: audioSettingsRef.current.noiseSuppressionMode,
+        nextMode: nextAudio.noiseSuppressionMode,
+      })
+    ) {
+      throw new Error(t("audioRecordingToggleLocked"));
+    }
     const clean: AudioProcessingSettings = {
       schemaVersion: 1,
       noiseSuppressionMode: nextAudio.noiseSuppressionMode,
     };
+    const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
+    const rawAudioId = raw?.getAudioTracks().find((tr) => tr.readyState === "live")?.id ?? "";
+    lastAudioConfigKeyRef.current = `${rawAudioId}:${clean.noiseSuppressionMode}`;
+    audioFutureVersionRef.current = false;
+    rawFutureAudioPayloadRef.current = undefined;
     audioSettingsRef.current = clean;
     setAudioSettings(clean);
-    saveAudioProcessingSettingsLocal(clean, { preserveFutureVersion: audioFutureVersionRef.current });
+    saveAudioProcessingSettingsLocal(clean);
     persistCurrentSettings();
 
-    const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
     const micMuted = inCall ? audioMuted : joinMutedAudio;
     const proc = ensureMicProcessor();
     const { effectiveTrack, status } = await proc.configure(raw, clean.noiseSuppressionMode, {

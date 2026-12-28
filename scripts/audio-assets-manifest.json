@@ -1,13 +1,17 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "rnnoise": {
-    "repository": "https://github.com/xiph/rnnoise",
+    "crate": "crates/meetdx-rnnoise-wasm",
+    "upstreamEngine": "nnnoiseless (pure-Rust port of Xiph.Org RNNoise)",
+    "upstreamRepository": "https://github.com/jneem/nnnoiseless",
+    "referenceAlgorithmRepository": "https://github.com/xiph/rnnoise",
     "license": "BSD-3-Clause",
-    "pinnedCommit": "PENDING_PIN_IN_BUILD_ENV",
+    "buildScript": "scripts/build-rnnoise-wasm.mjs",
     "wasmOutputPath": "public/models/audio/rnnoise.wasm",
     "workletPath": "public/worklets/mdxa-rnnoise-processor.js",
-    "expectedBytes": null,
-    "expectedSha256": null,
-    "notes": "Compile pinned Xiph RNNoise commit + bundled model weights with Emscripten via scripts/build-rnnoise-wasm.sh, then record exact byte count & SHA-256 here. Runtime gracefully falls back to Standard native NS when rnnoise.wasm is absent."
+    "sampleRate": 48000,
+    "frameSize": 480,
+    "maxExpectedBytes": 4194304,
+    "smokeMinAttenuationDb": 6.0
   }
 }

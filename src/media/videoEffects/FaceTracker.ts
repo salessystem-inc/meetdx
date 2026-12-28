@@ -250,10 +250,24 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
   }
 }
 
+interface ActiveFaceTrackerInit {
+  id: number;
+  backendAbort: AbortController;
+  waiters: Set<symbol>;
+  promise: Promise<void>;
+}
+
+function makeFaceAbortError(label: string): Error {
+  const err = new Error(`FaceTracker initialization aborted (${label})`);
+  err.name = "AbortError";
+  return err;
+}
+
 export class FaceTracker {
   private readonly backend: FaceTrackerBackend;
   private initialized = false;
-  private initPromise: Promise<void> | null = null;
+  private initSeq = 0;
+  private activeInit: ActiveFaceTrackerInit | null = null;
   private disposed = false;
 
   constructor(options?: { backend?: FaceTrackerBackend; modelAssetPath?: string; wasmDirUrl?: string }) {
@@ -275,19 +289,96 @@ export class FaceTracker {
 
   public ensureInitialized(signal?: AbortSignal): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("FaceTracker disposed."));
+    if (signal?.aborted) return Promise.reject(makeFaceAbortError("entry"));
     if (this.initialized) return Promise.resolve();
-    if (!this.initPromise) {
-      this.initPromise = this.backend
-        .init(signal)
+
+    if (this.activeInit && this.activeInit.backendAbort.signal.aborted) {
+      this.activeInit = null;
+    }
+
+    if (!this.activeInit) {
+      const myId = ++this.initSeq;
+      const backendAbort = new AbortController();
+      const waiters = new Set<symbol>();
+      const rawPromise = this.backend
+        .init(backendAbort.signal)
         .then(() => {
-          if (!this.disposed) this.initialized = true;
+          if (!this.disposed && !backendAbort.signal.aborted && this.activeInit?.id === myId) {
+            this.initialized = true;
+            this.activeInit = null;
+          }
         })
         .catch((err) => {
-          this.initPromise = null;
+          if (this.activeInit?.id === myId) {
+            this.activeInit = null;
+          }
           throw err;
         });
+
+      rawPromise.catch(() => {});
+
+      this.activeInit = {
+        id: myId,
+        backendAbort,
+        waiters,
+        promise: rawPromise,
+      };
     }
-    return this.initPromise;
+
+    const currentInit = this.activeInit;
+    const waiterToken = Symbol("face-init-waiter");
+    currentInit.waiters.add(waiterToken);
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const detachWaiter = () => {
+        currentInit.waiters.delete(waiterToken);
+        if (signal) {
+          signal.removeEventListener("abort", onCallerAbort);
+        }
+      };
+
+      const onCallerAbort = () => {
+        if (settled) return;
+        settled = true;
+        detachWaiter();
+        if (currentInit.waiters.size === 0) {
+          if (this.activeInit === currentInit) {
+            this.activeInit = null;
+          }
+          currentInit.backendAbort.abort();
+        }
+        reject(makeFaceAbortError("caller-aborted"));
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+
+      currentInit.promise.then(
+        () => {
+          if (settled) return;
+          settled = true;
+          detachWaiter();
+          if (this.disposed) {
+            reject(new Error("FaceTracker disposed."));
+            return;
+          }
+          if (signal?.aborted) {
+            reject(makeFaceAbortError("post-init-aborted"));
+            return;
+          }
+          resolve();
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          detachWaiter();
+          reject(err);
+        }
+      );
+    });
   }
 
   public detectFaces(rgba: Uint8ClampedArray, width: number, height: number): TrackedFaceRegion[] {
@@ -299,7 +390,13 @@ export class FaceTracker {
     if (this.disposed) return;
     this.disposed = true;
     this.initialized = false;
-    this.initPromise = null;
+    this.initSeq += 1;
+    if (this.activeInit) {
+      const stale = this.activeInit;
+      this.activeInit = null;
+      stale.waiters.clear();
+      stale.backendAbort.abort();
+    }
     this.backend.dispose();
   }
 }

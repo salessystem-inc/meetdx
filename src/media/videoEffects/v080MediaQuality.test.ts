@@ -22,7 +22,9 @@ import {
   needsPersonSegmenter,
   needsVideoProcessing,
 } from "./types";
-import { downsampleRgbaAreaAverage, refineMaskJointBilateralFloat } from "./VideoCompositor";
+import { FaceTracker } from "./FaceTracker";
+import { compositeVideoFrameRgba, decontaminateEdgeForegroundRgba, downsampleRgbaAreaAverage, refineMaskJointBilateralFloat } from "./VideoCompositor";
+import { computeAspectPreservingDimensions } from "./VideoEffectsEngine";
 
 describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2, MediaComposer)", () => {
   it("V-01: downsampleRgbaAreaAverage averages 2x2 blocks instead of nearest-neighbor aliasing", () => {
@@ -420,5 +422,160 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     ]) {
       expect(audioHtml, `audio tab missing ${required}`).toContain(required);
     }
+  });
+  it("V83-01 (v0.8.4): decontaminateEdgeForegroundRgba estimates original camera B_old and reduces halo on black, white, AND blue virtual backgrounds", () => {
+    const w = 12;
+    const h = 12;
+    const alpha = 128 / 255;
+    const trueFg = [40, 90, 140];
+    const oldBg = [240, 240, 240];
+    const obsEdge = [
+      Math.round(trueFg[0] * alpha + oldBg[0] * (1 - alpha)),
+      Math.round(trueFg[1] * alpha + oldBg[1] * (1 - alpha)),
+      Math.round(trueFg[2] * alpha + oldBg[2] * (1 - alpha)),
+    ];
+
+    const cam = new Uint8ClampedArray(w * h * 4);
+    const mask = new Uint8ClampedArray(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = y * w + x;
+        const p = i * 4;
+        if (x < 5) {
+          cam[p] = trueFg[0]; cam[p + 1] = trueFg[1]; cam[p + 2] = trueFg[2];
+          mask[i] = 255;
+        } else if (x === 5) {
+          cam[p] = obsEdge[0]; cam[p + 1] = obsEdge[1]; cam[p + 2] = obsEdge[2];
+          mask[i] = 128;
+        } else {
+          cam[p] = oldBg[0]; cam[p + 1] = oldBg[1]; cam[p + 2] = oldBg[2];
+          mask[i] = 0;
+        }
+        cam[p + 3] = 255;
+      }
+    }
+
+    // Direct decontamination test on known alpha=128/255 boundary pixel (x=5, y=6)
+    const fgWork = new Uint8ClampedArray(cam);
+    const alphaF = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i += 1) alphaF[i] = mask[i] / 255;
+    decontaminateEdgeForegroundRgba(fgWork, cam, alphaF, w, h, 0.85);
+    const edgeIdx = (6 * w + 5) * 4;
+    // Decontaminated foreground MUST move strongly toward trueFg [40, 90, 140] (away from white oldBg [240,240,240])!
+    expect(fgWork[edgeIdx]).toBeLessThan(80);
+    expect(fgWork[edgeIdx + 1]).toBeLessThan(120);
+    expect(fgWork[edgeIdx + 2]).toBeLessThan(160);
+    // Solid foreground & background pixels untouched!
+    expect(fgWork[(6 * w + 2) * 4]).toBe(trueFg[0]);
+    expect(fgWork[(6 * w + 9) * 4]).toBe(oldBg[0]);
+
+    // Full compositor comparison across black [0,0,0], white [240,240,240], and blue [0,0,255] replacements!
+    for (const replacement of [[0, 0, 0], [240, 240, 240], [0, 0, 255]] as const) {
+      const bg = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        bg[i * 4] = replacement[0];
+        bg[i * 4 + 1] = replacement[1];
+        bg[i * 4 + 2] = replacement[2];
+        bg[i * 4 + 3] = 255;
+      }
+      const out = compositeVideoFrameRgba({
+        foregroundRgba: cam,
+        width: w,
+        height: h,
+        settings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", detectionMode: "ai" },
+        aiMask: mask,
+        aiMaskWidth: w,
+        aiMaskHeight: h,
+        backgroundRgba: bg,
+        edgeRefineRadius: 1,
+      });
+      const expected = [
+        Math.round(trueFg[0] * alpha + replacement[0] * (1 - alpha)),
+        Math.round(trueFg[1] * alpha + replacement[1] * (1 - alpha)),
+        Math.round(trueFg[2] * alpha + replacement[2] * (1 - alpha)),
+      ];
+      const rawNoDecontam = [
+        Math.round(obsEdge[0] * alpha + replacement[0] * (1 - alpha)),
+        Math.round(obsEdge[1] * alpha + replacement[1] * (1 - alpha)),
+        Math.round(obsEdge[2] * alpha + replacement[2] * (1 - alpha)),
+      ];
+      const maeOut = (Math.abs(out[edgeIdx] - expected[0]) + Math.abs(out[edgeIdx + 1] - expected[1]) + Math.abs(out[edgeIdx + 2] - expected[2])) / 3;
+      const maeRaw = (Math.abs(rawNoDecontam[0] - expected[0]) + Math.abs(rawNoDecontam[1] - expected[1]) + Math.abs(rawNoDecontam[2] - expected[2])) / 3;
+      expect(maeOut, `replacement=${replacement.join(",")}`).toBeLessThan(maeRaw);
+    }
+  });
+
+  it("V83-03 (v0.8.4): computeAspectPreservingDimensions preserves 4:3, portrait, and 16:9 ratios without stretching", () => {
+    const r43 = computeAspectPreservingDimensions(1280, 960, 1280, 720);
+    expect(r43).toEqual({ width: 960, height: 720 });
+    expect(Math.abs(r43.width / r43.height - 4 / 3)).toBeLessThan(0.01);
+
+    const portrait = computeAspectPreservingDimensions(720, 1280, 1280, 720);
+    expect(portrait.height).toBe(720);
+    expect(portrait.width).toBe(406);
+    expect(Math.abs(portrait.width / portrait.height - 720 / 1280)).toBeLessThan(0.01);
+
+    expect(computeAspectPreservingDimensions(1280, 720, 1280, 720)).toEqual({ width: 1280, height: 720 });
+    expect(computeAspectPreservingDimensions(640, 480, 1280, 720)).toEqual({ width: 640, height: 480 });
+    expect(computeAspectPreservingDimensions(undefined, undefined, 1280, 720)).toEqual({ width: 640, height: 360 });
+  });
+
+  it("V83-04 (v0.8.4): aborting an in-flight FaceTracker init does NOT poison an immediate subsequent ensureInitialized call", async () => {
+    let callNum = 0;
+    let resolveSecond!: () => void;
+    const tracker = new FaceTracker({
+      backend: {
+        name: "mock-delayed-face",
+        init: (sig) => {
+          callNum += 1;
+          const myCall = callNum;
+          return new Promise<void>((resolve, reject) => {
+            if (myCall === 1) {
+              sig?.addEventListener("abort", () => reject(new Error("first-aborted")), { once: true });
+            } else {
+              resolveSecond = resolve;
+            }
+          });
+        },
+        detect: () => [],
+        dispose: () => {},
+      },
+    });
+
+    const ac1 = new AbortController();
+    const p1 = tracker.ensureInitialized(ac1.signal);
+    ac1.abort();
+    await expect(p1).rejects.toThrow(/aborted/i);
+
+    const ac2 = new AbortController();
+    const p2 = tracker.ensureInitialized(ac2.signal);
+    resolveSecond();
+    await expect(p2).resolves.toBeUndefined();
+    expect(tracker.isInitialized).toBe(true);
+    expect(callNum).toBe(2);
+    tracker.dispose();
+  });
+
+  it("A83-C2 (v0.8.4): VideoEffectsModal shows audio recording lock banner and blocks Apply when changing audio mode during camera recording", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: true,
+        rawCameraStream: null,
+        cameraOff: false,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+        isRecordingCamera: true,
+        customBackgrounds: [],
+        initialTab: "audio",
+        t: (key, params) => translate("ja", key, params),
+        onClose: () => {},
+        onApply: () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    expect(html).toContain('data-testid="effects-recording-lock-banner"');
+    expect(html).toContain("カメラ録画中は音声ノイズ除去モードを切り替えられません");
   });
 });
