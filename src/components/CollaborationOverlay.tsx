@@ -339,7 +339,16 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
   const handleRestoreOverflow = () => {
     const res = engine.restoreOverflowShapesToNewPage();
     if (res.ok) {
-      onNotice?.(t("collabRestoredOverflow", { count: res.restoredCount }));
+      // M24-02 (v0.7.25): Never overwrite failure/upgrade notices with a generic success toast!
+      if (res.syncStatus === "failed" || res.syncStatus === "partial_failed") {
+        onNotice?.(
+          res.legacyUpgradeRequired
+            ? t("collabRestoredLocalLegacyUpgradeRequired", { count: res.restoredCount })
+            : t("collabRestoredLocalSyncFailed", { count: res.restoredCount })
+        );
+      } else {
+        onNotice?.(t("collabRestoredOverflow", { count: res.restoredCount }));
+      }
     } else if (res.error) {
       onNotice?.(res.error);
     }
@@ -371,7 +380,38 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
 
   const pages = engine.currentPages;
   const activePageId = engine.currentActivePageId;
-  const overflowCount = engine.getTotalOverflowCount();
+  // M24-01 (v0.7.25): Show recovery Save UI whenever archived overflow OR pending/failed restore batches exist!
+  const recoveryStatus =
+    typeof engine.getOverflowRecoveryStatus === "function"
+      ? engine.getOverflowRecoveryStatus()
+      : {
+          archivedCount: engine.getTotalOverflowCount(),
+          pendingRestoreCount: 0,
+          failedRestoreCount: 0,
+          recoverableCount: engine.getTotalOverflowCount(),
+          hasUnsavedOverflow: Boolean(engine.hasUnsavedOverflow),
+          canRestore: engine.getTotalOverflowCount() > 0,
+          hasPendingOrFailed:
+            (engine.failedRestoreBatchCount ?? 0) > 0 ||
+            (engine.pendingRestoreBatchCount ?? 0) > 0,
+        };
+  const showRecoveryBar =
+    recoveryStatus.recoverableCount > 0 ||
+    recoveryStatus.hasUnsavedOverflow ||
+    recoveryStatus.hasPendingOrFailed;
+  const recoveryBadgeText =
+    recoveryStatus.archivedCount > 0 && recoveryStatus.failedRestoreCount > 0
+      ? t("collabOverflowBannerWithFailed", {
+          archived: recoveryStatus.archivedCount,
+          failed: recoveryStatus.failedRestoreCount,
+        })
+      : recoveryStatus.archivedCount > 0
+        ? t("collabOverflowBanner", { count: recoveryStatus.archivedCount })
+        : recoveryStatus.failedRestoreCount > 0
+          ? t("collabRecoveryFailedOnlyBanner", { count: recoveryStatus.failedRestoreCount })
+          : recoveryStatus.pendingRestoreCount > 0
+            ? t("collabRecoveryPendingBanner", { count: recoveryStatus.pendingRestoreCount })
+            : t("collabRecoveryFailedGenericBanner");
 
   return (
     <div
@@ -573,10 +613,10 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
             </div>
           )}
 
-          {overflowCount > 0 && (
+          {showRecoveryBar && (
             <div className="collab-toolbar-group" data-testid="collab-overflow-bar">
               <span className="collab-readonly-badge" data-testid="collab-overflow-count">
-                {t("collabOverflowBanner", { count: overflowCount })}
+                {recoveryBadgeText}
               </span>
               <button
                 type="button"
@@ -591,6 +631,7 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
                   type="button"
                   className="small-btn"
                   data-testid="collab-restore-overflow-btn"
+                  disabled={!recoveryStatus.canRestore}
                   onClick={handleRestoreOverflow}
                 >
                   {t("collabRestoreOverflowBtn")}

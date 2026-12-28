@@ -4,6 +4,21 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.25 (2026-12-28)
+**v0.7.25 Collaboration Recovery UI & Fallback Contract Alignment** — v0.7.24 徹底レビューで指摘された **P2 全 2 件（M24-01・M24-02）**、**旧版互換の静的解析候補 2 件（S24-C1・S24-C2）**、および **P3: 1 件（M24-03）** の計 5 件を一括修正しました。
+
+### P2（重要）修正
+- **M24-01 未 ACK・失敗復元データ単独時に会議中の回収 JSON 保存ボタンが非表示になる不具合を修正 (`src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`, `src/i18n/messages.ts`)**: 軽量な状態要約 API `getOverflowRecoveryStatus()` を追加し、保存バー表示条件を未復元退避件数だけでなく未 ACK／失敗復元バッチにも対応させました。未復元退避が 0 件でも「退避データ保存」ボタンを表示し、「退避を復元」ボタンのみ無効化します。
+- **M24-02 非管理者の旧版向け大量復元失敗通知が復元成功通知で上書きされる不具合を修正 (`src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`, `src/i18n/messages.ts`)**: `restoreOverflowShapesToNewPage()` の戻り値へ `syncStatus`・`failedPeers`・`legacyUpgradeRequired` を追加し、失敗／一部未同期時は通常の成功メッセージを出さず「ローカル復元済み・旧版更新必要／一部未同期」を明示通知。あわせて固定されていた旧版更新案内（`v0.7.12`）を現行バージョン基準（`v0.7.25+`）へ更新しました。
+
+### 旧版互換（静的解析候補）および P3 修正
+- **S24-C1 旧版向け復元と `snapshot_ack` の転送単位紐付け (`src/collab/collabBoardEngine.ts`)**: `OutboundRestoreBatch.legacyFallbackSessionByPeer` に各旧版参加者向けフォールバック転送の `logicalSessionId` を記録し、同一相手との別スナップショット完了 ACK で復元バッチが誤完了しないよう分離。
+- **S24-C2 20 KiB 以下の小規模旧版フォールバックに対する強制チャンク ACK 契約 (`src/collab/collabBoardEngine.ts`)**: `transmitSnapshot(..., { forceChunked: true })` により 20 KiB 以下の小規模復元でも `snapshot_chunk` → `snapshot_ack` の完了確認を通るように統一し、60 秒後の誤タイムアウト失敗を解消。
+- **M24-03 新規退避エントリの保存・破棄後に個別 `sessionStorage` ペイロードが残留する不具合を修正 (`src/collab/collabSessionHelpers.ts`)**: `clearDetachedOverflowStorageKeys()` が `entry.storageKey` の有無にかかわらず `entry.id` 由来の個別キーも確実に削除するよう修正。
+
+### 自動テスト拡充（代表 OS 計 462 件 / +5 件）
+- **Vitest ユニットテスト 319 件（+5 件）**: 実 React コンポーネント `CollaborationOverlay` を `renderToStaticMarkup` で描画して検証する **M24-01**、非管理者 >100 件旧版復元通知を検証する **M24-02**、別スナップショット ACK 分離の **S24-C1**、5 図形（<=20 KiB）強制チャンク ACK の **S24-C2**、および `sessionStorage` 残留 0 バイト検証の **M24-03** を追加（既存 314 単体・77 PHP・40 Tauri・7 Core・19 E2E をすべて維持）。
+
 ## v0.7.24 (2026-12-28)
 - **M22-01 パート 2 テストの `roomId` 整合修正 (`src/collab/collaboration.test.ts`)**: 外部ストレージ消去検証用エンジン `engD` の `roomId` を同期相手 `engB` / `engC` と同じ `"r-m2201"` に揃え、ルーム隔離による `snapshot_request` 拒否を解消。
 

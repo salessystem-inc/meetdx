@@ -1,6 +1,6 @@
-# MeetDX v0.7.24 Collaboration & Local Composite Recording Specification
+# MeetDX v0.7.25 Collaboration & Local Composite Recording Specification
 
-**Target Version:** MeetDX v0.7.24
+**Target Version:** MeetDX v0.7.25
 **Architecture:** Preserves MeetDX's zero-cloud, self-hosted PHP/SQLite signaling + WebRTC P2P design across all 26 Collaboration requirements without adding any external sync service or Node.js daemon.
 
 ---
@@ -38,7 +38,7 @@
 
 ---
 
-## 5. v0.7.24 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
+## 5. v0.7.25 Collaboration Stability Hardening (2 P1 + 8 P2 Fixes)
 
 * **P1-01 (Strict Board Authorization):** Separated `board_replace` (`importJsonString`, requiring `canPeerClearAll`) from `snapshot_state` / `snapshot_chunk`; receivers reject unsolicited snapshots and all state updates from drawing-restricted peers.
 * **P1-02 (Server-First Recording Auth & Mid-Call Revocation Stop):** `toggleRecording()` awaits server `setRecordingStatus(true)` before starting local recording, auto-stops & saves safely on permission revocation or auth-lease suspension, and clears `active-recorders-banner` on all stop paths.
@@ -54,7 +54,7 @@
 
 ---
 
-## 6. v0.7.24 Collaboration Reliability Architecture & Hardening (2 P1 + 6 P2)
+## 6. v0.7.25 Collaboration Reliability Architecture & Hardening (2 P1 + 6 P2)
 
 * **Modularized Collaboration Core:** Split responsibilities into `src/collab/authz.ts` (authorization), `src/collab/state.ts` (transactional validation & deterministic convergence), `src/collab/transfer.ts` (compact wire encoding, per-peer ACK chunk transfers & multi-responder sync), and `src/collab/collabBoardEngine.ts` (orchestrator).
 * **P1-01:** Blocked unauthorized foreign-shape deletions across every live op and snapshot/chunk path.
@@ -66,7 +66,7 @@
 
 ---
 
-## 7. v0.7.24 Collaboration Integrity (2 P1 + 6 P2 Fixes & Multi-Seed Deterministic Convergence)
+## 7. v0.7.25 Collaboration Integrity (2 P1 + 6 P2 Fixes & Multi-Seed Deterministic Convergence)
 
 * **P1-01:** Enforced immutable `authorPeerId`, self-impersonation guards, and full-field (`rev`/`deleted`/`deletedByPeerId`) authorization across live ops and snapshots.
 * **P1-02:** Protected confirmed and occupied existing pages in `reconcilePagesProtected()` so non-managers cannot evict existing pages/drawings via backdated `createdAtMs`.
@@ -80,7 +80,7 @@
 
 ---
 
-## 8. v0.7.24 Collaboration Trust (Cryptographic Origin Proofs, Protected Convergence & 100-Seed Suite)
+## 8. v0.7.25 Collaboration Trust (Cryptographic Origin Proofs, Protected Convergence & 100-Seed Suite)
 
 * **P1-01:** Added zero-dependency RFC 5114 2048-256 Schnorr proofs (`src/collab/proof.ts`), server-certified `room_collab_keys` (`SignalingService.php`), and fail-closed relayed verification (`src/collab/authz.ts`).
 * **P1-02:** Protected existing confirmed shapes at the 2,000-shape cap across live `shape_add` and `reconcileShapesProtected()`.
@@ -93,7 +93,7 @@
 
 ---
 
-## 9. v0.7.24 Collaboration Authorization (Identity vs. Time-Scoped Authority Separation & 200-Seed Suite)
+## 9. v0.7.25 Collaboration Authorization (Identity vs. Time-Scoped Authority Separation & 200-Seed Suite)
 
 * **P1-01:** Separated pure secp256k1 identity (`room_collab_keys`) from monotonic `rooms.collab_authz_epoch` and server-attested `room_collab_receipts` (`authorize_collab_op`), rejecting post-revocation manager signatures while preserving pre-revocation syncability.
 * **P1-02:** Eliminated `isFreshEmptyReceiver` authorization bypasses and added bounded `deferredSnapshots` replay on key/receipt arrival.
@@ -105,7 +105,7 @@
 
 ---
 
-## 10. v0.7.24 Collaboration Authorization Stability (Server-First Receipts, Screen Ownership, Pagination & Archive UI)
+## 10. v0.7.25 Collaboration Authorization Stability (Server-First Receipts, Screen Ownership, Pagination & Archive UI)
 
 * **P1-01:** Added server-authoritative `room_screen_shares` (`register_screen_share` / `end_screen_share`) and removed client-reported `is_screen_presenter` from `authorize_collab_op`.
 * **P1-02:** Added server-first `*Authorized` manager methods and `requireReceiptForDirectOps: true` receiver verification so destructive board changes only commit after server authorization.
@@ -118,7 +118,7 @@
 
 ---
 
-## 11. v0.7.24 Collaboration Stability (Deferred Live-Op Preservation, Concurrent Authz Guard, Contiguous Receipt Backfill & Lossless Overflow)
+## 11. v0.7.25 Collaboration Stability (Deferred Live-Op Preservation, Concurrent Authz Guard, Contiguous Receipt Backfill & Lossless Overflow)
 
 * **M20-01 (P1):** Fixed `replayDeferredSnapshots()` / `deferLiveManagerOp()` so deferred live manager ops waiting for receipts are NEVER dropped by intermediate `syncCertifiedPeerKeys()` updates.
 * **M20-02 (P2):** Enforced strict pre-commit state/receipt matching across all 4 `*Authorized` manager methods so concurrent operations abort cleanly instead of committing mismatched epochs/receipts.
@@ -131,7 +131,7 @@
 
 ---
 
-## 12. v0.7.24 Collaboration Vault & Mixed-Version Compatibility
+## 12. v0.7.25 Collaboration Vault & Mixed-Version Compatibility
 
 * **M22-01:** `OverflowStorageAdapter.writeSegment` returns `boolean` with read-back verification; failed writes retain `inlineCompact`, and `exportOverflowPackage()` blocks marking incomplete saves as exported.
 * **M22-02:** `shape_add_batch` reconciles all shapes symmetrically, archives all displaced/excess shapes, and sends `rejected: true, reason: "receiver_shape_limit_overflow"` rather than a false `complete: true` ACK.
@@ -140,3 +140,14 @@
 * **M22-05:** `cleanupCallResources()` synchronously preserves unsaved whiteboard & screen-share overflow before releasing refs and displays the recovery banner in Lobby, Waiting Room, and Call screens.
 * **M22-06:** Removed `.slice(-7)` truncation in `preserveDetachedOverflowFromEngine` so 9+ unsaved share archives are all retained.
 * **M22-07:** Bumped `COLLAB_CAPABILITY_VERSION = 3` with `features: ["shape_add_batch_v1"]` and automatic compatible snapshot fallback / upgrade notice for legacy v0.7.20 peers.
+
+
+---
+
+## 13. v0.7.25 Collaboration Recovery UI & Fallback Contract Alignment
+
+* **M24-01:** Added lightweight `getOverflowRecoveryStatus()` and updated `CollaborationOverlay` so the recovery Save JSON button remains visible for pending/failed-only restore batches while disabling only the Restore button when un-restored overflow is 0.
+* **M24-02:** Extended `RestoreOverflowResult` with `syncStatus`, `failedPeers`, and `legacyUpgradeRequired` so failed/partial restores never overwrite upgrade/failure notices with generic success messages; updated outdated `v0.7.12` upgrade copy.
+* **S24-C1:** Bound each legacy fallback transfer's exact `logicalSessionId` per peer in `OutboundRestoreBatch.legacyFallbackSessionByPeer` so unrelated `snapshot_ack`s never complete a restore batch.
+* **S24-C2:** Forced chunked `snapshot_chunk` delivery (`forceChunked: true`) on manager legacy fallbacks even <=20 KiB so small restores receive `snapshot_ack` instead of timing out after 60s.
+* **M24-03:** Updated `clearDetachedOverflowStorageKeys()` to always delete the derived per-entry key `${DETACHED_ITEM_PREFIX}${item.id}` so zero orphan `sessionStorage` payloads remain.

@@ -317,6 +317,8 @@ interface OutboundRestoreBatch {
   failedPeers: Map<string, string>;
   /** M22-07 (v0.7.23): Legacy peers synced via fallback snapshot transfer */
   legacyFallbackPeers: Set<string>;
+  /** S24-C1 (v0.7.25): Exact fallback snapshot logicalSessionId bound per legacy peer */
+  legacyFallbackSessionByPeer: Map<string, string>;
   status: "pending" | "failed";
   errorNotified: boolean;
   createdAtMs: number;
@@ -348,6 +350,29 @@ export interface OverflowExportPackage {
   missingCount: number;
   complete: boolean;
   exceedsImportLimit: boolean;
+}
+
+/** M24-01 (v0.7.25): Lightweight recovery state summary for UI without serializing full JSON */
+export interface OverflowRecoveryStatus {
+  archivedCount: number;
+  pendingRestoreCount: number;
+  failedRestoreCount: number;
+  recoverableCount: number;
+  hasUnsavedOverflow: boolean;
+  canRestore: boolean;
+  hasPendingOrFailed: boolean;
+}
+
+/** M24-02 (v0.7.25): Explicitly separates local restoration outcome from remote sync delivery status */
+export interface RestoreOverflowResult {
+  ok: boolean;
+  restoredCount: number;
+  pageId?: string;
+  batchId?: string;
+  syncStatus?: "synced" | "pending" | "partial_failed" | "failed";
+  failedPeers?: Array<{ peerId: string; reason: string }>;
+  legacyUpgradeRequired?: boolean;
+  error?: string;
 }
 
 export interface CollabBoardEngineOptions {
@@ -673,6 +698,34 @@ export class CollabBoardEngine {
     return this.overflowArchiveById.size + this.spilledOverflowCount;
   }
 
+  /** M24-01 (v0.7.25): O(batches) recovery status covering un-restored overflow AND pending/failed restore batches */
+  public getOverflowRecoveryStatus(): OverflowRecoveryStatus {
+    const archivedCount = this.getTotalOverflowCount();
+    let pendingRestoreCount = 0;
+    let failedRestoreCount = 0;
+    for (const batch of this.outboundRestoreBatches.values()) {
+      let count = 0;
+      for (const chunk of batch.chunks) {
+        count += chunk.length;
+      }
+      if (batch.status === "failed") {
+        failedRestoreCount += count;
+      } else {
+        pendingRestoreCount += count;
+      }
+    }
+    const recoverableCount = archivedCount + pendingRestoreCount + failedRestoreCount;
+    return {
+      archivedCount,
+      pendingRestoreCount,
+      failedRestoreCount,
+      recoverableCount,
+      hasUnsavedOverflow: this.hasUnsavedOverflow,
+      canRestore: archivedCount > 0,
+      hasPendingOrFailed: pendingRestoreCount > 0 || failedRestoreCount > 0,
+    };
+  }
+
   public getOverflowShapes(): BoardShapeItem[] {
     const byId = new Map<string, BoardShapeItem>();
     for (const seg of this.overflowSpillSegments) {
@@ -792,7 +845,7 @@ export class CollabBoardEngine {
    * (<=25 shapes & <=20 KiB per message, well under rate limits) with `shape_batch_ack` tracking
    * and automatic retry — never loses shapes to 120 ops/s rate limiting!
    */
-  public restoreOverflowShapesToNewPage(): { ok: boolean; restoredCount: number; pageId?: string; batchId?: string; error?: string } {
+  public restoreOverflowShapesToNewPage(): RestoreOverflowResult {
     if (!this.canPeerAnnotateFn(this.localPeerId)) {
       return { ok: false, restoredCount: 0, error: "Annotation permission required." };
     }
@@ -915,7 +968,8 @@ export class CollabBoardEngine {
       expectedPeers: new Set(batchCapablePeers),
       ackedPeers: new Set(),
       failedPeers: new Map(),
-      legacyFallbackPeers: new Set(legacyPeers),
+      legacyFallbackPeers: new Set(),
+      legacyFallbackSessionByPeer: new Map(),
       status: "pending",
       errorNotified: false,
       createdAtMs: now,
@@ -937,16 +991,33 @@ export class CollabBoardEngine {
       this.emitRestoreBatchChunks(outBatch);
     }
 
-    // 2. M22-07 (v0.7.23): Compatible fallback for legacy v0.7.20 peers that do NOT support `shape_add_batch_v1`!
+    // 2. M22-07 + S24-C1 + S24-C2 + M24-02 (v0.7.25): Compatible ACK-verified fallback for legacy peers!
+    let legacyUpgradeRequired = false;
     if (legacyPeers.length > 0) {
       const snap = this.exportSnapshot();
       for (const legacyPid of legacyPeers) {
         if (localCanClear) {
-          // Manager can deliver a full compatible `compact_v1` chunked snapshot directly to v0.7.20!
+          // S24-C1 & S24-C2 (v0.7.25): Always use `forceChunked: true` with a dedicated `logicalSessionId`
+          // so BOTH small (<=20 KiB) and large snapshots return an exact transfer-bound `snapshot_ack`!
+          const fallbackSessionId = `restore_${batchId}_${legacyPid}`;
           this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_shape_batch_fallback_snapshot");
-          this.transmitSnapshot(snap, { targetPeerId: legacyPid });
+          const txRes = this.transmitSnapshot(snap, {
+            targetPeerId: legacyPid,
+            logicalSessionId: fallbackSessionId,
+            forceChunked: true,
+          });
+          if (txRes.mode === "chunked" && txRes.logicalSessionId) {
+            outBatch.legacyFallbackPeers.add(legacyPid);
+            outBatch.legacyFallbackSessionByPeer.set(legacyPid, txRes.logicalSessionId);
+          } else {
+            legacyUpgradeRequired = true;
+            outBatch.failedPeers.set(legacyPid, "legacy_peer_upgrade_required_for_large_board");
+            outBatch.status = "failed";
+            outBatch.errorNotified = true;
+            this.onSyncErrorFn?.(legacyPid, "legacy_peer_upgrade_required_for_large_board", false);
+          }
         } else if (createdShapes.length <= 100) {
-          // Non-manager under 120 ops/s limit -> send compatible individual `shape_add` ops
+          // Non-manager under 120 ops/s limit -> send compatible individual `shape_add` ops (no batch ACK wait!)
           this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_shape_batch_fallback_single_ops");
           for (const sh of createdShapes) {
             const singleOpId = this.nextOpId();
@@ -969,16 +1040,19 @@ export class CollabBoardEngine {
             );
           }
         } else {
-          // Non-manager >100 shapes to legacy peer cannot be delivered without rate-limit drop -> alert explicitly!
+          // M24-02 (v0.7.25): Non-manager >100 shapes to legacy peer cannot be delivered without rate-limit drop!
+          legacyUpgradeRequired = true;
           outBatch.failedPeers.set(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
           outBatch.status = "failed";
-          this.outboundRestoreBatches.set(batchId, outBatch);
+          outBatch.errorNotified = true;
           this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
           this.onSyncErrorFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore", false);
         }
       }
-      // Track legacy snapshot ACK if manager sent snapshot fallback and no capable peers are waiting
-      if (batchCapablePeers.length === 0 && localCanClear && !this.outboundRestoreBatches.has(batchId)) {
+      if (
+        (outBatch.legacyFallbackPeers.size > 0 || outBatch.failedPeers.size > 0) &&
+        !this.outboundRestoreBatches.has(batchId)
+      ) {
         this.outboundRestoreBatches.set(batchId, outBatch);
       }
     }
@@ -988,7 +1062,24 @@ export class CollabBoardEngine {
       this.unsavedOverflow = false;
     }
     this.onChangeFn?.();
-    return { ok: true, restoredCount: createdShapes.length, pageId: targetPage, batchId };
+
+    const failedPeers = Array.from(outBatch.failedPeers.entries()).map(([peerId, reason]) => ({ peerId, reason }));
+    const syncStatus: RestoreOverflowResult["syncStatus"] =
+      failedPeers.length > 0
+        ? (batchCapablePeers.length > 0 || outBatch.legacyFallbackPeers.size > 0 ? "partial_failed" : "failed")
+        : this.outboundRestoreBatches.has(batchId)
+          ? "pending"
+          : "synced";
+
+    return {
+      ok: true,
+      restoredCount: createdShapes.length,
+      pageId: targetPage,
+      batchId,
+      syncStatus,
+      ...(failedPeers.length > 0 ? { failedPeers } : {}),
+      ...(legacyUpgradeRequired ? { legacyUpgradeRequired: true } : {}),
+    };
   }
 
   public registerCertifiedPeerKey(entry: CertifiedPeerKey): void {
@@ -1232,6 +1323,7 @@ export class CollabBoardEngine {
     for (const [bid, out] of Array.from(this.outboundRestoreBatches.entries())) {
       const removedExp = out.expectedPeers.delete(peerId);
       const removedLeg = out.legacyFallbackPeers.delete(peerId);
+      out.legacyFallbackSessionByPeer.delete(peerId);
       if (removedExp || removedLeg) {
         batchChanged = true;
         if (
@@ -2240,12 +2332,14 @@ export class CollabBoardEngine {
       isBoardReplace?: boolean;
       targetPeerId?: string;
       logicalSessionId?: string;
+      /** S24-C2 (v0.7.25): Force chunked `snapshot_chunk` transfer even <=20 KiB so receiver returns `snapshot_ack` */
+      forceChunked?: boolean;
     }
-  ): void {
+  ): { mode: "inline" | "chunked" | "skipped"; transferId?: string; logicalSessionId?: string } {
     const serializedStandard = JSON.stringify(snapshot);
     const stdBytes = utf8ByteLength(serializedStandard);
 
-    if (stdBytes <= INLINE_SNAPSHOT_MAX_BYTES) {
+    if (!options.forceChunked && stdBytes <= INLINE_SNAPSHOT_MAX_BYTES) {
       const opId = this.nextOpId();
       this.rememberOpId(opId);
       if (options.isBoardReplace) {
@@ -2279,7 +2373,7 @@ export class CollabBoardEngine {
           options.targetPeerId
         );
       }
-      return;
+      return { mode: "inline" };
     }
 
     const peerSupportsCompact = this.transfer.peerSupportsCompactEncoding(options.targetPeerId);
@@ -2291,7 +2385,7 @@ export class CollabBoardEngine {
       encoding = "compact_v1";
       payloadStr = encodeSnapshotCompact(snapshot);
       totalBytes = utf8ByteLength(payloadStr);
-      if (totalBytes > MAX_SNAPSHOT_TRANSFER_BYTES) return;
+      if (totalBytes > MAX_SNAPSHOT_TRANSFER_BYTES) return { mode: "skipped" };
     } else if (stdBytes <= MAX_BOARD_IMPORT_BYTES) {
       encoding = "json";
       payloadStr = serializedStandard;
@@ -2301,12 +2395,12 @@ export class CollabBoardEngine {
         options.targetPeerId ?? "*",
         "legacy_peer_upgrade_required_for_large_board"
       );
-      return;
+      return { mode: "skipped" };
     }
 
     const chunks = splitStringByUtf8Bytes(payloadStr, MAX_SNAPSHOT_CHUNK_BYTES);
     if (chunks.length > MAX_SNAPSHOT_CHUNKS) {
-      return;
+      return { mode: "skipped" };
     }
     const transferId = `tx_${this.nextOpId()}`;
     const logicalSessionId =
@@ -2353,6 +2447,7 @@ export class CollabBoardEngine {
         options.targetPeerId
       );
     }
+    return { mode: "chunked", transferId, logicalSessionId };
   }
 
   /** P1-02 (v0.7.19): Server-first authorized JSON board replacement */
@@ -2838,8 +2933,13 @@ export class CollabBoardEngine {
       if (!outTx) return true;
       if (msg.complete) {
         this.transfer.recordOutboundAck(msg.transferId, fromPeerId);
+        // S24-C1 (v0.7.25): Only complete a legacy fallback peer when the ACK'd transfer's
+        // `logicalSessionId` matches the exact fallback transfer registered for THIS restore batch!
         for (const [bid, outBatch] of Array.from(this.outboundRestoreBatches.entries())) {
-          if (outBatch.legacyFallbackPeers.has(fromPeerId)) {
+          if (
+            outBatch.legacyFallbackPeers.has(fromPeerId) &&
+            outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId
+          ) {
             outBatch.ackedPeers.add(fromPeerId);
             const allExpectedAcked =
               outBatch.expectedPeers.size === 0 ||
@@ -2858,13 +2958,25 @@ export class CollabBoardEngine {
         // P2-03 (v0.7.17): Enforce retry ceiling across the stable logicalSessionId!
         const nackRes = this.transfer.recordOutboundNack(msg.transferId, fromPeerId, reason, now);
         if (nackRes.shouldRetransmit) {
+          const isRestoreFallback = Array.from(this.outboundRestoreBatches.values()).some(
+            (b) => b.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId
+          );
           this.transmitSnapshot(this.exportSnapshot(), {
             inReplyToRequestId: outTx.inReplyToRequestId,
             isBoardReplace: outTx.isBoardReplace,
             targetPeerId: fromPeerId,
             logicalSessionId: nackRes.logicalSessionId,
+            forceChunked: isRestoreFallback,
           });
         } else {
+          for (const outBatch of this.outboundRestoreBatches.values()) {
+            if (outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId) {
+              outBatch.failedPeers.set(fromPeerId, reason);
+              outBatch.status = "failed";
+              outBatch.errorNotified = true;
+              this.onChangeFn?.();
+            }
+          }
           this.onSyncErrorFn?.(fromPeerId, reason, nackRes.retryable);
         }
         return true;

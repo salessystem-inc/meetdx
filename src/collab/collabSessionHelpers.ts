@@ -265,12 +265,17 @@ export function appendDetachedOverflowArchive(
   return [...prev, entry];
 }
 
+export function deriveDetachedOverflowStorageKey(entryId: string): string {
+  return `${DETACHED_ITEM_PREFIX}${entryId}`;
+}
+
 export function resolveDetachedOverflowJson(entry: DetachedOverflowArchiveEntry): string {
   if (entry.json) return entry.json;
-  if (entry.storageKey) {
+  const key = entry.storageKey || (entry.id ? deriveDetachedOverflowStorageKey(entry.id) : "");
+  if (key) {
     try {
       if (typeof sessionStorage !== "undefined") {
-        const stored = sessionStorage.getItem(entry.storageKey);
+        const stored = sessionStorage.getItem(key);
         if (stored) return stored;
       }
     } catch {
@@ -286,6 +291,10 @@ export function clearDetachedOverflowStorageKeys(entries: DetachedOverflowArchiv
     for (const item of entries) {
       if (item.storageKey) {
         sessionStorage.removeItem(item.storageKey);
+      }
+      // M24-03 (v0.7.25): Always remove derived per-entry key even for newly created React entries without `storageKey`!
+      if (item.id) {
+        sessionStorage.removeItem(deriveDetachedOverflowStorageKey(item.id));
       }
     }
   } catch {

@@ -8,10 +8,16 @@ import {
   verifyCollabProof,
   type CertifiedPeerKey,
 } from "./proof";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { CollaborationOverlay } from "../components/CollaborationOverlay";
+import { translate } from "../i18n/messages";
 import {
   CollabReceiptBackfillTracker,
   ScreenShareRegistrationController,
   appendDetachedOverflowArchive,
+  clearDetachedOverflowStorageKeys,
+  persistDetachedOverflowArchives,
   resolveDetachedOverflowJson,
 } from "./collabSessionHelpers";
 import {
@@ -4241,7 +4247,7 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(JSON.parse(resolveDetachedOverflowJson(list[0]))).toEqual({ share: 1 });
   });
 
-  it("M22-07 (v0.7.23): mixed-version restore detects capVersion=2 legacy peer, falls back to compatible chunked snapshot for manager, and warns explicitly for non-manager", () => {
+  it("M22-07 (v0.7.23): mixed-version capability negotiation detects capVersion=2 peer and falls back to compatible chunked snapshot for manager restore", () => {
     const wireNew: string[] = [];
     const wireOld: string[] = [];
     const warnings: Array<{ peerId: string; reason: string }> = [];
@@ -4380,5 +4386,346 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(seen.size).toBe(800);
     expect(seen.has("rcpt_c_301")).toBe(true);
     expect(seen.has("rcpt_c_544")).toBe(true);
+  });
+  it("M24-01 (v0.7.25): failed-only restore batch keeps Save Archived JSON button visible in real CollaborationOverlay even when archivedCount is 0 and board was cleared", () => {
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    let simNow = 10_000;
+    const engA = new CollabBoardEngine({
+      roomId: "r-m2401",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireA.push(w); return true; },
+      now: () => simNow,
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-m2401",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => true,
+      onBroadcast: (w) => { wireB.push(w); return true; },
+      now: () => simNow,
+    });
+
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+    engA.clearBoard();
+    wireA.length = 0;
+
+    engA.restoreOverflowShapesToNewPage();
+    wireA.length = 0;
+    simNow += 70_000;
+    engA.pruneExpiredTransfers(simNow);
+    engA.clearBoard();
+
+    const status = engA.getOverflowRecoveryStatus();
+    expect(status.archivedCount).toBe(0);
+    expect(status.failedRestoreCount).toBe(300);
+    expect(status.recoverableCount).toBe(300);
+    expect(status.canRestore).toBe(false);
+    expect(status.hasPendingOrFailed).toBe(true);
+    expect(engA.exportOverflowPackage().shapeCount).toBe(300);
+
+    const html = renderToStaticMarkup(
+      React.createElement(CollaborationOverlay, {
+        mode: "whiteboard",
+        engine: engA,
+        revision: 1,
+        canAnnotate: true,
+        canClearAll: true,
+        interactive: true,
+        t: (key, params) => translate("ja", key, params),
+      })
+    );
+    expect(html).toContain('data-testid="collab-overflow-bar"');
+    expect(html).toContain('data-testid="collab-export-overflow-btn"');
+    expect(html).toContain('data-testid="collab-restore-overflow-btn"');
+    expect(html).toMatch(/data-testid="collab-restore-overflow-btn"[^>]*disabled/);
+  });
+
+  it("M24-02 (v0.7.25): non-manager >100 restore to legacy peer returns syncStatus='failed' + legacyUpgradeRequired=true so UI never overwrites failure notice with success", () => {
+    const wireGuest: string[] = [];
+    const wireHost: string[] = [];
+    const notices: string[] = [];
+
+    const engGuest = new CollabBoardEngine({
+      roomId: "r-m2402",
+      targetId: "whiteboard",
+      localPeerId: "guest",
+      localDisplayName: "Guest",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (w) => { wireGuest.push(w); return true; },
+      onCompatibilityWarning: () => notices.push("collabLegacyUpgradeRequired"),
+      onSyncError: () => notices.push("collabSyncFailedNotice"),
+    });
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m2402",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (w) => { wireHost.push(w); return true; },
+    });
+
+    engGuest.applyRemotePayload(
+      "old-peer",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2402",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "old-cap-2",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+
+    for (let i = 0; i < 2000; i += 1) {
+      engGuest.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireGuest.length = 0;
+    wireHost.length = 0;
+    engGuest.requestSnapshotSync("host");
+    engHost.applyRemotePayload("guest", wireGuest.shift()!);
+    for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    engHost.clearBoard();
+    for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    wireGuest.length = 0;
+
+    const res = engGuest.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(res.restoredCount).toBe(300);
+    expect(res.syncStatus).toBe("failed");
+    expect(res.legacyUpgradeRequired).toBe(true);
+    expect(res.failedPeers).toEqual([{ peerId: "old-peer", reason: "legacy_peer_upgrade_required_for_bulk_restore" }]);
+    expect(engGuest.failedRestoreBatchCount).toBe(1);
+
+    if (res.syncStatus === "failed" || res.syncStatus === "partial_failed") {
+      notices.push(res.legacyUpgradeRequired ? "collabRestoredLocalLegacyUpgradeRequired" : "collabRestoredLocalSyncFailed");
+    } else {
+      notices.push("collabRestoredOverflow");
+    }
+    expect(notices[notices.length - 1]).toBe("collabRestoredLocalLegacyUpgradeRequired");
+    expect(notices).not.toContain("collabRestoredOverflow");
+
+    expect(translate("ja", "collabLegacyUpgradeRequired")).not.toContain("v0.7.12");
+    expect(translate("en", "collabLegacyUpgradeRequired")).not.toContain("v0.7.12");
+  });
+
+  it("S24-C1 (v0.7.25): unrelated snapshot_ack from the same legacy peer does NOT prematurely complete an active legacy restore fallback batch", () => {
+    const wireNew: string[] = [];
+    const wireOld: string[] = [];
+    const engNew = new CollabBoardEngine({
+      roomId: "r-s24c1",
+      targetId: "whiteboard",
+      localPeerId: "new-host",
+      localDisplayName: "NewHost",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "new-host",
+      onBroadcast: (w) => { wireNew.push(w); return true; },
+    });
+    const engOld = new CollabBoardEngine({
+      roomId: "r-s24c1",
+      targetId: "whiteboard",
+      localPeerId: "old-peer",
+      localDisplayName: "OldPeer",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "new-host",
+      onBroadcast: (w) => { wireOld.push(w); return true; },
+    });
+
+    engNew.applyRemotePayload(
+      "old-peer",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-s24c1",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "old-hello",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+
+    for (let i = 0; i < 2000; i += 1) {
+      engNew.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 300; i += 1) {
+      engOld.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireNew.length = 0;
+    wireOld.length = 0;
+    engNew.requestSnapshotSync("old-peer");
+    engOld.applyRemotePayload("new-host", wireNew.shift()!);
+    for (const m of wireOld.splice(0)) engNew.applyRemotePayload("old-peer", m);
+
+    wireNew.length = 0;
+    wireOld.length = 0;
+    engOld.requestSnapshotSync("new-host");
+    engNew.applyRemotePayload("old-peer", wireOld.shift()!);
+    const unrelatedSnapChunks = wireNew.splice(0);
+    expect(unrelatedSnapChunks.length).toBeGreaterThan(0);
+
+    engNew.clearBoard();
+    for (const m of wireNew.splice(0)) engOld.applyRemotePayload("new-host", m);
+    wireNew.length = 0;
+    const res = engNew.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(engNew.pendingRestoreBatchCount).toBe(1);
+    const restoreFallbackChunks = wireNew.splice(0);
+
+    const unrelatedTid = (JSON.parse(unrelatedSnapChunks[0]) as { transferId: string }).transferId;
+    engNew.applyRemotePayload(
+      "old-peer",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-s24c1",
+        targetId: "whiteboard",
+        boardEpoch: 2,
+        opId: "unrelated-ack-1",
+        seq: 99,
+        kind: "snapshot_ack",
+        transferId: unrelatedTid,
+        complete: true,
+      })
+    );
+    expect(engNew.pendingRestoreBatchCount).toBe(1);
+
+    for (const m of restoreFallbackChunks) engOld.applyRemotePayload("new-host", m);
+    expect(engOld.getAllShapes()).toHaveLength(300);
+    for (const m of wireOld.splice(0)) engNew.applyRemotePayload("old-peer", m);
+    expect(engNew.pendingRestoreBatchCount).toBe(0);
+  });
+
+  it("S24-C2 (v0.7.25): small (<=20 KiB, 5 shapes) manager restore to legacy peer forces chunked snapshot_chunk and completes immediately on snapshot_ack without 60s timeout", () => {
+    const wireNew: string[] = [];
+    const wireOld: string[] = [];
+    let simNow = 10_000;
+    const engNew = new CollabBoardEngine({
+      roomId: "r-s24c2",
+      targetId: "whiteboard",
+      localPeerId: "new-host",
+      localDisplayName: "NewHost",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "new-host",
+      onBroadcast: (w) => { wireNew.push(w); return true; },
+      now: () => simNow,
+    });
+    const engOld = new CollabBoardEngine({
+      roomId: "r-s24c2",
+      targetId: "whiteboard",
+      localPeerId: "old-peer",
+      localDisplayName: "OldPeer",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "new-host",
+      onBroadcast: (w) => { wireOld.push(w); return true; },
+      now: () => simNow,
+    });
+
+    engNew.applyRemotePayload(
+      "old-peer",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-s24c2",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "old-hello-small",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+
+    for (let i = 0; i < 2000; i += 1) {
+      engNew.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      engOld.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireNew.length = 0;
+    wireOld.length = 0;
+    engNew.requestSnapshotSync("old-peer");
+    engOld.applyRemotePayload("new-host", wireNew.shift()!);
+    for (const m of wireOld.splice(0)) engNew.applyRemotePayload("old-peer", m);
+    expect(engNew.getTotalOverflowCount()).toBe(5);
+
+    engNew.clearBoard();
+    for (const m of wireNew.splice(0)) engOld.applyRemotePayload("new-host", m);
+    wireNew.length = 0;
+    wireOld.length = 0;
+
+    const res = engNew.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(res.restoredCount).toBe(5);
+    const kinds = wireNew.map((raw) => (JSON.parse(raw) as { kind: string }).kind);
+    expect(kinds).toContain("snapshot_chunk");
+    expect(kinds).not.toContain("snapshot_state");
+
+    for (const m of wireNew.splice(0)) engOld.applyRemotePayload("new-host", m);
+    expect(engOld.getAllShapes()).toHaveLength(5);
+    expect(wireOld.length).toBeGreaterThanOrEqual(1);
+    for (const m of wireOld.splice(0)) engNew.applyRemotePayload("old-peer", m);
+
+    expect(engNew.pendingRestoreBatchCount).toBe(0);
+    expect(engNew.failedRestoreBatchCount).toBe(0);
+    simNow += 70_000;
+    engNew.pruneExpiredTransfers(simNow);
+    expect(engNew.failedRestoreBatchCount).toBe(0);
+    expect(engNew.hasUnsavedOverflow).toBe(false);
+  });
+
+  it("M24-03 (v0.7.25): clearDetachedOverflowStorageKeys removes ALL per-entry sessionStorage payloads even for newly created React entries lacking storageKey", () => {
+    const store = new Map<string, string>();
+    const prevStorage = (globalThis as { sessionStorage?: unknown }).sessionStorage;
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+        setItem: (k: string, v: string) => { store.set(k, v); },
+        removeItem: (k: string) => { store.delete(k); },
+      },
+    });
+    try {
+      const freshEntries = [
+        { id: "entry-0", targetId: "screen:s0", count: 10, json: '{"shapes":[0]}', createdAtMs: 1000 },
+        { id: "entry-1", targetId: "screen:s1", count: 10, json: '{"shapes":[1]}', createdAtMs: 1001 },
+        { id: "entry-2", targetId: "screen:s2", count: 10, json: '{"shapes":[2]}', createdAtMs: 1002 },
+      ];
+      persistDetachedOverflowArchives(freshEntries);
+      expect(store.size).toBe(4);
+
+      clearDetachedOverflowStorageKeys(freshEntries);
+      persistDetachedOverflowArchives([]);
+      expect(store.size).toBe(0);
+    } finally {
+      Object.defineProperty(globalThis, "sessionStorage", {
+        configurable: true,
+        value: prevStorage,
+      });
+    }
   });
 });

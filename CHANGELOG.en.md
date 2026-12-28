@@ -4,6 +4,21 @@
 
 # Changelog
 
+## v0.7.25 (2026-12-28)
+**v0.7.25 Collaboration Recovery UI & Fallback Contract Alignment** — Resolved all **2 P2 findings (M24-01, M24-02)**, **2 static legacy-fallback candidates (S24-C1, S24-C2)**, and **1 P3 cleanup bug (M24-03)** from the v0.7.24 review.
+
+### P2 Fixes
+- **M24-01 Keep Save Archived JSON visible for pending/failed-only restore batches (`collabBoardEngine.ts`, `CollaborationOverlay.tsx`, `messages.ts`)**: Added lightweight `getOverflowRecoveryStatus()` and drove toolbar visibility from recoverable state (disabling only Restore when un-restored overflow is 0).
+- **M24-02 Separate local restore from remote sync failure notices & update upgrade copy (`collabBoardEngine.ts`, `CollaborationOverlay.tsx`, `messages.ts`)**: Extended `RestoreOverflowResult` with `syncStatus`, `failedPeers`, and `legacyUpgradeRequired` so failure/upgrade warnings are never overwritten by generic success notices, and updated outdated `v0.7.12` upgrade copy to `v0.7.25+`.
+
+### Legacy Fallback Alignment & P3 Fix
+- **S24-C1 Bind legacy fallback completion to exact `logicalSessionId` (`collabBoardEngine.ts`)**: Tracked per-peer fallback `logicalSessionId` on `OutboundRestoreBatch` so unrelated `snapshot_ack`s never mark a restore batch complete.
+- **S24-C2 Force ACKable `snapshot_chunk` delivery for <=20 KiB legacy fallbacks (`collabBoardEngine.ts`)**: Passed `forceChunked: true` to `transmitSnapshot()` for manager legacy fallbacks so small restores complete immediately on `snapshot_ack`.
+- **M24-03 Delete derived per-entry `sessionStorage` payloads on save/dismiss (`collabSessionHelpers.ts`)**: Always remove `${DETACHED_ITEM_PREFIX}${item.id}` in `clearDetachedOverflowStorageKeys()` even when `storageKey` is absent on fresh React state entries.
+
+### Automated Tests (462 Representative-OS Tests / +5)
+- Added 5 dedicated Vitest regression tests covering M24-01 (real React SSR `CollaborationOverlay`), M24-02 (non-manager >100 legacy restore & notice), S24-C1 (unrelated `snapshot_ack` isolation), S24-C2 (5-shape <=20 KiB forced chunk ACK), and M24-03 (0 orphan `sessionStorage` keys). All existing 314 unit, 77 PHP, 40 Tauri, 7 Core, and 19 E2E tests preserved.
+
 ## v0.7.24 (2026-12-28)
 - **Align `roomId` in M22-01 Part 2 external-wipe test (`src/collab/collaboration.test.ts`)**: Matched `engD`'s `roomId` (`"r-m2201"`) to `engB` and `engC` so room-isolation checks allow snapshot sync and trigger spillover verification.
 
