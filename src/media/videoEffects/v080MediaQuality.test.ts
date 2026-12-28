@@ -343,7 +343,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(res.stream?.getVideoTracks()).toHaveLength(0);
       expect(res.stream?.getAudioTracks().map((t) => t.id)).toEqual(["proc-a"]); // Single effective mic, NO raw duplicate!
     } finally {
-      Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: origMS });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: origMS });
     }
   });
   it("UX-02 & E2E parity (v0.8.1): VideoEffectsModal renders ALL original Playwright E2E selectors AND new v0.8 Video/Audio controls cleanly", () => {
@@ -1055,10 +1055,24 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     t2.dispose();
     expect(requested).toEqual(["GPU", "CPU"]);
   });
-  it("V88-01 (v0.8.13): full VideoEffectsEngine GPU runtime failure -> CPU fallback preserves CPU delegate across slider-during-CPU-init AND blur-kept appearance OFF->ON", async () => {
-    const OrigDoc = globalThis.document;
-    const OrigMediaStream = globalThis.MediaStream;
-    const OrigImageData = globalThis.ImageData;
+  it("V88-01 (v0.8.14): full VideoEffectsEngine GPU runtime failure -> CPU fallback preserves CPU delegate across slider-during-CPU-init AND blur-kept appearance OFF->ON", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const setGlobal = (key: "document" | "MediaStream" | "ImageData", value: unknown) => {
+      Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    };
+    const restoreGlobal = (
+      key: "document" | "MediaStream" | "ImageData",
+      desc: PropertyDescriptor | undefined
+    ) => {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc);
+      } else {
+        delete (globalThis as Record<string, unknown>)[key];
+      }
+    };
 
     const w = 64;
     const h = 36;
@@ -1126,9 +1140,9 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
           };
         },
       };
-      (globalThis as unknown as { document: unknown }).document = fakeDoc;
-      (globalThis as unknown as { MediaStream: unknown }).MediaStream = SimpleMS;
-      (globalThis as unknown as { ImageData: unknown }).ImageData = SimpleImageData;
+      setGlobal("document", fakeDoc);
+      setGlobal("MediaStream", SimpleMS);
+      setGlobal("ImageData", SimpleImageData);
       return { rawStream: new SimpleMS([rawTrack]) as unknown as MediaStream };
     };
 
@@ -1152,7 +1166,11 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       const envA = makeBrowserStub();
       const createdDelegatesA: Array<"GPU" | "CPU"> = [];
       let failGpuA = false;
-      let resolveCpuInitA!: () => void;
+      let resolveCpuInitA: (() => void) | null = null;
+      let markCpuInitStartedA!: () => void;
+      const cpuInitStartedA = new Promise<void>((r) => {
+        markCpuInitStartedA = r;
+      });
 
       const engA = new VideoEffectsEngine({
         faceTrackerBackendFactory: () => {
@@ -1164,7 +1182,10 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
               const chosen: "GPU" | "CPU" = opts?.preferCpu ? "CPU" : "GPU";
               createdDelegatesA.push(chosen);
               if (chosen === "CPU") {
-                await new Promise<void>((r) => { resolveCpuInitA = r; });
+                await new Promise<void>((r) => {
+                  resolveCpuInitA = r;
+                  markCpuInitStartedA();
+                });
               }
               delegate = chosen;
             },
@@ -1187,17 +1208,16 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       // Trigger GPU runtime failure -> starts deferred CPU fallback
       failGpuA = true;
       await engA.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
-      await Promise.resolve();
+      await cpuInitStartedA;
       expect(createdDelegatesA).toEqual(["GPU", "CPU"]);
 
       // Slider moves 30 -> 80 WHILE CPU init is still pending!
       await engA.configure(envA.rawStream, s80);
       expect(createdDelegatesA).toEqual(["GPU", "CPU"]); // MUST NOT recreate GPU!
 
-      // Complete CPU init -> engine processes frame with CPU & produces visible pixel smoothing!
-      resolveCpuInitA();
-      await Promise.resolve();
-      await Promise.resolve();
+      // Complete CPU init -> flush promises -> engine processes frame with CPU & produces visible pixel smoothing!
+      resolveCpuInitA?.();
+      await new Promise((r) => setTimeout(r, 0));
       const outA = await engA.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
       expect(engA.currentAppearanceStatus).toBe("active");
       expect(countChanged(rawChecker, outA)).toBeGreaterThan(100);
@@ -1249,8 +1269,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       await engB.configure(envB.rawStream, blurAndApp);
       failGpuB = true;
       await engB.processSingleRgbaFrame(new Uint8ClampedArray(rawChecker), w, h);
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
       expect(createdDelegatesB).toEqual(["GPU", "CPU"]);
 
       // Toggle appearance OFF while blur stays active, then ON again -> MUST initialize CPU directly!
@@ -1262,9 +1281,9 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(countChanged(rawChecker, outB)).toBeGreaterThan(100);
       engB.dispose();
     } finally {
-      (globalThis as unknown as { document: unknown }).document = OrigDoc;
-      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
-      (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
+      restoreGlobal("document", origDocDesc);
+      restoreGlobal("MediaStream", origMsDesc);
+      restoreGlobal("ImageData", origImgDesc);
     }
   });
 });

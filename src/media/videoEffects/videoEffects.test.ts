@@ -1285,10 +1285,24 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
     }
   });
-  it("V812-01 (v0.8.13) [REC-01..REC-07]: camera OFF / host restriction during pending blur configure while camera recording is locked pauses on the EXACT SAME live outputVideoTrack, resumes on ON, and stops cleanly when unlocked or disposed", async () => {
-    const OrigDoc = globalThis.document;
-    const OrigMediaStream = globalThis.MediaStream;
-    const OrigImageData = globalThis.ImageData;
+  it("V812-01 (v0.8.14) [REC-01..REC-07]: camera OFF / host restriction during pending blur configure while camera recording is locked pauses on the EXACT SAME live outputVideoTrack, resumes on ON, and stops cleanly when unlocked or disposed", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const setGlobal = (key: "document" | "MediaStream" | "ImageData", value: unknown) => {
+      Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    };
+    const restoreGlobal = (
+      key: "document" | "MediaStream" | "ImageData",
+      desc: PropertyDescriptor | undefined
+    ) => {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc);
+      } else {
+        delete (globalThis as Record<string, unknown>)[key];
+      }
+    };
 
     const makeHarness = () => {
       const trackStopSpy = vi.fn();
@@ -1367,14 +1381,22 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         }),
       };
 
-      (globalThis as unknown as { document: unknown }).document = fakeDoc;
-      (globalThis as unknown as { MediaStream: unknown }).MediaStream = SimpleMS;
-      (globalThis as unknown as { ImageData: unknown }).ImageData = SimpleImageData;
+      setGlobal("document", fakeDoc);
+      setGlobal("MediaStream", SimpleMS);
+      setGlobal("ImageData", SimpleImageData);
 
-      let resolveSegInit!: () => void;
+      let resolveSegInit: (() => void) | null = null;
+      let markSegInitStarted!: () => void;
+      const segInitStarted = new Promise<void>((r) => {
+        markSegInitStarted = r;
+      });
       const segBackend: SegmentationBackend = {
         name: "deferred-seg",
-        init: () => new Promise<void>((r) => { resolveSegInit = r; }),
+        init: () =>
+          new Promise<void>((r) => {
+            resolveSegInit = r;
+            markSegInitStarted();
+          }),
         segment: (_rgba: Uint8ClampedArray, w: number, h: number) => new Uint8ClampedArray(w * h).fill(255),
         dispose: vi.fn(),
       };
@@ -1383,7 +1405,10 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       return {
         canvasVideoTrack, rawVideoTrack, rawMicTrack, rawStream, segBackend,
         trackStopSpy, rawCamStopSpy, rawMicStopSpy, fillTextSpy,
-        releaseSegInit: () => resolveSegInit(),
+        segInitStarted,
+        releaseSegInit: () => {
+          resolveSegInit?.();
+        },
       };
     };
 
@@ -1419,12 +1444,13 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         expect(recVideoTrack).toBe(h.canvasVideoTrack);
         expect(recVideoTrack.readyState).toBe("live");
 
-        // 2. Active -> active: add background blur; segmenter init is deferred
+        // 2. Active -> active: add background blur; wait until deferred segmenter init is actually entered!
         let seq = 1;
         const mySeq = ++seq;
         const recordingLocked = mode !== "unlocked_off";
         const latestSettings = lowLightPlusBlur;
         const pendingConfigure = engine.configure(h.rawStream, lowLightPlusBlur);
+        await h.segInitStarted;
 
         // 3. While blur init is pending, camera is muted BEFORE React effect/cleanup runs!
         if (mode === "host_block") {
@@ -1435,7 +1461,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         expect(mediaCtrl.isVideoMuted).toBe(true);
         expect(h.rawVideoTrack.enabled).toBe(false);
 
-        // 4. Configure completes BEFORE next React effect — execute the exact v0.8.13 completion contract!
+        // 4. Configure completes BEFORE next React effect — execute the exact v0.8.13/v0.8.14 completion contract!
         h.releaseSegInit();
         const processed = await pendingConfigure;
         expect(seq).toBe(mySeq);
@@ -1494,15 +1520,16 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         ...createDefaultVideoEffectsSettings(),
         effect: "blur",
       });
+      await h7.segInitStarted;
       eng7.dispose();
       h7.releaseSegInit();
       const out7 = await p7;
       expect(out7).toBeNull();
       expect(eng7.processedStream).toBeNull();
     } finally {
-      (globalThis as unknown as { document: unknown }).document = OrigDoc;
-      (globalThis as unknown as { MediaStream: unknown }).MediaStream = OrigMediaStream;
-      (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
+      restoreGlobal("document", origDocDesc);
+      restoreGlobal("MediaStream", origMsDesc);
+      restoreGlobal("ImageData", origImgDesc);
     }
   });
 });

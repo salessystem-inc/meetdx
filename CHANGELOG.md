@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.14 (2026-12-29)
+- **Vitest 新規回帰テスト 2 件のテストハーネスを修正 (`src/media/videoEffects/videoEffects.test.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
+  - `V812-01` テストで `engine.configure()` が `segBackend.init()` へ到達するまで `await h.segInitStarted` で待機してからミュート・解放するよう修正（`resolveSegInit is not a function` を解消）。
+  - `V88-01`・`V812-01` テストの `globalThis.MediaStream` / `document` / `ImageData` モック差し替えと復元を `Object.defineProperty(..., { configurable: true, writable: true })` へ統一（前テストが読み取り専用定義した `MediaStream` への代入エラーを解消）。
+
 ## v0.8.13 (2026-12-29)
 **v0.8.13 Recording Mute Race Fix (V812-01) & Ownership Hardening (A812-C1)** — v0.8.12 徹底レビューで指摘された **P2 `V812-01`** を修正し、条件付き候補 **`A812-C1`** の防御的所有権ガードおよび実エンジン回帰テストを追加しました。
 

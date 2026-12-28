@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.14 (2026-12-29)
+- **Fix Vitest test harness in `V812-01` and `V88-01` regression tests (`src/media/videoEffects/videoEffects.test.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Awaited `segInitStarted` before releasing the deferred segmenter init promise, and used `Object.defineProperty(..., { configurable: true, writable: true })` with descriptor restoration for `globalThis.MediaStream` / `document` / `ImageData` mocks.
+
 ## v0.8.13 (2026-12-29)
 **v0.8.13 Recording Mute Race Fix (V812-01) & Ownership Hardening (A812-C1)** — Fixed `V812-01` in `src/App.tsx` so camera OFF / host restriction completing ahead of the next React effect during an active camera recording preserves the shared `outputVideoTrack` via `pauseForCameraOff()` instead of calling `engine.stop()`, added defensive `A812-C1` ownership guards on stale join epochs, added full-engine Vitest regressions for `V812-01` (`REC-01..REC-07`) and `V88-01` (GPU->CPU fallback across slider-during-init and blur-kept appearance OFF->ON), and bundled synchronized `package-lock.json` (523 representative-OS tests total).
 
