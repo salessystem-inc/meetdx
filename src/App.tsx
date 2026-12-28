@@ -463,21 +463,28 @@ export const App: React.FC = () => {
     return detachedOverflowArchivesRef.current.length > 0;
   }, []);
 
-  const preserveDetachedOverflowFromEngine = useCallback((tid: string, eng: CollabBoardEngine) => {
-    const pkg = eng.exportOverflowPackage();
-    if (!eng.hasUnsavedOverflow && pkg.shapeCount === 0 && pkg.missingCount === 0) return;
-    const entry: DetachedOverflowArchiveEntry = {
-      id: `det_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      targetId: tid,
-      count: Math.max(pkg.shapeCount, pkg.expectedCount),
-      json: pkg.json,
-      complete: pkg.complete,
-      missingCount: pkg.missingCount,
-      createdAtMs: Date.now(),
-    };
-    // M22-06 (v0.7.23): NEVER silently drop older unsaved archives!
-    setDetachedOverflowArchives((prev) => appendDetachedOverflowArchive(prev, entry));
-  }, []);
+  const preserveDetachedOverflowFromEngine = useCallback(
+    (tid: string, eng: CollabBoardEngine, options?: { releaseEngineSpillAfterHandoff?: boolean }) => {
+      const pkg = eng.exportOverflowPackage();
+      if (!eng.hasUnsavedOverflow && pkg.shapeCount === 0 && pkg.missingCount === 0) return;
+      const entry: DetachedOverflowArchiveEntry = {
+        id: `det_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        targetId: tid,
+        count: Math.max(pkg.shapeCount, pkg.expectedCount),
+        json: pkg.json,
+        complete: pkg.complete,
+        missingCount: pkg.missingCount,
+        createdAtMs: Date.now(),
+      };
+      // M22-06 (v0.7.23): NEVER silently drop older unsaved archives!
+      setDetachedOverflowArchives((prev) => appendDetachedOverflowArchive(prev, entry));
+      // S26-P3-01 (v0.7.27): Release engine-owned `meetdx_ovf_*` spill keys ONLY after complete handoff!
+      if (options?.releaseEngineSpillAfterHandoff && pkg.complete) {
+        eng.disposeOverflowStorage();
+      }
+    },
+    []
+  );
   const recordingPolicyRevRef = useRef(0);
   const recordingAuthInFlightRef = useRef(false);
   const remoteAudioMonitorRef = useRef<RemoteAudioLevelMonitor | null>(null);
@@ -1088,12 +1095,17 @@ export const App: React.FC = () => {
     if (!options?.discardUnsavedOverflow) {
       const wbEng = whiteboardEngineRef.current;
       if (wbEng && (wbEng.hasUnsavedOverflow || wbEng.getTotalOverflowCount() > 0)) {
-        preserveDetachedOverflowFromEngine("whiteboard", wbEng);
+        preserveDetachedOverflowFromEngine("whiteboard", wbEng, { releaseEngineSpillAfterHandoff: true });
       }
       for (const [tid, saEng] of screenAnnotEnginesByTargetRef.current.entries()) {
         if (saEng.hasUnsavedOverflow || saEng.getTotalOverflowCount() > 0) {
-          preserveDetachedOverflowFromEngine(tid, saEng);
+          preserveDetachedOverflowFromEngine(tid, saEng, { releaseEngineSpillAfterHandoff: true });
         }
+      }
+    } else {
+      whiteboardEngineRef.current?.disposeOverflowStorage();
+      for (const saEng of screenAnnotEnginesByTargetRef.current.values()) {
+        saEng.disposeOverflowStorage();
       }
     }
     localCollabKeyPairRef.current = null;
@@ -4181,7 +4193,11 @@ export const App: React.FC = () => {
             const staleEng = engMap.get(existingTarget);
             engMap.delete(existingTarget);
             if (staleEng && (staleEng.hasUnsavedOverflow || staleEng.getTotalOverflowCount() > 0)) {
-              window.queueMicrotask(() => preserveDetachedOverflowFromEngine(existingTarget, staleEng));
+              window.queueMicrotask(() =>
+                preserveDetachedOverflowFromEngine(existingTarget, staleEng, { releaseEngineSpillAfterHandoff: true })
+              );
+            } else {
+              staleEng?.disposeOverflowStorage();
             }
           }
         }

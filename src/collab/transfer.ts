@@ -297,6 +297,8 @@ export interface OutboundChunkTransfer {
   targetPeerId?: string;
   inReplyToRequestId?: string;
   isBoardReplace: boolean;
+  /** M26-02 (v0.7.27): Protects active restore-fallback transfers from normal 16-entry LRU eviction */
+  protectedForRestore?: boolean;
   encoding: SnapshotWireEncoding;
   totalBytes: number;
   chunks: string[];
@@ -327,6 +329,7 @@ export interface PendingResyncSchedule {
 
 const MAX_PENDING_INCOMING_TRANSFERS = 16;
 const MAX_CACHED_OUTBOUND_TRANSFERS = 16;
+const MAX_PROTECTED_OUTBOUND_TRANSFERS = 64;
 export const MAX_NACK_RECOVERY_ATTEMPTS = 3;
 export const MAX_LOGICAL_SESSION_BYTES_BUDGET = MAX_SNAPSHOT_TRANSFER_BYTES * 4;
 
@@ -462,16 +465,52 @@ export class CollabTransferManager {
     return this.pendingResyncByPeer.size;
   }
 
+  /**
+   * M26-02 (v0.7.27): Evicts ONLY non-protected transfers when above 16 so active restore-fallback
+   * transfers are NEVER discarded before their ACK arrives (hard ceiling 64 for memory safety).
+   */
   public storeOutboundTransfer(tx: OutboundChunkTransfer): void {
     this.outboundTransfers.set(tx.transferId, tx);
     while (this.outboundTransfers.size > MAX_CACHED_OUTBOUND_TRANSFERS) {
-      const oldest = this.outboundTransfers.keys().next().value;
-      if (oldest) this.outboundTransfers.delete(oldest);
+      let evictedKey: string | null = null;
+      for (const [tid, entry] of this.outboundTransfers.entries()) {
+        if (tid === tx.transferId) continue;
+        if (!entry.protectedForRestore) {
+          evictedKey = tid;
+          break;
+        }
+      }
+      if (evictedKey) {
+        this.outboundTransfers.delete(evictedKey);
+        continue;
+      }
+      if (this.outboundTransfers.size > MAX_PROTECTED_OUTBOUND_TRANSFERS) {
+        const oldest = this.outboundTransfers.keys().next().value;
+        if (oldest && oldest !== tx.transferId) {
+          this.outboundTransfers.delete(oldest);
+          continue;
+        }
+      }
+      break;
     }
   }
 
   public getOutboundTransfer(transferId: string): OutboundChunkTransfer | undefined {
     return this.outboundTransfers.get(transferId);
+  }
+
+  public extendOutboundTransferLease(transferId: string, nowMs: number): void {
+    const tx = this.outboundTransfers.get(transferId);
+    if (tx) {
+      tx.createdAtMs = Math.max(tx.createdAtMs, nowMs);
+    }
+  }
+
+  public releaseProtectedOutboundTransfer(transferId: string): void {
+    const tx = this.outboundTransfers.get(transferId);
+    if (tx) {
+      tx.protectedForRestore = false;
+    }
   }
 
   public recordOutboundAck(transferId: string, fromPeerId: string): void {

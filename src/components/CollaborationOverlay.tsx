@@ -346,6 +346,8 @@ export const CollaborationOverlay: React.FC<CollaborationOverlayProps> = ({
             ? t("collabRestoredLocalLegacyUpgradeRequired", { count: res.restoredCount })
             : t("collabRestoredLocalSyncFailed", { count: res.restoredCount })
         );
+      } else if (res.syncStatus === "dispatched_unconfirmed") {
+        onNotice?.(t("collabRestoredLegacyUnconfirmed", { count: res.restoredCount }));
       } else {
         onNotice?.(t("collabRestoredOverflow", { count: res.restoredCount }));
       }

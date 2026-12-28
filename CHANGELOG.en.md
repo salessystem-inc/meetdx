@@ -4,6 +4,20 @@
 
 # Changelog
 
+## v0.7.27 (2026-12-28)
+**v0.7.27 Collaboration Legacy Dispatch & Transfer Lifecycle** — Resolved all **2 P2 findings (M26-01, M26-02)** plus **S26-C2 (deferred snapshot late-ACK lifecycle)** and **S26-P3-01 (`meetdx_ovf_*` spill cleanup)** from the v0.7.26 thorough review.
+
+### P2 Fixes
+- **M26-01 Track single-op legacy restore send failures & distinguish `dispatched_unconfirmed` (`collabBoardEngine.ts`, `CollaborationOverlay.tsx`, `messages.ts`)**: Checked every `emitWire()` return value for <=100 single-op legacy restores, preserving failed batches, recovery JSON, and error notifications on `false`, and returning `syncStatus: "dispatched_unconfirmed"` when sent without ACK.
+- **M26-02 Protect active restore transfers & queue 17+ legacy fallbacks (`transfer.ts`, `collabBoardEngine.ts`)**: Added `protectedForRestore` eviction protection and a 12-concurrent `queuedLegacyPeers` dispatcher so 17–32 peer legacy restores never evict unacknowledged transfers before ACK.
+
+### Static Candidate Fixes
+- **S26-C2 Deferred snapshot `deferred: true` hold & late replay `complete: true` ACK (`types.ts`, `transfer.ts`, `collabBoardEngine.ts`)**: Kept sender transfers/batches pending during credential deferral, emitted late `complete: true` ACK on replay success, and added delayed retry for legacy `missing_key_or_receipt` NACKs.
+- **S26-P3-01 Release engine-owned `meetdx_ovf_*` spill keys after confirmed handoff (`collabBoardEngine.ts`, `App.tsx`)**: Added `disposeOverflowStorage()` invoked after complete detached handoff or explicit discard.
+
+### Automated Tests (466 Representative-OS Tests / +4)
+- Added 4 dedicated Vitest regression tests covering M26-01, M26-02 (17 legacy peers), S26-C2 (deferred replay late ACK), and S26-P3-01 (`meetdx_ovf_*` cleanup). All existing 319 unit, 77 PHP, 40 Tauri, 7 Core, and 19 E2E tests preserved.
+
 ## v0.7.26 (2026-12-28)
 - **Fix M24-02 test peer setup (`src/collab/collaboration.test.ts`)**: Disconnected setup helper `host` via `engGuest.handlePeerDisconnected("host")` before restoring so only the legacy `old-peer` remains connected when asserting `failedPeers`.
 

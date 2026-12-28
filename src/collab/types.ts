@@ -337,6 +337,7 @@ export type CollabWireMessage =
       transferId: string;
       inReplyToRequestId?: string;
       complete: boolean;
+      deferred?: boolean;
       rejected?: boolean;
       reason?: string;
       missingIndices?: number[];

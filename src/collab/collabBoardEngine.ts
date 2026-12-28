@@ -81,6 +81,7 @@ const MAX_OPS_PER_PEER_PER_SEC = 120;
 const MAX_SNAPSHOT_CHUNKS_PER_PEER_PER_SEC = 240;
 const INLINE_SNAPSHOT_MAX_BYTES = 20 * 1024;
 const MAX_DEFERRED_SNAPSHOTS = 8;
+const MAX_CONCURRENT_LEGACY_FALLBACK_TRANSFERS = 12;
 const SUPPORTED_ENCODINGS: SnapshotWireEncoding[] = ["json", "compact_v1"];
 const SUPPORTED_FEATURES: CollabFeatureFlag[] = ["shape_add_batch_v1"];
 
@@ -285,6 +286,8 @@ interface DeferredSnapshotEntry {
   rawSnap: unknown;
   isBoardReplace: boolean;
   inReplyToRequestId?: string;
+  /** S26-C2 (v0.7.27): Original chunked transferId so late replay completion can emit snapshot_ack(complete=true) */
+  transferId?: string;
   missingPeerIds: string[];
   missingReceiptIds: string[];
   requestedPeerIds: Set<string>;
@@ -319,6 +322,11 @@ interface OutboundRestoreBatch {
   legacyFallbackPeers: Set<string>;
   /** S24-C1 (v0.7.25): Exact fallback snapshot logicalSessionId bound per legacy peer */
   legacyFallbackSessionByPeer: Map<string, string>;
+  /** M26-02 (v0.7.27): Queued legacy peers awaiting a free active transfer slot (<=12 concurrent) */
+  queuedLegacyPeers: string[];
+  fallbackSnapshot?: CollabBoardSnapshot;
+  /** S26-C2 (v0.7.27): Delayed retry schedule for legacy v0.7.20 missing_key_or_receipt responses */
+  deferredLegacyRetryAtByPeer: Map<string, { nextRetryAtMs: number; attempts: number }>;
   status: "pending" | "failed";
   errorNotified: boolean;
   createdAtMs: number;
@@ -369,7 +377,8 @@ export interface RestoreOverflowResult {
   restoredCount: number;
   pageId?: string;
   batchId?: string;
-  syncStatus?: "synced" | "pending" | "partial_failed" | "failed";
+  syncStatus?: "synced" | "dispatched_unconfirmed" | "pending" | "partial_failed" | "failed";
+  dispatchedUnconfirmedPeers?: string[];
   failedPeers?: Array<{ peerId: string; reason: string }>;
   legacyUpgradeRequired?: boolean;
   error?: string;
@@ -570,6 +579,13 @@ export class CollabBoardEngine {
     }
     return count;
   }
+  public get queuedLegacyFallbackCount(): number {
+    let count = 0;
+    for (const b of this.outboundRestoreBatches.values()) {
+      count += b.queuedLegacyPeers.length;
+    }
+    return count;
+  }
   public get hasUnsavedOverflow(): boolean {
     return (
       (this.unsavedOverflow && (this.overflowArchiveById.size > 0 || this.overflowSpillSegments.length > 0)) ||
@@ -751,6 +767,27 @@ export class CollabBoardEngine {
   }
 
   /**
+   * S26-P3-01 (v0.7.27): Releases all external `meetdx_ovf_*` spill segments owned by this engine
+   * after confirmed handoff to detached recovery storage or explicit discard.
+   */
+  public disposeOverflowStorage(): number {
+    let deletedCount = 0;
+    for (const seg of this.overflowSpillSegments) {
+      try {
+        this.overflowStorage?.deleteSegment(seg.key);
+        deletedCount += 1;
+      } catch {
+        // ignore storage errors during disposal
+      }
+    }
+    this.overflowSpillSegments = [];
+    this.overflowArchiveById.clear();
+    this.outboundRestoreBatches.clear();
+    this.unsavedOverflow = false;
+    return deletedCount;
+  }
+
+  /**
    * M22-01 & M22-04 (v0.7.23): Builds the complete recovery JSON package combining:
    *  1. All spilled overflow segments (verifying readability!),
    *  2. All hot overflow cache shapes, AND
@@ -845,6 +882,64 @@ export class CollabBoardEngine {
    * (<=25 shapes & <=20 KiB per message, well under rate limits) with `shape_batch_ack` tracking
    * and automatic retry — never loses shapes to 120 ops/s rate limiting!
    */
+  private countActiveLegacyFallbackTransfers(): number {
+    let active = 0;
+    for (const batch of this.outboundRestoreBatches.values()) {
+      for (const pid of batch.legacyFallbackSessionByPeer.keys()) {
+        if (!batch.ackedPeers.has(pid) && !batch.failedPeers.has(pid)) {
+          active += 1;
+        }
+      }
+    }
+    return active;
+  }
+
+  private dispatchLegacyFallbackForPeer(
+    batch: OutboundRestoreBatch,
+    legacyPid: string
+  ): { legacyUpgradeRequired: boolean } {
+    const snap = batch.fallbackSnapshot ?? this.exportSnapshot();
+    const fallbackSessionId = `restore_${batch.batchId}_${legacyPid}`;
+    const txRes = this.transmitSnapshot(snap, {
+      targetPeerId: legacyPid,
+      logicalSessionId: fallbackSessionId,
+      forceChunked: true,
+      protectedForRestore: true,
+    });
+    if (txRes.mode === "chunked" && txRes.logicalSessionId && !txRes.sendFailed) {
+      batch.legacyFallbackSessionByPeer.set(legacyPid, txRes.logicalSessionId);
+      return { legacyUpgradeRequired: false };
+    }
+    const reason = txRes.sendFailed
+      ? "legacy_peer_snapshot_send_failed"
+      : "legacy_peer_upgrade_required_for_large_board";
+    batch.failedPeers.set(legacyPid, reason);
+    batch.status = "failed";
+    batch.errorNotified = true;
+    this.onSyncErrorFn?.(legacyPid, reason, Boolean(txRes.sendFailed));
+    return { legacyUpgradeRequired: !txRes.sendFailed };
+  }
+
+  /**
+   * M26-02 (v0.7.27): Drains queued legacy fallback peers into active protected outbound slots
+   * (<= MAX_CONCURRENT_LEGACY_FALLBACK_TRANSFERS = 12) so 17..32+ peer restores never evict active transfers!
+   */
+  private pumpQueuedLegacyFallbacks(): { legacyUpgradeRequired: boolean } {
+    let anyUpgradeRequired = false;
+    for (const batch of this.outboundRestoreBatches.values()) {
+      while (
+        batch.queuedLegacyPeers.length > 0 &&
+        this.countActiveLegacyFallbackTransfers() < MAX_CONCURRENT_LEGACY_FALLBACK_TRANSFERS
+      ) {
+        const nextPid = batch.queuedLegacyPeers.shift()!;
+        if (batch.ackedPeers.has(nextPid) || batch.failedPeers.has(nextPid)) continue;
+        const res = this.dispatchLegacyFallbackForPeer(batch, nextPid);
+        if (res.legacyUpgradeRequired) anyUpgradeRequired = true;
+      }
+    }
+    return { legacyUpgradeRequired: anyUpgradeRequired };
+  }
+
   public restoreOverflowShapesToNewPage(): RestoreOverflowResult {
     if (!this.canPeerAnnotateFn(this.localPeerId)) {
       return { ok: false, restoredCount: 0, error: "Annotation permission required." };
@@ -970,6 +1065,8 @@ export class CollabBoardEngine {
       failedPeers: new Map(),
       legacyFallbackPeers: new Set(),
       legacyFallbackSessionByPeer: new Map(),
+      queuedLegacyPeers: [],
+      deferredLegacyRetryAtByPeer: new Map(),
       status: "pending",
       errorNotified: false,
       createdAtMs: now,
@@ -991,38 +1088,29 @@ export class CollabBoardEngine {
       this.emitRestoreBatchChunks(outBatch);
     }
 
-    // 2. M22-07 + S24-C1 + S24-C2 + M24-02 (v0.7.25): Compatible ACK-verified fallback for legacy peers!
+    // 2. M26-01 + M26-02 + S24-C1/C2 (v0.7.27): Compatible fallback for legacy peers with bounded queue & send-result checks!
     let legacyUpgradeRequired = false;
+    const dispatchedUnconfirmedPeers: string[] = [];
     if (legacyPeers.length > 0) {
-      const snap = this.exportSnapshot();
-      for (const legacyPid of legacyPeers) {
-        if (localCanClear) {
-          // S24-C1 & S24-C2 (v0.7.25): Always use `forceChunked: true` with a dedicated `logicalSessionId`
-          // so BOTH small (<=20 KiB) and large snapshots return an exact transfer-bound `snapshot_ack`!
-          const fallbackSessionId = `restore_${batchId}_${legacyPid}`;
+      if (localCanClear) {
+        outBatch.fallbackSnapshot = this.exportSnapshot();
+        for (const legacyPid of legacyPeers) {
           this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_shape_batch_fallback_snapshot");
-          const txRes = this.transmitSnapshot(snap, {
-            targetPeerId: legacyPid,
-            logicalSessionId: fallbackSessionId,
-            forceChunked: true,
-          });
-          if (txRes.mode === "chunked" && txRes.logicalSessionId) {
-            outBatch.legacyFallbackPeers.add(legacyPid);
-            outBatch.legacyFallbackSessionByPeer.set(legacyPid, txRes.logicalSessionId);
-          } else {
-            legacyUpgradeRequired = true;
-            outBatch.failedPeers.set(legacyPid, "legacy_peer_upgrade_required_for_large_board");
-            outBatch.status = "failed";
-            outBatch.errorNotified = true;
-            this.onSyncErrorFn?.(legacyPid, "legacy_peer_upgrade_required_for_large_board", false);
-          }
-        } else if (createdShapes.length <= 100) {
-          // Non-manager under 120 ops/s limit -> send compatible individual `shape_add` ops (no batch ACK wait!)
+          outBatch.legacyFallbackPeers.add(legacyPid);
+          outBatch.queuedLegacyPeers.push(legacyPid);
+        }
+        this.outboundRestoreBatches.set(batchId, outBatch);
+        const pumpRes = this.pumpQueuedLegacyFallbacks();
+        if (pumpRes.legacyUpgradeRequired) legacyUpgradeRequired = true;
+      } else if (createdShapes.length <= 100) {
+        // M26-01 (v0.7.27): Check EVERY `emitWire` boolean return value for single-op legacy fallback!
+        for (const legacyPid of legacyPeers) {
           this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_shape_batch_fallback_single_ops");
+          let failedSendCount = 0;
           for (const sh of createdShapes) {
             const singleOpId = this.nextOpId();
             this.rememberOpId(singleOpId);
-            this.emitWire(
+            const accepted = this.emitWire(
               {
                 v: COLLAB_PROTOCOL_VERSION,
                 roomId: this.roomId,
@@ -1038,22 +1126,30 @@ export class CollabBoardEngine {
               },
               legacyPid
             );
+            if (!accepted) {
+              failedSendCount += 1;
+            }
           }
-        } else {
-          // M24-02 (v0.7.25): Non-manager >100 shapes to legacy peer cannot be delivered without rate-limit drop!
+          if (failedSendCount > 0) {
+            outBatch.failedPeers.set(legacyPid, "legacy_peer_single_op_send_failed");
+            outBatch.status = "failed";
+            outBatch.errorNotified = true;
+            this.outboundRestoreBatches.set(batchId, outBatch);
+            this.onSyncErrorFn?.(legacyPid, "legacy_peer_single_op_send_failed", true);
+          } else {
+            dispatchedUnconfirmedPeers.push(legacyPid);
+          }
+        }
+      } else {
+        for (const legacyPid of legacyPeers) {
           legacyUpgradeRequired = true;
           outBatch.failedPeers.set(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
           outBatch.status = "failed";
           outBatch.errorNotified = true;
+          this.outboundRestoreBatches.set(batchId, outBatch);
           this.onCompatibilityWarningFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore");
           this.onSyncErrorFn?.(legacyPid, "legacy_peer_upgrade_required_for_bulk_restore", false);
         }
-      }
-      if (
-        (outBatch.legacyFallbackPeers.size > 0 || outBatch.failedPeers.size > 0) &&
-        !this.outboundRestoreBatches.has(batchId)
-      ) {
-        this.outboundRestoreBatches.set(batchId, outBatch);
       }
     }
 
@@ -1064,12 +1160,19 @@ export class CollabBoardEngine {
     this.onChangeFn?.();
 
     const failedPeers = Array.from(outBatch.failedPeers.entries()).map(([peerId, reason]) => ({ peerId, reason }));
+    const hasHealthyProgress =
+      batchCapablePeers.length > 0 ||
+      outBatch.legacyFallbackSessionByPeer.size > 0 ||
+      outBatch.queuedLegacyPeers.length > 0 ||
+      dispatchedUnconfirmedPeers.length > 0;
     const syncStatus: RestoreOverflowResult["syncStatus"] =
       failedPeers.length > 0
-        ? (batchCapablePeers.length > 0 || outBatch.legacyFallbackPeers.size > 0 ? "partial_failed" : "failed")
+        ? (hasHealthyProgress ? "partial_failed" : "failed")
         : this.outboundRestoreBatches.has(batchId)
           ? "pending"
-          : "synced";
+          : dispatchedUnconfirmedPeers.length > 0
+            ? "dispatched_unconfirmed"
+            : "synced";
 
     return {
       ok: true,
@@ -1077,6 +1180,7 @@ export class CollabBoardEngine {
       pageId: targetPage,
       batchId,
       syncStatus,
+      ...(dispatchedUnconfirmedPeers.length > 0 ? { dispatchedUnconfirmedPeers } : {}),
       ...(failedPeers.length > 0 ? { failedPeers } : {}),
       ...(legacyUpgradeRequired ? { legacyUpgradeRequired: true } : {}),
     };
@@ -1111,11 +1215,37 @@ export class CollabBoardEngine {
   }
 
   /** P2-02 (v0.7.19): Discards deferred ops/snapshots whose receipt IDs were confirmed nonexistent on the server */
+  private emitDeferredSnapshotAck(
+    entry: DeferredSnapshotEntry,
+    outcome: { complete: true } | { complete: false; reason: string }
+  ): void {
+    if (!entry.transferId) return;
+    const ackOpId = this.nextOpId();
+    this.rememberOpId(ackOpId);
+    this.emitWire(
+      {
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: this.roomId,
+        targetId: this.targetId,
+        boardEpoch: this.state.clearWatermark.epoch,
+        opId: ackOpId,
+        seq: this.seq,
+        kind: "snapshot_ack",
+        transferId: entry.transferId,
+        inReplyToRequestId: entry.inReplyToRequestId,
+        complete: outcome.complete,
+        ...(!outcome.complete ? { rejected: true, reason: outcome.reason } : {}),
+      },
+      entry.fromPeerId
+    );
+  }
+
   public rejectMissingCredentials(params: { receiptIds?: string[] }): void {
     const missingSet = new Set(params.receiptIds ?? []);
     if (missingSet.size === 0) return;
     this.deferredSnapshots = this.deferredSnapshots.filter((entry) => {
       if (entry.missingReceiptIds.some((id) => missingSet.has(id))) {
+        this.emitDeferredSnapshotAck(entry, { complete: false, reason: "receipt_not_found_on_server" });
         this.onSyncErrorFn?.(entry.fromPeerId, "receipt_not_found_on_server", false);
         return false;
       }
@@ -1152,14 +1282,20 @@ export class CollabBoardEngine {
       if (this.deferredSnapshots.length > 0) {
         const pending = this.deferredSnapshots.splice(0, this.deferredSnapshots.length);
         for (const entry of pending) {
-          if (now - entry.receivedAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS) continue;
+          if (now - entry.receivedAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS) {
+            this.emitDeferredSnapshotAck(entry, { complete: false, reason: "deferred_snapshot_timeout" });
+            continue;
+          }
           const res = this.commitValidatedSnapshot(entry.fromPeerId, entry.rawSnap, {
             isBoardReplace: entry.isBoardReplace,
             inReplyToRequestId: entry.inReplyToRequestId,
+            transferId: entry.transferId,
             isReplay: true,
           });
           if (res.ok) {
             anyCommitted = true;
+            // S26-C2 (v0.7.27): Send late completion ACK bound to original transferId!
+            this.emitDeferredSnapshotAck(entry, { complete: true });
           } else if (res.deferrable) {
             const nextPeers = res.missingPeerIds ?? (res.missingPeerId ? [res.missingPeerId] : []);
             const nextReceipts = res.missingReceiptIds ?? (res.missingReceiptId ? [res.missingReceiptId] : []);
@@ -1176,6 +1312,8 @@ export class CollabBoardEngine {
                 receiptIds: newlyNeededReceipts,
               });
             }
+          } else {
+            this.emitDeferredSnapshotAck(entry, { complete: false, reason: res.reason });
           }
         }
       }
@@ -1324,28 +1462,45 @@ export class CollabBoardEngine {
       const removedExp = out.expectedPeers.delete(peerId);
       const removedLeg = out.legacyFallbackPeers.delete(peerId);
       out.legacyFallbackSessionByPeer.delete(peerId);
-      if (removedExp || removedLeg) {
+      out.deferredLegacyRetryAtByPeer.delete(peerId);
+      const prevQLen = out.queuedLegacyPeers.length;
+      if (prevQLen > 0) {
+        out.queuedLegacyPeers = out.queuedLegacyPeers.filter((p) => p !== peerId);
+      }
+      if (removedExp || removedLeg || out.queuedLegacyPeers.length !== prevQLen) {
         batchChanged = true;
+        const allExpDone =
+          out.expectedPeers.size === 0 ||
+          Array.from(out.expectedPeers).every((pid) => out.ackedPeers.has(pid));
+        const allLegDone =
+          out.legacyFallbackPeers.size === 0 ||
+          Array.from(out.legacyFallbackPeers).every((pid) => out.ackedPeers.has(pid));
         if (
           out.status === "pending" &&
           out.failedPeers.size === 0 &&
-          out.legacyFallbackPeers.size === 0 &&
-          out.expectedPeers.size > 0 &&
-          Array.from(out.expectedPeers).every((pid) => out.ackedPeers.has(pid))
+          out.queuedLegacyPeers.length === 0 &&
+          (out.expectedPeers.size > 0 || out.legacyFallbackPeers.size > 0) &&
+          allExpDone &&
+          allLegDone
         ) {
           this.outboundRestoreBatches.delete(bid);
         }
       }
     }
+    this.pumpQueuedLegacyFallbacks();
     if (laserRemoved || batchChanged) this.onChangeFn?.();
   }
 
   public pruneExpiredTransfers(nowMs?: number): void {
     const now = nowMs ?? this.nowFn();
     this.transfer.pruneExpired(now);
-    this.deferredSnapshots = this.deferredSnapshots.filter(
-      (entry) => now - entry.receivedAtMs <= SNAPSHOT_TRANSFER_TIMEOUT_MS
-    );
+    this.deferredSnapshots = this.deferredSnapshots.filter((entry) => {
+      if (now - entry.receivedAtMs > SNAPSHOT_TRANSFER_TIMEOUT_MS) {
+        this.emitDeferredSnapshotAck(entry, { complete: false, reason: "deferred_snapshot_timeout" });
+        return false;
+      }
+      return true;
+    });
     this.deferredLiveOps = this.deferredLiveOps.filter(
       (entry) => now - entry.receivedAtMs <= SNAPSHOT_TRANSFER_TIMEOUT_MS
     );
@@ -1430,6 +1585,21 @@ export class CollabBoardEngine {
         sent += 1;
       }
     }
+    // M26-02 (v0.7.27): Ensure any free active transfer slots dispatch queued legacy peers
+    this.pumpQueuedLegacyFallbacks();
+
+    // S26-C2 (v0.7.27): Process delayed legacy v0.7.20 `missing_key_or_receipt` retries
+    for (const batch of Array.from(this.outboundRestoreBatches.values())) {
+      if (batch.status !== "pending") continue;
+      for (const [pid, sched] of Array.from(batch.deferredLegacyRetryAtByPeer.entries())) {
+        if (now >= sched.nextRetryAtMs && !batch.ackedPeers.has(pid) && !batch.failedPeers.has(pid)) {
+          batch.deferredLegacyRetryAtByPeer.delete(pid);
+          this.dispatchLegacyFallbackForPeer(batch, pid);
+          sent += 1;
+        }
+      }
+    }
+
     // M20-04 & M22-03 (v0.7.23): Bounded per-peer retry for unacknowledged restore batches!
     for (const batch of Array.from(this.outboundRestoreBatches.values())) {
       if (batch.status !== "pending") continue;
@@ -2334,8 +2504,10 @@ export class CollabBoardEngine {
       logicalSessionId?: string;
       /** S24-C2 (v0.7.25): Force chunked `snapshot_chunk` transfer even <=20 KiB so receiver returns `snapshot_ack` */
       forceChunked?: boolean;
+      /** M26-02 (v0.7.27): Protect active restore fallback transfer from 16-entry LRU eviction */
+      protectedForRestore?: boolean;
     }
-  ): { mode: "inline" | "chunked" | "skipped"; transferId?: string; logicalSessionId?: string } {
+  ): { mode: "inline" | "chunked" | "skipped"; sendFailed?: boolean; transferId?: string; logicalSessionId?: string } {
     const serializedStandard = JSON.stringify(snapshot);
     const stdBytes = utf8ByteLength(serializedStandard);
 
@@ -2416,6 +2588,7 @@ export class CollabBoardEngine {
       targetPeerId: options.targetPeerId,
       inReplyToRequestId: options.inReplyToRequestId,
       isBoardReplace: Boolean(options.isBoardReplace),
+      protectedForRestore: Boolean(options.protectedForRestore),
       encoding,
       totalBytes,
       chunks,
@@ -2423,10 +2596,11 @@ export class CollabBoardEngine {
       createdAtMs: this.nowFn(),
     });
 
+    let anySendFailed = false;
     for (let i = 0; i < chunks.length; i += 1) {
       const opId = this.nextOpId();
       this.rememberOpId(opId);
-      this.emitWire(
+      const sentOk = this.emitWire(
         {
           v: COLLAB_PROTOCOL_VERSION,
           roomId: this.roomId,
@@ -2446,8 +2620,9 @@ export class CollabBoardEngine {
         },
         options.targetPeerId
       );
+      if (!sentOk) anySendFailed = true;
     }
-    return { mode: "chunked", transferId, logicalSessionId };
+    return { mode: "chunked", sendFailed: anySendFailed, transferId, logicalSessionId };
   }
 
   /** P1-02 (v0.7.19): Server-first authorized JSON board replacement */
@@ -2624,7 +2799,7 @@ export class CollabBoardEngine {
   private commitValidatedSnapshot(
     fromPeerId: string,
     rawSnap: unknown,
-    options: { isBoardReplace: boolean; inReplyToRequestId?: string; isReplay?: boolean }
+    options: { isBoardReplace: boolean; inReplyToRequestId?: string; transferId?: string; isReplay?: boolean }
   ): {
     ok: true;
   } | {
@@ -2672,6 +2847,7 @@ export class CollabBoardEngine {
           rawSnap,
           isBoardReplace: options.isBoardReplace,
           inReplyToRequestId: options.inReplyToRequestId,
+          transferId: options.transferId,
           missingPeerIds: mPeers,
           missingReceiptIds: mReceipts,
           requestedPeerIds: new Set(mPeers),
@@ -2941,20 +3117,56 @@ export class CollabBoardEngine {
             outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId
           ) {
             outBatch.ackedPeers.add(fromPeerId);
+            outBatch.deferredLegacyRetryAtByPeer.delete(fromPeerId);
             const allExpectedAcked =
               outBatch.expectedPeers.size === 0 ||
               Array.from(outBatch.expectedPeers).every((pid) => outBatch.ackedPeers.has(pid));
-            const allLegacyAcked = Array.from(outBatch.legacyFallbackPeers).every((pid) => outBatch.ackedPeers.has(pid));
+            const allLegacyAcked =
+              outBatch.queuedLegacyPeers.length === 0 &&
+              Array.from(outBatch.legacyFallbackPeers).every((pid) => outBatch.ackedPeers.has(pid));
             if (allExpectedAcked && allLegacyAcked && outBatch.failedPeers.size === 0) {
               this.outboundRestoreBatches.delete(bid);
               this.onChangeFn?.();
             }
           }
         }
+        // M26-02 (v0.7.27): Free active slot immediately dispatches next queued legacy peer!
+        this.pumpQueuedLegacyFallbacks();
+        return true;
+      }
+      if (msg.deferred) {
+        // S26-C2 (v0.7.27): Receiver deferred snapshot while fetching keys/receipts -> keep transfer & batch alive!
+        this.transfer.extendOutboundTransferLease(msg.transferId, now);
+        for (const outBatch of this.outboundRestoreBatches.values()) {
+          if (outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId) {
+            outBatch.lastSentAtMs = now;
+          }
+        }
         return true;
       }
       if (msg.rejected) {
         const reason = msg.reason ?? "rejected";
+        // S26-C2 (v0.7.27): Legacy v0.7.20 receivers send `rejected: true, reason: "missing_key_or_receipt"` when deferring.
+        // Keep transfer alive and schedule bounded delayed retry (<=3 attempts) instead of permanent immediate failure!
+        if (reason === "missing_key_or_receipt") {
+          let handledAsDeferredRetry = false;
+          for (const outBatch of this.outboundRestoreBatches.values()) {
+            if (outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId) {
+              const prev = outBatch.deferredLegacyRetryAtByPeer.get(fromPeerId);
+              const nextAttempts = (prev?.attempts ?? 0) + 1;
+              if (nextAttempts <= 3) {
+                this.transfer.extendOutboundTransferLease(msg.transferId, now);
+                outBatch.lastSentAtMs = now;
+                outBatch.deferredLegacyRetryAtByPeer.set(fromPeerId, {
+                  nextRetryAtMs: now + 2000,
+                  attempts: nextAttempts,
+                });
+                handledAsDeferredRetry = true;
+              }
+            }
+          }
+          if (handledAsDeferredRetry) return true;
+        }
         // P2-03 (v0.7.17): Enforce retry ceiling across the stable logicalSessionId!
         const nackRes = this.transfer.recordOutboundNack(msg.transferId, fromPeerId, reason, now);
         if (nackRes.shouldRetransmit) {
@@ -2967,16 +3179,20 @@ export class CollabBoardEngine {
             targetPeerId: fromPeerId,
             logicalSessionId: nackRes.logicalSessionId,
             forceChunked: isRestoreFallback,
+            protectedForRestore: isRestoreFallback,
           });
         } else {
+          this.transfer.releaseProtectedOutboundTransfer(msg.transferId);
           for (const outBatch of this.outboundRestoreBatches.values()) {
             if (outBatch.legacyFallbackSessionByPeer.get(fromPeerId) === outTx.logicalSessionId) {
               outBatch.failedPeers.set(fromPeerId, reason);
+              outBatch.deferredLegacyRetryAtByPeer.delete(fromPeerId);
               outBatch.status = "failed";
               outBatch.errorNotified = true;
               this.onChangeFn?.();
             }
           }
+          this.pumpQueuedLegacyFallbacks();
           this.onSyncErrorFn?.(fromPeerId, reason, nackRes.retryable);
         }
         return true;
@@ -3074,11 +3290,13 @@ export class CollabBoardEngine {
           ? this.commitValidatedSnapshot(fromPeerId, decoded, {
               isBoardReplace: res.transfer!.isBoardReplace,
               inReplyToRequestId: res.transfer!.inReplyToRequestId,
+              transferId: res.transfer!.transferId,
             })
           : { ok: false, reason: "decode_failed", deferrable: false };
 
       const ackOpId = this.nextOpId();
       this.rememberOpId(ackOpId);
+      // S26-C2 (v0.7.27): Emit `deferred: true` (NOT `rejected: true`) when snapshot is safely deferred awaiting credentials!
       this.emitWire(
         {
           v: COLLAB_PROTOCOL_VERSION,
@@ -3091,7 +3309,11 @@ export class CollabBoardEngine {
           transferId: res.transfer!.transferId,
           inReplyToRequestId: res.transfer!.inReplyToRequestId,
           complete: commitRes.ok,
-          ...(!commitRes.ok ? { rejected: true, reason: commitRes.reason } : {}),
+          ...(!commitRes.ok && commitRes.deferrable
+            ? { deferred: true, reason: commitRes.reason }
+            : !commitRes.ok
+              ? { rejected: true, reason: commitRes.reason }
+              : {}),
         },
         fromPeerId
       );

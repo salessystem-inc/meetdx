@@ -4,6 +4,20 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.27 (2026-12-28)
+**v0.7.27 Collaboration Legacy Dispatch & Transfer Lifecycle** — v0.7.26 徹底レビューで指摘された **P2 全 2 件（M26-01・M26-02）**、**静的解析候補 P2: 1 件（S26-C2）**、および **静的解析候補 P3: 1 件（S26-P3-01）** の計 4 件を一括修正しました。
+
+### P2（重要）修正
+- **M26-01 非管理者の旧版向け少量復元で送信失敗しても「同期済み」扱いになる不具合を修正 (`src/collab/collabBoardEngine.ts`, `src/components/CollaborationOverlay.tsx`, `src/i18n/messages.ts`)**: 100 件以下の単発 `shape_add` 互換送信で `emitWire()` の戻り値（`boolean`）を受信者・図形ごとに集約。1 件でも `false` が返った場合は `failedPeers`・`status: "failed"`・未保存保護・回収 JSON 保持・`onSyncError` 通知を維持し、全件送信受付された場合も ACK 不在のため `syncStatus: "dispatched_unconfirmed"` として適用完了済みの `"synced"` と明確に区別。
+- **M26-02 旧版 17 人以上への復元で 16 件キャッシュ上限により先行転送が削除される不具合を修正 (`src/collab/transfer.ts`, `src/collab/collabBoardEngine.ts`)**: `OutboundChunkTransfer.protectedForRestore` により進行中の復元フォールバック転送を通常の 16 件 LRU キャッシュ整理から保護しつつ、`OutboundRestoreBatch.queuedLegacyPeers` による最大 12 並行の有界ディスパッチキューを導入。17〜32 人の会議でも ACK 前に転送記録が消えず、完了・切断のたびに待機中ピアへ順次送信。
+
+### 静的解析候補（P2 相当・P3 相当）修正
+- **S26-C2 正規認可情報の後着で保留スナップショットが適用完了した際に送信側を完了へ戻す (`src/collab/types.ts`, `src/collab/transfer.ts`, `src/collab/collabBoardEngine.ts`)**: 鍵・証跡未到着の保留時は `rejected: true` ではなく `deferred: true` を返して送信側リースを延長し、`replayDeferredSnapshots()` で正常適用された際に元の `transferId` へ遅延 `complete: true` ACK を返送。旧版 v0.7.20 の `missing_key_or_receipt` 応答にも 2 秒遅延リトライ（最大 3 回）で対応。
+- **S26-P3-01 終了時の完全引き継ぎ後に元エンジンの `meetdx_ovf_*` 外部スピルキーを解放 (`src/collab/collabBoardEngine.ts`, `src/App.tsx`)**: `disposeOverflowStorage()` を追加し、`pkg.complete === true` で回収バナーへ引き継ぎ完了した後（および明示破棄時）に元の `meetdx_ovf_*` セグメントを削除。
+
+### 自動テスト拡充（代表 OS 計 466 件 / +4 件）
+- **Vitest ユニットテスト 323 件（+4 件）**: **M26-01**（送信 `false` 時の失敗・回収保持と送信 `true` 時の `dispatched_unconfirmed` 判定）、**M26-02**（旧版 17 人への有界 12 並行＋5 待機キュー＆全 17 人 ACK 完了・0 削除）、**S26-C2**（保留 `deferred: true` →鍵後着リプレイ→遅延 `complete: true` ACK 完了）、および **S26-P3-01**（引き継ぎ後の `meetdx_ovf_*` 全キー削除）を追加（既存 319 単体・77 PHP・40 Tauri・7 Core・19 E2E をすべて維持）。
+
 ## v0.7.26 (2026-12-28)
 - **M24-02 テストの接続相手セットアップ修正 (`src/collab/collaboration.test.ts`)**: 退避データ作成用ヘルパー `host` が `collab_hello` 未送信のまま接続中リストに残っていたため、復元直前に `engGuest.handlePeerDisconnected("host")` を実行し、純粋に旧版 `old-peer` のみが接続された条件で `failedPeers` を検証するよう修正。
 

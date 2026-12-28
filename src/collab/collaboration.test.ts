@@ -4730,4 +4730,417 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
       });
     }
   });
+  it("M26-01 (v0.7.27): non-manager <=100 legacy single-op restore returning false marks batch failed with recovery kept, and returning true distinguishes dispatched_unconfirmed from synced", () => {
+    const wireGuest: string[] = [];
+    const wireHost: string[] = [];
+    const errorsGuest: Array<{ peerId: string; reason: string; retryable: boolean }> = [];
+    let allowSendToLegacy = false;
+
+    const engGuest = new CollabBoardEngine({
+      roomId: "r-m2601",
+      targetId: "whiteboard",
+      localPeerId: "guest",
+      localDisplayName: "Guest",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw, target) => {
+        if (target === "legacy-0" && !allowSendToLegacy) {
+          return false; // DataChannel closed / send failed!
+        }
+        wireGuest.push(raw);
+        return true;
+      },
+      onSyncError: (peerId, reason, retryable) => errorsGuest.push({ peerId, reason, retryable }),
+    });
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m2601",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw) => { wireHost.push(raw); return true; },
+    });
+
+    // Populate 5 overflow shapes on guest, then host clears board & disconnects so ONLY legacy-0 remains!
+    for (let i = 0; i < 2000; i += 1) {
+      engGuest.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireGuest.length = 0;
+    wireHost.length = 0;
+    engGuest.requestSnapshotSync("host");
+    engHost.applyRemotePayload("guest", wireGuest.shift()!);
+    for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    engHost.clearBoard();
+    for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    engGuest.handlePeerDisconnected("host");
+
+    // Register legacy-0 (capVersion=2, no shape_add_batch_v1)
+    engGuest.applyRemotePayload(
+      "legacy-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2601",
+        targetId: "whiteboard",
+        boardEpoch: 2,
+        opId: "leg-hello-0",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+    wireGuest.length = 0;
+
+    // 1. All 5 shape_add sends return false -> MUST NOT return synced; MUST keep recovery data & unsaved protection!
+    const failRes = engGuest.restoreOverflowShapesToNewPage();
+    expect(failRes.ok).toBe(true);
+    expect(failRes.restoredCount).toBe(5);
+    expect(failRes.syncStatus).toBe("failed");
+    expect(failRes.failedPeers).toEqual([{ peerId: "legacy-0", reason: "legacy_peer_single_op_send_failed" }]);
+    expect(engGuest.failedRestoreBatchCount).toBe(1);
+    expect(engGuest.hasUnsavedOverflow).toBe(true);
+    expect(engGuest.exportOverflowPackage().shapeCount).toBe(5);
+    expect(errorsGuest.some((e) => e.reason === "legacy_peer_single_op_send_failed")).toBe(true);
+
+    // 2. When transport accepts all 5 single-op sends (true) -> returns `dispatched_unconfirmed` (distinct from ACK-verified `synced`)!
+    allowSendToLegacy = true;
+    engGuest.markOverflowExported();
+    for (let i = 0; i < 1995; i += 1) {
+      engGuest.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireGuest.length = 0;
+    wireHost.length = 0;
+    engGuest.requestSnapshotSync("host");
+    engHost.applyRemotePayload("guest", wireGuest.shift()!);
+    for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    engHost.clearBoard();
+    for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    engGuest.handlePeerDisconnected("host");
+    wireGuest.length = 0;
+
+    const okRes = engGuest.restoreOverflowShapesToNewPage();
+    expect(okRes.ok).toBe(true);
+    expect(okRes.restoredCount).toBe(5);
+    expect(okRes.syncStatus).toBe("dispatched_unconfirmed");
+    expect(okRes.dispatchedUnconfirmedPeers).toEqual(["legacy-0"]);
+  });
+
+  it("M26-02 (v0.7.27): manager restoring to 17 legacy peers uses bounded active window (12 active + 5 queued, 0 evicted before ACK) and completes all 17 peers cleanly", () => {
+    const outbox: Array<{ from: string; target?: string; raw: string }> = [];
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m2602",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw, target) => {
+        outbox.push({ from: "host", target, raw });
+        return true;
+      },
+    });
+
+    // Create 17 legacy peers (capVersion=2, no shape_add_batch_v1)
+    const legacyEngines = new Map<string, CollabBoardEngine>();
+    for (let i = 0; i < 17; i += 1) {
+      const pid = `legacy-${i}`;
+      const eng = new CollabBoardEngine({
+        roomId: "r-m2602",
+        targetId: "whiteboard",
+        localPeerId: pid,
+        localDisplayName: pid,
+        canPeerAnnotate: () => true,
+        canPeerClearAll: (p) => p === "host",
+        onBroadcast: (raw, target) => {
+          outbox.push({ from: pid, target, raw });
+          return true;
+        },
+      });
+      legacyEngines.set(pid, eng);
+      engHost.applyRemotePayload(
+        pid,
+        JSON.stringify({
+          v: COLLAB_PROTOCOL_VERSION,
+          roomId: "r-m2602",
+          targetId: "whiteboard",
+          boardEpoch: 1,
+          opId: `leg-hello-${i}`,
+          seq: 1,
+          kind: "collab_hello",
+          capVersion: 2,
+          encodings: ["json", "compact_v1"],
+        })
+      );
+    }
+
+    // Populate 5 overflow shapes on host via legacy-0, then clear board across all 17 peers
+    for (let i = 0; i < 2000; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    const leg0 = legacyEngines.get("legacy-0")!;
+    for (let i = 0; i < 5; i += 1) {
+      leg0.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    outbox.length = 0;
+    engHost.requestSnapshotSync("legacy-0");
+    while (outbox.length > 0) {
+      const m = outbox.shift()!;
+      if (m.from === "host") leg0.applyRemotePayload("host", m.raw);
+      else engHost.applyRemotePayload("legacy-0", m.raw);
+    }
+    expect(engHost.getTotalOverflowCount()).toBe(5);
+    engHost.clearBoard();
+    for (const m of outbox.splice(0)) {
+      for (const eng of legacyEngines.values()) eng.applyRemotePayload("host", m.raw);
+    }
+
+    // Restore 5 shapes to ALL 17 legacy peers -> 12 dispatched immediately + 5 queued (ZERO evicted!)
+    const res = engHost.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(res.syncStatus).toBe("pending");
+    expect(engHost.pendingRestoreBatchCount).toBe(1);
+    expect(engHost.queuedLegacyFallbackCount).toBe(5);
+
+    const firstWaveTargets = new Set(
+      outbox
+        .filter((m) => (JSON.parse(m.raw) as { kind: string }).kind === "snapshot_chunk")
+        .map((m) => m.target)
+    );
+    expect(firstWaveTargets.size).toBe(12);
+
+    // Deliver waves & ACKs -> queued peers legacy-12..16 drain automatically as ACKs arrive!
+    let guard = 0;
+    while (outbox.length > 0 && guard < 500) {
+      guard += 1;
+      const m = outbox.shift()!;
+      if (m.from === "host") {
+        if (m.target && legacyEngines.has(m.target)) {
+          legacyEngines.get(m.target)!.applyRemotePayload("host", m.raw);
+        } else {
+          for (const eng of legacyEngines.values()) eng.applyRemotePayload("host", m.raw);
+        }
+      } else {
+        engHost.applyRemotePayload(m.from, m.raw);
+      }
+    }
+
+    // ALL 17 legacy peers received all 5 shapes, queue is empty, and restore batch completed cleanly!
+    expect(engHost.queuedLegacyFallbackCount).toBe(0);
+    expect(engHost.pendingRestoreBatchCount).toBe(0);
+    expect(engHost.failedRestoreBatchCount).toBe(0);
+    expect(engHost.hasUnsavedOverflow).toBe(false);
+    for (const [pid, eng] of legacyEngines.entries()) {
+      expect(eng.getAllShapes(), `peer ${pid} shape count`).toHaveLength(5);
+    }
+  });
+
+  it("S26-C2 (v0.7.27): deferred chunked snapshot sends deferred=true (not rejected), keeps sender batch pending, and late ACK on receipt arrival completes restore cleanly", () => {
+    const kpHost = generateCollabKeyPair("s26c2-host");
+    const kpOld = generateCollabKeyPair("s26c2-old");
+    const wireHost: string[] = [];
+    const wireOld: string[] = [];
+    const errorsHost: Array<{ peerId: string; reason: string }> = [];
+    const serverReceipts: Array<{
+      receiptId: string;
+      roomId: string;
+      targetId: string;
+      actorPeerId: string;
+      roleAtOp: "host";
+      action: "board_clear" | "page_clear" | "page_delete" | "shape_mutate";
+      epoch: number;
+      detail: string;
+      authzEpoch: number;
+    }> = [];
+    let rcptSeq = 0;
+
+    const engHost = new CollabBoardEngine({
+      roomId: "r-s26c2",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpHost,
+      initialCertifiedKeys: [
+        { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+        { peerId: "old-peer", publicKeyHex: kpOld.publicKeyHex },
+      ],
+      // Mirrors real PHP server receipt (no offline authorityProof; receiver verifies via syncCertifiedManagerReceipts!)
+      issueManagerReceipt: (op) => {
+        const r = {
+          receiptId: `rcpt_s26c2_${++rcptSeq}`,
+          roomId: "r-s26c2",
+          targetId: "whiteboard",
+          actorPeerId: "host",
+          roleAtOp: "host" as const,
+          action: op.action,
+          epoch: op.epoch,
+          detail: op.detail,
+          authzEpoch: 1,
+        };
+        serverReceipts.push(r);
+        return r;
+      },
+      onBroadcast: (raw) => { wireHost.push(raw); return true; },
+      onSyncError: (peerId, reason) => errorsHost.push({ peerId, reason }),
+    });
+
+    // Receiver has Host's key, but does NOT yet have the server's clear receipt -> MUST defer!
+    const engOld = new CollabBoardEngine({
+      roomId: "r-s26c2",
+      targetId: "whiteboard",
+      localPeerId: "old-peer",
+      localDisplayName: "OldPeer",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      localKeyPair: kpOld,
+      initialCertifiedKeys: [
+        { peerId: "host", publicKeyHex: kpHost.publicKeyHex },
+        { peerId: "old-peer", publicKeyHex: kpOld.publicKeyHex },
+      ],
+      requireReceiptForDirectOps: true,
+      onBroadcast: (raw) => { wireOld.push(raw); return true; },
+    });
+
+    // Old peer advertises capVersion=2
+    engHost.applyRemotePayload(
+      "old-peer",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-s26c2",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "s26c2-hello",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+
+    // Populate 5 overflow shapes on Host, then Host clears board (epoch 2, WITH server receipt!)
+    for (let i = 0; i < 2000; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      engOld.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireHost.length = 0;
+    wireOld.length = 0;
+    engHost.requestSnapshotSync("old-peer");
+    engOld.applyRemotePayload("host", wireHost.shift()!);
+    for (const m of wireOld.splice(0)) engHost.applyRemotePayload("old-peer", m);
+    expect(engHost.getTotalOverflowCount()).toBe(5);
+
+    engHost.clearBoard(); // Advances epoch to 2 with serverReceipts[0] (NOT delivered to old-peer yet!)
+    expect(serverReceipts).toHaveLength(1);
+    wireHost.length = 0;
+    wireOld.length = 0;
+
+    // Host restores 5 shapes -> forces chunked snapshot to old-peer!
+    const res = engHost.restoreOverflowShapesToNewPage();
+    expect(res.ok).toBe(true);
+    expect(engHost.pendingRestoreBatchCount).toBe(1);
+
+    // Deliver chunked snapshot to old-peer BEFORE server receipt arrives -> old-peer defers & emits `deferred: true` ACK!
+    for (const m of wireHost.splice(0)) engOld.applyRemotePayload("host", m);
+    expect(engOld.deferredSnapshotCount).toBe(1);
+    const ackMsg = wireOld.shift()!;
+    const parsedAck = JSON.parse(ackMsg) as { kind: string; complete: boolean; deferred?: boolean; rejected?: boolean };
+    expect(parsedAck.kind).toBe("snapshot_ack");
+    expect(parsedAck.complete).toBe(false);
+    expect(parsedAck.deferred).toBe(true);
+    expect(parsedAck.rejected).toBeUndefined();
+
+    // Host receives `deferred: true` -> batch stays PENDING (NOT failed, 0 errors!)
+    engHost.applyRemotePayload("old-peer", ackMsg);
+    expect(engHost.pendingRestoreBatchCount).toBe(1);
+    expect(engHost.failedRestoreBatchCount).toBe(0);
+    expect(errorsHost).toEqual([]);
+
+    // Now server delivers the clear receipt to old-peer -> deferred snapshot auto-replays, applies all 5 shapes, AND emits late `complete: true` ACK!
+    engOld.syncCertifiedManagerReceipts(serverReceipts);
+    expect(engOld.deferredSnapshotCount).toBe(0);
+    expect(engOld.getAllShapes()).toHaveLength(5);
+    expect(wireOld.length).toBeGreaterThanOrEqual(1);
+
+    for (const m of wireOld.splice(0)) engHost.applyRemotePayload("old-peer", m);
+    expect(engHost.pendingRestoreBatchCount).toBe(0);
+    expect(engHost.failedRestoreBatchCount).toBe(0);
+    expect(engHost.hasUnsavedOverflow).toBe(false);
+  });
+
+  it("S26-P3-01 (v0.7.27): disposeOverflowStorage deletes all engine-owned meetdx_ovf_* spill keys after complete recovery handoff", () => {
+    const spillStore = new Map<string, string>();
+    const wireA: string[] = [];
+    const wireB: string[] = [];
+    const wireC: string[] = [];
+    const engA = new CollabBoardEngine({
+      roomId: "r-s26p301",
+      targetId: "whiteboard",
+      localPeerId: "peer-a",
+      localDisplayName: "A",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false,
+      overflowStorage: {
+        writeSegment: (k, v) => { spillStore.set(k, v); return true; },
+        readSegment: (k) => spillStore.get(k) ?? null,
+        deleteSegment: (k) => { spillStore.delete(k); },
+      },
+      onBroadcast: (w) => { wireA.push(w); return true; },
+    });
+    const engB = new CollabBoardEngine({
+      roomId: "r-s26p301",
+      targetId: "whiteboard",
+      localPeerId: "peer-b",
+      localDisplayName: "B",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false,
+      onBroadcast: (w) => { wireB.push(w); return true; },
+    });
+    const engC = new CollabBoardEngine({
+      roomId: "r-s26p301",
+      targetId: "whiteboard",
+      localPeerId: "peer-c",
+      localDisplayName: "C",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: () => false,
+      onBroadcast: (w) => { wireC.push(w); return true; },
+    });
+
+    for (let i = 0; i < 2000; i += 1) {
+      engA.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+      engB.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.4, y: 0.4 }, { x: 0.5, y: 0.5 }] });
+      engC.addLocalShape({ tool: "line", color: "#16a34a", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    wireA.length = 0;
+    wireB.length = 0;
+    wireC.length = 0;
+    engA.requestSnapshotSync("peer-b");
+    engB.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireB.splice(0)) engA.applyRemotePayload("peer-b", m);
+    wireA.length = 0;
+    engA.requestSnapshotSync("peer-c");
+    engC.applyRemotePayload("peer-a", wireA.shift()!);
+    for (const m of wireC.splice(0)) engA.applyRemotePayload("peer-c", m);
+
+    expect(spillStore.size).toBeGreaterThanOrEqual(1);
+    const pkg = engA.exportOverflowPackage();
+    expect(pkg.complete).toBe(true);
+    expect(pkg.shapeCount).toBe(4000);
+
+    // Handoff complete -> disposeOverflowStorage removes ALL meetdx_ovf_* spill keys cleanly!
+    const deleted = engA.disposeOverflowStorage();
+    expect(deleted).toBeGreaterThanOrEqual(1);
+    expect(spillStore.size).toBe(0);
+    expect(engA.getTotalOverflowCount()).toBe(0);
+    expect(engA.hasUnsavedOverflow).toBe(false);
+  });
 });
