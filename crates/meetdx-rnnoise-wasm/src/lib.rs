@@ -50,9 +50,10 @@ pub unsafe extern "C" fn rnnoise_process_frame(
     st.process_frame(output, input)
 }
 
-/// Allocates a 16-byte aligned zeroed buffer inside WASM linear memory.
+/// Allocates a 16-byte aligned zeroed buffer inside linear memory for FFI/WASM callers.
+/// Named `rnnoise_alloc` (not `malloc`) to avoid colliding with system/stdlib runtime symbols.
 #[no_mangle]
-pub extern "C" fn malloc(bytes: usize) -> *mut u8 {
+pub extern "C" fn rnnoise_alloc(bytes: usize) -> *mut u8 {
     let payload = bytes.max(1);
     let Some(total) = payload.checked_add(HEADER_SIZE) else {
         return ptr::null_mut();
@@ -71,12 +72,12 @@ pub extern "C" fn malloc(bytes: usize) -> *mut u8 {
     }
 }
 
-/// Frees a buffer previously allocated by `malloc`.
+/// Frees a buffer previously allocated by `rnnoise_alloc`.
 ///
 /// # Safety
-/// `ptr` must be null or a pointer previously returned by `malloc` and not yet freed.
+/// `ptr` must be null or a pointer previously returned by `rnnoise_alloc` and not yet freed.
 #[no_mangle]
-pub unsafe extern "C" fn free(ptr: *mut u8) {
+pub unsafe extern "C" fn rnnoise_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
@@ -99,10 +100,10 @@ mod tests {
     fn frame_size_is_480_and_ffi_roundtrips_cleanly() {
         assert_eq!(rnnoise_get_frame_size(), 480);
 
-        let raw_buf = malloc(480 * 4);
+        let raw_buf = rnnoise_alloc(480 * 4);
         assert!(!raw_buf.is_null());
         assert_eq!((raw_buf as usize) % 16, 0);
-        unsafe { free(raw_buf) };
+        unsafe { rnnoise_free(raw_buf) };
 
         let state = rnnoise_create(0);
         assert!(!state.is_null());

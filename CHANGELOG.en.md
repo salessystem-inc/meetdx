@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.5 (2026-12-28)
+- **Fix Rust 1.101 `suspicious_runtime_symbol_definitions` clippy error & trim WASM deps (`crates/meetdx-rnnoise-wasm`, `mdxa-rnnoise-processor.js`, `build-rnnoise-wasm.mjs`, `meeting.spec.ts`)**: Renamed exported FFI allocator symbols from `malloc`/`free` to `rnnoise_alloc`/`rnnoise_free`, disabled unused CLI default features on `nnnoiseless = { version = "0.5.2", default-features = false }`, and freed WASM buffers/state on Worklet `dispose`.
+
 ## v0.8.4 (2026-12-28)
 **v0.8.4 Review Remediation & Full On-Device Asset Bundling** — Resolved all 7 v0.8.3 review findings (**R83-01 P1**, **V83-01..04 P2**, **A83-C1/C2 P2**) plus the pre-call mic recorder race, added pure-Rust `crates/meetdx-rnnoise-wasm` (`nnnoiseless`, BSD-3-Clause) and pinned `face_landmarker.task` CI/Release bundling gates, and expanded automated coverage to **508 representative-OS tests** (Vitest 362, PHP 77, Rust 8, Tauri 40, Playwright E2E 21 incl. E80 zero-CDN & live Chromium RNNoise WASM checks).
 

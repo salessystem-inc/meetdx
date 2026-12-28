@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.5 (2026-12-28)
+- **Rust `meetdx-rnnoise-wasm` の Clippy 警告解消＆軽量化 (`crates/meetdx-rnnoise-wasm/src/lib.rs`, `crates/meetdx-rnnoise-wasm/Cargo.toml`, `public/worklets/mdxa-rnnoise-processor.js`, `scripts/build-rnnoise-wasm.mjs`, `e2e/meeting.spec.ts`)**:
+  - エクスポートするアロケータ関数を `malloc` / `free` から `rnnoise_alloc` / `rnnoise_free` へ改名し、Rust 1.101 の `suspicious_runtime_symbol_definitions` エラーおよびネイティブ `cargo test` での libc `malloc`/`free` シンボル衝突を解消。
+  - `nnnoiseless = { version = "0.5.2", default-features = false }` を指定し、WASM ビルドに不要な CLI 依存（`clap`・`hound`・`atty`・`termcolor` 等）を除外。
+  - `mdxa-rnnoise-processor.js` の `dispose` 時に `rnnoise_free` / `rnnoise_destroy` で WASM メモリを明示解放するよう改善。
+
 ## v0.8.4 (2026-12-28)
 **v0.8.4 Review Remediation & Full On-Device Asset Bundling** — v0.8.3 徹底レビューで指摘された **P1 全 1 件（R83-01）および P2 全 6 件（V83-01・V83-02・V83-03・V83-04・A83-C1・A83-C2）** と第 14 節の試聴競合を一括修正し、ローカル RNNoise WASM クレート・顔モデル同梱ゲート・Playwright E80 テストを追加しました。
 

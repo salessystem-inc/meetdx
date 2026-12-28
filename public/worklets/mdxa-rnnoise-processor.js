@@ -51,9 +51,8 @@ class MeetDxRnnoiseProcessor extends AudioWorkletProcessor {
       } else if (msg.type === "init_wasm") {
         void this.initWasm(msg.wasmBytes);
       } else if (msg.type === "dispose") {
+        this.releaseWasmResources();
         this.clearBuffers();
-        this.wasmReady = false;
-        this.wasmInstance = null;
       }
     };
   }
@@ -73,6 +72,29 @@ class MeetDxRnnoiseProcessor extends AudioWorkletProcessor {
     this.outPrimed = false;
   }
 
+  releaseWasmResources() {
+    if (this.wasmInstance && this.wasmInstance.exports) {
+      const exp = this.wasmInstance.exports;
+      const freeFn = typeof exp.rnnoise_free === "function" ? exp.rnnoise_free : exp.free;
+      try {
+        if (typeof freeFn === "function") {
+          if (this.wasmInPtr) freeFn(this.wasmInPtr);
+          if (this.wasmOutPtr) freeFn(this.wasmOutPtr);
+        }
+        if (this.wasmStatePtr && typeof exp.rnnoise_destroy === "function") {
+          exp.rnnoise_destroy(this.wasmStatePtr);
+        }
+      } catch {
+        // ignore cleanup errors on dispose
+      }
+    }
+    this.wasmStatePtr = 0;
+    this.wasmInPtr = 0;
+    this.wasmOutPtr = 0;
+    this.wasmReady = false;
+    this.wasmInstance = null;
+  }
+
   async initWasm(wasmBytes) {
     if (!wasmBytes) {
       this.wasmReady = false;
@@ -80,12 +102,14 @@ class MeetDxRnnoiseProcessor extends AudioWorkletProcessor {
       return;
     }
     try {
+      this.releaseWasmResources();
       const compiled = await WebAssembly.instantiate(wasmBytes, {});
       const exp = compiled.instance.exports;
+      const allocFn = typeof exp.rnnoise_alloc === "function" ? exp.rnnoise_alloc : exp.malloc;
       if (
         typeof exp.rnnoise_create !== "function" ||
         typeof exp.rnnoise_process_frame !== "function" ||
-        typeof exp.malloc !== "function" ||
+        typeof allocFn !== "function" ||
         !(exp.memory instanceof WebAssembly.Memory)
       ) {
         this.wasmReady = false;
@@ -99,8 +123,8 @@ class MeetDxRnnoiseProcessor extends AudioWorkletProcessor {
       this.wasmFrameSize = frameSize;
       this.frameScratch = new Float32Array(frameSize);
       this.wasmStatePtr = exp.rnnoise_create(0);
-      this.wasmInPtr = exp.malloc(frameSize * 4);
-      this.wasmOutPtr = exp.malloc(frameSize * 4);
+      this.wasmInPtr = allocFn(frameSize * 4);
+      this.wasmOutPtr = allocFn(frameSize * 4);
       if (!this.wasmStatePtr || !this.wasmInPtr || !this.wasmOutPtr) {
         this.wasmReady = false;
         this.port.postMessage({ type: "status", ready: false, reason: "wasm_init_failed" });

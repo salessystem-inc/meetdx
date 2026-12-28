@@ -61,8 +61,8 @@ export async function verifyCompiledRnnoiseWasm(wasmBytes) {
     "rnnoise_create",
     "rnnoise_destroy",
     "rnnoise_process_frame",
-    "malloc",
-    "free",
+    "rnnoise_alloc",
+    "rnnoise_free",
   ]) {
     if (typeof exp[fn] !== "function") {
       throw new Error(`RNNoise WASM missing required exported function: ${fn}`);
@@ -78,8 +78,8 @@ export async function verifyCompiledRnnoiseWasm(wasmBytes) {
   }
 
   const state = exp.rnnoise_create(0);
-  const inPtr = exp.malloc(frameSize * 4);
-  const outPtr = exp.malloc(frameSize * 4);
+  const inPtr = exp.rnnoise_alloc(frameSize * 4);
+  const outPtr = exp.rnnoise_alloc(frameSize * 4);
   if (!state || !inPtr || !outPtr) {
     throw new Error("RNNoise WASM allocation or state creation returned null pointer.");
   }
@@ -105,8 +105,8 @@ export async function verifyCompiledRnnoiseWasm(wasmBytes) {
     }
   }
 
-  exp.free(inPtr);
-  exp.free(outPtr);
+  exp.rnnoise_free(inPtr);
+  exp.rnnoise_free(outPtr);
   exp.rnnoise_destroy(state);
 
   const attenuationDb = 10 * Math.log10(inEnergy / Math.max(1e-9, outEnergy));
