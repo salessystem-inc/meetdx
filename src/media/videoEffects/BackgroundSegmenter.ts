@@ -641,14 +641,31 @@ export class BackgroundSegmenter {
     });
   }
 
+  public resetHistory(): void {
+    this.backend.resetHistory?.();
+  }
+
   public async segmentFrame(
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
-    signal?: AbortSignal
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; temporalAlpha?: number; frameDeltaMs?: number }
   ): Promise<Uint8ClampedArray> {
+    let signal: AbortSignal | undefined;
+    let segOptions: { temporalAlpha?: number; frameDeltaMs?: number } | undefined;
+    if (signalOrOptions) {
+      if ("aborted" in signalOrOptions) {
+        signal = signalOrOptions;
+      } else {
+        signal = signalOrOptions.signal;
+        segOptions = {
+          temporalAlpha: signalOrOptions.temporalAlpha,
+          frameDeltaMs: signalOrOptions.frameDeltaMs,
+        };
+      }
+    }
     await this.ensureInitialized(signal);
-    const mask = await this.backend.segment(rgba, width, height, options);
+    const mask = await this.backend.segment(rgba, width, height, segOptions);
     if (!mask || mask.length !== width * height) {
       throw new Error("Segmentation mask unavailable or invalid dimensions.");
     }

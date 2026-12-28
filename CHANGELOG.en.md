@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.2 (2026-12-28)
+- **Fix 4 TypeScript `tsc --noEmit` errors (`MicAudioProcessor.ts`, `BackgroundSegmenter.ts`)**: Added `BackgroundSegmenter.resetHistory()`, updated `segmentFrame()` to accept either `AbortSignal` or `{ signal?, temporalAlpha?, frameDeltaMs? }`, and stopped `this.destNode.stream` tracks in `MicAudioProcessor.teardownGraph()` (resolving `TS6133`, `TS2552`, `TS2339`, and `TS2353`).
+
 ## v0.8.1 (2026-12-28)
 **v0.8.1 Pre-Release Audit Hardening** — Resolved 7 audit findings before release: restored 100% Playwright E2E selector/CSS parity in `VideoEffectsModal`, fixed 44.1 kHz <-> 48 kHz fractional resampling in `mdxa-rnnoise-processor.js`, added `applyConstraints` fallback re-enablement & leak-free cleanup in `MicAudioProcessor`, decoupled mute toggles from AudioContext rebuilds, unified effective-mic routing across join/device-switch/recording even when video effects are off, and added 3 targeted regression tests (496 representative-OS tests total).
 

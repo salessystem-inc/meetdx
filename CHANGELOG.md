@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.2 (2026-12-28)
+- **TypeScript `tsc --noEmit` 4 件の型エラー修正 (`src/media/audio/MicAudioProcessor.ts`, `src/media/videoEffects/BackgroundSegmenter.ts`)**:
+  - `BackgroundSegmenter` に `resetHistory()` を追加し、`segmentFrame()` の第 4 引数が従来の `AbortSignal` と v0.8 オプション（`{ signal?, temporalAlpha?, frameDeltaMs? }`）の双方を受け取れるよう修正（`TS2552`・`TS2339`・`TS2353` 解消）。
+  - `MicAudioProcessor.teardownGraph()` で `this.destNode.stream.getTracks()` を確実に停止・解放するよう修正し、`destNode` 未使用エラー（`TS6133`）と中断時のトラック残留を同時に解消。
+
 ## v0.8.1 (2026-12-28)
 **v0.8.1 Pre-Release Audit Hardening** — v0.8.0 ソース全体の精査で検出した **E2E セレクタ・CSS 退行、44.1 kHz リサンプラーのピッチずれ／ドリフト、ミュート同期・AudioContext 再生成、フォールバック時の native NS 再有効化、および入室・端末切替時の有効マイク統一** を一括修正しました。
 

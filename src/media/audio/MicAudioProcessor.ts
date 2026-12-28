@@ -461,7 +461,20 @@ export class MicAudioProcessor {
       }
       this.processedTrack = null;
     }
-    this.destNode = null;
+    if (this.destNode) {
+      try {
+        for (const tr of this.destNode.stream.getTracks()) {
+          try {
+            tr.stop();
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore
+      }
+      this.destNode = null;
+    }
     if (this.audioCtx) {
       void this.audioCtx.close().catch(() => {});
       this.audioCtx = null;
