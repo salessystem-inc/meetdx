@@ -4,6 +4,19 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.16 (2026-12-29)
+**v0.8.16 File Transfer Admission Ownership Fix (F815-01) & Shared Production Helpers** — v0.8.15 徹底レビューで特定された既存 P2 **`F815-01`** を修正し、`F815-01`・`V812-01` 双方で本番ロジックをテストと直接共有するヘルパー構成へ整理しました。
+
+### P2 修正・所有権契約の統一
+- **F815-01 待機室キャンセル→再入室時に古い入室処理が新しい会議の `FileTransferController` を破棄する既存不具合を修正 (`src/rtc/fileTransferOwnership.ts`, `src/rtc/fileTransfer.ts`, `src/media/callMediaController.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**:
+  - `installOwnedFileTransferController()` / `disposeOwnedFileTransferController()` を新設し、各 `enterCallWithAdmittedSession()` が自身の `ownedFileTransfer` を保持。stale guard・`completeJoin=false`・`catch` のすべての終了経路で自分が作成したインスタンスだけを破棄し、共有 `fileTransferRef.current` が自身の所有物と一致する場合のみ `null` 化するよう修正（旧 epoch の `catch` による新会議のエラー上書きも抑止）。
+  - `CallMediaController.cancelPendingJoin()` を追加し、`handleCancelWaitingRoom()` がサーバー `cancelJoin` 待機前に同期的に進行中 `joining` epoch を無効化＋旧コントローラを解放（キャンセル単独後の会議復活防止 `FT815-03` および遅延キャンセル応答による新入室保護 `FT815-07`）。
+  - `FileTransferController.isDisposed` を追加し、`handleFileSelected()` でコントローラ不在／破棄済み時に無反応とならず `fileTransferUnavailable` 通知＋開発者警告を出すよう改善。
+- **V812-01 録画ミュート競合の本番共通ヘルパー化 (`src/media/videoEffects/recordingMuteReconciler.ts`, `src/App.tsx`, `src/media/videoEffects/videoEffects.test.ts`)**: `reconcileMutedConfigureCompletion()` を切り出して `App.tsx`（同期 `useEffect`・`handleApplyVideoEffects` 双方）と Vitest から同一関数を直接呼び出す構成へ統一し、`REC-03`（effect 先行）・`REC-04`（未ミュート対照）を含む `REC-01..REC-07` 全件を検証。
+
+### 回帰テスト追加（代表 OS 計 525 件 / 3OS 延べ 623 件 / +2 件）
+- **Vitest 378 件（+2 件）**: `src/rtc/fileTransfer.test.ts` に `F815-01 [FT815-01..FT815-07]`（共有 Core 待機・`old -> new` 解決順・待機室 Cancel 単独／再入室・遅延 Cancel 応答・旧 `catch` / `completeJoin=false`・通常退室）を追加。
+
 ## v0.8.15 (2026-12-29)
 - **TypeScript テスト型エラー 1 件を修正 (`src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: コールバック内でのみ代入される遅延 Promise リゾルバ変数をホルダーオブジェクト（`cpuInitGateA.resolve` / `segInitGate.resolve`）へ変更し、TypeScript の制御フロー解析による `null`→`never` 絞り込みエラー（`TS2349`）を解消。
 

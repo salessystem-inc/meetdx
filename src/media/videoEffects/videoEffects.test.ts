@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { CallMediaController } from "../callMediaController";
+import { reconcileMutedConfigureCompletion } from "./recordingMuteReconciler";
 import {
   applySeparableBoxBlur,
   blurIntensityToPreset,
@@ -1285,7 +1286,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       (globalThis as unknown as { ImageData: unknown }).ImageData = OrigImageData;
     }
   });
-  it("V812-01 (v0.8.15) [REC-01..REC-07]: camera OFF / host restriction during pending blur configure while camera recording is locked pauses on the EXACT SAME live outputVideoTrack, resumes on ON, and stops cleanly when unlocked or disposed", async () => {
+  it("V812-01 (v0.8.16) [REC-01..REC-07]: shared reconcileMutedConfigureCompletion preserves recording outputVideoTrack across host/local OFF, effect-first cleanup, unmuted control, ON resume, unlocked stop, and dispose", async () => {
     const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
     const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
     const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
@@ -1413,7 +1414,15 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     };
 
     try {
-      for (const mode of ["host_block", "local_off", "unlocked_off"] as const) {
+      const modes = [
+        "host_block",       // REC-01 + REC-06
+        "local_off",        // REC-02 + REC-06
+        "effect_first_off", // REC-03
+        "unmuted_control",  // REC-04
+        "unlocked_off",     // REC-05
+      ] as const;
+
+      for (const mode of modes) {
         const h = makeHarness();
         const clientStub = {
           replaceLocalStreamTracks: vi.fn(async () => {}),
@@ -1444,52 +1453,74 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         expect(recVideoTrack).toBe(h.canvasVideoTrack);
         expect(recVideoTrack.readyState).toBe("live");
 
-        // 2. Active -> active: add background blur; wait until deferred segmenter init is actually entered!
+        // 2. Active -> active: add background blur; wait until deferred segmenter init is entered
         let seq = 1;
         const mySeq = ++seq;
         const recordingLocked = mode !== "unlocked_off";
-        const latestSettings = lowLightPlusBlur;
         const pendingConfigure = engine.configure(h.rawStream, lowLightPlusBlur);
         await h.segInitStarted;
 
-        // 3. While blur init is pending, camera is muted BEFORE React effect/cleanup runs!
+        // 3. Apply camera state per scenario
         if (mode === "host_block") {
           mediaCtrl.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: false });
-        } else {
+        } else if (mode === "local_off" || mode === "unlocked_off" || mode === "effect_first_off") {
           mediaCtrl.setVideoMuted(true);
         }
-        expect(mediaCtrl.isVideoMuted).toBe(true);
-        expect(h.rawVideoTrack.enabled).toBe(false);
 
-        // 4. Configure completes BEFORE next React effect — execute the exact v0.8.13/v0.8.14 completion contract!
+        if (mode === "effect_first_off") {
+          // REC-03: React effect cleanup & pause runs BEFORE pending configure resolves!
+          seq += 1;
+          engine.updatePendingSettingsWhilePaused(lowLightPlusBlur, []);
+          const pausedFirst = engine.pauseForCameraOff("Camera Off");
+          expect(pausedFirst?.getVideoTracks()[0]).toBe(recVideoTrack);
+          h.releaseSegInit();
+          const staleOut = await pendingConfigure;
+          expect(staleOut).toBeNull();
+          expect(seq).not.toBe(mySeq);
+          expect(recVideoTrack.readyState).toBe("live");
+          expect(h.trackStopSpy).toHaveBeenCalledTimes(0);
+          expect(engine.currentPhase).toBe("paused");
+          engine.dispose();
+          mediaCtrl.dispose();
+          continue;
+        }
+
+        // 4. Configure completes BEFORE next React effect — invoke the REAL shared production helper!
         h.releaseSegInit();
         const processed = await pendingConfigure;
         expect(seq).toBe(mySeq);
-        let nextStream: MediaStream | null = processed;
-        if (mediaCtrl.isVideoMuted) {
-          if (isEffectActive(latestSettings) && recordingLocked && (engine.processedStream || processed)) {
-            engine.updatePendingSettingsWhilePaused(latestSettings, []);
-            const kept = engine.isPausedForCameraOff
-              ? engine.processedStream
-              : engine.pauseForCameraOff("Camera Off");
-            nextStream = kept;
-          } else {
-            engine.stop();
-            nextStream = null;
-          }
-        }
 
-        if (recordingLocked) {
-          // REC-01 & REC-02: Shared recording track MUST remain live, stop=0, paused with Camera Off frame, raw disabled!
+        const outcome = reconcileMutedConfigureCompletion({
+          camMutedNow: mediaCtrl.isVideoMuted,
+          effectActive: isEffectActive(lowLightPlusBlur),
+          isCameraRecordingLocked: recordingLocked,
+          engine,
+          configuredStream: processed,
+          latestSettings: lowLightPlusBlur,
+          customBackgrounds: [],
+          cameraOffLabel: "Camera Off",
+        });
+
+        if (mode === "unmuted_control") {
+          // REC-04: Unmuted recording stays active & live
+          expect(outcome.handledAsMuted).toBe(false);
+          expect(outcome.action).toBe("continue_active");
+          expect(engine.currentPhase).toBe("active");
+          expect(recVideoTrack.readyState).toBe("live");
+          expect(h.trackStopSpy).toHaveBeenCalledTimes(0);
+        } else if (recordingLocked) {
+          // REC-01 & REC-02: Shared recording track remains live, stop=0, paused with Camera Off frame
+          expect(outcome.handledAsMuted).toBe(true);
+          expect(outcome.action).toBe("paused_for_recording");
           expect(recVideoTrack.readyState).toBe("live");
           expect(h.trackStopSpy).toHaveBeenCalledTimes(0);
           expect(engine.currentPhase).toBe("paused");
           expect(engine.isPausedForCameraOff).toBe(true);
-          expect(nextStream?.getVideoTracks()[0]).toBe(recVideoTrack);
+          expect(outcome.keptStream?.getVideoTracks()[0]).toBe(recVideoTrack);
           expect(h.rawVideoTrack.enabled).toBe(false);
           expect(h.fillTextSpy).toHaveBeenCalledWith("Camera Off", expect.any(Number), expect.any(Number));
 
-          // REC-06: Lift restriction / turn camera ON -> resumes active on the EXACT SAME recording track!
+          // REC-06: Lift restriction / turn camera ON -> resumes active on EXACT SAME recording track!
           if (mode === "host_block") {
             mediaCtrl.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: true });
           }
@@ -1502,8 +1533,10 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
           expect(recVideoTrack.readyState).toBe("live");
         } else {
           // REC-05: Unlocked recording -> stops processing resources cleanly, NEVER stops raw camera/mic!
+          expect(outcome.handledAsMuted).toBe(true);
+          expect(outcome.action).toBe("stopped");
           expect(engine.currentPhase).toBe("idle");
-          expect(nextStream).toBeNull();
+          expect(outcome.keptStream).toBeNull();
           expect(h.trackStopSpy).toHaveBeenCalledTimes(1);
           expect(h.rawCamStopSpy).toHaveBeenCalledTimes(0);
           expect(h.rawMicStopSpy).toHaveBeenCalledTimes(0);

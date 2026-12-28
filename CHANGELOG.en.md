@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.16 (2026-12-29)
+**v0.8.16 File Transfer Admission Ownership Fix (F815-01) & Shared Production Helpers** — Resolved pre-existing P2 `F815-01` by introducing per-admission `FileTransferController` ownership (`installOwnedFileTransferController` / `disposeOwnedFileTransferController` in `src/rtc/fileTransferOwnership.ts`), synchronous `CallMediaController.cancelPendingJoin()` in `handleCancelWaitingRoom()`, and non-silent `fileTransferUnavailable` feedback in `handleFileSelected()`; extracted shared `reconcileMutedConfigureCompletion()` (`src/media/videoEffects/recordingMuteReconciler.ts`) used by both `App.tsx` and `videoEffects.test.ts` (`REC-01..REC-07`); and added `FT815-01..FT815-07` Vitest regressions (525 representative-OS / 623 all-3-OS tests total).
+
 ## v0.8.15 (2026-12-29)
 - **Fix TypeScript CFA narrowing error (`TS2349`) in test harness (`src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: Stored deferred Promise resolvers on mutable gate objects (`cpuInitGateA.resolve` / `segInitGate.resolve`) so TypeScript does not narrow closure-assigned nullable functions to `never`.
 

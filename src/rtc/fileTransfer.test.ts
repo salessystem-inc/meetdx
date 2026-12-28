@@ -4,12 +4,17 @@ const mockTauriInvoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockTauriInvoke(...args),
 }));
+import { CallMediaController } from "../media/callMediaController";
 import {
   FileTransferController,
   encodeTransferChunk,
   parseTransferControlWire,
   type FileTransferItem,
 } from "./fileTransfer";
+import {
+  disposeOwnedFileTransferController,
+  installOwnedFileTransferController,
+} from "./fileTransferOwnership";
 
 class LinkedChannelPair {
   public a: MockTransferChannel;
@@ -1170,5 +1175,205 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
 
     sender.dispose();
     receiver.dispose();
+  });
+  it("F815-01 (v0.8.16) [FT815-01..FT815-03, FT815-07]: Waiting Room Cancel -> re-Join under shared pending Core preserves new FileTransferController and prevents cancelled-only join from resurrecting", async () => {
+    const makeTrack = (kind: "audio" | "video", id: string) =>
+      ({
+        id,
+        kind,
+        readyState: "live",
+        enabled: true,
+        stop: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getSettings: () => ({ deviceId: `${kind}-dev`, width: 640, height: 360 }),
+      }) as unknown as MediaStreamTrack;
+    const makeStream = (tracks: MediaStreamTrack[]) =>
+      ({
+        id: `st-${tracks.map((t) => t.id).join("-")}`,
+        getTracks: () => tracks,
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+      }) as unknown as MediaStream;
+
+    const rawAudio = makeTrack("audio", "mic-live");
+    const rawVideo = makeTrack("video", "cam-live");
+    const sharedStream = makeStream([rawAudio, rawVideo]);
+
+    // Case FT815-01 + FT815-07: Shared pending Core Promise, old -> new settlement order!
+    const coreGate: { resolve: (() => void) | null } = { resolve: null };
+    let coreInitCalls = 0;
+    const sharedCorePromise = new Promise<void>((r) => {
+      coreInitCalls += 1;
+      coreGate.resolve = r;
+    });
+    const settlementOrder: string[] = [];
+
+    const mediaCtrl = new CallMediaController({}, { openStream: async () => sharedStream });
+    const fileTransferRef: { current: FileTransferController | null } = { current: null };
+    const clientRef: {
+      current: {
+        name: string;
+        getTransferChannels: () => Map<string, RTCDataChannel>;
+        replaceLocalStreamTracks: () => Promise<void>;
+        updateLocalMediaState: () => void;
+        leave: () => Promise<void>;
+      } | null;
+    } = { current: null };
+
+    const makeClient = (name: string) => ({
+      name,
+      getTransferChannels: vi.fn(() => new Map<string, RTCDataChannel>()),
+      replaceLocalStreamTracks: vi.fn(async () => {}),
+      updateLocalMediaState: vi.fn(),
+      leave: vi.fn(async () => {}),
+    });
+
+    const runAdmission = async (name: string) => {
+      const join = await mediaCtrl.beginJoin({ audioMuted: false, videoMuted: true });
+      const ownedFt = installOwnedFileTransferController(
+        fileTransferRef,
+        new FileTransferController(() => {})
+      );
+      const client = makeClient(name);
+
+      await sharedCorePromise;
+      settlementOrder.push(name);
+
+      if (mediaCtrl.currentEpoch !== join.epoch || mediaCtrl.currentPhase !== "joining") {
+        mediaCtrl.failJoin(join.epoch, join.acquiredInJoin, join.stream);
+        disposeOwnedFileTransferController(fileTransferRef, ownedFt);
+        await client.leave();
+        return { outcome: "stale" as const, ownedFt, client };
+      }
+      if (!mediaCtrl.completeJoin(join.epoch, client)) {
+        mediaCtrl.failJoin(join.epoch, join.acquiredInJoin, join.stream);
+        disposeOwnedFileTransferController(fileTransferRef, ownedFt);
+        await client.leave();
+        return { outcome: "complete_failed" as const, ownedFt, client };
+      }
+      clientRef.current = client;
+      return { outcome: "joined" as const, ownedFt, client };
+    };
+
+    // 1. Old admission starts and awaits shared Core
+    const oldJoinPromise = runAdmission("old");
+    await Promise.resolve();
+    const oldCtrl = fileTransferRef.current;
+    expect(oldCtrl).not.toBeNull();
+    expect(oldCtrl!.isDisposed).toBe(false);
+
+    // 2. Waiting Room Cancel fires synchronously BEFORE delayed server cancelJoin resolves (FT815-07)
+    const delayedServerCancel: { resolve: (() => void) | null } = { resolve: null };
+    const cancelOp = (async () => {
+      const cancelledEpoch = mediaCtrl.cancelPendingJoin();
+      if (cancelledEpoch !== null) {
+        disposeOwnedFileTransferController(fileTransferRef, fileTransferRef.current);
+      }
+      await new Promise<void>((r) => { delayedServerCancel.resolve = r; });
+    })();
+    expect(oldCtrl!.isDisposed).toBe(true);
+    expect(fileTransferRef.current).toBeNull();
+
+    // 3. User re-joins immediately -> creates new FileTransferController & awaits SAME shared Core
+    const newJoinPromise = runAdmission("new");
+    await Promise.resolve();
+    const newCtrl = fileTransferRef.current;
+    expect(newCtrl).not.toBeNull();
+    expect(newCtrl).not.toBe(oldCtrl);
+    expect(newCtrl!.isDisposed).toBe(false);
+
+    // Delayed server cancelJoin response arrives AFTER new join started -> MUST NOT touch new epoch/controller!
+    delayedServerCancel.resolve?.();
+    await cancelOp;
+    expect(mediaCtrl.currentPhase).toBe("joining");
+    expect(fileTransferRef.current).toBe(newCtrl);
+    expect(newCtrl!.isDisposed).toBe(false);
+
+    // 4. Shared Core resolves -> normal old -> new settlement order!
+    coreGate.resolve?.();
+    const [oldRes, newRes] = await Promise.all([oldJoinPromise, newJoinPromise]);
+    expect(coreInitCalls).toBe(1);
+    expect(settlementOrder).toEqual(["old", "new"]);
+    expect(oldRes.outcome).toBe("stale");
+    expect(newRes.outcome).toBe("joined");
+
+    // 5. New admission's FileTransferController MUST stay intact, non-disposed, and reachable!
+    expect(mediaCtrl.currentPhase).toBe("in_call");
+    expect(clientRef.current?.name).toBe("new");
+    expect(fileTransferRef.current).toBe(newCtrl);
+    expect(newCtrl!.isDisposed).toBe(false);
+    expect(oldRes.ownedFt.isDisposed).toBe(true);
+    expect(oldRes.client.leave).toHaveBeenCalledTimes(1);
+    expect(rawAudio.readyState).toBe("live");
+
+    // File selection path reaches getTransferChannels() cleanly
+    const channels = clientRef.current!.getTransferChannels();
+    expect(channels.size).toBe(0);
+    expect(clientRef.current!.getTransferChannels).toHaveBeenCalledTimes(1);
+
+    // FT815-06: Normal leave disposes current owned controller cleanly
+    disposeOwnedFileTransferController(fileTransferRef, fileTransferRef.current);
+    expect(newCtrl!.isDisposed).toBe(true);
+    expect(fileTransferRef.current).toBeNull();
+    mediaCtrl.dispose();
+
+    // Case FT815-03: Waiting Room Cancel WITHOUT re-Join -> old admission MUST NOT resurrect call!
+    const coreGate3: { resolve: (() => void) | null } = { resolve: null };
+    const sharedCore3 = new Promise<void>((r) => { coreGate3.resolve = r; });
+    const ctrl3 = new CallMediaController({}, { openStream: async () => sharedStream });
+    const ftRef3: { current: FileTransferController | null } = { current: null };
+    const join3Promise = (async () => {
+      const j = await ctrl3.beginJoin({ audioMuted: false, videoMuted: true });
+      const owned = installOwnedFileTransferController(ftRef3, new FileTransferController(() => {}));
+      await sharedCore3;
+      if (ctrl3.currentEpoch !== j.epoch || ctrl3.currentPhase !== "joining") {
+        ctrl3.failJoin(j.epoch, j.acquiredInJoin, j.stream);
+        disposeOwnedFileTransferController(ftRef3, owned);
+        return "cancelled";
+      }
+      ctrl3.completeJoin(j.epoch, makeClient("ghost"));
+      return "resurrected";
+    })();
+    await Promise.resolve();
+    const cancelled3 = ctrl3.cancelPendingJoin();
+    expect(cancelled3).not.toBeNull();
+    disposeOwnedFileTransferController(ftRef3, ftRef3.current);
+    coreGate3.resolve?.();
+    expect(await join3Promise).toBe("cancelled");
+    expect(ctrl3.currentPhase).toBe("lobby");
+    expect(ftRef3.current).toBeNull();
+    ctrl3.dispose();
+  });
+
+  it("F815-01 (v0.8.16) [FT815-02, FT815-04..FT815-06]: single join succeeds, old rejection / completeJoin=false never disposes newer controller, and current failure disposes its own controller", () => {
+    const ref: { current: FileTransferController | null } = { current: null };
+
+    // FT815-02 & FT815-06: Single join installs controller and self-cleanup disposes & nulls ref
+    const single = installOwnedFileTransferController(ref, new FileTransferController(() => {}));
+    expect(ref.current).toBe(single);
+    expect(single.isDisposed).toBe(false);
+    expect(disposeOwnedFileTransferController(ref, single)).toBe(true);
+    expect(single.isDisposed).toBe(true);
+    expect(ref.current).toBeNull();
+    // Idempotent repeat cleanup is a safe no-op
+    expect(disposeOwnedFileTransferController(ref, single)).toBe(false);
+
+    // FT815-04 & FT815-05: Older admission's catch / completeJoin=false disposes ONLY old, NEVER new!
+    const oldCtrl = installOwnedFileTransferController(ref, new FileTransferController(() => {}));
+    const newCtrl = installOwnedFileTransferController(ref, new FileTransferController(() => {}));
+    expect(oldCtrl.isDisposed).toBe(true);
+    expect(newCtrl.isDisposed).toBe(false);
+    expect(ref.current).toBe(newCtrl);
+
+    // Stale old cleanup attempts to dispose oldCtrl -> MUST NOT touch newCtrl or clear ref!
+    expect(disposeOwnedFileTransferController(ref, oldCtrl)).toBe(false);
+    expect(ref.current).toBe(newCtrl);
+    expect(newCtrl.isDisposed).toBe(false);
+
+    // Active admission cleanup disposes newCtrl & clears ref cleanly
+    expect(disposeOwnedFileTransferController(ref, newCtrl)).toBe(true);
+    expect(newCtrl.isDisposed).toBe(true);
+    expect(ref.current).toBeNull();
   });
 });

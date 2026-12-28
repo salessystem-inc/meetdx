@@ -164,12 +164,17 @@ import {
   isCameraRecordingEffectToggleBlocked,
   VideoEffectsEngine,
 } from "./media/videoEffects/VideoEffectsEngine";
+import { reconcileMutedConfigureCompletion } from "./media/videoEffects/recordingMuteReconciler";
 import type { CaptureSourceInfo } from "./media/tauriNativeShare";
 import {
   DEFAULT_MAX_HISTORY_ITEMS,
   FileTransferController,
   type FileTransferItem,
 } from "./rtc/fileTransfer";
+import {
+  disposeOwnedFileTransferController,
+  installOwnedFileTransferController,
+} from "./rtc/fileTransferOwnership";
 import { loadCoreRuntime } from "./rtc/coreAdapter";
 import {
   classifyWaitingRoomError,
@@ -1014,9 +1019,8 @@ export const App: React.FC = () => {
     });
   }
 
-  const createFileTransferController = useCallback((myEpoch: number) => {
-    fileTransferRef.current?.dispose();
-    fileTransferRef.current = new FileTransferController(
+  const createFileTransferController = useCallback((myEpoch: number): FileTransferController => {
+    const controller = new FileTransferController(
       (updated) => {
         // Ignore any stale callback belonging to a previous meeting epoch
         if (mediaCtrlRef.current?.currentEpoch !== myEpoch) return;
@@ -1058,6 +1062,7 @@ export const App: React.FC = () => {
           clientRef.current?.getTransferChannelForPeer(peerId) ?? null,
       }
     );
+    return installOwnedFileTransferController(fileTransferRef, controller);
   }, []);
 
   const peerNameMap = useMemo(() => {
@@ -1139,8 +1144,7 @@ export const App: React.FC = () => {
     screenShareCtrlRef.current?.forceStop();
 
     // 4. Dispose file transfers
-    fileTransferRef.current?.dispose();
-    fileTransferRef.current = null;
+    disposeOwnedFileTransferController(fileTransferRef, fileTransferRef.current);
 
     setInCall(false);
     setIsHost(false);
@@ -1900,28 +1904,18 @@ export const App: React.FC = () => {
         const camMutedNow = inCall
           ? Boolean(mediaCtrlRef.current?.isVideoMuted)
           : joinMutedVideoRef.current;
-        if (camMutedNow) {
-          // V812-01 (v0.8.13): Keep shared recording outputVideoTrack alive via pauseForCameraOff()
-          // when camera recording lock is active; NEVER end the shared recording track on mute!
-          if (
-            isEffectActive(videoEffectsSettingsRef.current) &&
-            recCtrlRef.current?.isCameraRecordingLocked &&
-            (engine.processedStream || processed)
-          ) {
-            engine.updatePendingSettingsWhilePaused(
-              videoEffectsSettingsRef.current,
-              customBackgrounds
-            );
-            const keptStream = engine.isPausedForCameraOff
-              ? engine.processedStream
-              : engine.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
-            if (keptStream) {
-              setProcessedCameraStream(keptStream);
-              return;
-            }
-          }
-          engine.stop();
-          setProcessedCameraStream(null);
+        const muteOutcome = reconcileMutedConfigureCompletion({
+          camMutedNow,
+          effectActive: isEffectActive(videoEffectsSettingsRef.current),
+          isCameraRecordingLocked: Boolean(recCtrlRef.current?.isCameraRecordingLocked),
+          engine,
+          configuredStream: processed,
+          latestSettings: videoEffectsSettingsRef.current,
+          customBackgrounds,
+          cameraOffLabel: t("effectsCameraOffFrameLabel"),
+        });
+        if (muteOutcome.handledAsMuted) {
+          setProcessedCameraStream(muteOutcome.keptStream);
           return;
         }
         if (processed) {
@@ -2084,23 +2078,18 @@ export const App: React.FC = () => {
     const camMutedAfterApply = inCall
       ? Boolean(mediaCtrlRef.current?.isVideoMuted)
       : joinMutedVideoRef.current;
-    if (camMutedAfterApply) {
-      if (
-        willBeActive &&
-        recCtrlRef.current?.isCameraRecordingLocked &&
-        (engine.processedStream || processed)
-      ) {
-        engine.updatePendingSettingsWhilePaused(normalized, customBackgroundsRef.current);
-        const keptStream = engine.isPausedForCameraOff
-          ? engine.processedStream
-          : engine.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
-        if (keptStream) {
-          setProcessedCameraStream(keptStream);
-          return;
-        }
-      }
-      engine.stop();
-      setProcessedCameraStream(null);
+    const applyMuteOutcome = reconcileMutedConfigureCompletion({
+      camMutedNow: camMutedAfterApply,
+      effectActive: willBeActive,
+      isCameraRecordingLocked: Boolean(recCtrlRef.current?.isCameraRecordingLocked),
+      engine,
+      configuredStream: processed,
+      latestSettings: normalized,
+      customBackgrounds: customBackgroundsRef.current,
+      cameraOffLabel: t("effectsCameraOffFrameLabel"),
+    });
+    if (applyMuteOutcome.handledAsMuted) {
+      setProcessedCameraStream(applyMuteOutcome.keptStream);
       return;
     }
     if (processed) {
@@ -2361,6 +2350,7 @@ export const App: React.FC = () => {
     let joinEpoch = existingMedia?.epoch ?? 0;
     let camStream = existingMedia?.stream ?? null;
     let acquiredInJoin = existingMedia?.acquiredInJoin ?? false;
+    let ownedFileTransfer: FileTransferController | null = null;
 
     try {
       const hostForcedMuteAudio =
@@ -2507,7 +2497,7 @@ export const App: React.FC = () => {
         }).stream;
       }
 
-      createFileTransferController(joinEpoch);
+      ownedFileTransfer = createFileTransferController(joinEpoch);
 
       const client = new MeetClient({
         apiBaseUrl: apiBaseUrl.trim(),
@@ -2747,10 +2737,10 @@ export const App: React.FC = () => {
             }, 3500);
           },
           onTransferMessage: (peerId, data) => {
-            fileTransferRef.current?.handleIncoming(peerId, data);
+            ownedFileTransfer?.handleIncoming(peerId, data);
           },
           onTransferPeerDisconnected: (peerId, reason) => {
-            fileTransferRef.current?.handlePeerDisconnected(peerId, reason);
+            ownedFileTransfer?.handlePeerDisconnected(peerId, reason);
           },
           onPeerTelemetry: (tm) =>
             setTelemetry((prev) => ({ ...prev, [tm.peerId]: tm })),
@@ -2857,8 +2847,7 @@ export const App: React.FC = () => {
 
       if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
         mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
-        fileTransferRef.current?.dispose();
-        fileTransferRef.current = null;
+        disposeOwnedFileTransferController(fileTransferRef, ownedFileTransfer);
         await client.leave().catch(() => {});
         return;
       }
@@ -2878,8 +2867,7 @@ export const App: React.FC = () => {
 
       if (!mediaCtrl.completeJoin(joinEpoch, client)) {
         mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
-        fileTransferRef.current?.dispose();
-        fileTransferRef.current = null;
+        disposeOwnedFileTransferController(fileTransferRef, ownedFileTransfer);
         await client.leave().catch(() => {});
         return;
       }
@@ -2980,9 +2968,10 @@ export const App: React.FC = () => {
       persistCurrentSettings();
     } catch (e) {
       mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
-      fileTransferRef.current?.dispose();
-      fileTransferRef.current = null;
-      setError(e instanceof Error ? e.message : String(e));
+      disposeOwnedFileTransferController(fileTransferRef, ownedFileTransfer);
+      if (joinEpoch === 0 || mediaCtrl.currentEpoch === joinEpoch) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
@@ -3079,6 +3068,18 @@ export const App: React.FC = () => {
   const handleCancelWaitingRoom = async () => {
     const cur = waitingSession;
     setWaitingSession(null);
+    // F815-01 / FT815-03 & FT815-07 (v0.8.16): Synchronously invalidate any in-flight joining
+    // admission BEFORE awaiting server cancelJoin so a cancelled join cannot resurrect a call
+    // AND a delayed cancelJoin reply can never cancel a newer join epoch!
+    const cancelledJoinEpoch = mediaCtrlRef.current?.cancelPendingJoin() ?? null;
+    if (cancelledJoinEpoch !== null) {
+      disposeOwnedFileTransferController(fileTransferRef, fileTransferRef.current);
+      if (!recCtrlRef.current?.isCameraRecordingLocked) {
+        effectsApplySeqRef.current += 1;
+        effectsEngineRef.current?.stop();
+        setProcessedCameraStream(null);
+      }
+    }
     if (cur && !cur.terminalError) {
       const api = new SignalingClient({ apiBaseUrl: apiBaseUrl.trim() });
       await api
@@ -3668,14 +3669,21 @@ export const App: React.FC = () => {
   const handleFileSelected = async (ev: React.ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
     ev.target.value = "";
-    if (!file || !clientRef.current || !fileTransferRef.current) return;
-    const channels = clientRef.current.getTransferChannels();
+    if (!file) return;
+    const client = clientRef.current;
+    const transferCtrl = fileTransferRef.current;
+    if (!client || !transferCtrl || transferCtrl.isDisposed) {
+      console.warn("[MeetDX] File transfer is unavailable: client or transfer controller is not ready.");
+      setError(t("fileTransferUnavailable"));
+      return;
+    }
+    const channels = client.getTransferChannels();
     if (channels.size === 0) {
       setError(t("noConnectedPeersForFile"));
       return;
     }
     try {
-      await fileTransferRef.current.sendFileToPeers(file, channels);
+      await transferCtrl.sendFileToPeers(file, channels);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

@@ -1774,6 +1774,10 @@ export class FileTransferController {
     this.sendQueuesByPeer.delete(peerId);
   }
 
+  public get isDisposed(): boolean {
+    return this.disposed;
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

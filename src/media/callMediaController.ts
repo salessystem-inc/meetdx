@@ -905,6 +905,23 @@ export class CallMediaController {
     return true;
   }
 
+  /**
+   * F815-01 / FT815-03 (v0.8.16): Synchronously invalidates an in-flight `joining` epoch
+   * (e.g. Waiting Room Cancel pressed after admission started awaiting Core/media) WITHOUT
+   * stopping a live lobby preview stream. Delayed server cancel responses cannot affect
+   * any later epoch started after this synchronous invalidation (FT815-07).
+   */
+  public cancelPendingJoin(): number | null {
+    if (this.getPhase() !== "joining") return null;
+    const cancelledEpoch = this.callEpoch;
+    this.callEpoch += 1;
+    this.activeClient = null;
+    this.epochMediaAbort?.abort();
+    this.epochMediaAbort = null;
+    this.setPhase("lobby");
+    return cancelledEpoch;
+  }
+
   public failJoin(
     epoch: number,
     acquiredInJoin: boolean,
