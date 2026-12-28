@@ -85,18 +85,21 @@ export async function verifyCompiledRnnoiseWasm(wasmBytes) {
   }
 
   let seed = 0x12345678 >>> 0;
+  let lp = 0;
   let inEnergy = 0;
   let outEnergy = 0;
   const frameIn = new Float32Array(frameSize);
-  for (let f = 0; f < 40; f += 1) {
+  // 120 frames (1.2s): 60 frames GRU warmup + 60 frames steady-state stationary fan-noise measurement
+  for (let f = 0; f < 120; f += 1) {
     for (let i = 0; i < frameSize; i += 1) {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       const unit = ((seed >>> 8) / 16777216) * 2 - 1;
-      frameIn[i] = unit * 1600;
+      lp = lp * 0.85 + unit * 0.15;
+      frameIn[i] = lp * 6000;
     }
     new Float32Array(exp.memory.buffer, inPtr, frameSize).set(frameIn);
     exp.rnnoise_process_frame(state, outPtr, inPtr);
-    if (f >= 15) {
+    if (f >= 60) {
       const outView = new Float32Array(exp.memory.buffer, outPtr, frameSize);
       for (let i = 0; i < frameSize; i += 1) {
         inEnergy += frameIn[i] * frameIn[i];

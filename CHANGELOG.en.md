@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.6 (2026-12-28)
+- **Align RNNoise smoke-test fixture to stationary fan/HVAC broadband noise with 600 ms GRU warmup (`crates/meetdx-rnnoise-wasm/src/lib.rs`, `scripts/build-rnnoise-wasm.mjs`, `e2e/meeting.spec.ts`)**: Kept the strict `>= 6.0 dB` threshold unchanged while replacing the short 150 ms uniform white-noise test (5.81 dB due to short warmup and high-band energy) with 120 frames (600 ms warmup + 600 ms measured) of deterministic 1-pole low-pass stationary fan noise (~1.35 kHz roll-off, ~-30 dBFS RMS).
+
 ## v0.8.5 (2026-12-28)
 - **Fix Rust 1.101 `suspicious_runtime_symbol_definitions` clippy error & trim WASM deps (`crates/meetdx-rnnoise-wasm`, `mdxa-rnnoise-processor.js`, `build-rnnoise-wasm.mjs`, `meeting.spec.ts`)**: Renamed exported FFI allocator symbols from `malloc`/`free` to `rnnoise_alloc`/`rnnoise_free`, disabled unused CLI default features on `nnnoiseless = { version = "0.5.2", default-features = false }`, and freed WASM buffers/state on Worklet `dispose`.
 

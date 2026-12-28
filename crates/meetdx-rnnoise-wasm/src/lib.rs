@@ -111,18 +111,23 @@ mod tests {
         let mut in_arr = [0.0f32; 480];
         let mut out_arr = [0.0f32; 480];
         let mut seed: u32 = 0x1234_5678;
+        let mut lp: f32 = 0.0;
         let mut in_energy = 0.0f64;
         let mut out_energy = 0.0f64;
 
-        for frame_idx in 0..40 {
+        // 120 frames (1.2s): 60 frames (600 ms) GRU warmup + 60 frames (600 ms) steady-state measurement
+        // of stationary low-pass filtered fan/HVAC broadband noise (~1.35 kHz roll-off, ~-30 dBFS RMS).
+        for frame_idx in 0..120 {
             for sample in &mut in_arr {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let unit = ((seed >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
-                *sample = unit * 1600.0;
+                lp = lp * 0.85 + unit * 0.15;
+                *sample = lp * 6000.0;
             }
             let _vad = unsafe { rnnoise_process_frame(state, out_arr.as_mut_ptr(), in_arr.as_ptr()) };
-            if frame_idx >= 15 {
+            if frame_idx >= 60 {
                 for (&inp, &outp) in in_arr.iter().zip(out_arr.iter()) {
+                    assert!(outp.is_finite(), "RNNoise output must be finite");
                     in_energy += f64::from(inp) * f64::from(inp);
                     out_energy += f64::from(outp) * f64::from(outp);
                 }

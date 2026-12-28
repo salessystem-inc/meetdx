@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.6 (2026-12-28)
+- **RNNoise 定常ノイズ減衰スモークテストの入力フィクスチャをファン／空調系定常帯域ノイズ＋十分な GRU ウォームアップへ統一 (`crates/meetdx-rnnoise-wasm/src/lib.rs`, `scripts/build-rnnoise-wasm.mjs`, `e2e/meeting.spec.ts`)**: `>= 6.0 dB` の合格基準は下げずに、短時間（150 ms ウォームアップ）かつ 12–24 kHz 帯域の多い均一白色雑音（実測 5.81 dB）から、600 ms ウォームアップ＋600 ms 計測の 1 次ローパス定常ファンノイズ（約 1.35 kHz ロールオフ、約 -30 dBFS RMS、80 Hz〜16 kHz にエネルギー集中）へ統一。
+
 ## v0.8.5 (2026-12-28)
 - **Rust `meetdx-rnnoise-wasm` の Clippy 警告解消＆軽量化 (`crates/meetdx-rnnoise-wasm/src/lib.rs`, `crates/meetdx-rnnoise-wasm/Cargo.toml`, `public/worklets/mdxa-rnnoise-processor.js`, `scripts/build-rnnoise-wasm.mjs`, `e2e/meeting.spec.ts`)**:
   - エクスポートするアロケータ関数を `malloc` / `free` から `rnnoise_alloc` / `rnnoise_free` へ改名し、Rust 1.101 の `suspicious_runtime_symbol_definitions` エラーおよびネイティブ `cargo test` での libc `malloc`/`free` シンボル衝突を解消。
