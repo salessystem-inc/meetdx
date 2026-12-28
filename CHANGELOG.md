@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.11 (2026-12-28)
+- **TypeScript 型エラー 1 件を修正 (`src/media/callMediaController.test.ts`)**: `V89-01` 回帰テストの `applyModerationPolicy()` 引数キーを `{ selfUnmuteAllowed: true, cameraAllowed: false }` へ修正（`TS2353` 解消）。
+
 ## v0.8.10 (2026-12-28)
 **v0.8.10 Review Remediation (V89-01 / V87-02)** — v0.8.9 徹底レビューで指摘された **P2 全 2 件** を修正し、前回修正済みの 3 件（V88-01・V88-02・A88-01）の回帰テストを強化しました。
 

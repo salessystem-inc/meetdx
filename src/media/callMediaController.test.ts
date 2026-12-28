@@ -1995,7 +1995,7 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     expect(ctrl2.isVideoMuted).toBe(false);
     expect(v2.enabled).toBe(true);
     // Host camera block overrides ON immediately and blocks re-enabling!
-    ctrl2.applyModerationPolicy({ canSelfUnmute: true, canCamera: false });
+    ctrl2.applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: false });
     expect(ctrl2.isVideoMuted).toBe(true);
     expect(v2.enabled).toBe(false);
     ctrl2.setVideoMuted(false);

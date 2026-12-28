@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
-test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
+test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.11)", () => {
   test("preflight passes, production Rust WASM loads, 2 browsers connect via WebRTC P2P, exchange chat & verified file ACK, and host kick ends all original MediaStreamTracks", async ({
     browser,
     request,
@@ -137,7 +137,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       );
 
       // 7. P2P File transfer with SHA-256 verification ACK back to sender
-      const sampleBytes = Buffer.from("MeetDX v0.8.10 verified file payload\n".repeat(200));
+      const sampleBytes = Buffer.from("MeetDX v0.8.11 verified file payload\n".repeat(200));
       await hostPage.getByTestId("file-upload-input").setInputFiles({
         name: "e2e-check.txt",
         mimeType: "text/plain",
@@ -265,7 +265,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await peerCCtx.close();
     }
   });
-  test("P1-01 / CI (v0.8.10): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
+  test("P1-01 / CI (v0.8.11): leaving or being kicked while screen-share permission is pending or recording stop stalls releases all tracks and never leaks into next meeting", async ({
     browser,
   }) => {
     const hostCtx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -409,7 +409,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await guestCtx.close();
     }
   });
-  test("CI-02 (v0.8.10): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
+  test("CI-02 (v0.8.11): Web recording produces a real non-empty WebM file that decodes and plays back with valid video dimensions", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -548,7 +548,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctx.close();
     }
   });
-  test("CI-01 & CI-03 (v0.8.10): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
+  test("CI-01 & CI-03 (v0.8.11): user rechecks pending recording salvage via UI button AND re-downloads/releases retained Web recording", async ({
     browser,
   }) => {
     // --- Part A: Web recording retains Blob URL for re-download and explicit release ---
@@ -732,7 +732,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await tauriCtx.close();
     }
   });
-  test("v0.8.10 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
+  test("v0.8.11 Real coturn E2E: enforces Closed Intranet Forced TURN Relay (iceTransportPolicy=relay, zero external STUN, verified turn-relay route)", async ({
     browser,
     request,
   }) => {
@@ -890,7 +890,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       });
     }
   });
-  test("v0.8.10 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
+  test("v0.8.11 Real coturn E2E (2/2): short TTL=60s automatically refreshes TURN credentials once (~45s, zero spam) and late-joining guest connects via turn-relay", async ({
     browser,
     request,
   }) => {
@@ -1026,7 +1026,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       });
     }
   });
-  test("v0.8.10 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
+  test("v0.8.11 Real coturn E2E (3/3): killing and restarting coturn automatically recovers existing Forced-TURN peer connection without rejoining", async ({
     browser,
     request,
   }) => {
@@ -1202,7 +1202,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       });
     }
   });
-  test("v0.8.10 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
+  test("v0.8.11 Video Effects E2E: offline bundled MediaPipe AI + custom background In-Use delete protection + remote pixel verification with external internet blocked", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1385,7 +1385,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctx2.close();
     }
   });
-  test("v0.8.10 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
+  test("v0.8.11 Fail-Closed Privacy E2E: injected MediaPipe model load failure pauses raw camera video with dark privacy frame on remote peer while chat stays live", async ({
     browser,
   }) => {
     test.setTimeout(90_000);
@@ -1462,7 +1462,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctx2.close();
     }
   });
-  test("v0.8.10 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
+  test("v0.8.11 Real MediaRecorder + Camera OFF/ON Frame Recovery E2E: verifies remote pixels change to dark Camera-Off frame and genuinely resume processed background on camera ON while recording valid WebM", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1590,7 +1590,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
         expect(s.avgB).toBeGreaterThan(95);
       }).toPass({ timeout: 15_000 });
 
-      // 4. P2-01 & P2-03 (v0.8.10): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
+      // 4. P2-01 & P2-03 (v0.8.11): Toggle camera OFF during active recording -> Guest MUST receive dark "Camera Off" frame!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
       await expect(async () => {
@@ -1599,7 +1599,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
         expect(s.avgR).toBeLessThan(75);
       }).toPass({ timeout: 15_000 });
 
-      // 4b. P2-03 (v0.8.10): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
+      // 4b. P2-03 (v0.8.11): WHILE camera is OFF during recording, switch background from Magenta -> Blue Gradient!
       await hostPage.getByTestId("call-camera-menu-btn").click();
       await hostPage.getByTestId("call-menu-effects-btn").click();
       await expect(hostPage.getByTestId("video-effects-modal")).toBeVisible();
@@ -1608,7 +1608,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await expect(hostPage.getByTestId("video-effects-modal")).toHaveCount(0);
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
 
-      // 5. P2-03 (v0.8.10): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
+      // 5. P2-03 (v0.8.11): Toggle camera BACK ON -> render loop MUST resume on the SAME recording track
       //    with the NEW Blue Gradient background (dominant Blue channel over Red)!
       await hostPage.getByTestId("call-video-toggle-btn").click();
       await expect(hostPage.locator(".status-chip.rec")).toBeVisible();
@@ -1660,7 +1660,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctx2.close();
     }
   });
-  test("v0.8.10 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
+  test("v0.8.11 Meeting Control E2E (1/2): 3-browser Waiting Room isolation, Co-host admission, Mute All, Ask Unmute, Chat restriction, Move to Waiting Room, Host Transfer & End Meeting for All", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -1759,7 +1759,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
     }
   });
 
-  test("v0.8.10 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
+  test("v0.8.11 Meeting Control E2E (2/2): Host camera restriction halts Guest video (no raw leak) and lifting restriction never auto-enables camera", async ({
     browser,
   }) => {
     test.setTimeout(120_000);
@@ -1852,7 +1852,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.8.10 Real coturn Forced-TURN + Meeting Control E2E: Waiting Room admission, P2-02 Mute All self-unmute persistence & Host Transfer over forced TURN relay", async ({
+  test("v0.8.11 Real coturn Forced-TURN + Meeting Control E2E: Waiting Room admission, P2-02 Mute All self-unmute persistence & Host Transfer over forced TURN relay", async ({
     browser,
     request,
   }) => {
@@ -1959,7 +1959,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       }).catch(() => {});
     }
   });
-  test("v0.8.10 P2-04 & P2-05 E2E: Waiting Room recovers automatically from dropped redeem_admission HTTP response (zero duplicate peers), New Host copies recovery code & reclaims Host after page reload, and demoted former Host rejoins as participant", async ({
+  test("v0.8.11 P2-04 & P2-05 E2E: Waiting Room recovers automatically from dropped redeem_admission HTTP response (zero duplicate peers), New Host copies recovery code & reclaims Host after page reload, and demoted former Host rejoins as participant", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2054,7 +2054,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.8.10 Collaboration E2E (1/2): Whiteboard sync across 2 browsers, per-user Undo/Redo, Clear All, Pin & Presenter mode, and Full Meeting Composite Recording with active-recorders banner", async ({
+  test("v0.8.11 Collaboration E2E (1/2): Whiteboard sync across 2 browsers, per-user Undo/Redo, Clear All, Pin & Presenter mode, and Full Meeting Composite Recording with active-recorders banner", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2171,7 +2171,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
     }
   });
 
-  test("v0.8.10 P2-01 E2E (2/2): Host Recovery Code rejoin recovers automatically from dropped request_join HTTP response using stable idempotency key (zero duplicate hosts)", async ({
+  test("v0.8.11 P2-01 E2E (2/2): Host Recovery Code rejoin recovers automatically from dropped request_join HTTP response using stable idempotency key (zero duplicate hosts)", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2254,7 +2254,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.8.10 P1-02 E2E (3/3): Host recording revocation automatically stops Guest recording & saves file, and server 403 blocks restricted recording start", async ({
+  test("v0.8.11 P1-02 E2E (3/3): Host recording revocation automatically stops Guest recording & saves file, and server 403 blocks restricted recording start", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2307,7 +2307,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctxGuest.close();
     }
   });
-  test("v0.8.10 P1-01 & P1-02 Real PHP Server E2E: Co-host server-authorized Clear All succeeds, revoked Co-host receives 403 & cannot mutate board, and foreign screen-share authorization is rejected with 403", async ({
+  test("v0.8.11 P1-01 & P1-02 Real PHP Server E2E: Co-host server-authorized Clear All succeeds, revoked Co-host receives 403 & cannot mutate board, and foreign screen-share authorization is rejected with 403", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -2472,7 +2472,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await ctxGuest.close();
     }
   });
-  test("E80-01/05 (v0.8.10): zero-CDN cold start bundles verified face_landmarker.task, selfie_segmenter.tflite & live rnnoise.wasm (>=6 dB real browser WASM denoise) and renders Video/Audio settings", async ({
+  test("E80-01/05 (v0.8.11): zero-CDN cold start bundles verified face_landmarker.task, selfie_segmenter.tflite & live rnnoise.wasm (>=6 dB real browser WASM denoise) and renders Video/Audio settings", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({ permissions: ["camera", "microphone"] });
@@ -2498,7 +2498,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
       await page.goto("/");
       await expect(page.getByTestId("lobby-screen")).toHaveAttribute("data-core-wasm", "true", { timeout: 15_000 });
 
-      // 1. Verify ALL v0.8.10 local on-device assets are served with valid headers & live browser RNNoise WASM denoise >= 6 dB!
+      // 1. Verify ALL v0.8.11 local on-device assets are served with valid headers & live browser RNNoise WASM denoise >= 6 dB!
       const assetCheck = await page.evaluate(async () => {
         const fetchBytes = async (path: string) => {
           const res = await fetch(path, { cache: "no-store" });
@@ -2656,7 +2656,7 @@ test.describe("MeetDX 2-Client Real WebRTC Meeting E2E (v0.8.10)", () => {
     }
   });
 
-  test("E80-02/03/06 (v0.8.10): 2-browser WebRTC applies video low-light enhancement live to remote peer and locks audio mode toggle during active camera recording", async ({
+  test("E80-02/03/06 (v0.8.11): 2-browser WebRTC applies video low-light enhancement live to remote peer and locks audio mode toggle during active camera recording", async ({
     browser,
   }) => {
     test.setTimeout(90_000);

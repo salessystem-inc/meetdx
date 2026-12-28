@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.11 (2026-12-28)
+- **Fix TypeScript test argument typo (`src/media/callMediaController.test.ts`)**: Corrected `applyModerationPolicy({ selfUnmuteAllowed: true, cameraAllowed: false })` keys in the `V89-01` regression test (resolving `TS2353`).
+
 ## v0.8.10 (2026-12-28)
 **v0.8.10 Review Remediation (V89-01 / V87-02)** — Resolved both P2 findings from the v0.8.9 review: unified lobby camera ON/OFF synchronization into `CallMediaController` & `VideoEffectsEngine` across all join awaits and `completeJoin` (preserving host restrictions while allowing OFF->ON), upgraded `computeFrameMotionScore()` with background sensor-noise-floor calibration and a 2-frame motion cooldown to eliminate low-contrast Δ12 background exposure while keeping static-scene skip savings, and added 3 Vitest regression tests (521 representative-OS tests total).
 
