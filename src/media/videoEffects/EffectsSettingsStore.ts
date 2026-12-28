@@ -21,6 +21,8 @@ export interface LoadEffectsSettingsResult {
   corrupted: boolean;
   futureVersionDetected?: boolean;
   migratedFromVersion?: number;
+  rawPayload?: unknown;
+  source?: "desktop_or_main" | "local_storage" | "default";
   error?: string;
 }
 
@@ -152,6 +154,8 @@ export function loadVideoEffectsSettings(desktopSettingsPayload?: unknown): Load
         settings: createDefaultVideoEffectsSettings(),
         corrupted: true,
         futureVersionDetected: true,
+        rawPayload: desktopSettingsPayload,
+        source: "desktop_or_main",
         error: "Stored video effects settings use a newer unsupported schema version.",
       };
     }
@@ -182,6 +186,8 @@ export function loadVideoEffectsSettings(desktopSettingsPayload?: unknown): Load
         settings: createDefaultVideoEffectsSettings(),
         corrupted: true,
         futureVersionDetected: true,
+        rawPayload: decoded,
+        source: "local_storage",
         error: "Stored video effects settings use a newer unsupported schema version.",
       };
     }

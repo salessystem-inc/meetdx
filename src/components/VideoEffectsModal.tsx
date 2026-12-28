@@ -132,6 +132,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const [applying, setApplying] = useState(false);
   const [localError, setLocalError] = useState("");
   const [previewFaceStatus, setPreviewFaceStatus] = useState<string | null>(null);
+  const [previewTelemetry, setPreviewTelemetry] = useState<VideoEffectsTelemetry | null>(null);
   const [previewStream, setPreviewStream] = useState<MediaStream | null>(null);
   const [micTestSnap, setMicTestSnap] = useState<PreCallMicTestSnapshot>({
     phase: "idle",
@@ -166,6 +167,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setSelectedBgIds([]);
       setLocalError("");
       setPreviewFaceStatus(null);
+      setPreviewTelemetry(null);
       return;
     }
     if (!wasOpenRef.current) {
@@ -179,6 +181,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setSelectedBgIds([]);
       setLocalError("");
       setPreviewFaceStatus(null);
+      setPreviewTelemetry(null);
     }
   }, [open, initialTab, appliedSettings, effectiveAppliedAudio]);
 
@@ -217,21 +220,30 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
     const myPreviewSeq = ++previewSeqRef.current;
     if (!previewEngineRef.current) {
-      previewEngineRef.current = new VideoEffectsEngine({
+      // V87-01 (v0.8.8): Guard callbacks by CURRENT engine instance (`previewEngineRef.current === created`),
+      // NEVER by initial `myPreviewSeq`, so slider updates keep delivering runtime errors & live telemetry!
+      const created = new VideoEffectsEngine({
         isPreview: true,
         callbacks: {
           onFailure: (info) => {
-            if (previewSeqRef.current === myPreviewSeq) {
+            if (previewEngineRef.current === created) {
               setLocalError(info.message);
             }
           },
           onOptionalStageDegraded: (info) => {
-            if (previewSeqRef.current === myPreviewSeq && info.stage === "face_tracker") {
+            if (previewEngineRef.current === created && info.stage === "face_tracker") {
               setPreviewFaceStatus(info.reason);
+            }
+          },
+          onTelemetry: (tm) => {
+            if (previewEngineRef.current === created) {
+              setPreviewTelemetry(tm);
+              setPreviewFaceStatus(tm.lastFaceError ?? null);
             }
           },
         },
       });
+      previewEngineRef.current = created;
     }
     const engine = previewEngineRef.current;
     engine.setCustomBackgrounds(customBackgrounds);
@@ -437,7 +449,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     setLocalError("");
     setApplying(true);
     try {
-      await onApply(draft);
+      // V83-02 (v0.8.8): Only invoke video onApply when video draft actually changed
+      // so audio-only Apply NEVER overwrites untouched future-schema video settings!
+      if (hasUnsavedVideo) {
+        await onApply(draft);
+      }
       if (onApplyAudio && hasUnsavedAudio) {
         await onApplyAudio(draftAudio);
       }
@@ -545,6 +561,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                   <span>{t("effectsPreviewUnavailable")}</span>
                 </div>
               )}
+              {compareOriginal && anyEnhancementOn && !cameraOff && (
+                <div className="effects-eyedropper-banner" data-testid="effects-compare-banner">
+                  <span>{t("effectsCompareOverlayBanner")}</span>
+                </div>
+              )}
               {eyedropperActive && (
                 <div className="effects-eyedropper-banner">
                   <PipetteIcon size={14} />
@@ -569,7 +590,21 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                 <span className={`effects-status-dot${isEffectActive(draft) ? " is-on" : ""}`} />
                 <strong>{isEffectActive(draft) ? t("effectsStatusActive") : t("effectsStatusOff")}</strong>
               </div>
-              {effectsTelemetry?.degradedReason && (
+              {needsAppearanceEnhancement(draft) && (
+                <div className="effects-hint-text" data-testid="effects-appearance-runtime-status">
+                  {previewFaceStatus
+                    ? t("effectsAppearanceStatusFailed")
+                    : previewTelemetry?.appearanceStatus === "active"
+                      ? t("effectsAppearanceStatusActive", {
+                          count: previewTelemetry.faceDetectedCount ?? 1,
+                          strength: draft.appearance.strength,
+                        })
+                      : previewTelemetry?.appearanceStatus === "no_face"
+                        ? t("effectsAppearanceStatusNoFace")
+                        : t("effectsAppearanceStatusInit")}
+                </div>
+              )}
+              {(previewTelemetry?.degradedReason || effectsTelemetry?.degradedReason) && (
                 <div className="effects-hint-text" data-testid="effects-degraded-status">
                   {t("effectsDegradedNotice")}
                 </div>
@@ -1028,6 +1063,14 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
                       <p className="effects-hint-text">{t("effectsBlurPrivacyDisclaimer")}</p>
                       <p className="effects-hint-text">{t("effectsFailClosedKeepAudio")}</p>
+                      {(previewTelemetry || effectsTelemetry) && (
+                        <details className="v08-diagnostics" data-testid="effects-diagnostics-panel">
+                          <summary className="effects-hint-text">{t("effectsDiagnosticsLabel")}</summary>
+                          <pre className="effects-hint-text" style={{ whiteSpace: "pre-wrap", fontSize: "11px" }}>
+                            {JSON.stringify(previewTelemetry ?? effectsTelemetry, null, 2)}
+                          </pre>
+                        </details>
+                      )}
                     </div>
                   )}
                 </div>

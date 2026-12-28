@@ -24,7 +24,7 @@ import {
 } from "./types";
 import { FaceTracker } from "./FaceTracker";
 import { compositeVideoFrameRgba, decontaminateEdgeForegroundRgba, downsampleRgbaAreaAverage, refineMaskJointBilateralFloat } from "./VideoCompositor";
-import { computeAspectPreservingDimensions } from "./VideoEffectsEngine";
+import { computeAspectPreservingDimensions, computeFrameMotionScore, VideoEffectsEngine } from "./VideoEffectsEngine";
 
 describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2, MediaComposer)", () => {
   it("V-01: downsampleRgbaAreaAverage averages 2x2 blocks instead of nearest-neighbor aliasing", () => {
@@ -577,5 +577,217 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     );
     expect(html).toContain('data-testid="effects-recording-lock-banner"');
     expect(html).toContain("カメラ録画中は音声ノイズ除去モードを切り替えられません");
+  });
+  it("V87-02 (v0.8.8): moving silhouette in performance mode (frameSkip=2) triggers fresh inference & asymmetric decay leaves ZERO raw-like background pixels", async () => {
+    const w = 64;
+    const h = 36;
+    let personCenterX = 20;
+    let segCalls = 0;
+
+    // Build moving silhouette RGBA (checkerboard bg + orange person) and exact ground-truth confidence for current personCenterX
+    const renderFrame = (cx: number): Uint8ClampedArray => {
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const p = (y * w + x) * 4;
+          const inPerson = x >= cx - 8 && x <= cx + 8 && y >= 8 && y <= 32;
+          if (inPerson) {
+            rgba[p] = 210; rgba[p + 1] = 100; rgba[p + 2] = 45;
+          } else {
+            const chk = ((x + y) % 2 === 0) ? 245 : 15;
+            rgba[p] = chk; rgba[p + 1] = chk; rgba[p + 2] = chk;
+          }
+          rgba[p + 3] = 255;
+        }
+      }
+      return rgba;
+    };
+
+    let prevFloat: Float32Array | null = null;
+    const engine = new VideoEffectsEngine({
+      segmenterBackend: {
+        name: "mock-moving-person",
+        init: async () => {},
+        segment: (_rgba, mw, mh, opts) => {
+          segCalls += 1;
+          const conf = new Float32Array(mw * mh);
+          for (let y = 0; y < mh; y += 1) {
+            const oy = (y + 0.5) * (h / mh);
+            for (let x = 0; x < mw; x += 1) {
+              const ox = (x + 0.5) * (w / mw);
+              conf[y * mw + x] = ox >= personCenterX - 8 && ox <= personCenterX + 8 && oy >= 8 && oy <= 32 ? 0.99 : 0.0;
+            }
+          }
+          const res = refineConfidenceMaskToUint8({
+            confidence: conf,
+            srcW: mw,
+            srcH: mh,
+            dstW: mw,
+            dstH: mh,
+            prevMask: prevFloat,
+            temporalAlpha: opts?.temporalAlpha ?? 0.38,
+            frameDeltaMs: opts?.frameDeltaMs ?? 50,
+          });
+          prevFloat = res.nextPrev;
+          return res.mask;
+        },
+        dispose: () => {},
+      },
+    });
+
+    const settings = {
+      ...createDefaultVideoEffectsSettings(),
+      effect: "blur" as const,
+      blurPreset: "strong" as const,
+      blurIntensity: 85,
+      quality: "performance" as const, // frameSkip=2
+    };
+    await engine.configure(null, settings);
+
+    // Frame 0: person at x=20
+    const raw0 = renderFrame(20);
+    await engine.processSingleRgbaFrame(raw0, w, h);
+    expect(segCalls).toBe(1);
+
+    // Frame 1 (odd frame where frameSkip=2 WOULD skip!): person moved right to x=36!
+    personCenterX = 36;
+    const raw1 = renderFrame(36);
+    expect(computeFrameMotionScore(raw1, raw0, w, h)).toBeGreaterThan(0.012);
+    const out1 = await engine.processSingleRgbaFrame(raw1, w, h);
+    // Motion MUST force fresh inference on frame 1!
+    expect(segCalls).toBe(2);
+
+    // Count exposed raw-like checkerboard background pixels where the person USED to be (x in 12..26, y in 10..30)
+    let rawExposed = 0;
+    for (let y = 10; y <= 30; y += 1) {
+      for (let x = 12; x <= 26; x += 1) {
+        const p = (y * w + x) * 4;
+        const diff = (Math.abs(out1[p] - raw1[p]) + Math.abs(out1[p + 1] - raw1[p + 1]) + Math.abs(out1[p + 2] - raw1[p + 2])) / 3;
+        if (diff <= 2) rawExposed += 1;
+      }
+    }
+    expect(rawExposed).toBe(0);
+    engine.dispose();
+  });
+
+  it("V87-01 & Appearance Quality (v0.8.8): face-size-adaptive smoothing increases monotonically 0 -> 30 -> 60 -> 100 across 360p & 720p while protecting eyebrows/eyes/lips", () => {
+    const measureAtRes = (w: number, h: number) => {
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const p = (y * w + x) * 4;
+          const blemish = ((x % 2 === 0) !== (y % 2 === 0)) ? 14 : -14;
+          rgba[p] = 190 + blemish;
+          rgba[p + 1] = 148 + blemish;
+          rgba[p + 2] = 122 + blemish;
+          rgba[p + 3] = 255;
+        }
+      }
+      const face = {
+        bbox: { x: 0.25, y: 0.15, width: 0.5, height: 0.7 },
+        center: { x: 0.5, y: 0.5 },
+        confidence: 0.95,
+        leftEyebrowPolygon: [
+          { x: 0.34, y: 0.26 }, { x: 0.45, y: 0.26 }, { x: 0.45, y: 0.32 }, { x: 0.34, y: 0.32 },
+        ],
+        leftEyePolygon: [
+          { x: 0.35, y: 0.36 }, { x: 0.45, y: 0.36 }, { x: 0.45, y: 0.42 }, { x: 0.35, y: 0.42 },
+        ],
+      };
+      const meanDelta = (strength: number) => {
+        const res = applyAppearanceEnhancementRgba({ rgba, width: w, height: h, strength, faces: [face] });
+        if (strength === 0) expect(res).toBe(rgba);
+        // Eyebrow pixel (0.39, 0.29) & Eye pixel (0.40, 0.39) MUST remain strictly untouched!
+        const browP = (Math.floor(0.29 * h) * w + Math.floor(0.39 * w)) * 4;
+        const eyeP = (Math.floor(0.39 * h) * w + Math.floor(0.40 * w)) * 4;
+        expect(res[browP]).toBe(rgba[browP]);
+        expect(res[eyeP]).toBe(rgba[eyeP]);
+
+        // Measure mean absolute smoothing change on cheek region (0.55..0.68, 0.52..0.66)
+        let sum = 0;
+        let cnt = 0;
+        for (let y = Math.floor(0.52 * h); y < Math.floor(0.66 * h); y += 1) {
+          for (let x = Math.floor(0.55 * w); x < Math.floor(0.68 * w); x += 1) {
+            const p = (y * w + x) * 4;
+            sum += (Math.abs(res[p] - rgba[p]) + Math.abs(res[p + 1] - rgba[p + 1]) + Math.abs(res[p + 2] - rgba[p + 2])) / 3;
+            cnt += 1;
+          }
+        }
+        return sum / Math.max(1, cnt);
+      };
+      return { d0: meanDelta(0), d30: meanDelta(30), d60: meanDelta(60), d100: meanDelta(100) };
+    };
+
+    const r360 = measureAtRes(160, 90);
+    const r720 = measureAtRes(320, 180);
+    expect(r360.d0).toBe(0);
+    expect(r360.d30).toBeGreaterThan(2.5);
+    expect(r360.d60).toBeGreaterThan(r360.d30);
+    expect(r360.d100).toBeGreaterThan(r360.d60);
+    expect(r720.d30).toBeGreaterThan(2.5);
+    expect(r720.d100).toBeGreaterThan(r720.d30);
+  });
+
+  it("V83-02 (v0.8.8): loadVideoEffectsSettings returns rawPayload & source='local_storage' for local-only future schema", () => {
+    const origLS = globalThis.localStorage;
+    const futureObj = { schemaVersion: 99, effect: "virtual_background", futureField: { rev: 99 } };
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => (k === "meetdx_video_effects_v1" ? JSON.stringify(futureObj) : null),
+        setItem: () => {},
+      },
+    });
+    try {
+      const res = loadVideoEffectsSettings(undefined);
+      expect(res.futureVersionDetected).toBe(true);
+      expect(res.source).toBe("local_storage");
+      expect(res.rawPayload).toEqual(futureObj);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origLS });
+    }
+  });
+
+  it("V87-01 (v0.8.8): VideoEffectsModal renders distinct appearance runtime status & developer diagnostics panel cleanly", () => {
+    const activeSettings = {
+      ...createDefaultVideoEffectsSettings(),
+      appearance: { enabled: true, strength: 60 },
+    };
+    const html = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        rawCameraStream: null,
+        cameraOff: false,
+        appliedSettings: activeSettings,
+        effectsTelemetry: {
+          phase: "active",
+          detectionMode: "ai",
+          effect: "none",
+          effectiveFps: 24,
+          avgInferenceMs: 5,
+          avgCompositeMs: 4,
+          maskWidth: 192,
+          maskHeight: 108,
+          frameSkip: 1,
+          droppedFrames: 0,
+          maskSourceAgeMs: 12,
+          captureToPublishMs: 9,
+          faceDetectedCount: 1,
+          appearanceStatus: "active",
+          appearanceAppliedFrames: 12,
+          backend: "canvas2d",
+        },
+        customBackgrounds: [],
+        initialTab: "video",
+        t: (key, params) => translate("ja", key, params),
+        onClose: () => {},
+        onApply: () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    expect(html).toContain('data-testid="effects-appearance-runtime-status"');
   });
 });

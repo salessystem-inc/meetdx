@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.8.7). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.8.8). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -671,6 +671,7 @@ jobs:
             "meetdx-web/models/mediapipe/NOTICE.txt" \
             "meetdx-web/models/mediapipe/MODEL_INTEGRITY.json" \
             "meetdx-web/models/audio/rnnoise.wasm" \
+            "meetdx-web/models/audio/LICENSE.txt" \
             "meetdx-web/models/audio/NOTICE.txt" \
             "meetdx-web/models/audio/AUDIO_INTEGRITY.json"; do
             echo "$LIST" | grep -Fxq "$req" || { echo "::error::Missing required Web FTP entry: $req"; exit 1; }

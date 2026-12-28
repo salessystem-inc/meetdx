@@ -238,16 +238,25 @@ export function refineConfidenceMaskToUint8(params: {
       let finalP = shaped;
       if (usePrev && prevMask) {
         const prev = prevMask[idx];
-        const motion = Math.abs(shaped - prev);
-        // Stronger smoothing on tiny flicker (<0.08), unthrottled crisp response on real motion (>0.25)
-        // even at short/burst frame intervals (prevents ghosting & matches v0.7.30 fast-entry response).
-        const alpha =
-          motion > 0.25
-            ? Math.min(0.95, Math.max(0.85, adaptiveBaseAlpha + 0.34))
-            : motion < 0.08
-              ? Math.max(0.22, adaptiveBaseAlpha * 0.7)
-              : adaptiveBaseAlpha;
-        finalP = prev * (1 - alpha) + shaped * alpha;
+        const diff = shaped - prev;
+        const motion = Math.abs(diff);
+        // V87-02 (v0.8.8): Asymmetric background-reveal priority!
+        // When a person moves away (prev -> 0), clear stale high alpha immediately so newly
+        // revealed background is NEVER left unblurred behind a lingering foreground silhouette.
+        if (shaped <= 0.02 && prev - shaped > 0.25) {
+          finalP = 0;
+        } else if (diff < -0.12) {
+          const alpha = Math.min(0.98, Math.max(0.92, adaptiveBaseAlpha + 0.45));
+          finalP = prev * (1 - alpha) + shaped * alpha;
+        } else {
+          const alpha =
+            motion > 0.25
+              ? Math.min(0.95, Math.max(0.85, adaptiveBaseAlpha + 0.34))
+              : motion < 0.08
+                ? Math.max(0.22, adaptiveBaseAlpha * 0.7)
+                : adaptiveBaseAlpha;
+          finalP = prev * (1 - alpha) + shaped * alpha;
+        }
       }
       nextPrev[idx] = finalP;
       out[idx] = Math.max(0, Math.min(255, Math.round(finalP * 255)));

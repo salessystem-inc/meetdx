@@ -4,6 +4,7 @@ export type BackgroundDetectionMode = "ai" | "chroma_key";
 export type ChromaKeyColorPreset = "green" | "blue" | "custom";
 export type ProcessingQualityMode = "auto" | "performance" | "high_quality";
 export type LowLightMode = "off" | "auto" | "manual";
+export type AppearanceRuntimeStatus = "off" | "initializing" | "no_face" | "active" | "failed";
 
 export interface ChromaKeySettings {
   colorPreset: ChromaKeyColorPreset;
@@ -128,9 +129,20 @@ export interface VideoEffectsTelemetry {
   tierIndex?: number;
   degradedReason?: string | null;
   maskAgeMs?: number;
+  maskSourceAgeMs?: number;
+  captureToPublishMs?: number;
+  inferencesPerSec?: number;
+  frameId?: number;
+  outputWidth?: number;
+  outputHeight?: number;
   faceAgeMs?: number;
+  faceSourceAgeMs?: number;
   faceDetectedCount?: number;
+  faceDelegate?: "GPU" | "CPU" | null;
+  appearanceStatus?: AppearanceRuntimeStatus;
   appearanceActive?: boolean;
+  appearanceAppliedFrames?: number;
+  lastFaceError?: string | null;
   lowLightActive?: boolean;
   autoFramingActive?: boolean;
   activeZoom?: number;

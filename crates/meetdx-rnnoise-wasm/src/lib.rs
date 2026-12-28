@@ -20,6 +20,21 @@ pub extern "C" fn rnnoise_create(_model: usize) -> *mut DenoiseState<'static> {
     Box::into_raw(DenoiseState::new())
 }
 
+/// Resets an existing RNNoise denoiser state in-place, clearing ALL internal GRU/overlap-add history
+/// without reallocating the WebAudio graph or output MediaStreamTrack (A87-01).
+///
+/// # Safety
+/// `state` must be null or a valid pointer previously returned by `rnnoise_create` and not yet destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn rnnoise_reset(state: *mut DenoiseState<'static>) {
+    if !state.is_null() {
+        let fresh = DenoiseState::new();
+        unsafe {
+            *state = *fresh;
+        }
+    }
+}
+
 /// Destroys a previously created RNNoise denoiser state.
 ///
 /// # Safety
@@ -51,7 +66,6 @@ pub unsafe extern "C" fn rnnoise_process_frame(
 }
 
 /// Allocates a 16-byte aligned zeroed buffer inside linear memory for FFI/WASM callers.
-/// Named `rnnoise_alloc` (not `malloc`) to avoid colliding with system/stdlib runtime symbols.
 #[no_mangle]
 pub extern "C" fn rnnoise_alloc(bytes: usize) -> *mut u8 {
     let payload = bytes.max(1);
@@ -115,8 +129,6 @@ mod tests {
         let mut in_energy = 0.0f64;
         let mut out_energy = 0.0f64;
 
-        // 120 frames (1.2s): 60 frames (600 ms) GRU warmup + 60 frames (600 ms) steady-state measurement
-        // of stationary low-pass filtered fan/HVAC broadband noise (~1.35 kHz roll-off, ~-30 dBFS RMS).
         for frame_idx in 0..120 {
             for sample in &mut in_arr {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -124,7 +136,8 @@ mod tests {
                 lp = lp * 0.85 + unit * 0.15;
                 *sample = lp * 6000.0;
             }
-            let _vad = unsafe { rnnoise_process_frame(state, out_arr.as_mut_ptr(), in_arr.as_ptr()) };
+            let _vad =
+                unsafe { rnnoise_process_frame(state, out_arr.as_mut_ptr(), in_arr.as_ptr()) };
             if frame_idx >= 60 {
                 for (&inp, &outp) in in_arr.iter().zip(out_arr.iter()) {
                     assert!(outp.is_finite(), "RNNoise output must be finite");
@@ -138,6 +151,51 @@ mod tests {
         assert!(
             attenuation_db > 6.0,
             "Expected >= 6 dB stationary noise suppression, got {attenuation_db:.2} dB"
+        );
+
+        unsafe {
+            rnnoise_destroy(state);
+        }
+    }
+
+    #[test]
+    fn rnnoise_reset_eliminates_prior_voiced_residual_after_mute() {
+        let state = rnnoise_create(0);
+        assert!(!state.is_null());
+
+        let mut in_arr = [0.0f32; 480];
+        let mut out_arr = [0.0f32; 480];
+
+        // Feed 1.0s of voiced-like multi-harmonic signal
+        for frame_idx in 0..100 {
+            for (i, sample) in in_arr.iter_mut().enumerate() {
+                let t = ((frame_idx * 480 + i) as f32) / 48_000.0;
+                let s = (2.0 * core::f32::consts::PI * 180.0 * t).sin() * 0.5
+                    + (2.0 * core::f32::consts::PI * 360.0 * t).sin() * 0.3
+                    + (2.0 * core::f32::consts::PI * 720.0 * t).sin() * 0.15;
+                *sample = s * 12_000.0;
+            }
+            let _ = unsafe { rnnoise_process_frame(state, out_arr.as_mut_ptr(), in_arr.as_ptr()) };
+        }
+
+        // Mute/reset clears internal GRU + overlap-add state completely
+        unsafe { rnnoise_reset(state) };
+
+        // Feed 100 ms of strict silence -> output MUST be strictly 0.0 on every sample!
+        in_arr.fill(0.0);
+        let mut max_abs = 0.0f32;
+        for _ in 0..10 {
+            let _ = unsafe { rnnoise_process_frame(state, out_arr.as_mut_ptr(), in_arr.as_ptr()) };
+            for &v in &out_arr {
+                assert!(v.is_finite());
+                if v.abs() > max_abs {
+                    max_abs = v.abs();
+                }
+            }
+        }
+        assert_eq!(
+            max_abs, 0.0,
+            "Expected strictly 0.0 output after rnnoise_reset + silence, got peak {max_abs}"
         );
 
         unsafe {

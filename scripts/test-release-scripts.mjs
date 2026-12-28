@@ -175,6 +175,9 @@ try {
     path.resolve(process.cwd(), "scripts/licenses/APACHE-2.0.txt")
   );
   assert.ok(apacheLen >= 10_000, `Expected full Apache-2.0 license (>= 10,000 chars), got ${apacheLen}`);
+  const { verifyFullBsd3LicenseFile } = await import("./build-rnnoise-wasm.mjs");
+  const bsd3Len = verifyFullBsd3LicenseFile(path.resolve(process.cwd(), "scripts/licenses/NNNOISELESS-BSD-3-CLAUSE.txt"));
+  assert.ok(bsd3Len >= 1_500, `Expected full BSD-3-Clause COPYING (>= 1,500 chars), got ${bsd3Len}`);
 
   const realPkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8"));
   fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify(realPkg, null, 2));

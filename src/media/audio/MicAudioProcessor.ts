@@ -56,11 +56,21 @@ export interface MicAudioProcessorOptions {
 
 interface OwnedAudioGraph {
   ctx: AudioContext;
+  sourceRawTrack: MediaStreamTrack;
+  mode: NoiseSuppressionMode;
+  generation: number;
   source: MediaStreamAudioSourceNode | null;
   worklet: AudioWorkletNode | null;
   gain: GainNode | null;
   dest: MediaStreamAudioDestinationNode | null;
   track: MediaStreamTrack | null;
+}
+
+interface InFlightConfigureEntry {
+  rawTrack: MediaStreamTrack | null;
+  mode: NoiseSuppressionMode;
+  seq: number;
+  promise: Promise<{ effectiveTrack: MediaStreamTrack | null; status: AudioProcessingRuntimeStatus }>;
 }
 
 function disposeOwnedGraph(graph: OwnedAudioGraph | null): void {
@@ -137,6 +147,13 @@ function readTrackAudioSettings(track: MediaStreamTrack): {
   };
 }
 
+/**
+ * A-01, A83-C1, A87-01 & A87-02 (v0.8.8):
+ * - Binds every `OwnedAudioGraph` explicitly to its `sourceRawTrack`, `mode`, and `generation`.
+ * - NEVER reuses an older raw track's graph when a new raw track is configuring!
+ * - Coalesces overlapping `configure(sameRawTrack, sameMode)` calls onto the single in-flight Promise
+ *   so lobby mic switch -> immediate Join awaits and receives the exact live processed track for the new mic!
+ */
 export class MicAudioProcessor {
   private readonly workletUrl: string;
   private readonly wasmUrl: string;
@@ -144,6 +161,7 @@ export class MicAudioProcessor {
 
   private activeGraph: OwnedAudioGraph | null = null;
   private boundRawTrack: MediaStreamTrack | null = null;
+  private inFlightConfigure: InFlightConfigureEntry | null = null;
   private cachedWasmBytes: ArrayBuffer | null = null;
   private status: AudioProcessingRuntimeStatus = createInitialAudioRuntimeStatus("auto");
   private muted = false;
@@ -166,6 +184,10 @@ export class MicAudioProcessor {
       return tr;
     }
     return this.boundRawTrack;
+  }
+
+  public get committedSourceRawTrack(): MediaStreamTrack | null {
+    return this.activeGraph?.sourceRawTrack ?? this.boundRawTrack;
   }
 
   public setMuted(muted: boolean): void {
@@ -219,13 +241,13 @@ export class MicAudioProcessor {
     }
   }
 
-  public async configure(
+  public configure(
     rawStream: MediaStream | null,
     requestedMode: NoiseSuppressionMode,
     options?: { isMuted?: boolean }
   ): Promise<{ effectiveTrack: MediaStreamTrack | null; status: AudioProcessingRuntimeStatus }> {
     if (this.disposed) {
-      return { effectiveTrack: null, status: this.runtimeStatus };
+      return Promise.resolve({ effectiveTrack: null, status: this.runtimeStatus });
     }
     if (typeof options?.isMuted === "boolean") {
       this.muted = options.isMuted;
@@ -233,19 +255,54 @@ export class MicAudioProcessor {
 
     const rawTrack = rawStream?.getAudioTracks().find((tr) => tr.readyState === "live") ?? null;
 
+    // A87-02 (v0.8.8): Coalesce onto an already in-flight configure for the EXACT SAME rawTrack & mode!
+    if (
+      this.inFlightConfigure &&
+      this.inFlightConfigure.rawTrack === rawTrack &&
+      this.inFlightConfigure.mode === requestedMode
+    ) {
+      return this.inFlightConfigure.promise.then((res) => {
+        if (!this.disposed && typeof options?.isMuted === "boolean") {
+          this.setMuted(options.isMuted);
+        }
+        return res;
+      });
+    }
+
+    // A87-02 (v0.8.8): Fast-path reuse ONLY if `activeGraph.sourceRawTrack === rawTrack` & `mode` matches!
     if (
       rawTrack !== null &&
-      rawTrack === this.boundRawTrack &&
-      requestedMode === this.status.requestedMode &&
+      this.activeGraph !== null &&
+      this.activeGraph.sourceRawTrack === rawTrack &&
+      this.activeGraph.mode === requestedMode &&
       this.status.effectiveMode === "strong" &&
-      this.activeGraph?.track &&
+      this.activeGraph.track &&
       this.activeGraph.track.readyState === "live"
     ) {
       this.setMuted(this.muted);
-      return { effectiveTrack: this.activeGraph.track, status: this.runtimeStatus };
+      return Promise.resolve({ effectiveTrack: this.activeGraph.track, status: this.runtimeStatus });
     }
 
     const mySeq = ++this.configureSeq;
+    const workPromise = this.runConfigure(rawTrack, requestedMode, mySeq).finally(() => {
+      if (this.inFlightConfigure?.seq === mySeq) {
+        this.inFlightConfigure = null;
+      }
+    });
+    this.inFlightConfigure = {
+      rawTrack,
+      mode: requestedMode,
+      seq: mySeq,
+      promise: workPromise,
+    };
+    return workPromise;
+  }
+
+  private async runConfigure(
+    rawTrack: MediaStreamTrack | null,
+    requestedMode: NoiseSuppressionMode,
+    mySeq: number
+  ): Promise<{ effectiveTrack: MediaStreamTrack | null; status: AudioProcessingRuntimeStatus }> {
     const isStale = (): boolean => this.disposed || this.configureSeq !== mySeq;
 
     if (!rawTrack) {
@@ -259,12 +316,12 @@ export class MicAudioProcessor {
       return { effectiveTrack: null, status: this.runtimeStatus };
     }
 
-    this.boundRawTrack = rawTrack;
     if (this.muted) {
       rawTrack.enabled = false;
     }
 
     if (requestedMode === "off" || requestedMode === "standard") {
+      this.boundRawTrack = rawTrack;
       this.replaceActiveGraph(null);
       await this.tryApplyNativeNoiseSuppression(rawTrack, requestedMode === "standard");
       if (isStale()) {
@@ -302,6 +359,7 @@ export class MicAudioProcessor {
       if (isStale()) {
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
+      this.boundRawTrack = rawTrack;
       this.replaceActiveGraph(null);
       await this.tryApplyNativeNoiseSuppression(rawTrack, true);
       if (isStale()) {
@@ -357,7 +415,17 @@ export class MicAudioProcessor {
     let localGraph: OwnedAudioGraph | null = null;
     try {
       const ctx = new AudioContext();
-      localGraph = { ctx, source: null, worklet: null, gain: null, dest: null, track: null };
+      localGraph = {
+        ctx,
+        sourceRawTrack: rawTrack,
+        mode: requestedMode,
+        generation: mySeq,
+        source: null,
+        worklet: null,
+        gain: null,
+        dest: null,
+        track: null,
+      };
 
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
@@ -464,6 +532,7 @@ export class MicAudioProcessor {
 
   public stop(): void {
     this.configureSeq += 1;
+    this.inFlightConfigure = null;
     this.setMuted(true);
     this.replaceActiveGraph(null);
     this.boundRawTrack = null;
@@ -497,6 +566,7 @@ export class MicAudioProcessor {
     if (this.disposed) return;
     this.disposed = true;
     this.configureSeq += 1;
+    this.inFlightConfigure = null;
     this.replaceActiveGraph(null);
     this.boundRawTrack = null;
     this.cachedWasmBytes = null;

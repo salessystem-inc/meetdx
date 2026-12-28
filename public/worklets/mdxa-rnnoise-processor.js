@@ -45,9 +45,15 @@ class MeetDxRnnoiseProcessor extends AudioWorkletProcessor {
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "clear") {
         this.clearBuffers();
+        this.resetWasmState();
       } else if (msg.type === "mute") {
-        this.muted = Boolean(msg.muted);
-        if (this.muted) this.clearBuffers();
+        const nextMuted = Boolean(msg.muted);
+        const changed = nextMuted !== this.muted;
+        this.muted = nextMuted;
+        if (this.muted || changed) {
+          this.clearBuffers();
+          this.resetWasmState();
+        }
       } else if (msg.type === "init_wasm") {
         void this.initWasm(msg.wasmBytes);
       } else if (msg.type === "dispose") {
@@ -70,6 +76,27 @@ class MeetDxRnnoiseProcessor extends AudioWorkletProcessor {
     this.outPrevSample = 0;
     this.outCurrSample = 0;
     this.outPrimed = false;
+  }
+
+  /**
+   * A87-01 (v0.8.8): Resets internal RNNoise GRU/overlap-add history in-place on mute/clear
+   * so unmuting into silence NEVER leaks pre-mute speech residuals!
+   */
+  resetWasmState() {
+    if (!this.wasmReady || !this.wasmInstance || !this.wasmInstance.exports) return;
+    const exp = this.wasmInstance.exports;
+    try {
+      if (this.wasmStatePtr && typeof exp.rnnoise_reset === "function") {
+        exp.rnnoise_reset(this.wasmStatePtr);
+      } else if (typeof exp.rnnoise_create === "function") {
+        if (this.wasmStatePtr && typeof exp.rnnoise_destroy === "function") {
+          exp.rnnoise_destroy(this.wasmStatePtr);
+        }
+        this.wasmStatePtr = exp.rnnoise_create(0);
+      }
+    } catch {
+      // ignore
+    }
   }
 
   releaseWasmResources() {

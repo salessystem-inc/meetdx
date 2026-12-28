@@ -1568,7 +1568,7 @@ export const App: React.FC = () => {
       const loadedAudio = loadAudioProcessingSettings(saved.audio_processing);
       if (loadedAudio.status === "future_version") {
         audioFutureVersionRef.current = true;
-        rawFutureAudioPayloadRef.current = saved.audio_processing;
+        rawFutureAudioPayloadRef.current = loadedAudio.rawPayload ?? saved.audio_processing;
       } else {
         audioSettingsRef.current = loadedAudio.settings;
         setAudioSettings(loadedAudio.settings);
@@ -1579,7 +1579,7 @@ export const App: React.FC = () => {
       const loadedEffects = loadVideoEffectsSettings(saved.video_effects);
       if (loadedEffects.futureVersionDetected) {
         videoFutureVersionRef.current = true;
-        rawFutureVideoPayloadRef.current = saved.video_effects;
+        rawFutureVideoPayloadRef.current = loadedEffects.rawPayload ?? saved.video_effects;
       }
       if (loadedEffects.corrupted) {
         setJoinMutedVideo(true);
@@ -2085,10 +2085,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     const rawAudioId = localCameraStream?.getAudioTracks().find((tr) => tr.readyState === "live")?.id ?? "";
     const cfgKey = `${rawAudioId}:${audioSettings.noiseSuppressionMode}`;
-    if (lastAudioConfigKeyRef.current === cfgKey) {
+    const curEff = effectiveMicTrackRef.current;
+    const curEffLive = Boolean(curEff && curEff.readyState === "live");
+    // A87-02 (v0.8.8): Skip ONLY when cfgKey was ALREADY committed AND effective track is live!
+    if (lastAudioConfigKeyRef.current === cfgKey && (!rawAudioId || curEffLive)) {
       return;
     }
-    lastAudioConfigKeyRef.current = cfgKey;
     let cancelled = false;
     const proc = ensureMicProcessor();
     const micMutedNow = Boolean(mediaCtrlRef.current?.isAudioMuted);
@@ -2097,6 +2099,7 @@ export const App: React.FC = () => {
       .configure(localCameraStream, audioSettings.noiseSuppressionMode, { isMuted: micMutedNow })
       .then(({ effectiveTrack, status }) => {
         if (cancelled) return;
+        lastAudioConfigKeyRef.current = cfgKey;
         effectiveMicTrackRef.current = effectiveTrack;
         effectiveMicStreamRef.current =
           effectiveTrack && typeof MediaStream !== "undefined"
@@ -2327,6 +2330,8 @@ export const App: React.FC = () => {
         if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
           return;
         }
+        const joinRawAudioId = camStream.getAudioTracks().find((tr) => tr.readyState === "live")?.id ?? "";
+        lastAudioConfigKeyRef.current = `${joinRawAudioId}:${audioSettingsRef.current.noiseSuppressionMode}`;
         joinEffectiveMicTrack = micRes.effectiveTrack;
         effectiveMicTrackRef.current = joinEffectiveMicTrack;
         effectiveMicStreamRef.current =

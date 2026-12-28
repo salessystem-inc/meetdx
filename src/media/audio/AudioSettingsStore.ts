@@ -9,6 +9,8 @@ const WEB_AUDIO_STORAGE_KEY = "meetdx_audio_processing_v1";
 export interface LoadAudioSettingsResult {
   settings: AudioProcessingSettings;
   status: "loaded" | "empty" | "corrupted" | "future_version";
+  rawPayload?: unknown;
+  source?: "desktop_or_main" | "local_storage" | "default";
   error?: string;
 }
 
@@ -42,6 +44,8 @@ export function loadAudioProcessingSettings(desktopPayload?: unknown): LoadAudio
       return {
         settings: createDefaultAudioProcessingSettings(),
         status: "future_version",
+        rawPayload: source,
+        source: "desktop_or_main",
         error: "Stored audio processing settings use a newer unsupported schema version.",
       };
     }
@@ -72,6 +76,8 @@ export function loadAudioProcessingSettings(desktopPayload?: unknown): LoadAudio
       return {
         settings: createDefaultAudioProcessingSettings(),
         status: "future_version",
+        rawPayload: decoded,
+        source: "local_storage",
         error: "Stored audio processing settings use a newer unsupported schema version.",
       };
     }

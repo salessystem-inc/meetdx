@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.8 (2026-12-28)
+**v0.8.8 Windows Media Quality & Full Review Remediation** — Resolved all 6 P2 findings from the v0.8.7 review (**V87-02**, **V87-01**, **A87-01**, **A87-02**, **V83-02**, **R87-01**) and upgraded appearance smoothing & diagnostics: motion-triggered fresh segmentation & asymmetric background-reveal decay, live preview callback/telemetry & face-size-adaptive separable bilateral smoothing with eyebrow protection, in-place `rnnoise_reset` zero-residual mute flushing, mic-switch/join Promise coalescing, audio-only & local-only future schema preservation, and verbatim upstream `nnnoiseless` v0.5.2 BSD-3-Clause `LICENSE.txt` bundling gates (515 representative-OS tests total).
+
 ## v0.8.7 (2026-12-28)
 - **Fix Playwright E2E `E80-02/03/06` room-creation wait and unsaved-cancel dialog handling (`e2e/meeting.spec.ts`)**: Awaited `expect(roomIdInput).not.toHaveValue("")` before reading `roomId` and registered `page.on("dialog", d => d.accept())` plus modal-close assertion so canceling an unsaved audio-mode change closes the modal before stopping camera recording.
 

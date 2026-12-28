@@ -18,6 +18,7 @@ import {
   needsLowLightEnhancement,
   needsPersonSegmenter,
   needsVideoProcessing,
+  type AppearanceRuntimeStatus,
   type CropRectNormalized,
   type CustomBackgroundItem,
   type VideoEffectPostProcessor,
@@ -37,6 +38,39 @@ import { VirtualBackgroundCache, type DecodedBackgroundRgba } from "./VirtualBac
 const DEFAULT_OUTPUT_WIDTH = 640;
 const DEFAULT_OUTPUT_HEIGHT = 360;
 const FRAME_TIMEOUT_MS = 4000;
+const MOTION_REINFER_THRESHOLD = 0.012;
+const MAX_STALE_MASK_SOURCE_AGE_MS = 80;
+
+/**
+ * V87-02 (v0.8.8): Fast sparse L1 motion detector between current raw RGBA and the raw RGBA
+ * from which `cachedAiMask` was computed. Focused on foreground + boundary pixels so any person
+ * movement immediately forces a fresh segmentation instead of leaking raw background through an old mask!
+ */
+export function computeFrameMotionScore(
+  currRgba: Uint8ClampedArray,
+  prevRgba: Uint8ClampedArray | null,
+  width: number,
+  height: number
+): number {
+  if (!prevRgba || prevRgba.length !== currRgba.length || width <= 0 || height <= 0) {
+    return 1;
+  }
+  const stride = Math.max(4, Math.floor(Math.min(width, height) / 36));
+  let sumDiff = 0;
+  let samples = 0;
+  for (let y = 0; y < height; y += stride) {
+    const row = y * width;
+    for (let x = 0; x < width; x += stride) {
+      const p = (row + x) * 4;
+      const dr = Math.abs(currRgba[p] - prevRgba[p]);
+      const dg = Math.abs(currRgba[p + 1] - prevRgba[p + 1]);
+      const db = Math.abs(currRgba[p + 2] - prevRgba[p + 2]);
+      sumDiff += (dr + dg + db) / (3 * 255);
+      samples += 1;
+    }
+  }
+  return samples > 0 ? sumDiff / samples : 1;
+}
 
 export function computeAspectPreservingDimensions(
   srcWidth: number | undefined,
@@ -185,13 +219,23 @@ export class VideoEffectsEngine {
   private cachedAiMaskW = 0;
   private cachedAiMaskH = 0;
   private cachedAiMaskAtMs = 0;
+  private cachedAiMaskSourceCaptureMs = 0;
+  private lastSegmentedRgba: Uint8ClampedArray | null = null;
   private cachedFaces: TrackedFaceRegion[] = [];
   private cachedFacesAtMs = 0;
+  private cachedFacesSourceCaptureMs = 0;
+  private appearanceAppliedFrames = 0;
+  private lastReportedAppearanceStatus: AppearanceRuntimeStatus = "off";
+  private lastReportedFaceCount = -1;
+  private faceCpuFallbackAttempted = false;
+  private inferenceWindowStartMs = 0;
+  private inferenceCountInWindow = 0;
+  private inferencesPerSec = 0;
+  private lastCaptureToPublishMs = 0;
   private activeCrop: CropRectNormalized = { ...FULL_FRAME_CROP };
   private lastRawRgba: Uint8ClampedArray | null = null;
   private lastRawW = 0;
   private lastRawH = 0;
-  private lastFrameTimestampMs = 0;
   private lastSourceTrackId = "";
 
   private frameCounter = 0;
@@ -266,6 +310,14 @@ export class VideoEffectsEngine {
 
   public get currentFaceTrackerStatus(): string | null {
     return this.faceTrackerUnavailableReason;
+  }
+
+  public get currentAppearanceStatus(): AppearanceRuntimeStatus {
+    if (!needsAppearanceEnhancement(this.settings)) return "off";
+    if (this.phase === "initializing") return "initializing";
+    if (this.faceTrackerUnavailableReason) return "failed";
+    if (!this.faceTracker?.isInitialized) return "initializing";
+    return this.cachedFaces.length > 0 ? "active" : "no_face";
   }
 
   public get activeBackgroundDebugInfo(): { width: number; height: number; firstPixel: number[] } | null {
@@ -389,7 +441,11 @@ export class VideoEffectsEngine {
       this.lastSourceTrackId = nextTrackId;
       this.segmenter?.resetHistory();
       this.cachedAiMask = null;
+      this.cachedAiMaskSourceCaptureMs = 0;
+      this.lastSegmentedRgba = null;
       this.cachedFaces = [];
+      this.cachedFacesSourceCaptureMs = 0;
+      this.faceCpuFallbackAttempted = false;
       this.lowLightEnhancer.reset();
       this.autoFramer.reset();
       this.activeCrop = { ...FULL_FRAME_CROP };
@@ -649,9 +705,7 @@ export class VideoEffectsEngine {
     const snapBgRgba = overrideBackgroundRgba ?? this.activeBgRgba?.rgba ?? null;
     if (!isEffectActive(snapSettings)) return rgba;
 
-    const nowMs = performance.now();
-    const frameDeltaMs = this.lastFrameTimestampMs > 0 ? Math.max(1, nowMs - this.lastFrameTimestampMs) : 33;
-    this.lastFrameTimestampMs = nowMs;
+    const frameCaptureMs = performance.now();
 
     this.lastRawRgba = rgba;
     this.lastRawW = width;
@@ -664,7 +718,7 @@ export class VideoEffectsEngine {
     let personInferMs = 0;
     let faceInferMs = 0;
 
-    // 1. Person segmentation (only when background privacy + AI mode enabled)
+    // 1. Person segmentation (V87-02: motion-aware fresh inference prevents stale-mask background leaks!)
     if (needsPersonSegmenter(snapSettings)) {
       const tSeg0 = performance.now();
       if (!this.segmenter) {
@@ -674,18 +728,30 @@ export class VideoEffectsEngine {
           localWasmDirUrl: this.localWasmDirUrl,
         });
       }
-      const shouldRunInference =
+      const maskSourceAgeBeforeMs =
+        this.cachedAiMaskSourceCaptureMs > 0 ? Math.max(0, frameCaptureMs - this.cachedAiMaskSourceCaptureMs) : Number.POSITIVE_INFINITY;
+      const scheduledCadenceHit =
         !this.cachedAiMask ||
         this.cachedAiMaskW !== profile.maskWidth ||
         this.cachedAiMaskH !== profile.maskHeight ||
         this.frameCounter % profile.frameSkip === 0;
+      // Never reuse an older mask across a moved frame or beyond freshness cap!
+      const motionTriggered =
+        !scheduledCadenceHit &&
+        (maskSourceAgeBeforeMs > MAX_STALE_MASK_SOURCE_AGE_MS ||
+          computeFrameMotionScore(rgba, this.lastSegmentedRgba, width, height) > MOTION_REINFER_THRESHOLD);
+      const shouldRunInference = scheduledCadenceHit || motionTriggered;
 
       if (shouldRunInference) {
+        const maskSourceDeltaMs =
+          this.cachedAiMaskSourceCaptureMs > 0
+            ? Math.max(1, frameCaptureMs - this.cachedAiMaskSourceCaptureMs)
+            : Math.round(1000 / profile.targetFps);
         const small = downsampleRgbaAreaAverage(rgba, width, height, profile.maskWidth, profile.maskHeight);
         const mask = await this.withTimeout(
           this.segmenter.segmentFrame(small, profile.maskWidth, profile.maskHeight, {
             temporalAlpha: profile.temporalAlpha,
-            frameDeltaMs,
+            frameDeltaMs: maskSourceDeltaMs,
           }),
           FRAME_TIMEOUT_MS
         );
@@ -695,7 +761,21 @@ export class VideoEffectsEngine {
         this.cachedAiMask = mask;
         this.cachedAiMaskW = profile.maskWidth;
         this.cachedAiMaskH = profile.maskHeight;
+        this.cachedAiMaskSourceCaptureMs = frameCaptureMs;
         this.cachedAiMaskAtMs = performance.now();
+        this.lastSegmentedRgba = new Uint8ClampedArray(rgba);
+
+        this.inferenceCountInWindow += 1;
+        if (this.inferenceWindowStartMs === 0) {
+          this.inferenceWindowStartMs = this.cachedAiMaskAtMs;
+        } else {
+          const elapsedInfer = this.cachedAiMaskAtMs - this.inferenceWindowStartMs;
+          if (elapsedInfer >= 1000) {
+            this.inferencesPerSec = Math.round((this.inferenceCountInWindow * 1000) / elapsedInfer);
+            this.inferenceCountInWindow = 0;
+            this.inferenceWindowStartMs = this.cachedAiMaskAtMs;
+          }
+        }
       }
       aiMask = this.cachedAiMask;
       aiMaskW = this.cachedAiMaskW;
@@ -703,19 +783,45 @@ export class VideoEffectsEngine {
       personInferMs = performance.now() - tSeg0;
     }
 
-    // 2. Shared FaceTracker detection on UN-CROPPED raw frame (single inference shared by V-02 & V-04!)
+    // 2. Shared FaceTracker detection on UN-CROPPED raw frame (with GPU->CPU runtime fallback!)
     if (needsFaceTracker(snapSettings) && this.faceTracker?.isInitialized) {
       const tFace0 = performance.now();
       try {
         if (this.frameCounter % profile.beautyInterval === 0 || this.cachedFacesAtMs === 0) {
           this.cachedFaces = this.faceTracker.detectFaces(rgba, width, height);
+          this.cachedFacesSourceCaptureMs = frameCaptureMs;
           this.cachedFacesAtMs = performance.now();
+          this.faceTrackerUnavailableReason = null;
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         this.cachedFaces = [];
         this.faceTrackerUnavailableReason = reason;
         this.callbacks.onOptionalStageDegraded?.({ stage: "face_tracker", reason });
+        // Attempt one-time automatic CPU fallback if GPU delegate failed mid-stream!
+        if (!this.faceCpuFallbackAttempted && this.faceTracker.currentDelegate === "GPU" && !this.faceTrackerBackend) {
+          this.faceCpuFallbackAttempted = true;
+          this.faceTracker.dispose();
+          const cpuTracker = new FaceTracker({
+            modelAssetPath: this.localFaceModelUrl,
+            wasmDirUrl: this.localWasmDirUrl,
+          });
+          this.faceTracker = cpuTracker;
+          void cpuTracker
+            .ensureInitialized(this.initAbortController?.signal, { preferCpu: true })
+            .then(() => {
+              if (!this.disposed && this.faceTracker === cpuTracker) {
+                this.faceTrackerUnavailableReason = null;
+              }
+            })
+            .catch((cpuErr) => {
+              if (!this.disposed && this.faceTracker === cpuTracker) {
+                const cpuReason = cpuErr instanceof Error ? cpuErr.message : String(cpuErr);
+                this.faceTrackerUnavailableReason = cpuReason;
+                this.callbacks.onOptionalStageDegraded?.({ stage: "face_tracker", reason: cpuReason });
+              }
+            });
+        }
       }
       faceInferMs = performance.now() - tFace0;
     }
@@ -762,6 +868,10 @@ export class VideoEffectsEngine {
     const compMs = performance.now() - tc0;
     if (!this.disposed && this.runEpoch === activeEpoch) {
       this.frameCounter += 1;
+      if (needsAppearanceEnhancement(snapSettings) && this.cachedFaces.length > 0 && !this.faceTrackerUnavailableReason) {
+        this.appearanceAppliedFrames += 1;
+      }
+      this.lastCaptureToPublishMs = Math.max(0, Math.round((performance.now() - frameCaptureMs) * 10) / 10);
       this.perf.recordStageTimings({
         personInferMs: Math.round(personInferMs * 10) / 10,
         faceInferMs: Math.round(faceInferMs * 10) / 10,
@@ -996,6 +1106,7 @@ export class VideoEffectsEngine {
     }
 
     this.processingInFlight = true;
+    const tickStartMs = performance.now();
     try {
       const w = outCanvas.width;
       const h = outCanvas.height;
@@ -1008,10 +1119,21 @@ export class VideoEffectsEngine {
       outCtx.putImageData(new ImageData(new Uint8ClampedArray(composited), w, h), 0, 0);
       this.requestCapturedFrame();
 
-      if (this.frameCounter % 15 === 0) {
+      const curAppStatus = this.currentAppearanceStatus;
+      const statusChanged =
+        curAppStatus !== this.lastReportedAppearanceStatus ||
+        this.cachedFaces.length !== this.lastReportedFaceCount;
+      if (this.frameCounter === 1 || this.frameCounter % 15 === 0 || statusChanged) {
+        this.lastReportedAppearanceStatus = curAppStatus;
+        this.lastReportedFaceCount = this.cachedFaces.length;
         const m = this.perf.getMetrics();
         const p = this.perf.profile;
         const nowPerf = performance.now();
+        // V87-02: Measure maskSourceAgeMs from SOURCE capture timestamp (not inference completion!)
+        const maskSourceAgeMs =
+          this.cachedAiMaskSourceCaptureMs > 0 ? Math.max(0, Math.round(nowPerf - this.cachedAiMaskSourceCaptureMs)) : 0;
+        const faceSourceAgeMs =
+          this.cachedFacesSourceCaptureMs > 0 ? Math.max(0, Math.round(nowPerf - this.cachedFacesSourceCaptureMs)) : 0;
         this.callbacks.onTelemetry?.({
           phase: this.phase,
           detectionMode: this.settings.detectionMode,
@@ -1027,12 +1149,23 @@ export class VideoEffectsEngine {
           droppedFrames: m.droppedFrames,
           tierIndex: m.tierIndex,
           degradedReason: m.degradedReason,
-          maskAgeMs: this.cachedAiMaskAtMs > 0 ? Math.round(nowPerf - this.cachedAiMaskAtMs) : 0,
-          faceAgeMs: this.cachedFacesAtMs > 0 ? Math.round(nowPerf - this.cachedFacesAtMs) : 0,
+          maskAgeMs: maskSourceAgeMs,
+          maskSourceAgeMs,
+          captureToPublishMs: this.lastCaptureToPublishMs,
+          inferencesPerSec: this.inferencesPerSec,
+          frameId: this.frameCounter,
+          outputWidth: w,
+          outputHeight: h,
+          faceAgeMs: faceSourceAgeMs,
+          faceSourceAgeMs,
           faceDetectedCount: this.cachedFaces.length,
-          appearanceActive: needsAppearanceEnhancement(this.settings) && Boolean(this.faceTracker?.isInitialized),
+          faceDelegate: this.faceTracker?.currentDelegate ?? null,
+          appearanceStatus: curAppStatus,
+          appearanceActive: curAppStatus === "active",
+          appearanceAppliedFrames: this.appearanceAppliedFrames,
+          lastFaceError: this.faceTrackerUnavailableReason,
           lowLightActive: needsLowLightEnhancement(this.settings),
-          autoFramingActive: needsAutoFraming(this.settings) && Boolean(this.faceTracker?.isInitialized),
+          autoFramingActive: needsAutoFraming(this.settings) && Boolean(this.faceTracker?.isInitialized) && this.cachedFaces.length > 0,
           activeZoom: this.autoFramer.activeZoom,
           backend: "canvas2d",
           stageTimings: m.stageTimings,
@@ -1052,7 +1185,10 @@ export class VideoEffectsEngine {
       this.processingInFlight = false;
     }
 
-    this.scheduleNextFrame(epoch);
+    // V87-02: Subtract elapsed work duration from target frame period instead of adding full wait after work!
+    const targetPeriodMs = Math.round(1000 / this.perf.profile.targetFps);
+    const elapsedMs = performance.now() - tickStartMs;
+    this.scheduleNextFrame(epoch, Math.max(4, Math.round(targetPeriodMs - elapsedMs)));
   }
 
   private enterFailedClosed(code: VideoEffectsErrorCode, message: string): void {
@@ -1101,13 +1237,23 @@ export class VideoEffectsEngine {
     this.processingInFlight = false;
     this.cachedAiMask = null;
     this.cachedAiMaskAtMs = 0;
+    this.cachedAiMaskSourceCaptureMs = 0;
+    this.lastSegmentedRgba = null;
     this.cachedFaces = [];
     this.cachedFacesAtMs = 0;
+    this.cachedFacesSourceCaptureMs = 0;
+    this.appearanceAppliedFrames = 0;
+    this.lastReportedAppearanceStatus = "off";
+    this.lastReportedFaceCount = -1;
+    this.faceCpuFallbackAttempted = false;
+    this.inferenceWindowStartMs = 0;
+    this.inferenceCountInWindow = 0;
+    this.inferencesPerSec = 0;
+    this.lastCaptureToPublishMs = 0;
     this.activeBgRgba = null;
     this.lastRawRgba = null;
     this.lastRawW = 0;
     this.lastRawH = 0;
-    this.lastFrameTimestampMs = 0;
     this.lowLightEnhancer.reset();
     this.autoFramer.reset();
     this.activeCrop = { ...FULL_FRAME_CROP };

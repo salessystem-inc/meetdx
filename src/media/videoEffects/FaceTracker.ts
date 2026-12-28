@@ -18,13 +18,16 @@ export interface TrackedFaceRegion {
   confidence: number;
   leftEyePolygon?: NormalizedFacePoint[];
   rightEyePolygon?: NormalizedFacePoint[];
+  leftEyebrowPolygon?: NormalizedFacePoint[];
+  rightEyebrowPolygon?: NormalizedFacePoint[];
   lipsPolygon?: NormalizedFacePoint[];
   faceOvalPolygon?: NormalizedFacePoint[];
 }
 
 export interface FaceTrackerBackend {
   readonly name: string;
-  init(signal?: AbortSignal): Promise<void>;
+  readonly currentDelegate?: "GPU" | "CPU" | null;
+  init(signal?: AbortSignal, options?: { preferCpu?: boolean }): Promise<void>;
   detect(rgba: Uint8ClampedArray, width: number, height: number): TrackedFaceRegion[];
   dispose(): void;
 }
@@ -65,6 +68,8 @@ interface MediaPipeFaceVisionModule {
 const FACE_OVAL_IDX = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
 const LEFT_EYE_IDX = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
 const RIGHT_EYE_IDX = [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466];
+const LEFT_EYEBROW_IDX = [70, 63, 105, 66, 107, 55, 65, 52, 53, 46];
+const RIGHT_EYEBROW_IDX = [300, 293, 334, 296, 336, 285, 295, 282, 283, 276];
 const LIPS_IDX = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185];
 
 function pickPolygon(landmarks: Array<{ x: number; y: number }>, indices: number[]): NormalizedFacePoint[] | undefined {
@@ -87,6 +92,7 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
   private readonly modelAssetPath: string;
   private readonly visionLoader: () => Promise<MediaPipeFaceVisionModule>;
   private landmarker: MediaPipeFaceLandmarkerLike | null = null;
+  private activeDelegate: "GPU" | "CPU" | null = null;
   private workCanvas: HTMLCanvasElement | null = null;
   private workCtx: CanvasRenderingContext2D | null = null;
   private lastTimestampMs = 0;
@@ -113,7 +119,11 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
       (async () => (await import("@mediapipe/tasks-vision")) as unknown as MediaPipeFaceVisionModule);
   }
 
-  public async init(signal?: AbortSignal): Promise<void> {
+  public get currentDelegate(): "GPU" | "CPU" | null {
+    return this.activeDelegate;
+  }
+
+  public async init(signal?: AbortSignal, options?: { preferCpu?: boolean }): Promise<void> {
     if (this.disposed) throw new Error("FaceLandmarker backend disposed.");
     if (this.landmarker) return;
     const mySeq = ++this.initSeq;
@@ -137,23 +147,8 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
     if (isStale()) throw new Error("FaceLandmarker init aborted");
 
     let created: MediaPipeFaceLandmarkerLike;
-    try {
-      created = await runWithTimeoutAndAbort(
-        visionMod.FaceLandmarker.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: modelUrl, delegate: "GPU" },
-          runningMode: "VIDEO",
-          numFaces: 5,
-          minFaceDetectionConfidence: 0.5,
-          minFacePresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
-        }),
-        8_000,
-        "face-gpu-create",
-        signal,
-        (late) => { try { late.close(); } catch { /* ignore */ } }
-      );
-    } catch {
-      if (isStale()) throw new Error("FaceLandmarker init aborted");
+    let chosenDelegate: "GPU" | "CPU" = options?.preferCpu ? "CPU" : "GPU";
+    if (options?.preferCpu) {
       created = await runWithTimeoutAndAbort(
         visionMod.FaceLandmarker.createFromOptions(fileset, {
           baseOptions: { modelAssetPath: modelUrl, delegate: "CPU" },
@@ -168,6 +163,40 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
         signal,
         (late) => { try { late.close(); } catch { /* ignore */ } }
       );
+    } else {
+      try {
+        created = await runWithTimeoutAndAbort(
+          visionMod.FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: modelUrl, delegate: "GPU" },
+            runningMode: "VIDEO",
+            numFaces: 5,
+            minFaceDetectionConfidence: 0.5,
+            minFacePresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+          }),
+          8_000,
+          "face-gpu-create",
+          signal,
+          (late) => { try { late.close(); } catch { /* ignore */ } }
+        );
+      } catch {
+        if (isStale()) throw new Error("FaceLandmarker init aborted");
+        chosenDelegate = "CPU";
+        created = await runWithTimeoutAndAbort(
+          visionMod.FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: modelUrl, delegate: "CPU" },
+            runningMode: "VIDEO",
+            numFaces: 5,
+            minFaceDetectionConfidence: 0.5,
+            minFacePresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+          }),
+          15_000,
+          "face-cpu-create",
+          signal,
+          (late) => { try { late.close(); } catch { /* ignore */ } }
+        );
+      }
     }
 
     if (isStale()) {
@@ -175,6 +204,7 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
       throw new Error("FaceLandmarker init aborted");
     }
     this.landmarker = created;
+    this.activeDelegate = chosenDelegate;
     this.lastTimestampMs = 0;
   }
 
@@ -229,6 +259,8 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
         confidence: 0.9,
         leftEyePolygon: pickPolygon(lms, LEFT_EYE_IDX),
         rightEyePolygon: pickPolygon(lms, RIGHT_EYE_IDX),
+        leftEyebrowPolygon: pickPolygon(lms, LEFT_EYEBROW_IDX),
+        rightEyebrowPolygon: pickPolygon(lms, RIGHT_EYEBROW_IDX),
         lipsPolygon: pickPolygon(lms, LIPS_IDX),
         faceOvalPolygon: pickPolygon(lms, FACE_OVAL_IDX),
       });
@@ -245,6 +277,7 @@ export class MediaPipeFaceLandmarkerBackend implements FaceTrackerBackend {
       // ignore
     }
     this.landmarker = null;
+    this.activeDelegate = null;
     this.workCtx = null;
     this.workCanvas = null;
   }
@@ -287,7 +320,11 @@ export class FaceTracker {
     return this.backend.name;
   }
 
-  public ensureInitialized(signal?: AbortSignal): Promise<void> {
+  public get currentDelegate(): "GPU" | "CPU" | null {
+    return this.backend.currentDelegate ?? null;
+  }
+
+  public ensureInitialized(signal?: AbortSignal, options?: { preferCpu?: boolean }): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("FaceTracker disposed."));
     if (signal?.aborted) return Promise.reject(makeFaceAbortError("entry"));
     if (this.initialized) return Promise.resolve();
@@ -301,7 +338,7 @@ export class FaceTracker {
       const backendAbort = new AbortController();
       const waiters = new Set<symbol>();
       const rawPromise = this.backend
-        .init(backendAbort.signal)
+        .init(backendAbort.signal, options)
         .then(() => {
           if (!this.disposed && !backendAbort.signal.aborted && this.activeInit?.id === myId) {
             this.initialized = true;

@@ -14,11 +14,14 @@ function pointInPolygon(px: number, py: number, poly: ReadonlyArray<NormalizedFa
 }
 
 /**
- * V-02 (v0.8.0): Applies natural, edge-preserving bilateral skin smoothing ONLY inside
- * tracked face regions while strictly protecting eyes, eyebrows, lips, hair, and background!
- * - `strength === 0` or zero confident faces => strict no-op (never touches frame!).
- * - Never relies solely on a skin-color threshold (works across diverse skin tones & lighting).
- * - Never reshapes faces or uniformly whitens skin tone.
+ * V-02 & v0.8.8 Quality Upgrade:
+ * Face-size-adaptive, separable edge-preserving bilateral skin smoothing inside tracked face ROIs.
+ * - `strength === 0` or zero confident faces => strict no-op (returns original buffer untouched).
+ * - Adapts filter radius proportionally to face bounding-box pixel size (consistent visible effect
+ *   across 360p, 720p, and 1080p cameras without O(R^2) CPU blowup).
+ * - Uses a perceptual strength curve so 0 -> 30 -> 60 -> 100 yields clear, monotonic, natural improvement
+ *   while strictly protecting eyes, eyebrows, lips, hairline, and strong edges (glasses/contours).
+ * - Never reshapes faces, never whitens skin uniformly, and never touches background pixels.
  */
 export function applyAppearanceEnhancementRgba(params: {
   rgba: Uint8ClampedArray;
@@ -33,89 +36,160 @@ export function applyAppearanceEnhancementRgba(params: {
     return rgba;
   }
 
-  const blendMax = (clampedStrength / 100) * 0.72; // Natural ceiling — preserves skin pores & texture
-  const sigmaColor = 14 + (clampedStrength / 100) * 26;
+  const s = clampedStrength / 100;
+  // Perceptual blend curve: strength 30 -> ~0.36, 60 -> ~0.62, 100 -> 0.90 (still preserves edges/eyes/lips!)
+  const blendMax = Math.min(0.90, Math.pow(s, 0.78) * 0.90);
+  const sigmaColor = 20 + s * 42;
   const invTwoSigmaColorSq = 1 / (2 * sigmaColor * sigmaColor);
-  const radius = Math.max(1, Math.min(3, Math.round(1 + (clampedStrength / 100) * 2)));
 
   const out = new Uint8ClampedArray(rgba);
 
   for (const face of faces) {
     if (face.confidence < 0.45) continue;
-    const xStart = Math.max(radius, Math.floor(face.bbox.x * width));
-    const yStart = Math.max(radius, Math.floor(face.bbox.y * height));
-    const xEnd = Math.min(width - 1 - radius, Math.ceil((face.bbox.x + face.bbox.width) * width));
-    const yEnd = Math.min(height - 1 - radius, Math.ceil((face.bbox.y + face.bbox.height) * height));
-    if (xEnd <= xStart || yEnd <= yStart) continue;
+
+    const facePx = Math.max(face.bbox.width * width, face.bbox.height * height);
+    // Scale radius to face pixel size so 720p/1080p gets the same visual smoothing scale as 360p!
+    const radius = Math.max(2, Math.min(8, Math.round((facePx / 75) * (0.8 + s * 1.1))));
+    const invTwoSigmaSpatialSq = 1 / (2 * Math.max(1, (radius * 0.65) * (radius * 0.65)));
+
+    const xStart = Math.max(0, Math.floor(face.bbox.x * width));
+    const yStart = Math.max(0, Math.floor(face.bbox.y * height));
+    const xEnd = Math.min(width - 1, Math.ceil((face.bbox.x + face.bbox.width) * width));
+    const yEnd = Math.min(height - 1, Math.ceil((face.bbox.y + face.bbox.height) * height));
+    const roiW = xEnd - xStart + 1;
+    const roiH = yEnd - yStart + 1;
+    if (roiW <= 2 || roiH <= 2) continue;
 
     const cx = face.center.x;
     const cy = face.center.y;
     const rx = Math.max(0.01, face.bbox.width * 0.5);
     const ry = Math.max(0.01, face.bbox.height * 0.5);
 
-    for (let y = yStart; y <= yEnd; y += 1) {
+    // Precompute ROI skin protection weight (0 = outside oval or inside protected eye/brow/lip)
+    const skinWeight = new Float32Array(roiW * roiH);
+    for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
+      const y = yStart + ryIdx;
       const ny = (y + 0.5) / height;
       const dyNorm = (ny - cy) / ry;
-      for (let x = xStart; x <= xEnd; x += 1) {
+      for (let rxIdx = 0; rxIdx < roiW; rxIdx += 1) {
+        const x = xStart + rxIdx;
         const nx = (x + 0.5) / width;
         const dxNorm = (nx - cx) / rx;
 
-        // 1. Inside face oval polygon (or soft inscribed ellipse fallback when oval missing)
-        let weight = 0;
+        let w = 0;
         if (face.faceOvalPolygon && face.faceOvalPolygon.length >= 6) {
           if (!pointInPolygon(nx, ny, face.faceOvalPolygon)) continue;
           const ell = dxNorm * dxNorm + dyNorm * dyNorm;
-          weight = ell >= 1.0 ? 0.2 : Math.max(0.2, Math.min(1, 1.15 - ell * 0.55));
+          w = ell >= 1.0 ? 0.25 : Math.max(0.25, Math.min(1, 1.18 - ell * 0.45));
         } else {
           const ell = dxNorm * dxNorm + dyNorm * dyNorm;
-          if (ell > 0.92) continue;
-          weight = Math.max(0, Math.min(1, (0.92 - ell) / 0.35));
+          if (ell > 0.94) continue;
+          w = Math.max(0, Math.min(1, (0.94 - ell) / 0.30));
         }
 
-        // 2. Strictly protect eyes, eyebrows band, and lips!
+        // Strictly protect eyes, eyebrows, and lips!
         if (face.leftEyePolygon && pointInPolygon(nx, ny, face.leftEyePolygon)) continue;
         if (face.rightEyePolygon && pointInPolygon(nx, ny, face.rightEyePolygon)) continue;
+        if (face.leftEyebrowPolygon && pointInPolygon(nx, ny, face.leftEyebrowPolygon)) continue;
+        if (face.rightEyebrowPolygon && pointInPolygon(nx, ny, face.rightEyebrowPolygon)) continue;
         if (face.lipsPolygon && pointInPolygon(nx, ny, face.lipsPolygon)) continue;
 
-        const centerP = (y * width + x) * 4;
-        const cR = rgba[centerP];
-        const cG = rgba[centerP + 1];
-        const cB = rgba[centerP + 2];
+        skinWeight[ryIdx * roiW + rxIdx] = w;
+      }
+    }
 
-        // Edge-preserving bilateral filter (only mixes pixels with similar tone/edge luminance!)
-        let sumR = cR;
-        let sumG = cG;
-        let sumB = cB;
-        let sumW = 1;
+    // Fast separable edge-preserving bilateral pass 1 (Horizontal) inside ROI: O(roiW * roiH * R)
+    const tmpR = new Float32Array(roiW * roiH);
+    const tmpG = new Float32Array(roiW * roiH);
+    const tmpB = new Float32Array(roiW * roiH);
+    for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
+      const y = yStart + ryIdx;
+      const rowOff = ryIdx * roiW;
+      for (let rxIdx = 0; rxIdx < roiW; rxIdx += 1) {
+        const x = xStart + rxIdx;
+        const cp = (y * width + x) * 4;
+        const cR = rgba[cp];
+        const cG = rgba[cp + 1];
+        const cB = rgba[cp + 2];
+        const rIdx = rowOff + rxIdx;
+        if (skinWeight[rIdx] <= 0) {
+          tmpR[rIdx] = cR;
+          tmpG[rIdx] = cG;
+          tmpB[rIdx] = cB;
+          continue;
+        }
+        let sR = cR;
+        let sG = cG;
+        let sB = cB;
+        let sW = 1;
+        const kxMin = Math.max(-radius, -rxIdx);
+        const kxMax = Math.min(radius, roiW - 1 - rxIdx);
+        for (let kx = kxMin; kx <= kxMax; kx += 1) {
+          if (kx === 0) continue;
+          const nIdx = rowOff + rxIdx + kx;
+          if (skinWeight[nIdx] <= 0) continue; // Never bleed protected eye/brow/lip/bg colors into skin!
+          const np = (y * width + (x + kx)) * 4;
+          const dR = rgba[np] - cR;
+          const dG = rgba[np + 1] - cG;
+          const dB = rgba[np + 2] - cB;
+          const colorDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
+          const w = Math.exp(-(kx * kx) * invTwoSigmaSpatialSq - colorDistSq * invTwoSigmaColorSq);
+          sR += rgba[np] * w;
+          sG += rgba[np + 1] * w;
+          sB += rgba[np + 2] * w;
+          sW += w;
+        }
+        tmpR[rIdx] = sR / sW;
+        tmpG[rIdx] = sG / sW;
+        tmpB[rIdx] = sB / sW;
+      }
+    }
 
-        for (let ky = -radius; ky <= radius; ky += 1) {
-          const sy = y + ky;
-          for (let kx = -radius; kx <= radius; kx += 1) {
-            if (kx === 0 && ky === 0) continue;
-            const sp = (sy * width + (x + kx)) * 4;
-            const nR = rgba[sp];
-            const nG = rgba[sp + 1];
-            const nB = rgba[sp + 2];
-            const dR = nR - cR;
-            const dG = nG - cG;
-            const dB = nB - cB;
-            const colorDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
-            const spatialW = ky * ky + kx * kx <= 2 ? 0.8 : 0.45;
-            const w = spatialW * Math.exp(-colorDistSq * invTwoSigmaColorSq);
-            sumR += nR * w;
-            sumG += nG * w;
-            sumB += nB * w;
-            sumW += w;
-          }
+    // Separable edge-preserving bilateral pass 2 (Vertical) + blend into output
+    for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
+      const y = yStart + ryIdx;
+      const rowOff = ryIdx * roiW;
+      for (let rxIdx = 0; rxIdx < roiW; rxIdx += 1) {
+        const rIdx = rowOff + rxIdx;
+        const sw = skinWeight[rIdx];
+        if (sw <= 0) continue;
+        const x = xStart + rxIdx;
+        const cp = (y * width + x) * 4;
+        const cR = tmpR[rIdx];
+        const cG = tmpG[rIdx];
+        const cB = tmpB[rIdx];
+
+        let sR = cR;
+        let sG = cG;
+        let sB = cB;
+        let sW = 1;
+        const kyMin = Math.max(-radius, -ryIdx);
+        const kyMax = Math.min(radius, roiH - 1 - ryIdx);
+        for (let ky = kyMin; ky <= kyMax; ky += 1) {
+          if (ky === 0) continue;
+          const nIdx = (ryIdx + ky) * roiW + rxIdx;
+          if (skinWeight[nIdx] <= 0) continue;
+          const nR = tmpR[nIdx];
+          const nG = tmpG[nIdx];
+          const nB = tmpB[nIdx];
+          const dR = nR - cR;
+          const dG = nG - cG;
+          const dB = nB - cB;
+          const colorDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
+          const w = Math.exp(-(ky * ky) * invTwoSigmaSpatialSq - colorDistSq * invTwoSigmaColorSq);
+          sR += nR * w;
+          sG += nG * w;
+          sB += nB * w;
+          sW += w;
         }
 
-        const fR = sumR / sumW;
-        const fG = sumG / sumW;
-        const fB = sumB / sumW;
-        const mix = blendMax * weight * Math.min(1, face.confidence);
-        out[centerP] = Math.max(0, Math.min(255, Math.round(cR + (fR - cR) * mix)));
-        out[centerP + 1] = Math.max(0, Math.min(255, Math.round(cG + (fG - cG) * mix)));
-        out[centerP + 2] = Math.max(0, Math.min(255, Math.round(cB + (fB - cB) * mix)));
+        const fR = sR / sW;
+        const fG = sG / sW;
+        const fB = sB / sW;
+        const mix = blendMax * sw * Math.min(1, face.confidence);
+        out[cp] = Math.max(0, Math.min(255, Math.round(rgba[cp] + (fR - rgba[cp]) * mix)));
+        out[cp + 1] = Math.max(0, Math.min(255, Math.round(rgba[cp + 1] + (fG - rgba[cp + 1]) * mix)));
+        out[cp + 2] = Math.max(0, Math.min(255, Math.round(rgba[cp + 2] + (fB - rgba[cp + 2]) * mix)));
       }
     }
   }

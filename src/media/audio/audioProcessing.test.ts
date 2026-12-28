@@ -338,4 +338,132 @@ describe("MeetDX v0.8.0 Audio Processing & Pre-call Mic Test (A-01, UX-01)", () 
       Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: origMS });
     }
   });
+  it("A87-02 (v0.8.8): switching lobby mic A -> B and immediately calling configure(B) on Join coalesces onto B's Promise and NEVER returns A's ended track", async () => {
+    const origAC = globalThis.AudioContext;
+    const origAWN = globalThis.AudioWorkletNode;
+    const origMS = globalThis.MediaStream;
+    const origFetch = globalThis.fetch;
+
+    let addModuleCount = 0;
+    let releaseMicBAddModule!: () => void;
+
+    class FakeTrack {
+      public readonly id: string;
+      public readonly kind = "audio";
+      public readyState = "live";
+      public enabled = true;
+      constructor(id: string) { this.id = id; }
+      stop() { this.readyState = "ended"; }
+      getSettings() { return { echoCancellation: true, noiseSuppression: false, autoGainControl: true, sampleRate: 48_000, channelCount: 1 }; }
+      async applyConstraints() {}
+    }
+    class FakeMediaStream {
+      public readonly tracks: FakeTrack[];
+      constructor(tracks: FakeTrack[] = []) { this.tracks = [...tracks]; }
+      getTracks() { return [...this.tracks]; }
+      getAudioTracks() { return [...this.tracks]; }
+    }
+    class FakeWorkletNode {
+      public readonly port: { onmessage: ((ev: { data: unknown }) => void) | null; postMessage: (msg: { type?: string }) => void };
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (msg) => {
+            if (msg?.type === "init_wasm") {
+              queueMicrotask(() => {
+                this.port.onmessage?.({ data: { type: "status", ready: true, frameSize: 480 } });
+              });
+            }
+          },
+        };
+      }
+      connect() {}
+      disconnect() {}
+    }
+    let graphNum = 0;
+    class FakeAudioContext {
+      public state = "running";
+      public sampleRate = 48_000;
+      public audioWorklet = {
+        addModule: async () => {
+          addModuleCount += 1;
+          if (addModuleCount === 2) {
+            await new Promise<void>((r) => { releaseMicBAddModule = r; });
+          }
+        },
+      };
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+      createMediaStreamDestination() {
+        graphNum += 1;
+        return { stream: new FakeMediaStream([new FakeTrack(`processed-${graphNum}`)]) };
+      }
+      async close() { this.state = "closed"; }
+    }
+
+    const fakeWasm = new Uint8Array(32);
+    fakeWasm[0] = 0x00; fakeWasm[1] = 0x61; fakeWasm[2] = 0x73; fakeWasm[3] = 0x6d;
+
+    Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: FakeAudioContext });
+    Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: FakeWorkletNode });
+    Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: FakeMediaStream });
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      value: async () => ({ ok: true, arrayBuffer: async () => fakeWasm.buffer }),
+    });
+
+    try {
+      const proc = new MicAudioProcessor();
+      const rawA = new FakeMediaStream([new FakeTrack("mic-a")]) as unknown as MediaStream;
+      const rawB = new FakeMediaStream([new FakeTrack("mic-b")]) as unknown as MediaStream;
+
+      // 1. Lobby starts with Mic A -> processed-1 live
+      const resA = await proc.configure(rawA, "strong", { isMuted: false });
+      expect(resA.effectiveTrack?.id).toBe("processed-1");
+      expect(resA.effectiveTrack?.readyState).toBe("live");
+
+      // 2. Lobby switches to Mic B -> addModule stalls
+      const pLobbyB = proc.configure(rawB, "strong", { isMuted: false });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // 3. User clicks Join IMMEDIATELY while Mic B is still initializing!
+      //    MUST coalesce onto Mic B's in-flight promise and NOT return A's processed-1!
+      const pJoinB = proc.configure(rawB, "strong", { isMuted: false });
+
+      releaseMicBAddModule();
+      const [lobbyOut, joinOut] = await Promise.all([pLobbyB, pJoinB]);
+
+      expect(lobbyOut.effectiveTrack?.id).toBe("processed-2");
+      expect(joinOut.effectiveTrack?.id).toBe("processed-2");
+      expect(joinOut.effectiveTrack?.readyState).toBe("live");
+      expect(resA.effectiveTrack?.readyState).toBe("ended"); // Old A graph cleaned up!
+      expect(addModuleCount).toBe(2); // Coalesced — did NOT spawn a 3rd graph!
+      proc.dispose();
+    } finally {
+      Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: origAC });
+      Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: origAWN });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: origMS });
+      Object.defineProperty(globalThis, "fetch", { configurable: true, value: origFetch });
+    }
+  });
+
+  it("V83-02 (v0.8.8): loadAudioProcessingSettings returns rawPayload & source='local_storage' for local-only future schema", () => {
+    const origLS = globalThis.localStorage;
+    const futureAudio = { schemaVersion: 99, noiseSuppressionMode: "auto", futureFlag: true };
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => (k === "meetdx_audio_processing_v1" ? JSON.stringify(futureAudio) : null),
+        setItem: () => {},
+      },
+    });
+    try {
+      const res = loadAudioProcessingSettings(undefined);
+      expect(res.status).toBe("future_version");
+      expect(res.source).toBe("local_storage");
+      expect(res.rawPayload).toEqual(futureAudio);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origLS });
+    }
+  });
 });

@@ -4,6 +4,20 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.8 (2026-12-28)
+**v0.8.8 Windows Media Quality & Full Review Remediation** — v0.8.7 徹底レビューおよび Windows 実機調査で指摘された **P2 全 6 件（V87-02・V87-01・A87-01・A87-02・V83-02・R87-01）** と肌補正の顔サイズ適応品質改善・診断可視化を一括修正しました。
+
+### P2 修正（6 件）＋肌補正品質向上
+- **V87-02 背景ぼかしの動き追従・古いマスク再利用による背景露出を修正 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/videoEffects/BackgroundSegmenter.ts`, `src/media/videoEffects/types.ts`)**: `computeFrameMotionScore()` で前推論フレームとの変化および `maskSourceAgeMs > 80ms` を検知して `frameSkip > 1` でも即座に最新推論を実行し、人物→背景方向（`prev -> 0`）の非対称高速減衰・処理時間差し引き型スケジューリング・元画像 capture 時刻基準の `maskSourceAgeMs` / `captureToPublishMs` / `inferencesPerSec` 計測を実装。
+- **V87-01＋肌補正品質改善 (`src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/AppearanceEnhancer.ts`, `src/media/videoEffects/FaceTracker.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`, `src/i18n/messages.ts`)**: プレビュー用 `VideoEffectsEngine` の callback が初回 `myPreviewSeq` を閉じ込めていた欠陥を現在エンジン参照判定へ修正し、プレビュー自身の `onTelemetry` 購読と「オフ／初期化中／顔未検出／適用中／エラー」の明示表示・比較オーバーレイ・開発者向け診断パネル・GPU 実行時失敗時の CPU 自動フォールバックを追加。肌補正本体も顔サイズ比例の高速分離バイラテラル平滑化＋明示的眉毛保護へ刷新し、360p/720p で 0→30→60→100 の視認可能な単調変化を実現。
+- **A87-01 ミュート解除後の RNNoise 内部残留信号を解消 (`crates/meetdx-rnnoise-wasm/src/lib.rs`, `public/worklets/mdxa-rnnoise-processor.js`, `scripts/build-rnnoise-wasm.mjs`)**: `rnnoise_reset(state)` をエクスポートし、Worklet の `mute`/`clear` 時に AudioContext・出力 track を作り直さず内部 GRU・重畳加算履歴を完全リセット（有声音 1 秒→リセット→無音 100 ms でピーク `0.0` を Rust テスト・ビルドスモーク・Chromium E2E の 3 層で検証）。
+- **A87-02 ロビーマイク切替直後の入室で終了済み track が残る競合を修正 (`src/media/audio/MicAudioProcessor.ts`, `src/App.tsx`)**: `OwnedAudioGraph` に `sourceRawTrack`・`mode`・`generation` を紐付けて別マイク由来の旧 graph 再利用を禁止し、同一マイクの進行中 `configure()` へ Promise 合流する仕組みと、App 側の完了後 key 確定・live track 再照合を実装。
+- **V83-02 音声のみ適用および local-only 未知 schema 設定の保存保護を完成 (`src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/EffectsSettingsStore.ts`, `src/media/audio/AudioSettingsStore.ts`, `src/App.tsx`)**: モーダル Apply で `hasUnsavedVideo` が真のときのみ映像側を保存し、`loadVideoEffectsSettings` / `loadAudioProcessingSettings` が `rawPayload`・`source` を返すよう拡張して local-only 将来 schema が通常保存で遮蔽されないよう保護。
+- **R87-01 RNNoise 上流 BSD-3-Clause 全文（`COPYING`）の正式同梱＆配布ゲート化 (`scripts/licenses/NNNOISELESS-BSD-3-CLAUSE.txt`, `scripts/build-rnnoise-wasm.mjs`, `scripts/test-release-scripts.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `e2e/meeting.spec.ts`)**: `nnnoiseless` v0.5.2 の公式 `COPYING` 全文を `models/audio/LICENSE.txt` として同梱し、`maxExpectedBytes` サイズ予算検証および旧白色ノイズ 40f 比較値記録とともに CI/Release/E2E で必須検証。
+
+### 自動テスト拡充（代表 OS 計 515 件 / +7 件）
+- **Vitest 368 件（+6 件）**・**Rust Core+RNNoise 9 件（+1 件: `rnnoise_reset` 残留ゼロ）**・**Playwright E2E 21 件（`E80-01/05` に BSD-3 全文＋Chromium `rnnoise_reset` 実検証を追加）**。
+
 ## v0.8.7 (2026-12-28)
 - **Playwright E2E `E80-02/03/06` のテスト待機・確認ダイアログ処理を修正 (`e2e/meeting.spec.ts`)**:
   - ルーム作成直後に `room-id-input` が非空になるまで待機する `expect(roomIdInput).not.toHaveValue("")` を追加し、Guest が空ルーム ID で入室試行するレースを解消。
