@@ -766,7 +766,7 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
       }
       if (!json) continue;
       const pendingSpillSegments: DetachedSpillSegmentRef[] | undefined = Array.isArray(item.pendingSpillSegments)
-        ? item.pendingSpillSegments
+        ? (item.pendingSpillSegments as unknown[])
             .filter(
               (seg: unknown): seg is Record<string, unknown> =>
                 Boolean(
@@ -776,7 +776,7 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
                     typeof (seg as Record<string, unknown>).count === "number"
                 )
             )
-            .map((seg) => ({
+            .map((seg: Record<string, unknown>): DetachedSpillSegmentRef => ({
               key: seg.key as string,
               count: seg.count as number,
               ...(typeof seg.ownerId === "string" ? { ownerId: seg.ownerId } : {}),

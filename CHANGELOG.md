@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.30 (2026-12-28)
+- **TypeScript `TS7006` 型注釈修正 (`src/collab/collabSessionHelpers.ts`)**: `loadDetachedOverflowArchives()` 内の `pendingSpillSegments` 読込チェーンで `(item.pendingSpillSegments as unknown[])` および `.map((seg: Record<string, unknown>): DetachedSpillSegmentRef => ...)` を明示型付けし、`tsc --noEmit` の暗黙 `any` エラーを解消。
+
 ## v0.7.29 (2026-12-28)
 **v0.7.29 Collaboration Ownership Isolation & Mixed-Batch Convergence** — v0.7.28 徹底レビューで確認された **P2 全 3 件（M28-01・M28-02・M28-03）** および関連する混在・共有リトライ予算の境界を一括修正しました。
 

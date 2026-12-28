@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.30 (2026-12-28)
+- **Fix TypeScript `TS7006` implicit `any` in `loadDetachedOverflowArchives()` (`src/collab/collabSessionHelpers.ts`)**: Typed `(item.pendingSpillSegments as unknown[])` and `.map((seg: Record<string, unknown>): DetachedSpillSegmentRef => ...)` explicitly so `tsc --noEmit` passes cleanly.
+
 ## v0.7.29 (2026-12-28)
 **v0.7.29 Collaboration Ownership Isolation & Mixed-Batch Convergence** — Resolved all **3 P2 findings (M28-01, M28-02, M28-03)** plus shared mixed-reason NACK budget convergence from the v0.7.28 thorough review.
 
