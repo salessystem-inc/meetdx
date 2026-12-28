@@ -42,34 +42,100 @@ const MOTION_REINFER_THRESHOLD = 0.012;
 const MAX_STALE_MASK_SOURCE_AGE_MS = 80;
 
 /**
- * V87-02 (v0.8.8): Fast sparse L1 motion detector between current raw RGBA and the raw RGBA
- * from which `cachedAiMask` was computed. Focused on foreground + boundary pixels so any person
- * movement immediately forces a fresh segmentation instead of leaking raw background through an old mask!
+ * V87-02 (v0.8.9): Foreground- and contour-band-aware motion detector between current raw RGBA
+ * and the raw RGBA from which `cachedAiMask` was computed.
+ * Prevents full-frame averaging from diluting local person/contour movement below the re-infer
+ * threshold while keeping truly static scenes skippable for CPU savings.
  */
 export function computeFrameMotionScore(
   currRgba: Uint8ClampedArray,
   prevRgba: Uint8ClampedArray | null,
   width: number,
-  height: number
+  height: number,
+  maskInfo?: { mask: Uint8ClampedArray; width: number; height: number } | null
 ): number {
   if (!prevRgba || prevRgba.length !== currRgba.length || width <= 0 || height <= 0) {
     return 1;
   }
-  const stride = Math.max(4, Math.floor(Math.min(width, height) / 36));
-  let sumDiff = 0;
-  let samples = 0;
+  const hasMask =
+    Boolean(
+      maskInfo &&
+        maskInfo.width > 0 &&
+        maskInfo.height > 0 &&
+        maskInfo.mask.length === maskInfo.width * maskInfo.height
+    );
+  const stride = hasMask
+    ? Math.max(2, Math.floor(Math.min(width, height) / 60))
+    : Math.max(4, Math.floor(Math.min(width, height) / 36));
+
+  let globalSum = 0;
+  let globalCount = 0;
+  let fgSum = 0;
+  let fgChanged = 0;
+  let fgCount = 0;
+  let edgeSum = 0;
+  let edgeChanged = 0;
+  let edgeCount = 0;
+
+  const mask = hasMask && maskInfo ? maskInfo.mask : null;
+  const mw = hasMask && maskInfo ? maskInfo.width : 0;
+  const mh = hasMask && maskInfo ? maskInfo.height : 0;
+
   for (let y = 0; y < height; y += stride) {
     const row = y * width;
+    const my = mask ? Math.min(mh - 1, Math.floor((y * mh) / height)) : 0;
+    const myU = mask ? Math.max(0, my - 2) : 0;
+    const myD = mask ? Math.min(mh - 1, my + 2) : 0;
+    const mRow = my * mw;
+    const mRowU = myU * mw;
+    const mRowD = myD * mw;
+
     for (let x = 0; x < width; x += stride) {
       const p = (row + x) * 4;
       const dr = Math.abs(currRgba[p] - prevRgba[p]);
       const dg = Math.abs(currRgba[p + 1] - prevRgba[p + 1]);
       const db = Math.abs(currRgba[p + 2] - prevRgba[p + 2]);
-      sumDiff += (dr + dg + db) / (3 * 255);
-      samples += 1;
+      const d = (dr + dg + db) / (3 * 255);
+      globalSum += d;
+      globalCount += 1;
+
+      if (mask) {
+        const mx = Math.min(mw - 1, Math.floor((x * mw) / width));
+        const mVal = mask[mRow + mx];
+        const mxL = Math.max(0, mx - 2);
+        const mxR = Math.min(mw - 1, mx + 2);
+        const mDiff = Math.max(
+          Math.abs(mVal - mask[mRow + mxL]),
+          Math.abs(mVal - mask[mRow + mxR]),
+          Math.abs(mVal - mask[mRowU + mx]),
+          Math.abs(mVal - mask[mRowD + mx])
+        );
+        const isFg = mVal >= 32;
+        const isEdge = (mVal >= 10 && mVal <= 245) || mDiff >= 64;
+        const pixelChanged = d > 0.055; // > ~14/255 (well above typical camera sensor noise)
+
+        if (isFg) {
+          fgSum += d;
+          if (pixelChanged) fgChanged += 1;
+          fgCount += 1;
+        }
+        if (isEdge) {
+          edgeSum += d;
+          if (pixelChanged) edgeChanged += 1;
+          edgeCount += 1;
+        }
+      }
     }
   }
-  return samples > 0 ? sumDiff / samples : 1;
+
+  const globalMean = globalCount > 0 ? globalSum / globalCount : 1;
+  if (!mask) return globalMean;
+
+  const fgMean = fgCount > 0 ? fgSum / fgCount : 0;
+  const fgChangedRatio = fgCount > 0 ? fgChanged / fgCount : 0;
+  const edgeMean = edgeCount > 0 ? edgeSum / edgeCount : 0;
+  const edgeChangedRatio = edgeCount > 0 ? edgeChanged / edgeCount : 0;
+  return Math.max(globalMean, fgMean, edgeMean, fgChangedRatio, edgeChangedRatio * 4.0);
 }
 
 export function computeAspectPreservingDimensions(
@@ -228,6 +294,7 @@ export class VideoEffectsEngine {
   private lastReportedAppearanceStatus: AppearanceRuntimeStatus = "off";
   private lastReportedFaceCount = -1;
   private faceCpuFallbackAttempted = false;
+  private facePreferCpu = false;
   private inferenceWindowStartMs = 0;
   private inferenceCountInWindow = 0;
   private inferencesPerSec = 0;
@@ -413,12 +480,41 @@ export class VideoEffectsEngine {
       this.rawStream === rawStream &&
       this.outputStream !== null &&
       this.outputVideoTrack !== null &&
-      this.outputVideoTrack.readyState === "live" &&
-      areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
-      (!needsFaceTracker(normalizedNext) || Boolean(this.faceTracker?.isInitialized))
+      this.outputVideoTrack.readyState === "live"
     ) {
-      this.syncAudioTracksFrom(rawStream);
-      return this.outputStream;
+      if (
+        areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
+        (!needsFaceTracker(normalizedNext) || Boolean(this.faceTracker?.isInitialized))
+      ) {
+        this.syncAudioTracksFrom(rawStream);
+        return this.outputStream;
+      }
+
+      // V88-01 (v0.8.9): Lightweight live parameter update (appearance strength slider, blur intensity,
+      // chroma sliders, lowLight, autoFraming maxZoom) while pipeline models & stream are unchanged ->
+      // update settings in-place WITHOUT aborting in-flight CPU fallback or recreating models!
+      const samePipelineTopology =
+        this.settings.effect === normalizedNext.effect &&
+        this.settings.backgroundId === normalizedNext.backgroundId &&
+        this.settings.detectionMode === normalizedNext.detectionMode &&
+        needsPersonSegmenter(this.settings) === needsPersonSegmenter(normalizedNext) &&
+        needsFaceTracker(this.settings) === needsFaceTracker(normalizedNext) &&
+        (!needsFaceTracker(normalizedNext) || this.faceTracker !== null) &&
+        (!needsPersonSegmenter(normalizedNext) || this.segmenter !== null);
+
+      if (samePipelineTopology) {
+        this.settings = normalizedNext;
+        this.perf.setQualityMode(normalizedNext.quality);
+        if (!needsAutoFraming(normalizedNext)) {
+          this.autoFramer.reset();
+          this.activeCrop = { ...FULL_FRAME_CROP };
+        }
+        if (!needsLowLightEnhancement(normalizedNext)) {
+          this.lowLightEnhancer.reset();
+        }
+        this.syncAudioTracksFrom(rawStream);
+        return this.outputStream;
+      }
     }
 
     this.initAbortController?.abort();
@@ -446,6 +542,7 @@ export class VideoEffectsEngine {
       this.cachedFaces = [];
       this.cachedFacesSourceCaptureMs = 0;
       this.faceCpuFallbackAttempted = false;
+      this.facePreferCpu = false;
       this.lowLightEnhancer.reset();
       this.autoFramer.reset();
       this.activeCrop = { ...FULL_FRAME_CROP };
@@ -564,7 +661,7 @@ export class VideoEffectsEngine {
             wasmDirUrl: this.localWasmDirUrl,
           });
         }
-        await this.faceTracker.ensureInitialized(myInitAbort.signal);
+        await this.faceTracker.ensureInitialized(myInitAbort.signal, { preferCpu: this.facePreferCpu });
         this.faceTrackerUnavailableReason = null;
       } catch (err) {
         if (this.runEpoch !== myEpoch || this.disposed || myInitAbort.signal.aborted) {
@@ -739,7 +836,13 @@ export class VideoEffectsEngine {
       const motionTriggered =
         !scheduledCadenceHit &&
         (maskSourceAgeBeforeMs > MAX_STALE_MASK_SOURCE_AGE_MS ||
-          computeFrameMotionScore(rgba, this.lastSegmentedRgba, width, height) > MOTION_REINFER_THRESHOLD);
+          computeFrameMotionScore(
+            rgba,
+            this.lastSegmentedRgba,
+            width,
+            height,
+            this.cachedAiMask ? { mask: this.cachedAiMask, width: this.cachedAiMaskW, height: this.cachedAiMaskH } : null
+          ) > MOTION_REINFER_THRESHOLD);
       const shouldRunInference = scheduledCadenceHit || motionTriggered;
 
       if (shouldRunInference) {
@@ -801,6 +904,7 @@ export class VideoEffectsEngine {
         // Attempt one-time automatic CPU fallback if GPU delegate failed mid-stream!
         if (!this.faceCpuFallbackAttempted && this.faceTracker.currentDelegate === "GPU" && !this.faceTrackerBackend) {
           this.faceCpuFallbackAttempted = true;
+          this.facePreferCpu = true;
           this.faceTracker.dispose();
           const cpuTracker = new FaceTracker({
             modelAssetPath: this.localFaceModelUrl,
@@ -1246,6 +1350,7 @@ export class VideoEffectsEngine {
     this.lastReportedAppearanceStatus = "off";
     this.lastReportedFaceCount = -1;
     this.faceCpuFallbackAttempted = false;
+    this.facePreferCpu = false;
     this.inferenceWindowStartMs = 0;
     this.inferenceCountInWindow = 0;
     this.inferencesPerSec = 0;

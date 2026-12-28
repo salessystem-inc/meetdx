@@ -4,6 +4,18 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.9 (2026-12-28)
+**v0.8.9 Review Remediation (A88-01 / V87-02 / V88-01 / V88-02)** — v0.8.8 徹底レビューで指摘された **P2 全 4 件** を修正しました。
+
+### P2 修正（4 件）
+- **A88-01 入室待機中のマイク OFF 操作が初期化完了時の古い値で上書きされる問題を修正 (`src/media/audio/MicAudioProcessor.ts`, `src/App.tsx`)**: 合流 `configure()` の `.then()` による古い `options.isMuted` 再適用を撤廃し、コミット時に最新の `this.muted` を `gain`・`outTrack`・`rawTrack`・Worklet へ一括適用。`App.tsx` でも `joinMutedAudioRef` と `joining` 中の `CallMediaController` 同期・`await micProc.configure()` 後の最新ミュート再取得を導入（ホストミュート優先を維持）。
+- **V87-02 画面全体平均のしきい値未満となる局所移動での古いマスク露出を解消 (`src/media/videoEffects/VideoEffectsEngine.ts`)**: `computeFrameMotionScore()` へ `cachedAiMask` を渡し、前景領域と輪郭帯の局所変化率（`fgMean` / `edgeMean` / `fgChangedRatio` / `edgeChangedRatio * 4.0`）で判定するよう強化。静止時のスキップ省電力を保ちつつ 320×180 移動シルエット条件での背景露出を解消。
+- **V88-01 CPU 復旧済み顔処理が強度変更や背景併用中の肌 OFF→ON で動作しない GPU へ戻る問題を修正 (`src/media/videoEffects/VideoEffectsEngine.ts`)**: 入力セッション単位の sticky `facePreferCpu` を導入し、通常 `configure()` の初期化へ `{ preferCpu: this.facePreferCpu }` を引き継ぎ。さらに同一トポロジーの軽量パラメータ変更（強度スライダー等）は進行中の CPU 初期化を中断せず in-place 更新する fast-path を追加。
+- **V88-02 未知将来 schema／破損設定に対する明示「既定に戻す→適用」が修復保存されない問題を修正 (`src/components/VideoEffectsModal.tsx`)**: `explicitVideoReset` / `explicitAudioReset` 意図フラグを値等価性と分離して管理し、確定時は現行既定値を保存してエラーを解消する一方、キャンセルや音声のみ適用では従来の将来 schema 保持（V83-02）を維持。
+
+### 回帰テスト追加（代表 OS 計 518 件 / +3 件）
+- **Vitest 371 件（+3 件）**: `A88-01`（合流待機中 `setMuted(true)` 保持）、`V87-02`（320×180 しきい値未満移動の輪郭検知＋静止ノイズ対照）、`V88-01`（`preferCpu` 引き継ぎ）を追加し、肌補正解像度テストも実寸 640×360 / 1280×720 入力へ一致させました。
+
 ## v0.8.8 (2026-12-28)
 **v0.8.8 Windows Media Quality & Full Review Remediation** — v0.8.7 徹底レビューおよび Windows 実機調査で指摘された **P2 全 6 件（V87-02・V87-01・A87-01・A87-02・V83-02・R87-01）** と肌補正の顔サイズ適応品質改善・診断可視化を一括修正しました。
 

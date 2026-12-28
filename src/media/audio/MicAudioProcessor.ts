@@ -255,18 +255,16 @@ export class MicAudioProcessor {
 
     const rawTrack = rawStream?.getAudioTracks().find((tr) => tr.readyState === "live") ?? null;
 
-    // A87-02 (v0.8.8): Coalesce onto an already in-flight configure for the EXACT SAME rawTrack & mode!
+    // A87-02 & A88-01 (v0.8.9): Coalesce onto an already in-flight configure for the EXACT SAME rawTrack & mode!
+    // NEVER re-apply stale caller `options.isMuted` inside `.then()`: `setMuted()` updates `this.muted`
+    // synchronously at any time during initialization, and `runConfigure()` applies the LATEST `this.muted`
+    // atomically at commit time (and stale waiters after `stop()`/new `configure()` NEVER touch a newer graph).
     if (
       this.inFlightConfigure &&
       this.inFlightConfigure.rawTrack === rawTrack &&
       this.inFlightConfigure.mode === requestedMode
     ) {
-      return this.inFlightConfigure.promise.then((res) => {
-        if (!this.disposed && typeof options?.isMuted === "boolean") {
-          this.setMuted(options.isMuted);
-        }
-        return res;
-      });
+      return this.inFlightConfigure.promise;
     }
 
     // A87-02 (v0.8.8): Fast-path reuse ONLY if `activeGraph.sourceRawTrack === rawTrack` & `mode` matches!
@@ -327,6 +325,7 @@ export class MicAudioProcessor {
       if (isStale()) {
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
+      rawTrack.enabled = !this.muted;
       const s = readTrackAudioSettings(rawTrack);
       this.updateStatus({
         requestedMode,
@@ -365,6 +364,7 @@ export class MicAudioProcessor {
       if (isStale()) {
         return { effectiveTrack: this.effectiveAudioTrack, status: this.runtimeStatus };
       }
+      rawTrack.enabled = !this.muted;
       const s = readTrackAudioSettings(rawTrack);
       this.updateStatus({
         requestedMode,
@@ -503,7 +503,18 @@ export class MicAudioProcessor {
       if (!outTrack) {
         return fallbackToStandard(localGraph, "audiocontext_unavailable", "Audio destination produced no output track.");
       }
+      // A88-01 (v0.8.9): Re-sync gain, track, rawTrack & worklet to the LATEST `this.muted` at commit time!
+      gain.gain.value = this.muted ? 0 : 1;
       outTrack.enabled = !this.muted;
+      rawTrack.enabled = !this.muted;
+      try {
+        node.port.postMessage({ type: "mute", muted: this.muted });
+        if (this.muted) {
+          node.port.postMessage({ type: "clear" });
+        }
+      } catch {
+        // ignore
+      }
       localGraph.track = outTrack;
 
       this.boundRawTrack = rawTrack;

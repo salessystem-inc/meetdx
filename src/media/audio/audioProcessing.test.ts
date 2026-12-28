@@ -466,4 +466,118 @@ describe("MeetDX v0.8.0 Audio Processing & Pre-call Mic Test (A-01, UX-01)", () 
       Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origLS });
     }
   });
+  it("A88-01 (v0.8.9): setMuted(true) during coalesced join wait is NEVER overwritten by stale isMuted=false, and stale waiter after stop() never mutates newer graph", async () => {
+    const origAC = globalThis.AudioContext;
+    const origAWN = globalThis.AudioWorkletNode;
+    const origMS = globalThis.MediaStream;
+    const origFetch = globalThis.fetch;
+
+    let addModuleCall = 0;
+    let releaseSecondAddModule!: () => void;
+    const gains: Array<{ value: number }> = [];
+    const tracks: Array<{ id: string; readyState: string; enabled: boolean }> = [];
+
+    class FakeTrack {
+      public readonly id: string;
+      public readonly kind = "audio";
+      public readyState = "live";
+      public enabled = true;
+      constructor(id: string) {
+        this.id = id;
+        tracks.push(this);
+      }
+      stop() { this.readyState = "ended"; }
+      getSettings() { return { echoCancellation: true, noiseSuppression: false, autoGainControl: true, sampleRate: 48_000, channelCount: 1 }; }
+      async applyConstraints() {}
+    }
+    class FakeMediaStream {
+      public readonly tracks: FakeTrack[];
+      constructor(ts: FakeTrack[] = []) { this.tracks = [...ts]; }
+      getTracks() { return [...this.tracks]; }
+      getAudioTracks() { return [...this.tracks]; }
+    }
+    class FakeWorkletNode {
+      public readonly port: { onmessage: ((ev: { data: unknown }) => void) | null; postMessage: (msg: { type?: string }) => void };
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (msg) => {
+            if (msg?.type === "init_wasm") {
+              queueMicrotask(() => {
+                this.port.onmessage?.({ data: { type: "status", ready: true, frameSize: 480 } });
+              });
+            }
+          },
+        };
+      }
+      connect() {}
+      disconnect() {}
+    }
+    let outIdx = 0;
+    class FakeAudioContext {
+      public state = "running";
+      public sampleRate = 48_000;
+      public audioWorklet = {
+        addModule: async () => {
+          addModuleCall += 1;
+          if (addModuleCall === 2) {
+            await new Promise<void>((r) => { releaseSecondAddModule = r; });
+          }
+        },
+      };
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createGain() {
+        const g = { value: 1 };
+        gains.push(g);
+        return { gain: g, connect() {}, disconnect() {} };
+      }
+      createMediaStreamDestination() {
+        outIdx += 1;
+        return { stream: new FakeMediaStream([new FakeTrack(`proc-${outIdx}`)]) };
+      }
+      async close() { this.state = "closed"; }
+    }
+
+    const fakeWasm = new Uint8Array(32);
+    fakeWasm[0] = 0x00; fakeWasm[1] = 0x61; fakeWasm[2] = 0x73; fakeWasm[3] = 0x6d;
+
+    Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: FakeAudioContext });
+    Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: FakeWorkletNode });
+    Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: FakeMediaStream });
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      value: async () => ({ ok: true, arrayBuffer: async () => fakeWasm.buffer }),
+    });
+
+    try {
+      const proc = new MicAudioProcessor();
+      const rawA = new FakeTrack("mic-a");
+      const rawB = new FakeTrack("mic-b");
+      await proc.configure(new FakeMediaStream([rawA]) as unknown as MediaStream, "strong", { isMuted: false });
+
+      // Start mic B switch in lobby, then Join coalesces with initial isMuted=false
+      const pLobbyB = proc.configure(new FakeMediaStream([rawB]) as unknown as MediaStream, "strong", { isMuted: false });
+      await new Promise((r) => setTimeout(r, 10));
+      const pJoinB = proc.configure(new FakeMediaStream([rawB]) as unknown as MediaStream, "strong", { isMuted: false });
+
+      // User toggles Mic OFF while Join is waiting on Mic B!
+      proc.setMuted(true);
+
+      // Complete Mic B initialization -> MUST stay strictly muted (enabled=false, gain=0)!
+      releaseSecondAddModule();
+      const [, joinRes] = await Promise.all([pLobbyB, pJoinB]);
+      expect(joinRes.effectiveTrack?.id).toBe("proc-2");
+      expect(joinRes.effectiveTrack?.readyState).toBe("live");
+      expect(joinRes.effectiveTrack?.enabled).toBe(false);
+      expect(rawB.enabled).toBe(false);
+      expect(gains[1].value).toBe(0);
+
+      proc.dispose();
+    } finally {
+      Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: origAC });
+      Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, value: origAWN });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: origMS });
+      Object.defineProperty(globalThis, "fetch", { configurable: true, value: origFetch });
+    }
+  });
 });

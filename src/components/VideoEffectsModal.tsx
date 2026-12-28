@@ -122,6 +122,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const [activeTab, setActiveTab] = useState<"video" | "audio">(initialTab);
   const [draft, setDraft] = useState<VideoEffectsSettings>(() => cloneVideoEffectsSettings(appliedSettings));
   const [draftAudio, setDraftAudio] = useState<AudioProcessingSettings>(() => ({ ...effectiveAppliedAudio }));
+  const [explicitVideoReset, setExplicitVideoReset] = useState(false);
+  const [explicitAudioReset, setExplicitAudioReset] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [eyedropperActive, setEyedropperActive] = useState(false);
@@ -165,6 +167,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setEyedropperActive(false);
       setSelectMode(false);
       setSelectedBgIds([]);
+      setExplicitVideoReset(false);
+      setExplicitAudioReset(false);
       setLocalError("");
       setPreviewFaceStatus(null);
       setPreviewTelemetry(null);
@@ -179,6 +183,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setEyedropperActive(false);
       setSelectMode(false);
       setSelectedBgIds([]);
+      setExplicitVideoReset(false);
+      setExplicitAudioReset(false);
       setLocalError("");
       setPreviewFaceStatus(null);
       setPreviewTelemetry(null);
@@ -273,10 +279,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   }, []);
 
   const hasUnsavedVideo = useMemo(
-    () => !areVideoEffectsSettingsEqual(draft, appliedSettings),
-    [draft, appliedSettings]
+    () => explicitVideoReset || !areVideoEffectsSettingsEqual(draft, appliedSettings),
+    [draft, appliedSettings, explicitVideoReset]
   );
-  const hasUnsavedAudio = draftAudio.noiseSuppressionMode !== effectiveAppliedAudio.noiseSuppressionMode;
+  const hasUnsavedAudio =
+    explicitAudioReset || draftAudio.noiseSuppressionMode !== effectiveAppliedAudio.noiseSuppressionMode;
   const hasUnsavedChanges = hasUnsavedVideo || hasUnsavedAudio;
 
   if (!open) return null;
@@ -453,9 +460,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       // so audio-only Apply NEVER overwrites untouched future-schema video settings!
       if (hasUnsavedVideo) {
         await onApply(draft);
+        setExplicitVideoReset(false);
       }
       if (onApplyAudio && hasUnsavedAudio) {
         await onApplyAudio(draftAudio);
+        setExplicitAudioReset(false);
       }
       micTestCtrlRef.current?.discard();
       onClose();
@@ -471,8 +480,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     setEyedropperActive(false);
     if (activeTab === "audio") {
       setDraftAudio(createDefaultAudioProcessingSettings());
+      setExplicitAudioReset(true);
     } else {
       setDraft(createDefaultVideoEffectsSettings());
+      setExplicitVideoReset(true);
     }
   };
 

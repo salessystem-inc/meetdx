@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.9 (2026-12-28)
+**v0.8.9 Review Remediation (A88-01 / V87-02 / V88-01 / V88-02)** — Resolved all 4 P2 findings from the v0.8.8 review: preserved latest lobby mute toggles during coalesced join wait (`MicAudioProcessor.ts`, `App.tsx`), upgraded `computeFrameMotionScore()` with foreground/contour-band motion detection (`VideoEffectsEngine.ts`), preserved sticky `facePreferCpu` across appearance OFF->ON and in-place slider updates during CPU fallback init (`VideoEffectsEngine.ts`), separated explicit Reset intent from value equality for future/corrupted settings repair (`VideoEffectsModal.tsx`), aligned Appearance tests to real 640x360/1280x720 buffers, and expanded automated coverage to 518 representative-OS tests.
+
 ## v0.8.8 (2026-12-28)
 **v0.8.8 Windows Media Quality & Full Review Remediation** — Resolved all 6 P2 findings from the v0.8.7 review (**V87-02**, **V87-01**, **A87-01**, **A87-02**, **V83-02**, **R87-01**) and upgraded appearance smoothing & diagnostics: motion-triggered fresh segmentation & asymmetric background-reveal decay, live preview callback/telemetry & face-size-adaptive separable bilateral smoothing with eyebrow protection, in-place `rnnoise_reset` zero-residual mute flushing, mic-switch/join Promise coalescing, audio-only & local-only future schema preservation, and verbatim upstream `nnnoiseless` v0.5.2 BSD-3-Clause `LICENSE.txt` bundling gates (515 representative-OS tests total).
 

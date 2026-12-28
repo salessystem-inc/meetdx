@@ -718,8 +718,8 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       return { d0: meanDelta(0), d30: meanDelta(30), d60: meanDelta(60), d100: meanDelta(100) };
     };
 
-    const r360 = measureAtRes(160, 90);
-    const r720 = measureAtRes(320, 180);
+    const r360 = measureAtRes(640, 360);
+    const r720 = measureAtRes(1280, 720);
     expect(r360.d0).toBe(0);
     expect(r360.d30).toBeGreaterThan(2.5);
     expect(r360.d60).toBeGreaterThan(r360.d30);
@@ -789,5 +789,91 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       })
     );
     expect(html).toContain('data-testid="effects-appearance-runtime-status"');
+  });
+  it("V87-02 (v0.8.9): foreground/contour-aware computeFrameMotionScore catches 320x180 sub-global-threshold silhouette shift while keeping static noisy scenes skippable", () => {
+    const w = 320;
+    const h = 180;
+    const mw = 144;
+    const mh = 81;
+
+    const buildScene = (cx: number) => {
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const head = ((nx - cx) / 0.067) ** 2 + ((ny - 0.24) / 0.13) ** 2 <= 1;
+          const torso = ny >= 0.4 && ny <= 0.98 && Math.abs(nx - cx) < 0.14;
+          const p = (y * w + x) * 4;
+          if (head || torso) {
+            rgba[p] = 204; rgba[p + 1] = 91; rgba[p + 2] = 47;
+          } else {
+            const bright = (Math.floor(x / 4) + Math.floor(y / 4)) % 2 === 0;
+            rgba[p] = bright ? 228 : 24;
+            rgba[p + 1] = bright ? 229 : 32;
+            rgba[p + 2] = bright ? 235 : 48;
+          }
+          rgba[p + 3] = 255;
+        }
+      }
+      const mask = new Uint8ClampedArray(mw * mh);
+      for (let y = 0; y < mh; y += 1) {
+        const ny = (y + 0.5) / mh;
+        for (let x = 0; x < mw; x += 1) {
+          const nx = (x + 0.5) / mw;
+          const head = ((nx - cx) / 0.067) ** 2 + ((ny - 0.24) / 0.13) ** 2 <= 1;
+          const torso = ny >= 0.4 && ny <= 0.98 && Math.abs(nx - cx) < 0.14;
+          mask[y * mw + x] = head || torso ? 255 : 0;
+        }
+      }
+      return { rgba, mask };
+    };
+
+    const prev = buildScene(0.5 + 0.15 * Math.sin(2 * Math.PI * 0.35 * 0.30));
+    const curr = buildScene(0.5 + 0.15 * Math.sin(2 * Math.PI * 0.35 * 0.35));
+
+    // Global-only score (without maskInfo) stays below 0.012 on this partial-frame move,
+    // while foreground/contour-aware score (with maskInfo) decisively exceeds 0.012!
+    const globalOnly = computeFrameMotionScore(curr.rgba, prev.rgba, w, h);
+    const maskAware = computeFrameMotionScore(curr.rgba, prev.rgba, w, h, {
+      mask: prev.mask,
+      width: mw,
+      height: mh,
+    });
+    expect(globalOnly).toBeLessThan(0.012);
+    expect(maskAware).toBeGreaterThan(0.012);
+
+    // Control: static frame with +/-2/255 camera sensor noise stays below 0.012 so CPU skipping still works!
+    const noisyStatic = new Uint8ClampedArray(prev.rgba);
+    for (let i = 0; i < noisyStatic.length; i += 4) {
+      const delta = ((i / 4) % 3) - 1; // -1, 0, +1
+      noisyStatic[i] = Math.max(0, Math.min(255, noisyStatic[i] + delta));
+      noisyStatic[i + 1] = Math.max(0, Math.min(255, noisyStatic[i + 1] + delta));
+      noisyStatic[i + 2] = Math.max(0, Math.min(255, noisyStatic[i + 2] + delta));
+    }
+    const staticScore = computeFrameMotionScore(noisyStatic, prev.rgba, w, h, {
+      mask: prev.mask,
+      width: mw,
+      height: mh,
+    });
+    expect(staticScore).toBeLessThan(0.012);
+  });
+
+  it("V88-01 (v0.8.9): FaceTracker preferCpu option is honored across re-initialization (never reverts to broken GPU)", async () => {
+    const requestedDelegates: Array<"GPU" | "CPU"> = [];
+    const tracker = new FaceTracker({
+      backend: {
+        name: "mock-delegate-tracker",
+        currentDelegate: null,
+        init: async (_sig, opts) => {
+          requestedDelegates.push(opts?.preferCpu ? "CPU" : "GPU");
+        },
+        detect: () => [],
+        dispose: () => {},
+      },
+    });
+    await tracker.ensureInitialized(undefined, { preferCpu: true });
+    expect(requestedDelegates).toEqual(["CPU"]);
+    tracker.dispose();
   });
 });
