@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.29 (2026-12-28)
+**v0.7.29 Collaboration Ownership Isolation & Mixed-Batch Convergence** — v0.7.28 徹底レビューで確認された **P2 全 3 件（M28-01・M28-02・M28-03）** および関連する混在・共有リトライ予算の境界を一括修正しました。
+
+### P2（重要）修正
+- **M28-01（最優先）同一会議への再参加による外部退避キー衝突・後続データ混入・稼働中スピル誤削除を修正 (`src/collab/collabBoardEngine.ts`, `src/collab/collabSessionHelpers.ts`, `src/App.tsx`)**: 各 `CollabBoardEngine` に一意な `engineInstanceId` を割り当て、スピルキーを `meetdx_ovf_<room>_<target>_<engineInstanceId>_<seq>` へ世代分離。さらに外部保存セグメントを `meetdx-spill-segment-v1` エンベロープ（`ownerId`・`segmentId`・`roomId`・`targetId`・`shapeIdsDigest`）で保護し、`decodeAndVerifySpillSegment()`・`rehydrateDetachedOverflowEntry()`・`deleteOwnedSpillSegment()` のすべてで所有権と図形 ID ダイジェストを厳密検証。
+- **M28-02 不完全な回収項目が 1 件あると別の完全な回収データまで保存できない回帰を修正 (`src/collab/collabSessionHelpers.ts`, `src/App.tsx`, `src/i18n/messages.ts`)**: `partitionDetachedOverflowForSave()` を導入し、回収一覧内の完全な項目を独立して即座にダウンロード・個別清掃しつつ、不完全な項目（旧形式の descriptor なし項目含む）のみ保護継続して `collabExportedOverflowPartial` で保存件数・残件数を明示通知。
+- **M28-03 新旧版混在復元で新方式側の再送枯渇・拒否により未送信の旧版待機キューが停止する不具合を修正 (`src/collab/collabBoardEngine.ts`, `src/collab/transfer.ts`)**: 新方式側の再送枯渇および `shape_batch_ack`（拒否・完了）のすべてを参加者単位の記録＋`settleOutboundRestoreBatch()` へ統一し、旧版待機キューの送出と終端清掃を保証。さらに `consumeLogicalSessionRetryBudget()` で旧版保留 NACK と通常 NACK のリトライ上限（最大 3 回）・総送信量予算を共通化。
+
+### 自動テスト拡充（代表 OS 計 474 件 / +4 件）
+- **Vitest ユニットテスト 331 件（+4 件）**: **M28-01**（同一 room/target 再参加でのキー分離・旧 4,000 ID 完全回収・新エンジン 4,000 ID 維持＋強制キー衝突時の拒否＆保護）、**M28-02**（完全 1＋不完全 1＋旧形式 descriptor なし 1 の独立救出）、**M28-03 (1/2)**（管理者 1＋旧版 17＋新版 1 の 19 人混在で 12 秒新版枯渇後も 31 秒に残り 5 旧版送出→62 秒収束）、および **M28-03 (2/2)**（新版拒否＋混合 NACK 共有 3 回上限）を追加（既存 327 単体・77 PHP・40 Tauri・7 Core・19 E2E をすべて維持）。
+
 ## v0.7.28 (2026-12-28)
 **v0.7.28 Collaboration Failure Recovery & Retry Lifecycle** — v0.7.27 徹底レビューで指摘された **P2 全 2 件（M27-01・M27-02）** および **静的解析候補 P2: 1 件（S27-C2）** の計 3 件を一括修正しました。
 

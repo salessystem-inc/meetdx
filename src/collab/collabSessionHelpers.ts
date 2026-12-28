@@ -241,9 +241,17 @@ export class ScreenShareRegistrationController {
   }
 }
 
+export const SPILL_SEGMENT_ENVELOPE_FORMAT = "meetdx-spill-segment-v1";
+
 export interface DetachedSpillSegmentRef {
   key: string;
   count: number;
+  /** M28-01 (v0.7.29): Per-engine owner & segment identity + content digest preventing cross-generation collision */
+  ownerId?: string;
+  segmentId?: string;
+  roomId?: string;
+  targetId?: string;
+  shapeIdsDigest?: string;
 }
 
 export interface DetachedOverflowArchiveEntry {
@@ -257,13 +265,142 @@ export interface DetachedOverflowArchiveEntry {
   /** True if all expected segments were intact when captured (M22-01) */
   complete?: boolean;
   missingCount?: number;
-  /** M27-02 (v0.7.28): External `meetdx_ovf_*` spill segment refs retained on incomplete handoff for retry recovery */
+  /** M27-02 & M28-01 (v0.7.29): Ownership-bound external `meetdx_ovf_*` spill segment refs for retry recovery */
   pendingSpillSegments?: DetachedSpillSegmentRef[];
   createdAtMs: number;
 }
 
 const DETACHED_STORAGE_KEY = "meetdx_detached_collab_overflow_v1";
 const DETACHED_ITEM_PREFIX = "meetdx_detached_collab_item_v1_";
+
+/**
+ * M28-01 (v0.7.29): Computes a fast, deterministic 128-bit hex digest over sorted unique shape IDs
+ * so spill recovery & deletion never mistake a different engine's shapes of equal count for the original segment.
+ */
+export function computeSpillShapeIdsDigest(shapeIds: string[]): string {
+  const sorted = Array.from(new Set(shapeIds)).sort();
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let h3 = 0x85ebca6b;
+  let h4 = 0xc2b2ae35;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const id = sorted[i];
+    for (let j = 0; j < id.length; j += 1) {
+      const c = id.charCodeAt(j);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul((h2 + c + i) ^ (h1 >>> 13), 0x85ebca6b) >>> 0;
+      h3 = Math.imul(h3 ^ (c + j * 31), 0xc2b2ae35) >>> 0;
+      h4 = Math.imul((h4 ^ h3) + c, 0x27d4eb2f) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ 0x1f, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ 0x2f, 0x85ebca6b) >>> 0;
+  }
+  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
+  return `${sorted.length}:${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
+}
+
+export function encodeSpillSegmentEnvelope(params: {
+  ownerId: string;
+  segmentId: string;
+  roomId: string;
+  targetId: string;
+  count: number;
+  shapeIdsDigest: string;
+  compactPayload: string;
+}): string {
+  return JSON.stringify({
+    spillFormat: SPILL_SEGMENT_ENVELOPE_FORMAT,
+    ownerId: params.ownerId,
+    segmentId: params.segmentId,
+    roomId: params.roomId,
+    targetId: params.targetId,
+    count: params.count,
+    shapeIdsDigest: params.shapeIdsDigest,
+    compactPayload: params.compactPayload,
+  });
+}
+
+/**
+ * M28-01 (v0.7.29): Decodes a persisted spill payload (either `meetdx-spill-segment-v1` envelope or legacy compact_v1)
+ * and strictly verifies ownership (`ownerId`, `segmentId`, `roomId`, `targetId`) AND `shapeIdsDigest`.
+ */
+export function decodeAndVerifySpillSegment(params: {
+  raw: string | null;
+  expected: DetachedSpillSegmentRef;
+  fallbackAuthorPeerId?: string;
+}): {
+  ok: boolean;
+  ownershipMatches: boolean;
+  shapes: BoardShapeItem[];
+} {
+  const { raw, expected } = params;
+  if (!raw) return { ok: false, ownershipMatches: false, shapes: [] };
+
+  let compactRaw: string = raw;
+  let parsedEnvelope: Record<string, unknown> | null = null;
+  try {
+    const maybeObj = JSON.parse(raw);
+    if (
+      maybeObj &&
+      typeof maybeObj === "object" &&
+      !Array.isArray(maybeObj) &&
+      (maybeObj as Record<string, unknown>).spillFormat === SPILL_SEGMENT_ENVELOPE_FORMAT
+    ) {
+      parsedEnvelope = maybeObj as Record<string, unknown>;
+    }
+  } catch {
+    return { ok: false, ownershipMatches: false, shapes: [] };
+  }
+
+  if (parsedEnvelope) {
+    if (expected.ownerId && parsedEnvelope.ownerId !== expected.ownerId) {
+      return { ok: false, ownershipMatches: false, shapes: [] };
+    }
+    if (expected.segmentId && parsedEnvelope.segmentId !== expected.segmentId) {
+      return { ok: false, ownershipMatches: false, shapes: [] };
+    }
+    if (expected.roomId && parsedEnvelope.roomId !== expected.roomId) {
+      return { ok: false, ownershipMatches: false, shapes: [] };
+    }
+    if (expected.targetId && parsedEnvelope.targetId !== expected.targetId) {
+      return { ok: false, ownershipMatches: false, shapes: [] };
+    }
+    if (expected.shapeIdsDigest && parsedEnvelope.shapeIdsDigest !== expected.shapeIdsDigest) {
+      return { ok: false, ownershipMatches: false, shapes: [] };
+    }
+    if (typeof parsedEnvelope.compactPayload !== "string") {
+      return { ok: false, ownershipMatches: true, shapes: [] };
+    }
+    compactRaw = parsedEnvelope.compactPayload;
+  } else if (expected.ownerId || expected.segmentId) {
+    // Expected an ownership-tagged v1 envelope, but storage holds an untagged/foreign payload -> reject!
+    return { ok: false, ownershipMatches: false, shapes: [] };
+  }
+
+  const decoded = decodeSnapshotWire(compactRaw, "compact_v1");
+  if (!decoded || typeof decoded !== "object" || !Array.isArray((decoded as Record<string, unknown>).shapes)) {
+    return { ok: false, ownershipMatches: Boolean(parsedEnvelope), shapes: [] };
+  }
+
+  const shapes: BoardShapeItem[] = [];
+  for (const rawSh of (decoded as Record<string, unknown>).shapes as unknown[]) {
+    if (!rawSh || typeof rawSh !== "object") continue;
+    const author = sanitizeLabel((rawSh as Record<string, unknown>).authorPeerId, 64) || params.fallbackAuthorPeerId || "local";
+    const clean = sanitizeShape(rawSh, author);
+    if (clean) shapes.push(clean);
+  }
+
+  if (shapes.length < expected.count) {
+    return { ok: false, ownershipMatches: true, shapes };
+  }
+  if (expected.shapeIdsDigest) {
+    const actualDigest = computeSpillShapeIdsDigest(shapes.map((s) => s.id));
+    if (actualDigest !== expected.shapeIdsDigest) {
+      return { ok: false, ownershipMatches: false, shapes: [] };
+    }
+  }
+  return { ok: true, ownershipMatches: true, shapes };
+}
 
 /**
  * M22-06 (v0.7.23): Appends a detached unsaved overflow archive WITHOUT ever truncating
@@ -300,15 +437,16 @@ export function resolveDetachedOverflowJson(entry: DetachedOverflowArchiveEntry)
 }
 
 /**
- * M27-02 (v0.7.28): Re-reads any previously unreadable `meetdx_ovf_*` spill segments recorded on an
- * incomplete detached archive entry and merges recovered shapes into a complete export JSON!
- * Caller should delete `recoveredSpillKeys` only after confirming the complete save/export succeeded.
+ * M27-02 & M28-01 (v0.7.29): Re-reads any previously unreadable `meetdx_ovf_*` spill segments recorded on an
+ * incomplete detached archive entry, strictly verifying `ownerId`, `segmentId`, and `shapeIdsDigest` before
+ * accepting shapes or marking the spill key eligible for cleanup!
  */
 export function rehydrateDetachedOverflowEntry(
   entry: DetachedOverflowArchiveEntry,
   readSegmentFn?: (key: string) => string | null
 ): {
   entry: DetachedOverflowArchiveEntry;
+  recoveredSpillSegments: DetachedSpillSegmentRef[];
   recoveredSpillKeys: string[];
   recoveredShapeCount: number;
   complete: boolean;
@@ -318,6 +456,7 @@ export function rehydrateDetachedOverflowEntry(
   if (entry.complete !== false || pendingSegs.length === 0) {
     return {
       entry,
+      recoveredSpillSegments: [],
       recoveredSpillKeys: [],
       recoveredShapeCount: 0,
       complete: entry.complete !== false && Boolean(baseJson),
@@ -363,6 +502,7 @@ export function rehydrateDetachedOverflowEntry(
     }
   }
 
+  const recoveredSpillSegments: DetachedSpillSegmentRef[] = [];
   const recoveredSpillKeys: string[] = [];
   const remainingSegments: DetachedSpillSegmentRef[] = [];
   let remainingMissing = 0;
@@ -370,29 +510,19 @@ export function rehydrateDetachedOverflowEntry(
 
   for (const seg of pendingSegs) {
     const raw = readSeg(seg.key);
-    const decoded = raw ? decodeSnapshotWire(raw, "compact_v1") : null;
-    const rawShapes =
-      decoded && typeof decoded === "object" && Array.isArray((decoded as Record<string, unknown>).shapes)
-        ? ((decoded as Record<string, unknown>).shapes as unknown[])
-        : [];
-    const segShapes: BoardShapeItem[] = [];
-    for (const rawSh of rawShapes) {
-      if (!rawSh || typeof rawSh !== "object") continue;
-      const author = sanitizeLabel((rawSh as Record<string, unknown>).authorPeerId, 64) || "local";
-      const clean = sanitizeShape(rawSh, author);
-      if (clean) segShapes.push(clean);
-    }
-    for (const sh of segShapes) {
-      if (!byId.has(sh.id)) {
-        byId.set(sh.id, sh);
-        recoveredShapeCount += 1;
+    const verified = decodeAndVerifySpillSegment({ raw, expected: seg });
+    if (verified.ok) {
+      for (const sh of verified.shapes) {
+        if (!byId.has(sh.id)) {
+          byId.set(sh.id, sh);
+          recoveredShapeCount += 1;
+        }
       }
-    }
-    if (segShapes.length >= seg.count) {
+      recoveredSpillSegments.push(seg);
       recoveredSpillKeys.push(seg.key);
     } else {
       remainingSegments.push(seg);
-      remainingMissing += Math.max(1, seg.count - segShapes.length);
+      remainingMissing += Math.max(1, seg.count);
     }
   }
 
@@ -418,15 +548,118 @@ export function rehydrateDetachedOverflowEntry(
 
   return {
     entry: nextEntry,
+    recoveredSpillSegments,
     recoveredSpillKeys,
     recoveredShapeCount,
     complete: isNowComplete,
   };
 }
 
+/**
+ * M28-02 (v0.7.29): Independently evaluates each detached overflow entry so complete archives can be
+ * downloaded and cleaned up immediately even when another unrelated archive remains incomplete!
+ */
+export function partitionDetachedOverflowForSave(
+  entries: DetachedOverflowArchiveEntry[],
+  readSegmentFn?: (key: string) => string | null
+): {
+  readyToSave: Array<{
+    original: DetachedOverflowArchiveEntry;
+    rehydrated: DetachedOverflowArchiveEntry;
+    payload: string;
+    recoveredSpillSegments: DetachedSpillSegmentRef[];
+  }>;
+  remainingIncomplete: DetachedOverflowArchiveEntry[];
+  totalMissingShapes: number;
+} {
+  const readyToSave: Array<{
+    original: DetachedOverflowArchiveEntry;
+    rehydrated: DetachedOverflowArchiveEntry;
+    payload: string;
+    recoveredSpillSegments: DetachedSpillSegmentRef[];
+  }> = [];
+  const remainingIncomplete: DetachedOverflowArchiveEntry[] = [];
+  let totalMissingShapes = 0;
+
+  for (const origItem of entries) {
+    const res = rehydrateDetachedOverflowEntry(origItem, readSegmentFn);
+    const payload = resolveDetachedOverflowJson(res.entry);
+    if (payload && res.complete) {
+      readyToSave.push({
+        original: origItem,
+        rehydrated: res.entry,
+        payload,
+        recoveredSpillSegments: res.recoveredSpillSegments,
+      });
+    } else {
+      remainingIncomplete.push(res.entry);
+      totalMissingShapes += Math.max(1, res.entry.missingCount ?? res.entry.count);
+    }
+  }
+
+  return { readyToSave, remainingIncomplete, totalMissingShapes };
+}
+
+export function deleteOwnedSpillSegment(
+  seg: DetachedSpillSegmentRef,
+  deleteSegmentFn?: (key: string) => void,
+  readSegmentFn?: (key: string) => string | null
+): boolean {
+  if (!seg.key) return false;
+  const readSeg = (key: string): string | null => {
+    try {
+      if (readSegmentFn) return readSegmentFn(key);
+      return typeof sessionStorage !== "undefined" ? sessionStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  };
+  const delSeg = (key: string): void => {
+    try {
+      if (deleteSegmentFn) {
+        deleteSegmentFn(key);
+        return;
+      }
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.removeItem(key);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  // M28-01 (v0.7.29): If the current storage value at `seg.key` belongs to a DIFFERENT owner/segment, NEVER delete it!
+  const currentRaw = readSeg(seg.key);
+  if (currentRaw !== null) {
+    try {
+      const parsed = JSON.parse(currentRaw);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).spillFormat === SPILL_SEGMENT_ENVELOPE_FORMAT
+      ) {
+        const env = parsed as Record<string, unknown>;
+        if (
+          (seg.ownerId && env.ownerId !== seg.ownerId) ||
+          (seg.segmentId && env.segmentId !== seg.segmentId) ||
+          (!seg.ownerId && typeof env.ownerId === "string" && env.ownerId.length > 0)
+        ) {
+          return false;
+        }
+      }
+    } catch {
+      // non-JSON -> safe to delete only when no foreign owner envelope detected
+    }
+  }
+  delSeg(seg.key);
+  return true;
+}
+
 export function clearDetachedOverflowStorageKeys(
   entries: DetachedOverflowArchiveEntry[],
-  deleteSegmentFn?: (key: string) => void
+  deleteSegmentFn?: (key: string) => void,
+  readSegmentFn?: (key: string) => string | null
 ): void {
   const del = (key: string): void => {
     try {
@@ -449,10 +682,10 @@ export function clearDetachedOverflowStorageKeys(
     if (item.id) {
       del(deriveDetachedOverflowStorageKey(item.id));
     }
-    // M27-02 (v0.7.28): Also release any pending `meetdx_ovf_*` spill segments referenced by this entry!
+    // M27-02 & M28-01 (v0.7.29): Ownership-checked release of pending `meetdx_ovf_*` spill segments!
     if (Array.isArray(item.pendingSpillSegments)) {
       for (const seg of item.pendingSpillSegments) {
-        if (seg.key) del(seg.key);
+        deleteOwnedSpillSegment(seg, deleteSegmentFn, readSegmentFn);
       }
     }
   }
@@ -533,15 +766,25 @@ export function loadDetachedOverflowArchives(): DetachedOverflowArchiveEntry[] {
       }
       if (!json) continue;
       const pendingSpillSegments: DetachedSpillSegmentRef[] | undefined = Array.isArray(item.pendingSpillSegments)
-        ? item.pendingSpillSegments.filter(
-            (seg: unknown): seg is DetachedSpillSegmentRef =>
-              Boolean(
-                seg &&
-                  typeof seg === "object" &&
-                  typeof (seg as Record<string, unknown>).key === "string" &&
-                  typeof (seg as Record<string, unknown>).count === "number"
-              )
-          )
+        ? item.pendingSpillSegments
+            .filter(
+              (seg: unknown): seg is Record<string, unknown> =>
+                Boolean(
+                  seg &&
+                    typeof seg === "object" &&
+                    typeof (seg as Record<string, unknown>).key === "string" &&
+                    typeof (seg as Record<string, unknown>).count === "number"
+                )
+            )
+            .map((seg) => ({
+              key: seg.key as string,
+              count: seg.count as number,
+              ...(typeof seg.ownerId === "string" ? { ownerId: seg.ownerId } : {}),
+              ...(typeof seg.segmentId === "string" ? { segmentId: seg.segmentId } : {}),
+              ...(typeof seg.roomId === "string" ? { roomId: seg.roomId } : {}),
+              ...(typeof seg.targetId === "string" ? { targetId: seg.targetId } : {}),
+              ...(typeof seg.shapeIdsDigest === "string" ? { shapeIdsDigest: seg.shapeIdsDigest } : {}),
+            }))
         : undefined;
       out.push({
         id: item.id,

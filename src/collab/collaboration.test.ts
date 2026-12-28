@@ -17,6 +17,8 @@ import {
   ScreenShareRegistrationController,
   appendDetachedOverflowArchive,
   clearDetachedOverflowStorageKeys,
+  deleteOwnedSpillSegment,
+  partitionDetachedOverflowForSave,
   persistDetachedOverflowArchives,
   rehydrateDetachedOverflowEntry,
   resolveDetachedOverflowJson,
@@ -5557,5 +5559,443 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     expect(engHost.hasUnsavedOverflow).toBe(true);
     expect(engHost.exportOverflowPackage().shapeCount).toBe(5);
     expect(errorsHost.some((e) => e.peerId === "old-peer" && e.reason === "missing_key_or_receipt")).toBe(true);
+  });
+  it("M28-01 (v0.7.29): rejoining the same room/target creates unique owner-tagged spill keys so old recovery never mixes or deletes the later engine's spill, and forced key collision fails closed", () => {
+    const spillStore = new Map<string, string>();
+    let allowRead = true;
+    const storageAdapter = {
+      writeSegment: (k: string, v: string) => { spillStore.set(k, v); return true; },
+      readSegment: (k: string) => (allowRead ? (spillStore.get(k) ?? null) : null),
+      deleteSegment: (k: string) => { spillStore.delete(k); },
+    };
+
+    const build4000OverflowEngine = (peerTag: string) => {
+      const wireMain: string[] = [];
+      const wireP1: string[] = [];
+      const wireP2: string[] = [];
+      const mk = (id: string, q: string[], withStorage = false) =>
+        new CollabBoardEngine({
+          roomId: "room-repeat",
+          targetId: "whiteboard",
+          localPeerId: id,
+          localDisplayName: id,
+          canPeerAnnotate: () => true,
+          canPeerClearAll: () => false,
+          ...(withStorage ? { overflowStorage: storageAdapter } : {}),
+          onBroadcast: (w) => { q.push(w); return true; },
+        });
+      const eng = mk(`${peerTag}-a`, wireMain, true);
+      const p1 = mk(`${peerTag}-b`, wireP1);
+      const p2 = mk(`${peerTag}-c`, wireP2);
+      for (let i = 0; i < 2000; i += 1) {
+        eng.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+        p1.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.4, y: 0.4 }, { x: 0.5, y: 0.5 }] });
+        p2.addLocalShape({ tool: "line", color: "#16a34a", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+      }
+      wireMain.length = 0;
+      wireP1.length = 0;
+      wireP2.length = 0;
+      eng.requestSnapshotSync(`${peerTag}-b`);
+      p1.applyRemotePayload(`${peerTag}-a`, wireMain.shift()!);
+      for (const m of wireP1.splice(0)) eng.applyRemotePayload(`${peerTag}-b`, m);
+      wireMain.length = 0;
+      eng.requestSnapshotSync(`${peerTag}-c`);
+      p2.applyRemotePayload(`${peerTag}-a`, wireMain.shift()!);
+      for (const m of wireP2.splice(0)) eng.applyRemotePayload(`${peerTag}-c`, m);
+      return eng;
+    };
+
+    // 1. Old session creates 4,000 overflow shapes (2,000 hot + 2,000 spilled)
+    const oldEng = build4000OverflowEngine("old");
+    const oldFullPkg = oldEng.exportOverflowPackage();
+    expect(oldFullPkg.complete).toBe(true);
+    const oldExpectedIds = new Set((JSON.parse(oldFullPkg.json) as { shapes: Array<{ id: string }> }).shapes.map((s) => s.id));
+    expect(oldExpectedIds.size).toBe(4000);
+    expect(spillStore.size).toBe(1);
+    const oldKey = Array.from(spillStore.keys())[0];
+
+    // 2. Temporary read failure during cleanup -> incomplete detached entry with ownership descriptor
+    allowRead = false;
+    const oldPartial = oldEng.exportOverflowPackage();
+    expect(oldPartial.complete).toBe(false);
+    expect(oldPartial.unreadableSpillSegments).toHaveLength(1);
+    expect(oldPartial.unreadableSpillSegments[0].ownerId).toBeTruthy();
+    expect(oldPartial.unreadableSpillSegments[0].shapeIdsDigest).toBeTruthy();
+    const oldDetachedEntry = {
+      id: "det_old_rejoin",
+      targetId: "whiteboard",
+      count: 4000,
+      json: oldPartial.json,
+      complete: false,
+      missingCount: 2000,
+      pendingSpillSegments: oldPartial.unreadableSpillSegments,
+      createdAtMs: 1000,
+    };
+
+    // 3. Storage recovers and user rejoins the EXACT SAME room ("room-repeat") + target ("whiteboard")!
+    allowRead = true;
+    const newEng = build4000OverflowEngine("new");
+    expect(spillStore.size).toBe(2); // DISTINCT spill keys — zero overwrite!
+    const newKeys = Array.from(spillStore.keys()).filter((k) => k !== oldKey);
+    expect(newKeys).toHaveLength(1);
+    const newFullBefore = newEng.exportOverflowPackage();
+    const newExpectedIds = new Set((JSON.parse(newFullBefore.json) as { shapes: Array<{ id: string }> }).shapes.map((s) => s.id));
+    expect(newExpectedIds.size).toBe(4000);
+
+    // 4. Saving old detached entry rehydrates ALL 4,000 ORIGINAL old IDs (0 new shapes mixed!) and cleans ONLY oldKey!
+    const recovered = rehydrateDetachedOverflowEntry(oldDetachedEntry, storageAdapter.readSegment);
+    expect(recovered.complete).toBe(true);
+    const recoveredIds = new Set((JSON.parse(recovered.entry.json) as { shapes: Array<{ id: string }> }).shapes.map((s) => s.id));
+    expect(recoveredIds.size).toBe(4000);
+    for (const id of oldExpectedIds) expect(recoveredIds.has(id)).toBe(true);
+    for (const id of newExpectedIds) expect(recoveredIds.has(id)).toBe(false);
+
+    clearDetachedOverflowStorageKeys([oldDetachedEntry], storageAdapter.deleteSegment, storageAdapter.readSegment);
+    for (const seg of recovered.recoveredSpillSegments) {
+      deleteOwnedSpillSegment(seg, storageAdapter.deleteSegment, storageAdapter.readSegment);
+    }
+    expect(spillStore.has(oldKey)).toBe(false);
+    expect(spillStore.has(newKeys[0])).toBe(true);
+
+    // 5. Later engine's export MUST remain 100% complete with all 4,000 of its own shapes intact!
+    const newFullAfter = newEng.exportOverflowPackage();
+    expect(newFullAfter.complete).toBe(true);
+    expect(newFullAfter.missingCount).toBe(0);
+    expect(newFullAfter.shapeCount).toBe(4000);
+
+    // 6. Adversarial forced key collision: pointing an old descriptor at newEng's key MUST fail ownership/digest check AND refuse deletion!
+    const forgedCollisionEntry = {
+      ...oldDetachedEntry,
+      pendingSpillSegments: [{ ...oldPartial.unreadableSpillSegments[0], key: newKeys[0] }],
+    };
+    const rejectedCollision = rehydrateDetachedOverflowEntry(forgedCollisionEntry, storageAdapter.readSegment);
+    expect(rejectedCollision.complete).toBe(false);
+    expect(rejectedCollision.recoveredShapeCount).toBe(0);
+    expect(deleteOwnedSpillSegment(forgedCollisionEntry.pendingSpillSegments[0], storageAdapter.deleteSegment, storageAdapter.readSegment)).toBe(false);
+    expect(spillStore.has(newKeys[0])).toBe(true);
+    expect(newEng.exportOverflowPackage().complete).toBe(true);
+  });
+
+  it("M28-02 (v0.7.29): partitionDetachedOverflowForSave rescues complete archives independently even when incomplete or legacy descriptor-less entries exist in the same list", () => {
+    const spillStore = new Map<string, string>();
+    const completeJson = JSON.stringify({
+      version: 1,
+      format: "meetdx-board-json",
+      targetId: "screen:share-ok",
+      clearEpoch: 1,
+      pages: [{ id: "page-1", title: "Page 1", createdAtMs: 0 }],
+      activePageId: "page-1",
+      shapes: [{ id: "sh_ok_1" }],
+    });
+    const incompleteWithSeg = {
+      id: "det_incomplete_1",
+      targetId: "whiteboard",
+      count: 4000,
+      json: '{"shapes":[]}',
+      complete: false,
+      missingCount: 2000,
+      pendingSpillSegments: [{ key: "meetdx_ovf_missing_1", count: 2000, ownerId: "eng_missing", segmentId: "eng_missing:1" }],
+      createdAtMs: 1000,
+    };
+    const legacyNoDescriptorIncomplete = {
+      id: "det_legacy_incomplete_2",
+      targetId: "screen:old-share",
+      count: 500,
+      json: '{"shapes":[]}',
+      complete: false,
+      missingCount: 500,
+      createdAtMs: 1001,
+    };
+    const completeEntry = {
+      id: "det_complete_3",
+      targetId: "screen:share-ok",
+      count: 1,
+      json: completeJson,
+      complete: true,
+      missingCount: 0,
+      createdAtMs: 1002,
+    };
+
+    const res = partitionDetachedOverflowForSave(
+      [incompleteWithSeg, legacyNoDescriptorIncomplete, completeEntry],
+      (k) => spillStore.get(k) ?? null
+    );
+    expect(res.readyToSave).toHaveLength(1);
+    expect(res.readyToSave[0].rehydrated.id).toBe("det_complete_3");
+    expect(res.readyToSave[0].payload).toBe(completeJson);
+    expect(res.remainingIncomplete).toHaveLength(2);
+    expect(res.remainingIncomplete.map((e) => e.id)).toEqual(["det_incomplete_1", "det_legacy_incomplete_2"]);
+    expect(res.totalMissingShapes).toBe(2500);
+  });
+
+  it("M28-03 (v0.7.29) (1/2): mixed 19-peer room (1 manager + 17 legacy + 1 modern) continues dispatching queued legacy peers even after modern peer exhausts 3 retries at 12s", () => {
+    let simNow = 400_000;
+    const sent: Array<{ target?: string; raw: string; msg: { kind: string; transferId?: string } }> = [];
+    const qPeer: string[] = [];
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m2803-mix",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw, target) => {
+        sent.push({ target, raw, msg: JSON.parse(raw) as { kind: string; transferId?: string } });
+        return true;
+      },
+      now: () => simNow,
+    });
+    const helperPeer = new CollabBoardEngine({
+      roomId: "r-m2803-mix",
+      targetId: "whiteboard",
+      localPeerId: "legacy-0",
+      localDisplayName: "legacy-0",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw) => { qPeer.push(raw); return true; },
+      now: () => simNow,
+    });
+
+    // Register 17 legacy peers (capVersion=2) + 1 modern peer (capVersion=3)
+    for (let i = 0; i < 17; i += 1) {
+      engHost.applyRemotePayload(
+        `legacy-${i}`,
+        JSON.stringify({
+          v: COLLAB_PROTOCOL_VERSION,
+          roomId: "r-m2803-mix",
+          targetId: "whiteboard",
+          boardEpoch: 1,
+          opId: `m2803-leg-${i}`,
+          seq: 1,
+          kind: "collab_hello",
+          capVersion: 2,
+          encodings: ["json", "compact_v1"],
+        })
+      );
+    }
+    engHost.applyRemotePayload(
+      "modern-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2803-mix",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "m2803-mod-0",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 3,
+        encodings: ["json", "compact_v1"],
+        features: ["shape_add_batch_v1"],
+      })
+    );
+
+    // Seed 5 overflow shapes
+    for (let i = 0; i < 2000; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      helperPeer.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    sent.length = 0;
+    qPeer.length = 0;
+    engHost.requestSnapshotSync("legacy-0");
+    helperPeer.applyRemotePayload("host", sent.shift()!.raw);
+    for (const m of qPeer.splice(0)) engHost.applyRemotePayload("legacy-0", m);
+    expect(engHost.getTotalOverflowCount()).toBe(5);
+    sent.length = 0;
+    engHost.clearBoard();
+    sent.length = 0;
+
+    // 1. Start mixed restore -> 12 legacy transfers + 5 queued + 1 modern batch
+    const res = engHost.restoreOverflowShapesToNewPage();
+    expect(res.syncStatus).toBe("pending");
+    const wave1Legacy = new Set(sent.filter((s) => s.msg.kind === "snapshot_chunk").map((s) => s.msg.transferId));
+    expect(wave1Legacy.size).toBe(12);
+    expect(engHost.queuedLegacyFallbackCount).toBe(5);
+
+    // 2. Step through 3s, 6s, 9s, 12s -> modern-0 exhausts 3 retries at 12s, but batch MUST stay pending for legacy peers!
+    for (let step = 0; step < 4; step += 1) {
+      simNow += 3000;
+      engHost.processPendingSyncRecoveries(simNow);
+    }
+    expect(engHost.pendingRestoreBatchCount).toBe(1);
+    expect(engHost.failedRestoreBatchCount).toBe(0);
+    expect(engHost.queuedLegacyFallbackCount).toBe(5);
+
+    // 3. At 31s -> first 12 legacy transfers expire -> remaining 5 queued legacy peers MUST dispatch!
+    sent.length = 0;
+    simNow += 19_000; // total elapsed = 31s
+    engHost.processPendingSyncRecoveries(simNow);
+    const wave2Legacy = new Set(sent.filter((s) => s.msg.kind === "snapshot_chunk").map((s) => s.msg.transferId));
+    expect(wave2Legacy.size).toBe(5);
+    expect(engHost.queuedLegacyFallbackCount).toBe(0);
+
+    // 4. At 62s -> batch settles cleanly as failed with 0 queued, 0 pending, and 5 recovery shapes intact!
+    simNow += 31_000;
+    engHost.processPendingSyncRecoveries(simNow);
+    expect(engHost.pendingRestoreBatchCount).toBe(0);
+    expect(engHost.failedRestoreBatchCount).toBe(1);
+    expect(engHost.queuedLegacyFallbackCount).toBe(0);
+    expect(engHost.exportOverflowPackage().shapeCount).toBe(5);
+  });
+
+  it("M28-03 (v0.7.29) (2/2): modern peer rejection does not freeze queued legacy peers, and shared retry budget caps mixed deferred + normal NACKs at 3 total retries", () => {
+    let simNow = 500_000;
+    const sent: Array<{ target?: string; raw: string; msg: { kind: string; transferId?: string; batchId?: string } }> = [];
+    const qPeer: string[] = [];
+    const engHost = new CollabBoardEngine({
+      roomId: "r-m2803-budget",
+      targetId: "whiteboard",
+      localPeerId: "host",
+      localDisplayName: "Host",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw, target) => {
+        sent.push({ target, raw, msg: JSON.parse(raw) as { kind: string; transferId?: string; batchId?: string } });
+        return true;
+      },
+      now: () => simNow,
+    });
+    const helperPeer = new CollabBoardEngine({
+      roomId: "r-m2803-budget",
+      targetId: "whiteboard",
+      localPeerId: "legacy-0",
+      localDisplayName: "legacy-0",
+      canPeerAnnotate: () => true,
+      canPeerClearAll: (pid) => pid === "host",
+      onBroadcast: (raw) => { qPeer.push(raw); return true; },
+      now: () => simNow,
+    });
+
+    engHost.applyRemotePayload(
+      "legacy-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2803-budget",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "m2803-b-leg",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 2,
+        encodings: ["json", "compact_v1"],
+      })
+    );
+    engHost.applyRemotePayload(
+      "modern-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2803-budget",
+        targetId: "whiteboard",
+        boardEpoch: 1,
+        opId: "m2803-b-mod",
+        seq: 1,
+        kind: "collab_hello",
+        capVersion: 3,
+        encodings: ["json", "compact_v1"],
+        features: ["shape_add_batch_v1"],
+      })
+    );
+
+    for (let i = 0; i < 2000; i += 1) {
+      engHost.addLocalShape({ tool: "line", color: "#ef4444", width: 0.004, opacity: 1, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      helperPeer.addLocalShape({ tool: "line", color: "#2563eb", width: 0.004, opacity: 1, points: [{ x: 0.7, y: 0.7 }, { x: 0.8, y: 0.8 }] });
+    }
+    sent.length = 0;
+    qPeer.length = 0;
+    engHost.requestSnapshotSync("legacy-0");
+    helperPeer.applyRemotePayload("host", sent.shift()!.raw);
+    for (const m of qPeer.splice(0)) engHost.applyRemotePayload("legacy-0", m);
+    sent.length = 0;
+    engHost.clearBoard();
+    sent.length = 0;
+
+    const res = engHost.restoreOverflowShapesToNewPage();
+    expect(res.batchId).toBeTruthy();
+
+    const takeTid = () => {
+      const ids = Array.from(new Set(sent.filter((s) => s.msg.kind === "snapshot_chunk").map((s) => s.msg.transferId!)));
+      sent.length = 0;
+      return ids;
+    };
+    const t1 = takeTid();
+    expect(t1).toHaveLength(1);
+
+    // Modern peer rejects immediately -> batch MUST stay pending while legacy-0 is still active!
+    engHost.applyRemotePayload(
+      "modern-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2803-budget",
+        targetId: "whiteboard",
+        boardEpoch: 2,
+        opId: "mod-reject-1",
+        seq: 2,
+        kind: "shape_batch_ack",
+        batchId: res.batchId,
+        complete: false,
+        rejected: true,
+        reason: "receiver_shape_limit_overflow",
+      })
+    );
+    expect(engHost.pendingRestoreBatchCount).toBe(1);
+
+    // Mixed NACKs on legacy-0: 2x `missing_key_or_receipt` + 1x `decode_failed` (3 retries total), then 4th MUST stop!
+    let curTid = t1[0];
+    for (const [idx, reason] of [
+      [1, "missing_key_or_receipt"],
+      [2, "missing_key_or_receipt"],
+      [3, "decode_failed"],
+    ] as const) {
+      engHost.applyRemotePayload(
+        "legacy-0",
+        JSON.stringify({
+          v: COLLAB_PROTOCOL_VERSION,
+          roomId: "r-m2803-budget",
+          targetId: "whiteboard",
+          boardEpoch: 2,
+          opId: `mix-nack-${idx}`,
+          seq: 10 + idx,
+          kind: "snapshot_ack",
+          transferId: curTid,
+          complete: false,
+          rejected: true,
+          reason,
+        })
+      );
+      if (reason === "missing_key_or_receipt") {
+        simNow += 2500;
+        engHost.processPendingSyncRecoveries(simNow);
+      }
+      const next = takeTid();
+      expect(next, `mixed retry #${idx} (${reason})`).toHaveLength(1);
+      curTid = next[0];
+    }
+
+    // 4th NACK (`missing_key_or_receipt`) exceeds shared 3-retry ceiling -> stops immediately & settles batch failed!
+    engHost.applyRemotePayload(
+      "legacy-0",
+      JSON.stringify({
+        v: COLLAB_PROTOCOL_VERSION,
+        roomId: "r-m2803-budget",
+        targetId: "whiteboard",
+        boardEpoch: 2,
+        opId: "mix-nack-4",
+        seq: 14,
+        kind: "snapshot_ack",
+        transferId: curTid,
+        complete: false,
+        rejected: true,
+        reason: "missing_key_or_receipt",
+      })
+    );
+    simNow += 3000;
+    engHost.processPendingSyncRecoveries(simNow);
+    expect(takeTid()).toHaveLength(0);
+    expect(engHost.pendingRestoreBatchCount).toBe(0);
+    expect(engHost.failedRestoreBatchCount).toBe(1);
+    expect(engHost.exportOverflowPackage().shapeCount).toBe(5);
   });
 });

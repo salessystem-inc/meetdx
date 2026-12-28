@@ -517,6 +517,39 @@ export class CollabTransferManager {
     this.outboundTransfers.delete(transferId);
   }
 
+  /**
+   * M28-03 / S27-C2 (v0.7.29): Shared logical-session retry & byte budget consumer used by BOTH
+   * legacy `missing_key_or_receipt` delayed retries and standard retryable NACKs so mixed error
+   * reasons cannot multiply retries past MAX_NACK_RECOVERY_ATTEMPTS or MAX_LOGICAL_SESSION_BYTES_BUDGET.
+   */
+  public consumeLogicalSessionRetryBudget(params: {
+    logicalSessionId: string;
+    fromPeerId: string;
+    transferBytes: number;
+    reason: string;
+    nowMs?: number;
+  }): { allowed: boolean; attempts: number; totalBytesSent: number } {
+    const key = `${params.logicalSessionId}:${params.fromPeerId}`;
+    const prev = this.logicalRetryBySessionPeer.get(key);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const totalBytesSent = (prev?.totalBytesSent ?? params.transferBytes) + params.transferBytes;
+    this.logicalRetryBySessionPeer.set(key, {
+      attempts,
+      totalBytesSent,
+      lastAttemptAtMs: params.nowMs ?? Date.now(),
+      lastReason: params.reason || "rejected",
+    });
+    while (this.logicalRetryBySessionPeer.size > 64) {
+      const oldest = this.logicalRetryBySessionPeer.keys().next().value;
+      if (oldest) this.logicalRetryBySessionPeer.delete(oldest);
+    }
+    return {
+      allowed: attempts <= MAX_NACK_RECOVERY_ATTEMPTS && totalBytesSent <= MAX_LOGICAL_SESSION_BYTES_BUDGET,
+      attempts,
+      totalBytesSent,
+    };
+  }
+
   public recordOutboundAck(transferId: string, fromPeerId: string): void {
     const tx = this.outboundTransfers.get(transferId);
     if (!tx) return;

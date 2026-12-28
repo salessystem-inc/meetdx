@@ -4,6 +4,17 @@
 
 # Changelog
 
+## v0.7.29 (2026-12-28)
+**v0.7.29 Collaboration Ownership Isolation & Mixed-Batch Convergence** — Resolved all **3 P2 findings (M28-01, M28-02, M28-03)** plus shared mixed-reason NACK budget convergence from the v0.7.28 thorough review.
+
+### P2 Fixes
+- **M28-01 (Top Priority) Isolate spill storage keys per engine generation & verify ownership/digest (`collabBoardEngine.ts`, `collabSessionHelpers.ts`, `App.tsx`)**: Added unique `engineInstanceId` to every `meetdx_ovf_*` key, wrapped spill payloads in `meetdx-spill-segment-v1` (`ownerId`, `segmentId`, `roomId`, `targetId`, `shapeIdsDigest`), and enforced strict ownership/digest checks in rehydration and deletion.
+- **M28-02 Rescue complete detached archives independently when incomplete entries coexist (`collabSessionHelpers.ts`, `App.tsx`, `messages.ts`)**: Added `partitionDetachedOverflowForSave()` to download and clean up complete entries immediately while preserving incomplete entries with an explicit partial-save notice.
+- **M28-03 Unify per-peer failure settlement & shared retry budget in mixed modern/legacy batches (`collabBoardEngine.ts`, `transfer.ts`)**: Routed modern retry exhaustion and `shape_batch_ack` rejection/completion through `settleOutboundRestoreBatch()` so queued legacy peers continue dispatching, and unified deferred + normal NACK retry/byte budgets via `consumeLogicalSessionRetryBudget()`.
+
+### Automated Tests (474 Representative-OS Tests / +4)
+- Added 4 dedicated Vitest regression tests covering M28-01 (same-room rejoin + forced key-collision guard), M28-02 (mixed complete/incomplete/legacy detached rescue), M28-03 (19-peer mixed modern retry exhaustion + modern rejection & shared 3-retry NACK budget). All existing 327 unit, 77 PHP, 40 Tauri, 7 Core, and 19 E2E tests preserved.
+
 ## v0.7.28 (2026-12-28)
 **v0.7.28 Collaboration Failure Recovery & Retry Lifecycle** — Resolved all **2 P2 findings (M27-01, M27-02)** and **1 P2 static candidate (S27-C2)** from the v0.7.27 thorough review.
 

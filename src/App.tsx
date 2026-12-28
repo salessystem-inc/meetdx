@@ -36,10 +36,10 @@ import {
   ScreenShareRegistrationController,
   appendDetachedOverflowArchive,
   clearDetachedOverflowStorageKeys,
+  deleteOwnedSpillSegment,
   loadDetachedOverflowArchives,
+  partitionDetachedOverflowForSave,
   persistDetachedOverflowArchives,
-  rehydrateDetachedOverflowEntry,
-  resolveDetachedOverflowJson,
   type DetachedOverflowArchiveEntry,
 } from "./collab/collabSessionHelpers";
 import { MAX_BOARD_IMPORT_BYTES } from "./collab/types";
@@ -3317,51 +3317,55 @@ export const App: React.FC = () => {
             className="small-btn primary"
             data-testid="save-detached-overflow-btn"
             onClick={() => {
-              // M27-02 (v0.7.28): Re-read any pending `meetdx_ovf_*` spill segments before evaluating completeness!
-              const rehydratedEntries: DetachedOverflowArchiveEntry[] = [];
-              const recoveredSpillKeys: string[] = [];
-              let anyIncomplete = false;
-              let anyLarge = false;
-              let totalMissing = 0;
-              for (const origItem of detachedOverflowArchives) {
-                const rehydrated = rehydrateDetachedOverflowEntry(
-                  origItem,
-                  browserOverflowStorageRef.current.readSegment
-                );
-                rehydratedEntries.push(rehydrated.entry);
-                recoveredSpillKeys.push(...rehydrated.recoveredSpillKeys);
-                const payload = resolveDetachedOverflowJson(rehydrated.entry);
-                if (!payload || !rehydrated.complete) {
-                  anyIncomplete = true;
-                  totalMissing += Math.max(1, rehydrated.entry.missingCount ?? rehydrated.entry.count);
-                }
-              }
-              if (anyIncomplete) {
-                setNotice(t("collabExportOverflowIncomplete", { missing: totalMissing }));
+              // M28-01 & M28-02 (v0.7.29): Evaluate each archive independently with ownership-verified
+              // rehydration so complete archives are rescued immediately while incomplete ones stay protected!
+              const partitioned = partitionDetachedOverflowForSave(
+                detachedOverflowArchives,
+                browserOverflowStorageRef.current.readSegment
+              );
+              if (partitioned.readyToSave.length === 0) {
+                setNotice(t("collabExportOverflowIncomplete", { missing: partitioned.totalMissingShapes }));
                 return;
               }
-              for (const item of rehydratedEntries) {
-                const payload = resolveDetachedOverflowJson(item);
-                if (utf8ByteLength(payload) > MAX_BOARD_IMPORT_BYTES) {
+              let anyLarge = false;
+              for (const item of partitioned.readyToSave) {
+                if (utf8ByteLength(item.payload) > MAX_BOARD_IMPORT_BYTES) {
                   anyLarge = true;
                 }
-                const blob = new Blob([payload], { type: "application/json" });
+                const blob = new Blob([item.payload], { type: "application/json" });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement("a");
                 a.href = url;
-                a.download = `meetdx_archived_${item.targetId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${item.createdAtMs}.json`;
+                a.download = `meetdx_archived_${item.rehydrated.targetId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${item.rehydrated.createdAtMs}.json`;
                 a.click();
                 window.setTimeout(() => URL.revokeObjectURL(url), 5000);
               }
               clearDetachedOverflowStorageKeys(
-                detachedOverflowArchives,
-                browserOverflowStorageRef.current.deleteSegment
+                partitioned.readyToSave.map((item) => item.original),
+                browserOverflowStorageRef.current.deleteSegment,
+                browserOverflowStorageRef.current.readSegment
               );
-              for (const spillKey of recoveredSpillKeys) {
-                browserOverflowStorageRef.current.deleteSegment(spillKey);
+              for (const item of partitioned.readyToSave) {
+                for (const spillSeg of item.recoveredSpillSegments) {
+                  deleteOwnedSpillSegment(
+                    spillSeg,
+                    browserOverflowStorageRef.current.deleteSegment,
+                    browserOverflowStorageRef.current.readSegment
+                  );
+                }
               }
-              setDetachedOverflowArchives([]);
-              setNotice(anyLarge ? t("collabExportedOverflowLargeWarning") : t("collabExportedOverflow"));
+              setDetachedOverflowArchives(partitioned.remainingIncomplete);
+              if (partitioned.remainingIncomplete.length > 0) {
+                setNotice(
+                  t("collabExportedOverflowPartial", {
+                    saved: partitioned.readyToSave.length,
+                    remaining: partitioned.remainingIncomplete.length,
+                    missing: partitioned.totalMissingShapes,
+                  })
+                );
+              } else {
+                setNotice(anyLarge ? t("collabExportedOverflowLargeWarning") : t("collabExportedOverflow"));
+              }
             }}
           >
             {t("collabSaveOverflowBtn")}
@@ -3373,7 +3377,8 @@ export const App: React.FC = () => {
             onClick={() => {
               clearDetachedOverflowStorageKeys(
                 detachedOverflowArchives,
-                browserOverflowStorageRef.current.deleteSegment
+                browserOverflowStorageRef.current.deleteSegment,
+                browserOverflowStorageRef.current.readSegment
               );
               setDetachedOverflowArchives([]);
             }}
