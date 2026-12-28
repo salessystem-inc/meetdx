@@ -1176,7 +1176,7 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
     sender.dispose();
     receiver.dispose();
   });
-  it("F815-01 (v0.8.16) [FT815-01..FT815-03, FT815-07]: Waiting Room Cancel -> re-Join under shared pending Core preserves new FileTransferController and prevents cancelled-only join from resurrecting", async () => {
+  it("F815-01 (v0.8.17) [FT815-01..FT815-03, FT815-07]: Waiting Room Cancel -> re-Join under shared pending Core preserves new FileTransferController and prevents cancelled-only join from resurrecting", async () => {
     const makeTrack = (kind: "audio" | "video", id: string) =>
       ({
         id,
@@ -1229,13 +1229,14 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
       leave: vi.fn(async () => {}),
     });
 
-    const runAdmission = async (name: string) => {
+    const runAdmission = async (name: string, onEnteredCoreWait: () => void) => {
       const join = await mediaCtrl.beginJoin({ audioMuted: false, videoMuted: true });
       const ownedFt = installOwnedFileTransferController(
         fileTransferRef,
         new FileTransferController(() => {})
       );
       const client = makeClient(name);
+      onEnteredCoreWait();
 
       await sharedCorePromise;
       settlementOrder.push(name);
@@ -1256,9 +1257,11 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
       return { outcome: "joined" as const, ownedFt, client };
     };
 
-    // 1. Old admission starts and awaits shared Core
-    const oldJoinPromise = runAdmission("old");
-    await Promise.resolve();
+    // 1. Old admission starts and arrives deterministically at the shared Core await
+    const oldEnteredGate: { resolve: (() => void) | null } = { resolve: null };
+    const oldEnteredCoreWait = new Promise<void>((r) => { oldEnteredGate.resolve = r; });
+    const oldJoinPromise = runAdmission("old", () => oldEnteredGate.resolve?.());
+    await oldEnteredCoreWait;
     const oldCtrl = fileTransferRef.current;
     expect(oldCtrl).not.toBeNull();
     expect(oldCtrl!.isDisposed).toBe(false);
@@ -1276,8 +1279,10 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
     expect(fileTransferRef.current).toBeNull();
 
     // 3. User re-joins immediately -> creates new FileTransferController & awaits SAME shared Core
-    const newJoinPromise = runAdmission("new");
-    await Promise.resolve();
+    const newEnteredGate: { resolve: (() => void) | null } = { resolve: null };
+    const newEnteredCoreWait = new Promise<void>((r) => { newEnteredGate.resolve = r; });
+    const newJoinPromise = runAdmission("new", () => newEnteredGate.resolve?.());
+    await newEnteredCoreWait;
     const newCtrl = fileTransferRef.current;
     expect(newCtrl).not.toBeNull();
     expect(newCtrl).not.toBe(oldCtrl);
@@ -1321,11 +1326,14 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
     // Case FT815-03: Waiting Room Cancel WITHOUT re-Join -> old admission MUST NOT resurrect call!
     const coreGate3: { resolve: (() => void) | null } = { resolve: null };
     const sharedCore3 = new Promise<void>((r) => { coreGate3.resolve = r; });
+    const join3EnteredGate: { resolve: (() => void) | null } = { resolve: null };
+    const join3EnteredCoreWait = new Promise<void>((r) => { join3EnteredGate.resolve = r; });
     const ctrl3 = new CallMediaController({}, { openStream: async () => sharedStream });
     const ftRef3: { current: FileTransferController | null } = { current: null };
     const join3Promise = (async () => {
       const j = await ctrl3.beginJoin({ audioMuted: false, videoMuted: true });
       const owned = installOwnedFileTransferController(ftRef3, new FileTransferController(() => {}));
+      join3EnteredGate.resolve?.();
       await sharedCore3;
       if (ctrl3.currentEpoch !== j.epoch || ctrl3.currentPhase !== "joining") {
         ctrl3.failJoin(j.epoch, j.acquiredInJoin, j.stream);
@@ -1335,7 +1343,7 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
       ctrl3.completeJoin(j.epoch, makeClient("ghost"));
       return "resurrected";
     })();
-    await Promise.resolve();
+    await join3EnteredCoreWait;
     const cancelled3 = ctrl3.cancelPendingJoin();
     expect(cancelled3).not.toBeNull();
     disposeOwnedFileTransferController(ftRef3, ftRef3.current);
@@ -1346,7 +1354,7 @@ describe("FileTransferController (v0.2.19 full hardening suite)", () => {
     ctrl3.dispose();
   });
 
-  it("F815-01 (v0.8.16) [FT815-02, FT815-04..FT815-06]: single join succeeds, old rejection / completeJoin=false never disposes newer controller, and current failure disposes its own controller", () => {
+  it("F815-01 (v0.8.17) [FT815-02, FT815-04..FT815-06]: single join succeeds, old rejection / completeJoin=false never disposes newer controller, and current failure disposes its own controller", () => {
     const ref: { current: FileTransferController | null } = { current: null };
 
     // FT815-02 & FT815-06: Single join installs controller and self-cleanup disposes & nulls ref

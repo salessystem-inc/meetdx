@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.17 (2026-12-29)
+- **`F815-01` Vitest 回帰テストの待機を明示的到達ゲートへ修正 (`src/rtc/fileTransfer.test.ts`)**: `mediaCtrl.beginJoin()` 完了後の共有 Core 待機到達を単発の `await Promise.resolve()` ではなく明示的 Promise ゲート（`oldEnteredCoreWait` / `newEnteredCoreWait` / `join3EnteredCoreWait`）で待つよう修正し、マイクロタスク段数差によるテスト失敗を解消。
+
 ## v0.8.16 (2026-12-29)
 **v0.8.16 File Transfer Admission Ownership Fix (F815-01) & Shared Production Helpers** — v0.8.15 徹底レビューで特定された既存 P2 **`F815-01`** を修正し、`F815-01`・`V812-01` 双方で本番ロジックをテストと直接共有するヘルパー構成へ整理しました。
 

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.17 (2026-12-29)
+- **Use explicit arrival gates in `F815-01` Vitest regression test (`src/rtc/fileTransfer.test.ts`)**: Replaced fixed single `await Promise.resolve()` ticks with explicit `oldEnteredCoreWait` / `newEnteredCoreWait` / `join3EnteredCoreWait` Promise gates after `mediaCtrl.beginJoin()` so the test awaits controller installation deterministically.
+
 ## v0.8.16 (2026-12-29)
 **v0.8.16 File Transfer Admission Ownership Fix (F815-01) & Shared Production Helpers** — Resolved pre-existing P2 `F815-01` by introducing per-admission `FileTransferController` ownership (`installOwnedFileTransferController` / `disposeOwnedFileTransferController` in `src/rtc/fileTransferOwnership.ts`), synchronous `CallMediaController.cancelPendingJoin()` in `handleCancelWaitingRoom()`, and non-silent `fileTransferUnavailable` feedback in `handleFileSelected()`; extracted shared `reconcileMutedConfigureCompletion()` (`src/media/videoEffects/recordingMuteReconciler.ts`) used by both `App.tsx` and `videoEffects.test.ts` (`REC-01..REC-07`); and added `FT815-01..FT815-07` Vitest regressions (525 representative-OS / 623 all-3-OS tests total).
 
