@@ -4511,6 +4511,8 @@ describe("MeetDX v0.7.0 Collaboration Engines (Items 01-25)", () => {
     for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
     engHost.clearBoard();
     for (const m of wireHost.splice(0)) engGuest.applyRemotePayload("host", m);
+    // Disconnect setup helper `host` so ONLY the legacy `old-peer` remains connected for this restore!
+    engGuest.handlePeerDisconnected("host");
     wireGuest.length = 0;
 
     const res = engGuest.restoreOverflowShapesToNewPage();

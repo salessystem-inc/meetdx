@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.7.26 (2026-12-28)
+- **Fix M24-02 test peer setup (`src/collab/collaboration.test.ts`)**: Disconnected setup helper `host` via `engGuest.handlePeerDisconnected("host")` before restoring so only the legacy `old-peer` remains connected when asserting `failedPeers`.
+
 ## v0.7.25 (2026-12-28)
 **v0.7.25 Collaboration Recovery UI & Fallback Contract Alignment** — Resolved all **2 P2 findings (M24-01, M24-02)**, **2 static legacy-fallback candidates (S24-C1, S24-C2)**, and **1 P3 cleanup bug (M24-03)** from the v0.7.24 review.
 

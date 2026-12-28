@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.7.26 (2026-12-28)
+- **M24-02 テストの接続相手セットアップ修正 (`src/collab/collaboration.test.ts`)**: 退避データ作成用ヘルパー `host` が `collab_hello` 未送信のまま接続中リストに残っていたため、復元直前に `engGuest.handlePeerDisconnected("host")` を実行し、純粋に旧版 `old-peer` のみが接続された条件で `failedPeers` を検証するよう修正。
+
 ## v0.7.25 (2026-12-28)
 **v0.7.25 Collaboration Recovery UI & Fallback Contract Alignment** — v0.7.24 徹底レビューで指摘された **P2 全 2 件（M24-01・M24-02）**、**旧版互換の静的解析候補 2 件（S24-C1・S24-C2）**、および **P3: 1 件（M24-03）** の計 5 件を一括修正しました。
 
