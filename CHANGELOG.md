@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.3 (2026-12-28)
+- **時間平滑化の高速動作追従修正 (`src/media/videoEffects/BackgroundSegmenter.ts`)**: `refineConfidenceMaskToUint8()` で短間隔・連続フレーム（`frameDeltaMs` が小さい場合、例: 1 ms〜16 ms）における大きな変化（`motion > 0.25`）の追従係数 `alpha` が `dtScale = 0.7` で `0.662`（出力値 `169`）まで低下し残像・回帰を起こしていた問題を修正。高速動作時の下限係数を `0.85`（上限 `0.95`）へ引き上げ、`prev=0 → shaped=1` で v0.7.30 同様の `217` を即座に返す一方、微小揺れ（`motion < 0.08`）の時間平滑化は維持。回帰テスト `V-01 (v0.8.3)` を `v080MediaQuality.test.ts` に追加（Vitest 354 件・代表 OS 計 497 件）。
+
 ## v0.8.2 (2026-12-28)
 - **TypeScript `tsc --noEmit` 4 件の型エラー修正 (`src/media/audio/MicAudioProcessor.ts`, `src/media/videoEffects/BackgroundSegmenter.ts`)**:
   - `BackgroundSegmenter` に `resetHistory()` を追加し、`segmentFrame()` の第 4 引数が従来の `AbortSignal` と v0.8 オプション（`{ signal?, temporalAlpha?, frameDeltaMs? }`）の双方を受け取れるよう修正（`TS2552`・`TS2339`・`TS2353` 解消）。

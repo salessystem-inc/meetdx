@@ -239,10 +239,11 @@ export function refineConfidenceMaskToUint8(params: {
       if (usePrev && prevMask) {
         const prev = prevMask[idx];
         const motion = Math.abs(shaped - prev);
-        // Stronger smoothing on tiny flicker (<0.08), rapid response on real motion (>0.25)
+        // Stronger smoothing on tiny flicker (<0.08), unthrottled crisp response on real motion (>0.25)
+        // even at short/burst frame intervals (prevents ghosting & matches v0.7.30 fast-entry response).
         const alpha =
           motion > 0.25
-            ? Math.min(0.92, adaptiveBaseAlpha + 0.34)
+            ? Math.min(0.95, Math.max(0.85, adaptiveBaseAlpha + 0.34))
             : motion < 0.08
               ? Math.max(0.22, adaptiveBaseAlpha * 0.7)
               : adaptiveBaseAlpha;

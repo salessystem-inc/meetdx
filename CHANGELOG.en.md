@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.3 (2026-12-28)
+- **Fix fast-motion temporal alpha floor on short frame intervals (`BackgroundSegmenter.ts`)**: In `refineConfidenceMaskToUint8()`, short/burst `frameDeltaMs` (e.g., 1 ms in consecutive frames) scaled `alpha` down to `0.662` (output `169`), causing lag and failing `videoEffects.test.ts:255` (`> 180`). Applied an unthrottled floor of `0.85` (cap `0.95`) for large motion (`motion > 0.25`), restoring immediate `217` response while preserving `dtScale` anti-flicker damping for tiny jitter (`motion < 0.08`). Added regression test `V-01 (v0.8.3)` (354 Vitest / 497 representative-OS tests).
+
 ## v0.8.2 (2026-12-28)
 - **Fix 4 TypeScript `tsc --noEmit` errors (`MicAudioProcessor.ts`, `BackgroundSegmenter.ts`)**: Added `BackgroundSegmenter.resetHistory()`, updated `segmentFrame()` to accept either `AbortSignal` or `{ signal?, temporalAlpha?, frameDeltaMs? }`, and stopped `this.destNode.stream` tracks in `MicAudioProcessor.teardownGraph()` (resolving `TS6133`, `TS2552`, `TS2339`, and `TS2353`).
 

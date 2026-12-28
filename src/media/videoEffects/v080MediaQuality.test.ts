@@ -59,6 +59,39 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(Array.from(r2.mask).every((v) => v === 0)).toBe(true);
   });
 
+  it("V-01 (v0.8.3): refineConfidenceMaskToUint8 preserves fast-motion responsiveness at short burst frameDeltaMs=1ms", () => {
+    const prevZero = new Float32Array(4).fill(0);
+    const enterFg = new Float32Array(4).fill(0.96);
+    const burst = refineConfidenceMaskToUint8({
+      confidence: enterFg,
+      srcW: 2,
+      srcH: 2,
+      dstW: 2,
+      dstH: 2,
+      prevMask: prevZero,
+      temporalAlpha: 0.46,
+      frameDeltaMs: 1,
+    });
+    // Must respond decisively (>= 215, floor alpha 0.85) instead of lagging at 169
+    expect(burst.mask[0]).toBeGreaterThan(180);
+    expect(burst.mask[0]).toBe(217);
+
+    // Subtle static flicker (<0.08) at short interval still stays strongly damped
+    const prevStatic = new Float32Array(4).fill(0.5);
+    const microJitter = new Float32Array(4).fill(0.54);
+    const damped = refineConfidenceMaskToUint8({
+      confidence: microJitter,
+      srcW: 2,
+      srcH: 2,
+      dstW: 2,
+      dstH: 2,
+      prevMask: prevStatic,
+      temporalAlpha: 0.46,
+      frameDeltaMs: 16,
+    });
+    expect(damped.nextPrev[0]).toBeLessThan(0.52);
+  });
+
   it("V-01: refineMaskJointBilateralFloat snaps boundary to high-contrast guide edge & applyMaskWeightedBoxBlur eliminates fg halo", () => {
     const w = 12;
     const h = 8;
