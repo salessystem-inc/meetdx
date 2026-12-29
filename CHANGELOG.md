@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.22 (2026-12-29)
+- **Vitest 同期 2 面比較テストの入力解像度修正＆Playwright Fail-Closed E2E の決定的遮断化 (`src/media/videoEffects/v080MediaQuality.test.ts`, `e2e/meeting.spec.ts`)**:
+  - `v080MediaQuality.test.ts` の `T13/T14/T24/T25` テスト入力を `16×16` から `160×90` へ修正し、`computeAspectPreservingDimensions()` の最小 90px 下限による `640×360` フォールバックとモックバッファ長不一致（`Virtual background image buffer is unavailable`）を解消。
+  - `e2e/meeting.spec.ts` の Fail-Closed Privacy E2E でプレビュー初期化時のモデル読込回数に依存しない `blockTfliteNow` フラグ切替へ変更し、AI プレビュー初期化待機に十分なタイムアウトを付与。
+
 ## v0.8.21 (2026-12-29)
 - **TypeScript コンパイルエラー 3 件（`TS2552`）を修正 (`src/App.tsx`)**: 追加背景の追加・リネーム・削除後に旧 `listCustomBackgrounds()` を参照していた 3 箇所を、`listCustomBackgroundsWithStatus()` を用いる共通ヘルパー `refreshCustomBackgrounds()` へ置換し、一覧更新時の `customBackgroundsStatus` / `customBackgroundsError` も一貫同期するよう修正。
 

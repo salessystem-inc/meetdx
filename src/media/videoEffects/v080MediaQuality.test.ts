@@ -1520,19 +1520,20 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(sampledPortrait).toBe("#d21e1e");
   });
 
-  it("v0.8.20 [T13, T14, T24, T25]: VideoEffectsEngine emits requestId-matched onFrameRendered, paints frame-locked compareBefore/After canvases from identical raw frame, and computes chromaKeyMatchedRatio", async () => {
+  it("v0.8.22 [T13, T14, T24, T25]: VideoEffectsEngine emits requestId-matched onFrameRendered, paints frame-locked compareBefore/After canvases from identical raw frame, and computes chromaKeyMatchedRatio", async () => {
     const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
     const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
     const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
 
-    const w = 16;
-    const h = 16;
+    // 160x90 satisfies computeAspectPreservingDimensions(>=90) without fallback resize to 640x360!
+    const w = 160;
+    const h = 90;
     // Left half green (#00b140) backdrop, right half skin-tone person (#d28c64)
     const rawPixels = new Uint8ClampedArray(w * h * 4);
     for (let y = 0; y < h; y += 1) {
       for (let x = 0; x < w; x += 1) {
         const p = (y * w + x) * 4;
-        if (x < 8) {
+        if (x < w / 2) {
           rawPixels[p] = 0; rawPixels[p + 1] = 177; rawPixels[p + 2] = 64; rawPixels[p + 3] = 255;
         } else {
           rawPixels[p] = 210; rawPixels[p + 1] = 140; rawPixels[p + 2] = 100; rawPixels[p + 3] = 255;
@@ -1659,7 +1660,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(afterPuts.length).toBeGreaterThanOrEqual(1);
       expect(beforePuts[0][1]).toBe(177); // Original green backdrop on Before pane
       expect(afterPuts[0][0]).toBe(230);  // Replaced magenta backdrop on After pane
-      expect(afterPuts[0][(8 * w + 12) * 4]).toBe(210); // Foreground person preserved on After pane!
+      expect(afterPuts[0][(45 * w + 120) * 4]).toBe(210); // Foreground person preserved on After pane!
       engine.dispose();
     } finally {
       if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
