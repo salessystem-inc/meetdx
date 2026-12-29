@@ -2008,7 +2008,7 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     expect(v2.enabled).toBe(false);
     ctrl2.dispose();
   });
-  it("M817-01 (v0.8.18) [M817-01a..d + wrapper invariance]: stale old-join failJoin NEVER stops a fresh capture reused by lobby/re-join (or wrapped in another MediaStream), while all 3 controls keep tracks live", async () => {
+  it("M817-01 (v0.8.19) [M817-01a..d + wrapper invariance]: stale old-join failJoin NEVER stops a fresh capture reused by lobby/re-join (or wrapped in another MediaStream), while all 3 controls keep tracks live", async () => {
     let trackSeq = 0;
     const makeTrack = (kind: "audio" | "video", deviceId: string) => {
       const stopSpy = vi.fn(() => {
@@ -2061,13 +2061,13 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     const mediaCtrl = new CallMediaController(
       { onStreamChange: (st) => streamHistory.push(st) },
       {
-        openStream: async () => {
+        openStream: () => {
           openCallCount += 1;
           if (openCallCount === 1) {
-            throw new Error("INITIAL_LOBBY_PREVIEW_FAILED");
+            return Promise.reject(new Error("INITIAL_LOBBY_PREVIEW_FAILED"));
           }
           if (openCallCount === 2) {
-            return freshStream1;
+            return Promise.resolve(freshStream1);
           }
           return new Promise<MediaStream>((resolve) => {
             postCancelLobbyGate.resolve = resolve;
@@ -2199,6 +2199,7 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     // Late pending lobby acquisition resolving after in_call MUST stop its own unadopted tracks & never touch freshStream1
     postCancelLobbyGate.resolve?.(lateLobbyStream);
     expect(await pendingLobbyPromise).toBeNull();
+    await new Promise((r) => setTimeout(r, 0));
     expect(camLobbyLate.readyState).toBe("ended");
     expect(micLobbyLate.readyState).toBe("ended");
     expect(cam1.readyState).toBe("live");
@@ -2235,7 +2236,7 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     }
   });
 
-  it("M817-01 (v0.8.18) [M817-02..M817-05, M817-08]: lobby replacement frees old stream, cancel-only preserves lobby without resurrecting, late getUserMedia is freed, and stale catch/cancel-reply never hurt active join", async () => {
+  it("M817-01 (v0.8.19) [M817-02..M817-05, M817-08]: lobby replacement frees old stream, cancel-only preserves lobby without resurrecting, late getUserMedia is freed, and stale catch/cancel-reply never hurt active join", async () => {
     let seq = 0;
     const mkTrack = (kind: "audio" | "video", deviceId: string) => {
       const tr = {
@@ -2372,7 +2373,7 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     ftNew5.dispose();
   });
 
-  it("M817-01 (v0.8.18) [M817-06, M817-07, M817-09, M817-10]: current join failure releases/returns cleanly, repeated failJoin is idempotent, device switch frees old device, and leaveCall/dispose clean up without resurrection", async () => {
+  it("M817-01 (v0.8.19) [M817-06, M817-07, M817-09, M817-10]: current join failure releases/returns cleanly, repeated failJoin is idempotent, device switch frees old device, and leaveCall/dispose clean up without resurrection", async () => {
     let seq = 0;
     const mkTrack = (kind: "audio" | "video", deviceId: string) => {
       const tr = {

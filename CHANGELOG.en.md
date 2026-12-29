@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.19 (2026-12-29)
+- **Fix microtask unwrap order in `M817-01a` late-lobby cleanup test and unify `invokeOpenStreamBounded()` track protection (`src/media/callMediaController.test.ts`, `src/media/callMediaController.ts`)**: Returned a direct Promise from the mock `openStream` and flushed the microtask queue before asserting `camLobbyLate.readyState === "ended"`, and switched late-resolution cleanup in `invokeOpenStreamBounded()` to `stopUnprotectedTracks()`.
+
 ## v0.8.18 (2026-12-29)
 **v0.8.18 Raw Capture Ownership Fix (M817-01)** — Resolved pre-existing P2 `M817-01` by unifying raw capture stream/track ownership in `CallMediaController` (`ActiveStreamOwner` + `getProtectedLiveTracks()` / `stopUnprotectedTracks()` across `requestLobbyPreview`, `beginJoin`, `completeJoin`, `cancelPendingJoin`, `failJoin`, `switchDevices`, `leaveCall`, and `dispose`), aligned stale/catch exits in `App.tsx`, and added 3 Vitest regression suites covering `M817-01a..d` and `M817-02..M817-10` with explicit arrival gates (528 representative-OS / 626 all-3-OS tests total).
 

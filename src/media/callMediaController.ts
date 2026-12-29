@@ -760,7 +760,7 @@ export class CallMediaController {
       rawPromise.then(
         (stream) => {
           if (settled || opAbort.signal.aborted || outerSignal?.aborted) {
-            stopAllTracks(stream);
+            this.stopUnprotectedTracks(stream);
             if (!settled) {
               settled = true;
               cleanup();

@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.19 (2026-12-29)
+- **`M817-01a` Vitest テストの遅延ロビー取得解放待機と `invokeOpenStreamBounded()` の保護統一 (`src/media/callMediaController.test.ts`, `src/media/callMediaController.ts`)**:
+  - `M817-01a` で `async openStream` の Promise 二重ラップにより既中断済み `pendingLobbyPromise` が遅延 `rawPromise.then()` より先に抜けていたマイクロタスク順序を解消（直接 Promise 返却＋マクロタスクフラッシュ追加）。
+  - `invokeOpenStreamBounded()` の遅延完了停止側も `stopUnprotectedTracks()` へ統一。
+
 ## v0.8.18 (2026-12-29)
 **v0.8.18 Raw Capture Ownership Fix (M817-01)** — v0.8.17 徹底レビューで特定された既存 P2 **`M817-01`**（待機室キャンセル後の再入室で旧入室の `failJoin()` が再利用中のカメラ・マイク元トラックを停止する不具合）を修正し、`M817-01a..d`〜`M817-10` の全回帰マトリクスを追加しました。
 
