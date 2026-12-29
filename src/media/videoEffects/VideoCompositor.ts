@@ -336,6 +336,7 @@ export function compositeVideoFrameRgba(params: {
   edgeRefineRadius?: number;
   applyAppearanceThisFrame?: boolean;
   postProcessors?: ReadonlyArray<VideoEffectPostProcessor>;
+  metricsOut?: { chromaKeyMatchedRatio?: number };
 }): Uint8ClampedArray {
   const { foregroundRgba, width, height, settings } = params;
   const pixelCount = width * height;
@@ -351,7 +352,15 @@ export function compositeVideoFrameRgba(params: {
       const chromaMask = computeChromaKeyMask(foregroundRgba, width, height, settings.chromaKey, undefined, fgWorking);
       maskUint8ForAux = chromaMask;
       maskFloat = new Float32Array(pixelCount);
-      for (let i = 0; i < pixelCount; i += 1) maskFloat[i] = chromaMask[i] / 255;
+      let keyMatchedSum = 0;
+      for (let i = 0; i < pixelCount; i += 1) {
+        const fgAlpha = chromaMask[i] / 255;
+        maskFloat[i] = fgAlpha;
+        keyMatchedSum += 1 - fgAlpha;
+      }
+      if (params.metricsOut) {
+        params.metricsOut.chromaKeyMatchedRatio = pixelCount > 0 ? keyMatchedSum / pixelCount : 0;
+      }
     } else {
       if (!params.aiMask || !params.aiMaskWidth || !params.aiMaskHeight) {
         throw new Error("AI segmentation mask is unavailable (fail-closed).");

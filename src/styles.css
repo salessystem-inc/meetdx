@@ -2046,35 +2046,20 @@ button.net-mode-card.is-selected.is-closed {
 .effects-preview-col {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   min-height: 0;
-  overflow-y: auto;
+  overflow: hidden;
   padding-right: 2px;
-}
-
-@media (max-width: 760px), (max-height: 540px) {
-  .effects-body {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    overflow: hidden;
-    min-height: 0;
-  }
-  .effects-preview-col {
-    flex: 0 0 auto;
-    max-height: 46%;
-  }
-  .effects-modal-card--side {
-    width: 100vw;
-    border-radius: 0;
-  }
 }
 
 .effects-preview-stage {
   position: relative;
   width: 100%;
+  max-width: 100%;
+  max-height: min(260px, 42vh);
   aspect-ratio: 16 / 9;
+  margin: 0 auto;
   border-radius: 12px;
   overflow: hidden;
   background: #141821;
@@ -2082,14 +2067,74 @@ button.net-mode-card.is-selected.is-closed {
   display: flex;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-height: 84px;
 }
 
 .effects-preview-stage.is-compare {
+  width: 100%;
   aspect-ratio: auto;
-  min-height: 168px;
+  min-height: 108px;
+  max-height: min(250px, 40vh);
   padding: 6px;
   align-items: stretch;
+}
+
+.effects-diagnostics-pre {
+  white-space: pre-wrap;
+  font-size: 11px;
+  max-height: 110px;
+  overflow-y: auto;
+  margin: 4px 0 0;
+}
+
+@media (max-width: 760px), (max-height: 540px) {
+  .effects-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+    min-height: 0;
+  }
+  .effects-preview-col {
+    flex: 0 0 auto;
+    max-height: 52%;
+    overflow: hidden;
+    gap: 6px;
+  }
+  .effects-preview-stage {
+    width: auto;
+    height: min(124px, 22vh);
+    max-width: 100%;
+    max-height: min(124px, 22vh);
+    min-height: 76px;
+    aspect-ratio: 16 / 9;
+  }
+  .effects-preview-stage.is-compare {
+    width: 100%;
+    height: auto;
+    max-height: min(128px, 23vh);
+    min-height: 76px;
+  }
+  .effects-compare-pane {
+    height: min(114px, 20vh);
+    width: auto;
+    max-width: 100%;
+    margin: 0 auto;
+    aspect-ratio: 16 / 9;
+  }
+  .effects-privacy-strip {
+    padding: 6px 10px;
+    gap: 2px;
+    font-size: 11px;
+  }
+  .effects-diagnostics-pre {
+    max-height: 64px;
+  }
+  .effects-modal-card--side {
+    width: 100vw;
+    border-radius: 0;
+  }
 }
 
 .effects-compare-grid {

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.24 (2026-12-29)
+**v0.8.24 Background & Effects Hardening (M823-01..M823-07, M823-P3-01, T24, Release Guard)** — Separated engine frame generation from visible `<video>` / compare-canvas presentation confirmation (`M823-01`), tracked all visual-affecting settings via `computeVisualSettingsRevisionKey()` without restarting models (`M823-02`), treated audio-only streams as `no_camera` with track lifecycle listeners (`M823-03`), bounded internal `play()` and first-frame waits with `firstFrameTimeoutMs` (`M823-04`), invalidated deleted custom background IDs on virtual-mode selection (`M823-05`), hardened native Rust `backgrounds.rs` `load_index()` to propagate errors and prevent corrupt-index overwrites (`M823-06`), constrained responsive preview stage height & diagnostics scrolling (`M823-07`), measured `chromaKeyMatchedRatio` directly from the chroma key mask (`M823-P3-01`), published atomic compare pairs with superseded commit/error suppression (`T24`), tightened `release.yml` `workflow_run` origin guard, and added +4 Vitest / +2 Rust unit tests (538 representative-OS / 640 all-3-OS tests total).
+
 ## v0.8.23 (2026-12-29)
 - **Eliminate 1-render stale preview-status window when switching effects (`src/components/VideoEffectsModal.tsx`, `e2e/meeting.spec.ts`)**: Derived `effectivePreviewRenderStatus` synchronously from `draftPreviewKey` vs. `appliedPreviewKey` so switching effect/background/solid-backdrop immediately enters `preparing` on the same render (preventing premature Apply clicks and slider flicker), and awaited `data-preview-status="applied"` before arming `blockTfliteNow` in the Fail-Closed Privacy E2E test.
 

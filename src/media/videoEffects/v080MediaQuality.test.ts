@@ -13,6 +13,7 @@ import { EffectsPerformanceManager } from "./EffectsPerformanceManager";
 import { loadVideoEffectsSettings, parseVideoEffectsSettingsStrict, saveVideoEffectsSettingsLocal } from "./EffectsSettingsStore";
 import { LowLightEnhancer } from "./LowLightEnhancer";
 import {
+  computeVisualSettingsRevisionKey,
   createDefaultVideoEffectsSettings,
   isSolidBackdropChromaActive,
   needsAppearanceEnhancement,
@@ -1661,6 +1662,437 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(beforePuts[0][1]).toBe(177); // Original green backdrop on Before pane
       expect(afterPuts[0][0]).toBe(230);  // Replaced magenta backdrop on After pane
       expect(afterPuts[0][(45 * w + 120) * 4]).toBe(210); // Foreground person preserved on After pane!
+      engine.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
+  it("v0.8.24 [M823-02, M823-03]: computeVisualSettingsRevisionKey tracks ALL visual settings (excluding rememberSettings), and VideoEffectsModal treats audio-only stream as no_camera with valid settings saveable", () => {
+    const base = {
+      ...createDefaultVideoEffectsSettings(),
+      effect: "blur" as const,
+      blurPreset: "standard" as const,
+      blurIntensity: 55,
+    };
+    const kBase = computeVisualSettingsRevisionKey(base);
+    // Changing rememberSettings (non-visual) keeps key identical
+    expect(computeVisualSettingsRevisionKey({ ...base, rememberSettings: false })).toBe(kBase);
+    // Changing ANY visual setting produces a distinct revision key
+    expect(computeVisualSettingsRevisionKey({ ...base, blurIntensity: 70 })).not.toBe(kBase);
+    expect(computeVisualSettingsRevisionKey({ ...base, appearance: { enabled: true, strength: 30 } })).not.toBe(kBase);
+    expect(computeVisualSettingsRevisionKey({ ...base, appearance: { enabled: true, strength: 65 } })).not.toBe(
+      computeVisualSettingsRevisionKey({ ...base, appearance: { enabled: true, strength: 30 } })
+    );
+    expect(computeVisualSettingsRevisionKey({ ...base, lowLight: { mode: "manual", strength: 40 } })).not.toBe(kBase);
+    expect(computeVisualSettingsRevisionKey({ ...base, autoFraming: { enabled: true, maxZoom: 1.3 } })).not.toBe(kBase);
+    expect(computeVisualSettingsRevisionKey({ ...base, quality: "high_quality" })).not.toBe(kBase);
+    expect(
+      computeVisualSettingsRevisionKey({
+        ...base,
+        effect: "virtual_background",
+        backgroundId: "builtin_grad_blue",
+        detectionMode: "chroma_key",
+        chromaKey: { ...base.chromaKey, tolerance: 75 },
+      })
+    ).not.toBe(
+      computeVisualSettingsRevisionKey({
+        ...base,
+        effect: "virtual_background",
+        backgroundId: "builtin_grad_blue",
+        detectionMode: "chroma_key",
+        chromaKey: { ...base.chromaKey, tolerance: 42 },
+      })
+    );
+
+    // M823-03: Audio-only stream (0 video tracks, cameraOff=false) MUST render as no_camera with Compare disabled
+    const audioOnlyStream = {
+      getTracks: () => [{ kind: "audio", id: "mic-only", readyState: "live" }],
+      getVideoTracks: () => [],
+      getAudioTracks: () => [{ kind: "audio", id: "mic-only", readyState: "live" }],
+    } as unknown as MediaStream;
+
+    const htmlAudioOnly = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        rawCameraStream: audioOnlyStream,
+        cameraOff: false,
+        appliedSettings: { ...base, effect: "virtual_background", backgroundId: "builtin_biz_bright_office" },
+        customBackgrounds: [],
+        initialTab: "video",
+        t: (key, params) => translate("ja", key, params),
+        onClose: () => {},
+        onApply: () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    expect(htmlAudioOnly).toContain('data-preview-status="no_camera"');
+    expect(htmlAudioOnly).toContain('data-testid="effects-preview-empty"');
+    expect(htmlAudioOnly).toContain('data-testid="effects-camera-off-save-hint"');
+  });
+
+  it("v0.8.24 [M823-P3-01]: chromaKeyMatchedRatio is measured directly from chroma key mask (0% on gray+lowLight=100, 100% on same-color green bg)", () => {
+    const w = 16;
+    const h = 16;
+    const grayFrame = new Uint8ClampedArray(w * h * 4);
+    const greenFrame = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      grayFrame[i * 4] = 120; grayFrame[i * 4 + 1] = 120; grayFrame[i * 4 + 2] = 120; grayFrame[i * 4 + 3] = 255;
+      greenFrame[i * 4] = 0; greenFrame[i * 4 + 1] = 177; greenFrame[i * 4 + 2] = 64; greenFrame[i * 4 + 3] = 255;
+    }
+
+    const chromaSettings = {
+      ...createDefaultVideoEffectsSettings(),
+      effect: "virtual_background" as const,
+      backgroundId: "builtin_grad_blue",
+      detectionMode: "chroma_key" as const,
+    };
+
+    // 1. All-gray frame + green key + lowLight OFF -> 0%
+    const mGrayOff: { chromaKeyMatchedRatio?: number } = {};
+    compositeVideoFrameRgba({
+      foregroundRgba: grayFrame,
+      width: w,
+      height: h,
+      settings: chromaSettings,
+      backgroundRgba: greenFrame,
+      metricsOut: mGrayOff,
+    });
+    expect(mGrayOff.chromaKeyMatchedRatio).toBe(0);
+
+    // 2. All-gray frame + green key + lowLight manual=100 -> STILL 0% (never fooled by brightness change!)
+    const mGrayLowLight: { chromaKeyMatchedRatio?: number } = {};
+    compositeVideoFrameRgba({
+      foregroundRgba: grayFrame,
+      width: w,
+      height: h,
+      settings: { ...chromaSettings, lowLight: { mode: "manual", strength: 100 } },
+      backgroundRgba: greenFrame,
+      lowLightEnhancer: new LowLightEnhancer(),
+      metricsOut: mGrayLowLight,
+    });
+    expect(mGrayLowLight.chromaKeyMatchedRatio).toBe(0);
+
+    // 3. All-green frame + green key + identical green replacement bg -> 100% (1.0)
+    const mSameGreen: { chromaKeyMatchedRatio?: number } = {};
+    compositeVideoFrameRgba({
+      foregroundRgba: greenFrame,
+      width: w,
+      height: h,
+      settings: chromaSettings,
+      backgroundRgba: greenFrame,
+      metricsOut: mSameGreen,
+    });
+    expect(mSameGreen.chromaKeyMatchedRatio).toBe(1);
+  });
+
+  it("v0.8.24 [M823-04]: VideoEffectsEngine bounds internal video play() reject/hang and 0x0 readyState wait with finite failure (zero infinite 50ms loops)", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const w = 160;
+    const h = 90;
+    const rawPixels = new Uint8ClampedArray(w * h * 4).fill(128);
+    const makeCanvasMock = () => {
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(),
+        getImageData: () => ({ data: new Uint8ClampedArray(rawPixels) }),
+        putImageData: vi.fn(),
+      };
+      return {
+        width: w,
+        height: h,
+        getContext: () => ctx,
+        captureStream: () =>
+          new SimpleMS([
+            {
+              kind: "video",
+              id: "to-out-v",
+              readyState: "live",
+              enabled: true,
+              stop: vi.fn(),
+              requestFrame: vi.fn(),
+              getSettings: () => ({ width: w, height: h }),
+            } as unknown as MediaStreamTrack,
+          ]),
+      };
+    };
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    let videoMode: "reject" | "hang" | "zero_dims" = "reject";
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeCanvasMock()
+              : {
+                  muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+                  isConnected: true,
+                  get readyState() { return videoMode === "zero_dims" ? 0 : 4; },
+                  get videoWidth() { return videoMode === "zero_dims" ? 0 : w; },
+                  get videoHeight() { return videoMode === "zero_dims" ? 0 : h; },
+                  setAttribute: vi.fn(),
+                  play: () => {
+                    if (videoMode === "reject") return Promise.reject(new Error("PLAY_REJECTED"));
+                    if (videoMode === "hang") return new Promise<void>(() => {});
+                    return Promise.resolve();
+                  },
+                  pause: vi.fn(),
+                  remove: vi.fn(),
+                },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      const rawTrack = {
+        kind: "video",
+        id: "raw-to-v",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const rawStream = new SimpleMS([rawTrack]) as unknown as MediaStream;
+      const blurSettings = { ...createDefaultVideoEffectsSettings(), effect: "blur" as const };
+      const mockSeg = {
+        name: "mock-seg-m82304",
+        init: async () => {},
+        segment: (_r: Uint8ClampedArray, sw: number, sh: number) => new Uint8ClampedArray(sw * sh).fill(255),
+        dispose: () => {},
+      };
+
+      // Case 1: play() rejects -> immediate PLAYBACK_FAILED
+      videoMode = "reject";
+      const failures1: string[] = [];
+      const eng1 = new VideoEffectsEngine({
+        isPreview: true,
+        firstFrameTimeoutMs: 250,
+        segmenterBackend: mockSeg,
+        callbacks: { onFailure: (f) => failures1.push(f.code) },
+      });
+      await eng1.configure(rawStream, blurSettings);
+      expect(eng1.currentPhase).toBe("failed_closed");
+      expect(failures1).toContain("PLAYBACK_FAILED");
+      eng1.dispose();
+
+      // Case 2: play() hangs indefinitely -> FIRST_FRAME_TIMEOUT after 250ms
+      videoMode = "hang";
+      const failures2: string[] = [];
+      const eng2 = new VideoEffectsEngine({
+        isPreview: true,
+        firstFrameTimeoutMs: 250,
+        segmenterBackend: mockSeg,
+        callbacks: { onFailure: (f) => failures2.push(f.code) },
+      });
+      const hangPromise = eng2.configure(rawStream, blurSettings);
+      await vi.advanceTimersByTimeAsync(300);
+      await hangPromise;
+      expect(eng2.currentPhase).toBe("failed_closed");
+      expect(failures2).toContain("FIRST_FRAME_TIMEOUT");
+      eng2.dispose();
+
+      // Case 3: readyState=0 / 0x0 forever -> FIRST_FRAME_TIMEOUT within 250ms (no infinite 50ms loop!)
+      videoMode = "zero_dims";
+      const failures3: string[] = [];
+      const eng3 = new VideoEffectsEngine({
+        isPreview: true,
+        firstFrameTimeoutMs: 250,
+        segmenterBackend: mockSeg,
+        callbacks: { onFailure: (f) => failures3.push(f.code) },
+      });
+      await eng3.configure(rawStream, blurSettings);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(eng3.currentPhase).toBe("failed_closed");
+      expect(failures3).toContain("FIRST_FRAME_TIMEOUT");
+      eng3.dispose();
+    } finally {
+      vi.useRealTimers();
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
+
+  it("v0.8.24 [T24]: async delayed inference never mixes raw N with processed N-1 on compare canvases, drops superseded request commit, and ignores superseded request errors", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const w = 160;
+    const h = 90;
+    let frameTag = 10;
+    const makeTaggedPixels = (rVal: number) => {
+      const buf = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        buf[i * 4] = rVal; buf[i * 4 + 1] = 40; buf[i * 4 + 2] = 40; buf[i * 4 + 3] = 255;
+      }
+      return buf;
+    };
+
+    const beforePuts: number[] = [];
+    const afterPuts: number[] = [];
+    const outPuts: number[] = [];
+    const makeCanvasMock = (sink?: number[]) => {
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(),
+        getImageData: () => ({ data: makeTaggedPixels(frameTag) }),
+        putImageData: (img: { data: Uint8ClampedArray }) => {
+          sink?.push(img.data[0]);
+        },
+      };
+      return {
+        width: w,
+        height: h,
+        getContext: () => ctx,
+        captureStream: () =>
+          new SimpleMS([
+            {
+              kind: "video",
+              id: "t24-out-v",
+              readyState: "live",
+              enabled: true,
+              stop: vi.fn(),
+              requestFrame: vi.fn(),
+              getSettings: () => ({ width: w, height: h }),
+            } as unknown as MediaStreamTrack,
+          ]),
+      };
+    };
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    try {
+      let canvasIdx = 0;
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeCanvasMock(++canvasIdx === 2 ? outPuts : undefined)
+              : {
+                  muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+                  isConnected: true, readyState: 4, videoWidth: w, videoHeight: h,
+                  setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn(),
+                },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      let segCalls = 0;
+      const gate2: { resolve: ((m: Uint8ClampedArray) => void) | null; reject: ((e: Error) => void) | null } = {
+        resolve: null,
+        reject: null,
+      };
+      const gate2Started: { resolve: (() => void) | null } = { resolve: null };
+      const waitGate2Started = new Promise<void>((r) => { gate2Started.resolve = r; });
+
+      const delayedSeg = {
+        name: "delayed-seg-t24",
+        init: async () => {},
+        segment: (_r: Uint8ClampedArray, sw: number, sh: number) => {
+          segCalls += 1;
+          if (segCalls === 2) {
+            return new Promise<Uint8ClampedArray>((resolve, reject) => {
+              gate2.resolve = resolve;
+              gate2.reject = reject;
+              gate2Started.resolve?.();
+            });
+          }
+          return new Uint8ClampedArray(sw * sh).fill(255);
+        },
+        dispose: () => {},
+      };
+
+      const failures: string[] = [];
+      const renderedReqIds: number[] = [];
+      const engine = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: delayedSeg,
+        callbacks: {
+          onFailure: (f) => failures.push(f.code),
+          onFrameRendered: (info) => renderedReqIds.push(info.requestId),
+        },
+      });
+
+      const rawTrack = {
+        kind: "video",
+        id: "raw-t24-v",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const rawStream = new SimpleMS([rawTrack]) as unknown as MediaStream;
+
+      // Frame 1 (tag=10) completes synchronously under requestId=30
+      frameTag = 10;
+      await engine.configure(
+        rawStream,
+        { ...createDefaultVideoEffectsSettings(), effect: "blur", blurIntensity: 40 },
+        [],
+        { requestId: 30 }
+      );
+      expect(renderedReqIds).toContain(30);
+
+      // Next scheduled tick starts Frame 2 (tag=200) and pauses inside async segmenter!
+      frameTag = 200;
+      await waitGate2Started;
+
+      // Attaching compare canvases WHILE Frame 2 (tag=200) is still in-flight MUST paint atomic Frame 1 pair (10, 10), NEVER (200, 10)!
+      const beforeCanvas = makeCanvasMock(beforePuts) as unknown as HTMLCanvasElement;
+      const afterCanvas = makeCanvasMock(afterPuts) as unknown as HTMLCanvasElement;
+      engine.setCompareCanvases(beforeCanvas, afterCanvas);
+      expect(beforePuts.at(-1)).toBe(10);
+      expect(afterPuts.at(-1)).toBe(10);
+
+      // Now supersede requestId=30 with requestId=31 (blurIntensity=80) while Frame 2 (req 30) is STILL in-flight!
+      await engine.configure(
+        rawStream,
+        { ...createDefaultVideoEffectsSettings(), effect: "blur", blurIntensity: 80 },
+        [],
+        { requestId: 31 }
+      );
+
+      // Even if superseded Frame 2 (req 30) REJECTS asynchronously, active req 31 MUST NOT fail-close!
+      gate2.reject?.(new Error("SUPERSEDED_REQ_30_FAILURE"));
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(failures).toEqual([]);
+      expect(engine.currentPhase).toBe("active");
+      expect(renderedReqIds).toContain(31);
       engine.dispose();
     } finally {
       if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);

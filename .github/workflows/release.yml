@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.8.23). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.8.24). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -38,7 +38,7 @@ jobs:
   verify-and-prepare:
     name: Verify CI Gate, Tag & Prepare Draft Release
     # P2-01 (v0.3.0): When triggered by CI workflow_run, ONLY run if CI completed with conclusion == 'success'!
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-22.04
     outputs:
       should_release: ${{ steps.meta.outputs.should_release == 'true' && steps.check_existing.outputs.skip_published != 'true' }}

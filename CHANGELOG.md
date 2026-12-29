@@ -4,6 +4,26 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.24 (2026-12-29)
+**v0.8.24 背景とエフェクト P2 全 7 件（M823-01〜M823-07）・診断 P3（M823-P3-01）・遅延比較契約（T24）解消** — v0.8.23 徹底レビューで特定された P2 7 件すべてとクロマ一致率誤診断、非同期遅延時の比較ペア整合性、および Release workflow 起動元明示を実装しました。
+
+### P2 修正（M823-01〜M823-07）
+- **M823-01 可視表示確認と失敗伝播 (`src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: 出力 Canvas 書込み通知と可視 `<video>` 表示確認（`play()` 成功＋`requestVideoFrameCallback` または `readyState>=2 && videoWidth>0 && !paused` フォールバック＋10 秒期限）を分離。`play()` 失敗時は即座に `failed` へ遷移し、`applied` と再生エラーの共存を排除。比較モード時は両比較 Canvas への原子ペア描画で確定。
+- **M823-02 全可視設定の revision 追跡 (`src/media/videoEffects/types.ts`, `src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: `computeVisualSettingsRevisionKey()` を導入し、肌補正・明るさ・自動フレーミング・ぼかし強度・クロマ調整・処理品質の変更をモデル再起動なしで即座に新 revision として追跡。
+- **M823-03 マイクのみ stream の `no_camera` 判定 (`src/components/VideoEffectsModal.tsx`)**: live な video track の有無と `addtrack` / `removetrack` / `ended` を監視し、音声のみの stream では `no_camera` として比較・スポイトを無効化し、有効な背景設定を次回カメラ ON 用に保存可能に修正。
+- **M823-04 内部 `play()` と初回フレーム待機の有限化 (`src/media/videoEffects/VideoEffectsEngine.ts`)**: `firstFrameTimeoutMs`（既定 8 秒）と `AbortSignal` で内部 `<video>.play()` の拒否／ハングおよび `readyState < 2`・`0×0` 待機を期限付きにし、`PLAYBACK_FAILED` / `FIRST_FRAME_TIMEOUT` で確実に失敗・再試行へ遷移。
+- **M823-05 削除済み追加背景の再選択防止 (`src/components/VideoEffectsModal.tsx`)**: 削除成功時および一覧 ready 時に `lastKnownVirtualBgIdRef` から削除済み ID を失効し、上部「バーチャル背景」ボタン押下時に利用可能な背景（既定内蔵 ID）を選択。
+- **M823-06 デスクトップ版背景 index のエラー伝播と非上書き (`src-tauri/src/backgrounds.rs`)**: `load_index()` を `Result` 化し、初回未作成のみ正常空、I/O 失敗・JSON 破損・画像残存下の index 欠損・登録画像欠損を `Err` として返却。読めない index 下の `add` / `delete` による既存 `index.json` 上書きを防止。
+- **M823-07 狭幅／低高さ CSS 表示領域での映像全体・比較ボタン常時収容 (`src/styles.css`, `src/components/VideoEffectsModal.tsx`)**: プレビュー列の外部スクロールを廃して高さ制約付きステージへ変更し、診断 JSON を独立スクロール領域へ分離。
+
+### P3 修正・遅延比較契約・CI 追加防御
+- **M823-P3-01 クロマ一致率のマスク直接計測 (`src/media/videoEffects/VideoCompositor.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: 合成前クロママスクから直接算出するよう修正し、明るさ補正や同色置換背景による誤判定を解消。
+- **T24 原子比較ペア＆旧要求コミット／エラー抑止 (`src/media/videoEffects/VideoEffectsEngine.ts`)**: 処理完了後の完成ペア（`completedComparePair`）のみを比較 Canvas へ公開し、新要求へ置換済みの旧処理出力・旧エラーを破棄。
+- **Release workflow 起動元明示 (`.github/workflows/release.yml`)**: `workflow_run` 経路に `event == 'push' && head_branch == 'main' && head_repository.full_name == github.repository` を明示（tag / `workflow_dispatch` は維持）。
+
+### 回帰テスト追加（代表 1 OS 計 538 件 / 3 OS 延べ 640 件 / +6 件）
+- **Vitest 389 件（+4 件）**・**Tauri Rust 42 件（+2 件）**・**Playwright E2E 21 件（全体 bounding-box 非クリップ検証追加）**。
+
 ## v0.8.23 (2026-12-29)
 - **背景・エフェクト切替直後の 1 フレーム古いプレビュー状態による誤有効化を解消 (`src/components/VideoEffectsModal.tsx`, `e2e/meeting.spec.ts`)**:
   - `draftPreviewKey` と `appliedPreviewKey` を導入し、エフェクト種別・背景 ID・単色背景切替・再試行の直後から `useEffect` 実行前でも同期的に `effectivePreviewRenderStatus = "preparing"` として扱うよう修正（切替直後の 1 レンダーだけ旧 `"off"` / `"applied"` が残って適用ボタンが一瞬有効になる競合を解消、強度スライダー移動時の不要なちらつきも抑止）。

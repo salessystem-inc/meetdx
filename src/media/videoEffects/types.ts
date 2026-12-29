@@ -94,6 +94,8 @@ export type VideoEffectsErrorCode =
   | "LOW_LIGHT_FAILED"
   | "AUTO_FRAMING_FAILED"
   | "PROCESSING_TIMEOUT"
+  | "FIRST_FRAME_TIMEOUT"
+  | "PLAYBACK_FAILED"
   | "SETTINGS_CORRUPTED"
   | "CANVAS_UNSUPPORTED"
   | "ENGINE_ERROR";
@@ -159,6 +161,7 @@ export interface VideoEffectsTelemetry {
 
 export interface RenderedFrameInfo {
   requestId: number;
+  settingsKey: string;
   frameId: number;
   effect: VideoEffectKind;
   detectionMode: BackgroundDetectionMode;
@@ -169,6 +172,7 @@ export interface RenderedFrameInfo {
   width: number;
   height: number;
   chromaKeyMatchedRatio?: number;
+  paintedToCompareCanvases?: boolean;
 }
 
 export interface VideoEffectPostProcessor {
@@ -277,6 +281,35 @@ export function normalizeVideoEffectsSettings(
     cloned.detectionMode = "ai";
   }
   return cloned;
+}
+
+/**
+ * M823-02 (v0.8.24): Deterministic revision key covering ALL visual-affecting fields of
+ * normalized settings (excluding non-visual `rememberSettings`) so ANY change to blur
+ * intensity, chroma sliders, appearance, lowLight, autoFraming, or quality invalidates
+ * prior preview-applied status immediately until a frame rendered with THIS revision is displayed.
+ */
+export function computeVisualSettingsRevisionKey(settings: VideoEffectsSettings): string {
+  const s = normalizeVideoEffectsSettings(settings);
+  return [
+    s.effect,
+    s.blurPreset,
+    s.blurIntensity,
+    s.backgroundId ?? "",
+    s.detectionMode,
+    s.chromaKey.colorPreset,
+    s.chromaKey.customColor.toLowerCase(),
+    s.chromaKey.tolerance,
+    s.chromaKey.edgeSoftness,
+    s.chromaKey.spillRemoval,
+    s.quality,
+    s.appearance.enabled ? "1" : "0",
+    s.appearance.strength,
+    s.lowLight.mode,
+    s.lowLight.strength,
+    s.autoFraming.enabled ? "1" : "0",
+    s.autoFraming.maxZoom.toFixed(2),
+  ].join("|");
 }
 
 export function needsPersonSegmenter(settings: VideoEffectsSettings): boolean {

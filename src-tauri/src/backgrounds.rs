@@ -165,31 +165,80 @@ fn write_bytes_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_index(dir: &Path) -> BackgroundIndex {
-    let Ok(raw) = fs::read_to_string(dir.join(INDEX_FILE_NAME)) else {
-        return BackgroundIndex::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
+fn dir_has_existing_image_files(dir: &Path) -> Result<bool, String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Failed to inspect backgrounds directory: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read backgrounds directory entry: {e}"))?;
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let lower = ext.to_ascii_lowercase();
+                if matches!(lower.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn load_index(dir: &Path) -> Result<BackgroundIndex, String> {
+    let index_path = dir.join(INDEX_FILE_NAME);
+    match fs::read_to_string(&index_path) {
+        Ok(raw) => serde_json::from_str::<BackgroundIndex>(&raw)
+            .map_err(|e| format!("Failed to parse background index JSON: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if dir.is_dir() && dir_has_existing_image_files(dir)? {
+                return Err(
+                    "Background index file is missing while background image files exist."
+                        .to_string(),
+                );
+            }
+            Ok(BackgroundIndex::default())
+        }
+        Err(e) => Err(format!("Failed to read background index: {e}")),
+    }
 }
 
 fn save_index(dir: &Path, index: &BackgroundIndex) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(index).map_err(|e| format!("Failed to serialize background index: {e}"))?;
+    let json = serde_json::to_string_pretty(index)
+        .map_err(|e| format!("Failed to serialize background index: {e}"))?;
     write_bytes_atomic(&dir.join(INDEX_FILE_NAME), json.as_bytes())
 }
 
-pub fn list_custom_backgrounds_in_dir(data_dir: &Path) -> Result<Vec<CustomBackgroundWithData>, String> {
+pub fn list_custom_backgrounds_in_dir(
+    data_dir: &Path,
+) -> Result<Vec<CustomBackgroundWithData>, String> {
     let dir = backgrounds_dir(data_dir);
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let index = load_index(&dir);
+    let index = load_index(&dir)?;
     let mut out = Vec::new();
+    let mut damaged_ids: Vec<String> = Vec::new();
     for rec in index.items {
-        if validate_bg_id(&rec.id).is_err() { continue; }
-        if rec.file_name.contains('/') || rec.file_name.contains('\\') || rec.file_name.contains("..") { continue; }
-        let Ok(bytes) = fs::read(dir.join(&rec.file_name)) else { continue; };
-        if bytes.is_empty() || bytes.len() > MAX_BACKGROUND_BYTES { continue; }
-        let Some((mime, _)) = detect_image_mime_and_ext(&bytes) else { continue; };
+        if validate_bg_id(&rec.id).is_err() {
+            continue;
+        }
+        if rec.file_name.contains('/')
+            || rec.file_name.contains('\\')
+            || rec.file_name.contains("..")
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(dir.join(&rec.file_name)) else {
+            damaged_ids.push(rec.id);
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_BACKGROUND_BYTES {
+            damaged_ids.push(rec.id);
+            continue;
+        }
+        let Some((mime, _)) = detect_image_mime_and_ext(&bytes) else {
+            damaged_ids.push(rec.id);
+            continue;
+        };
         out.push(CustomBackgroundWithData {
             id: rec.id,
             name: rec.name,
@@ -200,6 +249,13 @@ pub fn list_custom_backgrounds_in_dir(data_dir: &Path) -> Result<Vec<CustomBackg
             created_at_ms: rec.created_at_ms,
             data_url: format!("data:{};base64,{}", mime, b64_encode(&bytes)),
         });
+    }
+    if !damaged_ids.is_empty() {
+        return Err(format!(
+            "Failed to load {} custom background image file(s): {}",
+            damaged_ids.len(),
+            damaged_ids.join(", ")
+        ));
     }
     Ok(out)
 }
@@ -226,7 +282,7 @@ pub fn add_custom_background_in_dir(
     };
     let dir = backgrounds_dir(data_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create backgrounds directory: {e}"))?;
-    let mut index = load_index(&dir);
+    let mut index = load_index(&dir)?;
     let replacing = index.items.iter().any(|i| i.id == valid_id);
     if !replacing && index.items.len() >= MAX_CUSTOM_BACKGROUNDS {
         return Err(format!("Maximum custom background limit ({MAX_CUSTOM_BACKGROUNDS}) reached."));
@@ -263,7 +319,7 @@ pub fn rename_custom_background_in_dir(data_dir: &Path, id: &str, new_name: &str
     let valid_id = validate_bg_id(id)?;
     let clean_name = sanitize_bg_name(new_name);
     let dir = backgrounds_dir(data_dir);
-    let mut index = load_index(&dir);
+    let mut index = load_index(&dir)?;
     let Some(item) = index.items.iter_mut().find(|i| i.id == valid_id) else {
         return Err("Custom background not found.".to_string());
     };
@@ -281,7 +337,7 @@ pub fn delete_custom_backgrounds_in_dir(data_dir: &Path, ids: &[String]) -> Resu
     for raw in ids {
         valid_ids.push(validate_bg_id(raw)?);
     }
-    let mut index = load_index(&dir);
+    let mut index = load_index(&dir)?;
     let mut removed = 0usize;
     index.items.retain(|item| {
         if valid_ids.iter().any(|id| id == &item.id) {
@@ -387,6 +443,43 @@ mod tests {
             add_custom_background_in_dir(&dir, &id, &id, &b64, 640, 360).unwrap();
         }
         assert!(add_custom_background_in_dir(&dir, "bg_cap_50", "Overflow", &b64, 640, 360).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn corrupt_index_returns_error_and_prevents_add_or_delete_overwrite() {
+        let dir = make_temp_dir("corrupt_index");
+        let bg_dir = backgrounds_dir(&dir);
+        fs::create_dir_all(&bg_dir).unwrap();
+        let corrupt_bytes = b"{not-valid-json!}";
+        fs::write(bg_dir.join(INDEX_FILE_NAME), corrupt_bytes).unwrap();
+
+        assert!(list_custom_backgrounds_in_dir(&dir).is_err());
+
+        let b64 = b64_encode(&sample_png_bytes());
+        assert!(add_custom_background_in_dir(&dir, "bg_new", "New", &b64, 640, 360).is_err());
+        assert_eq!(fs::read(bg_dir.join(INDEX_FILE_NAME)).unwrap(), corrupt_bytes);
+
+        assert!(delete_custom_backgrounds_in_dir(&dir, &["bg_old".into()]).is_err());
+        assert_eq!(fs::read(bg_dir.join(INDEX_FILE_NAME)).unwrap(), corrupt_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_registered_image_or_missing_index_with_orphans_returns_error() {
+        let dir = make_temp_dir("missing_img");
+        let b64 = b64_encode(&sample_png_bytes());
+        add_custom_background_in_dir(&dir, "bg_keep", "Keep", &b64, 640, 360).unwrap();
+        let bg_dir = backgrounds_dir(&dir);
+
+        fs::remove_file(bg_dir.join("bg_keep.png")).unwrap();
+        assert!(list_custom_backgrounds_in_dir(&dir).is_err());
+
+        fs::write(bg_dir.join("bg_keep.png"), sample_png_bytes()).unwrap();
+        fs::remove_file(bg_dir.join(INDEX_FILE_NAME)).unwrap();
+        assert!(list_custom_backgrounds_in_dir(&dir).is_err());
+        assert!(add_custom_background_in_dir(&dir, "bg_extra", "Extra", &b64, 640, 360).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

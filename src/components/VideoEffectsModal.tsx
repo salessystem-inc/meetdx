@@ -22,6 +22,7 @@ import {
 import {
   areVideoEffectsSettingsEqual,
   CHROMA_PRESET_HEX,
+  computeVisualSettingsRevisionKey,
   createDefaultChromaKeySettings,
   createDefaultVideoEffectsSettings,
   getActiveChromaHex,
@@ -85,6 +86,20 @@ export interface VideoEffectsModalProps {
   onDeleteBackgrounds: (ids: string[]) => Promise<void>;
   onRetryLoadBackgrounds?: () => Promise<void> | void;
 }
+
+function getLiveVideoTrackSignature(stream: MediaStream | null): string {
+  if (!stream || typeof stream.getVideoTracks !== "function") return "";
+  const liveIds = stream
+    .getVideoTracks()
+    .filter((tr) => tr.readyState === "live")
+    .map((tr) => tr.id || "video");
+  return liveIds.join(",");
+}
+
+type VideoElWithRvfc = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
 
 function fallbackReasonToKey(reason: AudioFallbackReason): MessageKey | null {
   switch (reason) {
@@ -164,6 +179,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   );
   const [renderedFrame, setRenderedFrame] = useState<RenderedFrameInfo | null>(null);
   const [appliedPreviewKey, setAppliedPreviewKey] = useState<string>("");
+  const [videoPlaybackState, setVideoPlaybackState] = useState<"idle" | "playing" | "failed">("idle");
+  const [videoTrackSig, setVideoTrackSig] = useState<string>(() =>
+    getLiveVideoTrackSignature(rawCameraStream)
+  );
   const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
   const [micTestSnap, setMicTestSnap] = useState<PreCallMicTestSnapshot>({
     phase: "idle",
@@ -253,14 +272,65 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
   }, [inCall]);
 
+  // M823-03 (v0.8.24): Observe live video tracks on rawCameraStream (addtrack/removetrack/ended)
+  useEffect(() => {
+    const syncSig = () => {
+      setVideoTrackSig(getLiveVideoTrackSignature(rawCameraStream));
+    };
+    syncSig();
+    if (!rawCameraStream) return;
+    const tracks =
+      typeof rawCameraStream.getVideoTracks === "function" ? rawCameraStream.getVideoTracks() : [];
+    const bindTrackEnded = (tr: MediaStreamTrack) => {
+      tr.addEventListener?.("ended", syncSig);
+    };
+    const unbindTrackEnded = (tr: MediaStreamTrack) => {
+      tr.removeEventListener?.("ended", syncSig);
+    };
+    for (const tr of tracks) bindTrackEnded(tr);
+    const onStreamTrackChange = () => {
+      syncSig();
+      if (typeof rawCameraStream.getVideoTracks === "function") {
+        for (const tr of rawCameraStream.getVideoTracks()) bindTrackEnded(tr);
+      }
+    };
+    rawCameraStream.addEventListener?.("addtrack", onStreamTrackChange);
+    rawCameraStream.addEventListener?.("removetrack", onStreamTrackChange);
+    return () => {
+      rawCameraStream.removeEventListener?.("addtrack", onStreamTrackChange);
+      rawCameraStream.removeEventListener?.("removetrack", onStreamTrackChange);
+      if (typeof rawCameraStream.getVideoTracks === "function") {
+        for (const tr of rawCameraStream.getVideoTracks()) unbindTrackEnded(tr);
+      }
+    };
+  }, [rawCameraStream]);
+
+  // M823-05 (v0.8.24): Invalidate deleted custom background from lastKnownVirtualBgIdRef when list is ready
+  useEffect(() => {
+    if (customBackgroundsStatus !== "ready") return;
+    const cur = lastKnownVirtualBgIdRef.current;
+    if (cur && !findBuiltinBackground(cur) && !customBackgrounds.some((b) => b.id === cur)) {
+      lastKnownVirtualBgIdRef.current = null;
+    }
+  }, [customBackgrounds, customBackgroundsStatus]);
+
   const normalizedDraft = useMemo(() => normalizeVideoEffectsSettings(draft), [draft]);
-  const hasLiveCamera = Boolean(!cameraOff && rawCameraStream);
+  const liveVideoTrackSig = useMemo(
+    () => videoTrackSig || getLiveVideoTrackSignature(rawCameraStream),
+    [videoTrackSig, rawCameraStream]
+  );
+  const hasLiveCamera = Boolean(!cameraOff && rawCameraStream && liveVideoTrackSig.length > 0);
   const effectActive = isEffectActive(normalizedDraft);
   const solidBackdropOn = isSolidBackdropChromaActive(normalizedDraft);
+  const visualSettingsKey = useMemo(
+    () => computeVisualSettingsRevisionKey(normalizedDraft),
+    [normalizedDraft]
+  );
+  const displayModeKey = compareOriginal ? "compare" : eyedropperActive ? "eyedropper" : "single";
+  // M823-01 & M823-02 (v0.8.24): Full revision key covers ALL visual settings + live video track sig + display target + retry!
   const draftPreviewKey = useMemo(
-    () =>
-      `${effectActive ? "1" : "0"}|${normalizedDraft.effect}|${normalizedDraft.detectionMode}|${normalizedDraft.backgroundId ?? ""}|${previewRetryNonce}`,
-    [effectActive, normalizedDraft.effect, normalizedDraft.detectionMode, normalizedDraft.backgroundId, previewRetryNonce]
+    () => `${visualSettingsKey}#${liveVideoTrackSig}#${displayModeKey}#${previewRetryNonce}`,
+    [visualSettingsKey, liveVideoTrackSig, displayModeKey, previewRetryNonce]
   );
 
   const isSelectedCustomBgId = Boolean(
@@ -279,10 +349,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     const forceRetry = lastRetryNonceRef.current !== previewRetryNonce;
     lastRetryNonceRef.current = previewRetryNonce;
 
-    if (cameraOff || !rawCameraStream) {
+    if (!hasLiveCamera || !rawCameraStream) {
       previewEngineRef.current?.stop();
       setPreviewStream(null);
       setPreviewRenderStatus("no_camera");
+      setVideoPlaybackState("idle");
       setAppliedPreviewKey("");
       appliedPreviewKeyRef.current = "";
       activePreviewKeyRef.current = "";
@@ -297,6 +368,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       previewEngineRef.current?.stop();
       setPreviewStream(rawCameraStream);
       setPreviewRenderStatus("off");
+      setVideoPlaybackState("idle");
       setAppliedPreviewKey("");
       appliedPreviewKeyRef.current = "";
       activePreviewKeyRef.current = "";
@@ -365,11 +437,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               previewEngineRef.current === created &&
               info.requestId === previewSeqRef.current
             ) {
-              const matchedKey = activePreviewKeyRef.current;
-              appliedPreviewKeyRef.current = matchedKey;
-              setAppliedPreviewKey(matchedKey);
               setRenderedFrame(info);
-              setPreviewRenderStatus("applied");
+              if (info.paintedToCompareCanvases) {
+                const matchedKey = activePreviewKeyRef.current;
+                appliedPreviewKeyRef.current = matchedKey;
+                setAppliedPreviewKey(matchedKey);
+                setPreviewRenderStatus("applied");
+              }
             }
           },
         },
@@ -398,7 +472,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     };
   }, [
     open,
-    cameraOff,
+    hasLiveCamera,
     rawCameraStream,
     normalizedDraft,
     effectActive,
@@ -428,43 +502,170 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
   }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, previewRenderStatus]);
 
-  // Attach single-view or all-OFF compare <video> streams with explicit play() error handling
+  // Attach single-view or all-OFF compare <video> streams with explicit play() state & failure propagation (M823-01)
   useEffect(() => {
     if (!open || !hasLiveCamera) return;
     let cancelled = false;
-    const attachAndPlay = (el: HTMLVideoElement | null, stream: MediaStream | null) => {
+    const attachAndPlay = (
+      el: HTMLVideoElement | null,
+      stream: MediaStream | null,
+      trackPlaybackState: boolean
+    ) => {
       if (!el) return;
       if (el.srcObject !== stream) {
         el.srcObject = stream;
       }
-      if (stream) {
-        void el.play().then(
-          () => {
-            if (!cancelled) setPlaybackError("");
-          },
-          (err) => {
-            if (!cancelled) {
-              console.warn("[MeetDX] Preview video play() failed:", err);
-              setPlaybackError(t("effectsPreviewPlayFailed"));
-            }
-          }
-        );
+      if (!stream) {
+        if (trackPlaybackState) setVideoPlaybackState("idle");
+        return;
       }
+      if (trackPlaybackState) setVideoPlaybackState("idle");
+      void Promise.resolve(el.play()).then(
+        () => {
+          if (cancelled) return;
+          setPlaybackError("");
+          if (trackPlaybackState) setVideoPlaybackState("playing");
+        },
+        (err) => {
+          if (cancelled) return;
+          console.warn("[MeetDX] Preview video play() failed:", err);
+          setPlaybackError(t("effectsPreviewPlayFailed"));
+          if (trackPlaybackState) {
+            setVideoPlaybackState("failed");
+            setAppliedPreviewKey("");
+            appliedPreviewKeyRef.current = "";
+            setPreviewRenderStatus("failed");
+          }
+        }
+      );
     };
 
     if (compareOriginal) {
       if (!effectActive) {
-        attachAndPlay(compareRawBeforeVideoRef.current, rawCameraStream);
-        attachAndPlay(compareRawAfterVideoRef.current, rawCameraStream);
+        attachAndPlay(compareRawBeforeVideoRef.current, rawCameraStream, false);
+        attachAndPlay(compareRawAfterVideoRef.current, rawCameraStream, false);
       }
     } else if (!eyedropperActive || !effectActive) {
-      attachAndPlay(previewVideoRef.current, previewStream);
+      attachAndPlay(previewVideoRef.current, previewStream, effectActive);
     }
 
     return () => {
       cancelled = true;
     };
   }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, rawCameraStream, activeTab, previewRetryNonce, t]);
+
+  // M823-01 (v0.8.24): Confirm visible presentation on `<video>` (or eyedropper raw canvas) AFTER
+  // engine rendered a frame matching the CURRENT (requestId, visualSettingsKey) AND playback resolved!
+  useEffect(() => {
+    if (!open || !hasLiveCamera || !effectActive) return;
+    if (compareOriginal) return; // Compare mode confirms directly when both canvases are painted
+    if (videoPlaybackState === "failed") return;
+    if (!renderedFrame) return;
+    if (
+      renderedFrame.requestId !== previewSeqRef.current ||
+      (renderedFrame.settingsKey && renderedFrame.settingsKey !== visualSettingsKey)
+    ) {
+      return;
+    }
+    if (eyedropperActive) {
+      if (eyedropperRawCanvasRef.current && previewEngineRef.current?.hasRawSampleFrame) {
+        appliedPreviewKeyRef.current = draftPreviewKey;
+        setAppliedPreviewKey(draftPreviewKey);
+        setPreviewRenderStatus("applied");
+      }
+      return;
+    }
+
+    const videoEl = previewVideoRef.current as VideoElWithRvfc | null;
+    if (!videoEl || !previewStream || videoEl.srcObject !== previewStream) return;
+    if (videoPlaybackState !== "playing") return;
+
+    let cancelled = false;
+    let rvfcHandle: number | null = null;
+    let displayTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (rvfcHandle !== null && typeof videoEl.cancelVideoFrameCallback === "function") {
+        try {
+          videoEl.cancelVideoFrameCallback(rvfcHandle);
+        } catch {
+          // ignore
+        }
+        rvfcHandle = null;
+      }
+      if (displayTimer !== null) {
+        clearTimeout(displayTimer);
+        displayTimer = null;
+      }
+      videoEl.removeEventListener("loadeddata", checkFallbackReady);
+      videoEl.removeEventListener("playing", checkFallbackReady);
+      videoEl.removeEventListener("canplay", checkFallbackReady);
+      videoEl.removeEventListener("resize", checkFallbackReady);
+    };
+
+    const confirmVisible = () => {
+      if (cancelled) return;
+      cleanup();
+      appliedPreviewKeyRef.current = draftPreviewKey;
+      setAppliedPreviewKey(draftPreviewKey);
+      setPreviewRenderStatus("applied");
+    };
+
+    const checkFallbackReady = () => {
+      if (cancelled) return;
+      if (
+        videoEl.readyState >= 2 &&
+        videoEl.videoWidth > 0 &&
+        videoEl.videoHeight > 0 &&
+        !videoEl.paused
+      ) {
+        confirmVisible();
+      }
+    };
+
+    displayTimer = setTimeout(() => {
+      if (cancelled) return;
+      cleanup();
+      setPlaybackError(t("effectsPreviewPlayFailed"));
+      setAppliedPreviewKey("");
+      appliedPreviewKeyRef.current = "";
+      setPreviewRenderStatus("failed");
+    }, 10_000);
+
+    if (typeof videoEl.requestVideoFrameCallback === "function") {
+      rvfcHandle = videoEl.requestVideoFrameCallback(() => {
+        if (cancelled) return;
+        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+          confirmVisible();
+        } else {
+          checkFallbackReady();
+        }
+      });
+    } else {
+      videoEl.addEventListener("loadeddata", checkFallbackReady);
+      videoEl.addEventListener("playing", checkFallbackReady);
+      videoEl.addEventListener("canplay", checkFallbackReady);
+      videoEl.addEventListener("resize", checkFallbackReady);
+      checkFallbackReady();
+    }
+
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
+  }, [
+    open,
+    hasLiveCamera,
+    effectActive,
+    compareOriginal,
+    eyedropperActive,
+    videoPlaybackState,
+    renderedFrame,
+    visualSettingsKey,
+    draftPreviewKey,
+    previewStream,
+    t,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -533,11 +734,19 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     );
   };
 
+  const resolveAvailableVirtualBgId = (candidate: string | null | undefined): string => {
+    if (!candidate) return DEFAULT_VIRTUAL_BACKGROUND_ID;
+    if (findBuiltinBackground(candidate)) return candidate;
+    if (customBackgrounds.some((b) => b.id === candidate)) return candidate;
+    if (customBackgroundsStatus !== "ready") return candidate;
+    return DEFAULT_VIRTUAL_BACKGROUND_ID;
+  };
+
   const handleSelectVirtualBgMode = () => {
     setLocalError("");
     setDraft((prev) => {
-      const candidateId =
-        prev.backgroundId ?? lastKnownVirtualBgIdRef.current ?? DEFAULT_VIRTUAL_BACKGROUND_ID;
+      const rawCandidate = prev.backgroundId ?? lastKnownVirtualBgIdRef.current;
+      const candidateId = resolveAvailableVirtualBgId(rawCandidate);
       lastKnownVirtualBgIdRef.current = candidateId;
       return normalizeVideoEffectsSettings({
         ...prev,
@@ -660,6 +869,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
     try {
       await onDeleteBackgrounds([bgId]);
+      if (lastKnownVirtualBgIdRef.current === bgId) {
+        lastKnownVirtualBgIdRef.current = null;
+      }
       setSelectedBgIds((prev) => prev.filter((x) => x !== bgId));
       setDraft((prev) =>
         prev.backgroundId === bgId
@@ -681,6 +893,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
     try {
       await onDeleteBackgrounds(deletable);
+      if (lastKnownVirtualBgIdRef.current && deletable.includes(lastKnownVirtualBgIdRef.current)) {
+        lastKnownVirtualBgIdRef.current = null;
+      }
       setSelectedBgIds([]);
       setSelectMode(false);
       setDraft((prev) =>
@@ -709,7 +924,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     ? "no_camera"
     : !effectActive
       ? "off"
-      : previewRenderStatus === "failed"
+      : previewRenderStatus === "failed" || Boolean(playbackError)
         ? "failed"
         : previewRenderStatus === "applied" && appliedPreviewKey === draftPreviewKey
           ? "applied"
@@ -1085,7 +1300,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               </div>
               <details className="v08-diagnostics" data-testid="effects-diagnostics-panel">
                 <summary className="effects-hint-text">{t("effectsDiagnosticsLabel")}</summary>
-                <pre className="effects-hint-text" style={{ whiteSpace: "pre-wrap", fontSize: "11px" }}>
+                <pre className="effects-hint-text effects-diagnostics-pre">
                   {JSON.stringify(diagnosticsPayload, null, 2)}
                 </pre>
               </details>
