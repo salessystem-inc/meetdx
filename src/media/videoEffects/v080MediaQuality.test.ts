@@ -2100,4 +2100,295 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
     }
   });
+  it("v0.8.26 [M825-02 / A07, A09]: failed_closed engine NEVER republishes stale compare pair on setCompareCanvases reattach, and null/throwing 2D context NEVER reports paintedToCompareCanvases=true", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const w = 160;
+    const h = 90;
+    const rawPixels = new Uint8ClampedArray(w * h * 4).fill(110);
+    const makeCanvasMock = (opts?: { nullCtx?: boolean; throwPut?: boolean }) => {
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(),
+        getImageData: () => ({ data: new Uint8ClampedArray(rawPixels) }),
+        putImageData: () => {
+          if (opts?.throwPut) throw new Error("CTX_PUT_FAILED");
+        },
+      };
+      return {
+        width: w,
+        height: h,
+        getContext: () => (opts?.nullCtx ? null : ctx),
+        captureStream: () =>
+          new SimpleMS([
+            {
+              kind: "video",
+              id: "m82502-out-v",
+              readyState: "live",
+              enabled: true,
+              stop: vi.fn(),
+              requestFrame: vi.fn(),
+              getSettings: () => ({ width: w, height: h }),
+            } as unknown as MediaStreamTrack,
+          ]),
+      };
+    };
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeCanvasMock()
+              : {
+                  muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+                  isConnected: true, readyState: 4, videoWidth: w, videoHeight: h,
+                  setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn(),
+                },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      let segCalls = 0;
+      const seg = {
+        name: "fail-on-2nd-seg",
+        init: async () => {},
+        segment: (_r: Uint8ClampedArray, sw: number, sh: number) => {
+          segCalls += 1;
+          if (segCalls === 2) throw new Error("SECOND_FRAME_FAILURE");
+          return new Uint8ClampedArray(sw * sh).fill(255);
+        },
+        dispose: () => {},
+      };
+
+      const rendered: Array<{ requestId: number; paintedToCompareCanvases?: boolean }> = [];
+      const failures: string[] = [];
+      const engine = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: seg,
+        callbacks: {
+          onFrameRendered: (info) =>
+            rendered.push({ requestId: info.requestId, paintedToCompareCanvases: info.paintedToCompareCanvases }),
+          onFailure: (f) => failures.push(f.code),
+        },
+      });
+
+      const rawTrack = {
+        kind: "video",
+        id: "raw-m82502",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const rawStream = new SimpleMS([rawTrack]) as unknown as MediaStream;
+
+      // A09: Null 2D context on compare canvas MUST report paintedToCompareCanvases=false
+      const nullCanvas = makeCanvasMock({ nullCtx: true }) as unknown as HTMLCanvasElement;
+      const okCanvas = makeCanvasMock() as unknown as HTMLCanvasElement;
+      engine.setCompareCanvases(nullCanvas, okCanvas);
+
+      await engine.configure(
+        rawStream,
+        { ...createDefaultVideoEffectsSettings(), effect: "blur", blurIntensity: 55 },
+        [],
+        { requestId: 100 }
+      );
+      expect(rendered.length).toBe(1);
+      expect(rendered[0].paintedToCompareCanvases).toBe(false);
+
+      // Throwing putImageData MUST also NOT report paintedToCompareCanvases=true
+      const throwCanvas = makeCanvasMock({ throwPut: true }) as unknown as HTMLCanvasElement;
+      engine.setCompareCanvases(okCanvas, throwCanvas);
+      expect(rendered.length).toBe(1);
+
+      // Attach healthy compare canvases while still active -> paints & notifies once
+      const okCanvas2 = makeCanvasMock() as unknown as HTMLCanvasElement;
+      engine.setCompareCanvases(okCanvas, okCanvas2);
+      expect(rendered.length).toBe(2);
+      expect(rendered[1].paintedToCompareCanvases).toBe(true);
+
+      // Wait for 2nd scheduled tick -> throws -> enters failed_closed
+      await new Promise((r) => setTimeout(r, 80));
+      expect(engine.currentPhase).toBe("failed_closed");
+      expect(failures.length).toBeGreaterThanOrEqual(1);
+
+      // A07: Reattaching compare canvases after failure MUST emit ZERO new onFrameRendered success events!
+      const countAtFail = rendered.length;
+      engine.setCompareCanvases(okCanvas, okCanvas2);
+      expect(rendered.length).toBe(countAtFail);
+      expect(engine.currentPhase).toBe("failed_closed");
+      engine.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
+
+  it("v0.8.26 [C825-01, C825-02 / A17, A18]: track ending before first frame times out cleanly, and same-stream video track replacement updates sourceTrackId & resets history", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const w = 160;
+    const h = 90;
+    const rawPixels = new Uint8ClampedArray(w * h * 4).fill(90);
+    const makeCanvasMock = () => {
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(),
+        getImageData: () => ({ data: new Uint8ClampedArray(rawPixels) }),
+        putImageData: vi.fn(),
+      };
+      return {
+        width: w,
+        height: h,
+        getContext: () => ctx,
+        captureStream: () =>
+          new SimpleMS([
+            {
+              kind: "video",
+              id: "c825-out-v",
+              readyState: "live",
+              enabled: true,
+              stop: vi.fn(),
+              requestFrame: vi.fn(),
+              getSettings: () => ({ width: w, height: h }),
+            } as unknown as MediaStreamTrack,
+          ]),
+      };
+    };
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    let videoReady = false;
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeCanvasMock()
+              : {
+                  muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+                  isConnected: true,
+                  get readyState() { return videoReady ? 4 : 0; },
+                  get videoWidth() { return videoReady ? w : 0; },
+                  get videoHeight() { return videoReady ? h : 0; },
+                  setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn(),
+                },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      const mockSeg = {
+        name: "mock-seg-c825",
+        init: async () => {},
+        segment: (_r: Uint8ClampedArray, sw: number, sh: number) => new Uint8ClampedArray(sw * sh).fill(255),
+        dispose: () => {},
+      };
+
+      // A17: Track becomes ended before first valid frame -> MUST fail with FIRST_FRAME_TIMEOUT within deadline
+      videoReady = false;
+      const trackA = {
+        kind: "video",
+        id: "track-A",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const stream1 = new SimpleMS([trackA]) as unknown as MediaStream;
+      const failuresA17: string[] = [];
+      const eng1 = new VideoEffectsEngine({
+        isPreview: true,
+        firstFrameTimeoutMs: 250,
+        segmenterBackend: mockSeg,
+        callbacks: { onFailure: (f) => failuresA17.push(f.code) },
+      });
+      await eng1.configure(stream1, { ...createDefaultVideoEffectsSettings(), effect: "blur" });
+      (trackA as { readyState: string }).readyState = "ended";
+      await vi.advanceTimersByTimeAsync(400);
+      expect(eng1.currentPhase).toBe("failed_closed");
+      expect(failuresA17).toContain("FIRST_FRAME_TIMEOUT");
+      eng1.dispose();
+
+      // A18: Same MediaStream replaces video track A -> B -> sourceTrackId MUST update to "track-B"!
+      videoReady = true;
+      const trackA2 = {
+        kind: "video",
+        id: "track-A2",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const trackB2 = {
+        kind: "video",
+        id: "track-B2",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const sharedMs = new SimpleMS([trackA2]);
+      const seenTrackIds: string[] = [];
+      const eng2 = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: mockSeg,
+        callbacks: { onFrameRendered: (info) => seenTrackIds.push(info.sourceTrackId) },
+      });
+      await eng2.configure(
+        sharedMs as unknown as MediaStream,
+        { ...createDefaultVideoEffectsSettings(), effect: "blur" },
+        [],
+        { requestId: 1 }
+      );
+      expect(seenTrackIds.at(-1)).toBe("track-A2");
+
+      // Replace track inside the EXACT SAME MediaStream object!
+      sharedMs.removeTrack(trackA2);
+      sharedMs.addTrack(trackB2);
+      await eng2.configure(
+        sharedMs as unknown as MediaStream,
+        { ...createDefaultVideoEffectsSettings(), effect: "blur" },
+        [],
+        { requestId: 2 }
+      );
+      expect(seenTrackIds.at(-1)).toBe("track-B2");
+      eng2.dispose();
+    } finally {
+      vi.useRealTimers();
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
 });

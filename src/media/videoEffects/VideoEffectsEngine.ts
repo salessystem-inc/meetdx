@@ -537,34 +537,62 @@ export class VideoEffectsEngine {
     if (typeof ImageData === "undefined") return false;
     let paintedBothCompare = false;
     const pair = this.completedComparePair;
-    if (pair && this.compareBeforeCanvas && this.compareAfterCanvas) {
-      const { width: pw, height: ph } = pair;
-      if (this.compareBeforeCanvas.width !== pw || this.compareBeforeCanvas.height !== ph) {
-        this.compareBeforeCanvas.width = pw;
-        this.compareBeforeCanvas.height = ph;
-      }
-      if (this.compareAfterCanvas.width !== pw || this.compareAfterCanvas.height !== ph) {
-        this.compareAfterCanvas.width = pw;
-        this.compareAfterCanvas.height = ph;
-      }
-      this.compareBeforeCanvas
-        .getContext("2d")
-        ?.putImageData(new ImageData(new Uint8ClampedArray(pair.rawRgba), pw, ph), 0, 0);
+    if (
+      pair &&
+      this.phase === "active" &&
+      !this.disposed &&
+      !this.lastFailure &&
+      this.compareBeforeCanvas &&
       this.compareAfterCanvas
-        .getContext("2d")
-        ?.putImageData(new ImageData(new Uint8ClampedArray(pair.compositedRgba), pw, ph), 0, 0);
-      paintedBothCompare = true;
-    }
-    if (this.eyedropperRawCanvas && this.lastRawRgba && this.lastRawW > 0 && this.lastRawH > 0) {
-      const rw = this.lastRawW;
-      const rh = this.lastRawH;
-      if (this.eyedropperRawCanvas.width !== rw || this.eyedropperRawCanvas.height !== rh) {
-        this.eyedropperRawCanvas.width = rw;
-        this.eyedropperRawCanvas.height = rh;
+    ) {
+      try {
+        const beforeCtx = this.compareBeforeCanvas.getContext("2d");
+        const afterCtx = this.compareAfterCanvas.getContext("2d");
+        if (beforeCtx && afterCtx) {
+          const { width: pw, height: ph } = pair;
+          if (this.compareBeforeCanvas.width !== pw || this.compareBeforeCanvas.height !== ph) {
+            this.compareBeforeCanvas.width = pw;
+            this.compareBeforeCanvas.height = ph;
+          }
+          if (this.compareAfterCanvas.width !== pw || this.compareAfterCanvas.height !== ph) {
+            this.compareAfterCanvas.width = pw;
+            this.compareAfterCanvas.height = ph;
+          }
+          beforeCtx.putImageData(new ImageData(new Uint8ClampedArray(pair.rawRgba), pw, ph), 0, 0);
+          afterCtx.putImageData(
+            new ImageData(new Uint8ClampedArray(pair.compositedRgba), pw, ph),
+            0,
+            0
+          );
+          paintedBothCompare = true;
+        }
+      } catch {
+        paintedBothCompare = false;
       }
-      this.eyedropperRawCanvas
-        .getContext("2d")
-        ?.putImageData(new ImageData(new Uint8ClampedArray(this.lastRawRgba), rw, rh), 0, 0);
+    }
+    if (
+      this.phase === "active" &&
+      !this.disposed &&
+      !this.lastFailure &&
+      this.eyedropperRawCanvas &&
+      this.lastRawRgba &&
+      this.lastRawW > 0 &&
+      this.lastRawH > 0
+    ) {
+      try {
+        const rawCtx = this.eyedropperRawCanvas.getContext("2d");
+        if (rawCtx) {
+          const rw = this.lastRawW;
+          const rh = this.lastRawH;
+          if (this.eyedropperRawCanvas.width !== rw || this.eyedropperRawCanvas.height !== rh) {
+            this.eyedropperRawCanvas.width = rw;
+            this.eyedropperRawCanvas.height = rh;
+          }
+          rawCtx.putImageData(new ImageData(new Uint8ClampedArray(this.lastRawRgba), rw, rh), 0, 0);
+        }
+      } catch {
+        // ignore eyedropper canvas draw error
+      }
     }
     return paintedBothCompare;
   }
@@ -575,13 +603,25 @@ export class VideoEffectsEngine {
   ): void {
     this.compareBeforeCanvas = beforeCanvas;
     this.compareAfterCanvas = afterCanvas;
-    if (beforeCanvas && afterCanvas && this.completedComparePair) {
+    // M825-02 (v0.8.26): NEVER republish cached pair as success if engine is not healthy/active!
+    if (
+      beforeCanvas &&
+      afterCanvas &&
+      this.phase === "active" &&
+      !this.disposed &&
+      !this.lastFailure &&
+      this.completedComparePair
+    ) {
       const pair = this.completedComparePair;
       const painted = this.paintLatestCompareAndEyedropperCanvases();
       if (
         painted &&
+        this.phase === "active" &&
+        !this.disposed &&
+        !this.lastFailure &&
         pair.requestId === this.currentRequestId &&
-        pair.settingsKey === this.currentSettingsKey
+        pair.settingsKey === this.currentSettingsKey &&
+        pair.sourceTrackId === this.lastSourceTrackId
       ) {
         this.callbacks.onFrameRendered?.({
           requestId: pair.requestId,
@@ -653,6 +693,11 @@ export class VideoEffectsEngine {
     const nextRequestId = options?.requestId ?? (this.currentRequestId + 1);
     const forceReconfigure = Boolean(options?.forceReconfigure);
 
+    const currentLiveTrackIdForFastPath =
+      rawStream
+        ?.getVideoTracks()
+        .find((t) => t.readyState === "live" && t.enabled)?.id ?? "";
+
     if (
       !forceReconfigure &&
       !this.pausedForCameraOff &&
@@ -660,6 +705,8 @@ export class VideoEffectsEngine {
       (this.loopTimer !== null || this.processingInFlight) &&
       rawStream !== null &&
       this.rawStream === rawStream &&
+      currentLiveTrackIdForFastPath.length > 0 &&
+      currentLiveTrackIdForFastPath === this.lastSourceTrackId &&
       this.outputStream !== null &&
       this.outputVideoTrack !== null &&
       this.outputVideoTrack.readyState === "live"
@@ -1473,8 +1520,36 @@ export class VideoEffectsEngine {
     if (!liveTrack) {
       renderPrivacySafeCanvasFrame(outCtx, outCanvas.width, outCanvas.height, this.privacyPausedLabel);
       this.requestCapturedFrame();
+      // C825-01 (v0.8.26): Enforce firstValidFrameDeadlineMs even if the camera track ended/disappeared before first frame!
+      if (
+        this.frameCounter === 0 &&
+        this.firstValidFrameDeadlineMs > 0 &&
+        Date.now() >= this.firstValidFrameDeadlineMs
+      ) {
+        this.enterFailedClosed(
+          "FIRST_FRAME_TIMEOUT",
+          `Camera video track was unavailable before delivering a first frame within ${this.firstFrameTimeoutMs}ms.`
+        );
+        return;
+      }
       this.scheduleNextFrame(epoch, 120);
       return;
+    }
+
+    // C825-02 (v0.8.26): Detect in-place video track replacement on the same MediaStream!
+    if (liveTrack.id !== this.lastSourceTrackId) {
+      this.lastSourceTrackId = liveTrack.id;
+      this.segmenter?.resetHistory();
+      this.cachedAiMask = null;
+      this.cachedAiMaskSourceCaptureMs = 0;
+      this.lastSegmentedRgba = null;
+      this.motionCooldownFrames = 0;
+      this.cachedFaces = [];
+      this.cachedFacesSourceCaptureMs = 0;
+      this.completedComparePair = null;
+      this.lowLightEnhancer.reset();
+      this.autoFramer.reset();
+      this.activeCrop = { ...FULL_FRAME_CROP };
     }
 
     if (videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
@@ -1668,6 +1743,7 @@ export class VideoEffectsEngine {
     }
     this.processingInFlight = false;
     this.cachedAiMask = null;
+    this.completedComparePair = null;
     if (this.outCtx && this.outCanvas && needsBackgroundPrivacy(this.settings)) {
       try {
         renderPrivacySafeCanvasFrame(

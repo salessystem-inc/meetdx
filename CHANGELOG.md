@@ -4,6 +4,19 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.26 (2026-12-29)
+**v0.8.26 背景とエフェクト P2 全 3 件（M825-02・M825-01・M825-03）＋Engine 境界（C825-01/02）＋P3-01 解消** — v0.8.25 徹底レビューで特定された失敗後の `applied` 復活、可視待機期限の再延長／未設定、レスポンシブ比較内 pane の高さ不整合と CSS cascade 上書き、および Engine 入力境界 2 条件と初回スポイト案内を修正しました。
+
+### P2 修正（M825-02・M825-01・M825-03）
+- **M825-02 失敗後の古い成功通知による `applied` 復活防止 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/components/VideoEffectsModal.tsx`)**: `enterFailedClosed()` で `completedComparePair` を破棄し、`setCompareCanvases()` および `paintLatestCompareAndEyedropperCanvases()` を `phase === "active" && !disposed && !lastFailure` かつ両 2D context 取得・描画成功時のみに厳格化。Modal 側でも `failedRequestSeqRef` で失敗済み要求への遅延 `onFrameRendered` / `rVFC` / `play()` 完了の反映を遮断し、比較 Canvas 接続 effect の依存から `previewRenderStatus` を除去。
+- **M825-01 可視プレビューの延長されない絶対期限と最新表示証明 (`src/components/VideoEffectsModal.tsx`)**: `draftPreviewKey` 単位の 10 秒絶対期限（`displayAttemptDeadlineRef`）を独立 effect 化し、`play()` 未完了および連続フレーム生成＋可視コールバック未到達の両方で期限超過時に確実失敗。`rVFC` の `presentedFrames` 進行を確認し、rVFC 非対応環境では既存 `readyState=4` による即時承認を廃止して新規再生イベントのみを受理。
+- **M825-03 レスポンシブ比較の CSS cascade 順と内側 pane 追従修正 (`src/styles.css`, `e2e/meeting.spec.ts`)**: `@media (max-width: 760px), (max-height: 540px)` を基本ルール末尾へ移動し、内側 `.effects-compare-pane` の固定高を撤去して親 `.effects-preview-stage.is-compare` の高さに 100% 追従するよう修正。Playwright E2E で `1280×720`・`700×700`・`1280×540` の前後 pane・ラベル・比較ボタンの非クリップを検証。
+
+### Engine API 境界補完・P3 修正・回帰テスト追加
+- **C825-01 / C825-02 (`src/media/videoEffects/VideoEffectsEngine.ts`)**: 初回フレーム前の live video track 終了にも `firstValidFrameDeadlineMs` を適用し、同一 `MediaStream` 内での video track 差替え時に fast-path スキップおよび履歴・`sourceTrackId` 更新を実行。
+- **M825-P3-01 (`src/components/VideoEffectsModal.tsx`, `src/i18n/messages.ts`)**: 初回 raw フレーム到着前にスポイトをクリックした場合、無言終了せず案内文（`effectsEyedropperWaitFrame`）を表示。
+- **回帰テスト追加（代表 1 OS 計 540 件 / 3 OS 延べ 642 件 / +2 件）**: `v080MediaQuality.test.ts` に `M825-02 (A07/A09)` と `C825-01/02 (A17/A18)` の 2 スイートを追加。
+
 ## v0.8.25 (2026-12-29)
 - **`videoEffects.test.ts` の固定マイクロタスク待機を明示的到達ゲートへ修正 (`src/media/videoEffects/videoEffects.test.ts`)**: `P1-01 (v0.5.5)` テストが `attachSourceVideo().play()` 後の `delayedBackend.init()` 到達を固定 2 回の `await Promise.resolve()` で待機していたため、`M823-04` の有限タイムアウト・中断ラッパー追加により 1 マイクロタスク増えた際に `resolveModelInit` が未設定になっていた問題を解消（明示的な `modelInitStarted` Promise ゲートへ置換）。
 

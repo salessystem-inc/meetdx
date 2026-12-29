@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.26 (2026-12-29)
+**v0.8.26 Preview State & Responsive Compare Hardening (M825-02, M825-01, M825-03, C825-01/02, M825-P3-01)** — Cleared `completedComparePair` on `enterFailedClosed()`, required active healthy state plus both 2D contexts & `putImageData` success in `VideoEffectsEngine`, latched `failedRequestSeqRef` and removed `previewRenderStatus` from compare-canvas attach deps in `VideoEffectsModal` (`M825-02`); added a non-extendable 10s display deadline per `draftPreviewKey`, verified `presentedFrames` progression on rVFC, and removed synchronous stale-`readyState` fallback approval (`M825-01`); moved responsive `@media` rules after base styles and scaled inner compare panes inside stage height with multi-viewport E2E bounds checks (`M825-03`); enforced first-frame deadline on track loss (`C825-01`), same-stream video track replacement detection (`C825-02`), and pre-first-frame eyedropper guidance (`M825-P3-01`) with +2 Vitest suites (540 representative-OS / 642 all-3-OS tests total).
+
 ## v0.8.25 (2026-12-29)
 - **Replace fixed microtask waits in `P1-01 (v0.5.5)` Vitest test with an explicit arrival gate (`src/media/videoEffects/videoEffects.test.ts`)**: Replaced two bare `await Promise.resolve()` ticks with an explicit `modelInitStarted` Promise gate so the test deterministically awaits `delayedBackend.init()` after the bounded `attachSourceVideo().play()` wrapper added in v0.8.24.
 

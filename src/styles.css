@@ -2088,65 +2088,23 @@ button.net-mode-card.is-selected.is-closed {
   margin: 4px 0 0;
 }
 
-@media (max-width: 760px), (max-height: 540px) {
-  .effects-body {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    overflow: hidden;
-    min-height: 0;
-  }
-  .effects-preview-col {
-    flex: 0 0 auto;
-    max-height: 52%;
-    overflow: hidden;
-    gap: 6px;
-  }
-  .effects-preview-stage {
-    width: auto;
-    height: min(124px, 22vh);
-    max-width: 100%;
-    max-height: min(124px, 22vh);
-    min-height: 76px;
-    aspect-ratio: 16 / 9;
-  }
-  .effects-preview-stage.is-compare {
-    width: 100%;
-    height: auto;
-    max-height: min(128px, 23vh);
-    min-height: 76px;
-  }
-  .effects-compare-pane {
-    height: min(114px, 20vh);
-    width: auto;
-    max-width: 100%;
-    margin: 0 auto;
-    aspect-ratio: 16 / 9;
-  }
-  .effects-privacy-strip {
-    padding: 6px 10px;
-    gap: 2px;
-    font-size: 11px;
-  }
-  .effects-diagnostics-pre {
-    max-height: 64px;
-  }
-  .effects-modal-card--side {
-    width: 100vw;
-    border-radius: 0;
-  }
-}
-
 .effects-compare-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 6px;
   width: 100%;
+  height: 100%;
+  min-height: 0;
+  align-items: stretch;
 }
 
 .effects-compare-pane {
   position: relative;
   width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-height: 100%;
   aspect-ratio: 16 / 9;
   border-radius: 8px;
   overflow: hidden;
@@ -2280,6 +2238,77 @@ button.net-mode-card.is-selected.is-closed {
   background: var(--surface-muted);
   border: 1px solid var(--border);
   font-size: 12px;
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+@media (max-width: 760px), (max-height: 540px) {
+  .effects-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow: hidden;
+    min-height: 0;
+  }
+  .effects-preview-col {
+    flex: 0 0 auto;
+    max-height: 52%;
+    overflow: hidden;
+    gap: 4px;
+  }
+  .effects-preview-stage {
+    width: auto;
+    height: min(116px, 21vh);
+    max-width: 100%;
+    max-height: min(116px, 21vh);
+    min-height: 68px;
+    aspect-ratio: 16 / 9;
+    flex: 0 1 auto;
+  }
+  .effects-preview-stage.is-compare {
+    width: 100%;
+    height: min(116px, 21vh);
+    max-height: min(116px, 21vh);
+    min-height: 68px;
+    padding: 4px;
+    aspect-ratio: auto;
+    flex: 0 1 auto;
+  }
+  .effects-compare-grid {
+    height: 100%;
+    min-height: 0;
+    gap: 4px;
+  }
+  .effects-compare-pane {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    max-height: 100%;
+    aspect-ratio: auto;
+  }
+  .effects-compare-label {
+    top: 4px;
+    left: 4px;
+    padding: 1px 6px;
+    font-size: 10px;
+  }
+  .effects-preview-actions-row {
+    flex: 0 0 auto;
+    gap: 6px;
+  }
+  .effects-privacy-strip {
+    padding: 5px 8px;
+    gap: 2px;
+    font-size: 11px;
+  }
+  .effects-diagnostics-pre {
+    max-height: 56px;
+  }
+  .effects-modal-card--side {
+    width: 100vw;
+    border-radius: 0;
+  }
 }
 
 .effects-status-row {
