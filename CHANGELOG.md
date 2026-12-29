@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.25 (2026-12-29)
+- **`videoEffects.test.ts` の固定マイクロタスク待機を明示的到達ゲートへ修正 (`src/media/videoEffects/videoEffects.test.ts`)**: `P1-01 (v0.5.5)` テストが `attachSourceVideo().play()` 後の `delayedBackend.init()` 到達を固定 2 回の `await Promise.resolve()` で待機していたため、`M823-04` の有限タイムアウト・中断ラッパー追加により 1 マイクロタスク増えた際に `resolveModelInit` が未設定になっていた問題を解消（明示的な `modelInitStarted` Promise ゲートへ置換）。
+
 ## v0.8.24 (2026-12-29)
 **v0.8.24 背景とエフェクト P2 全 7 件（M823-01〜M823-07）・診断 P3（M823-P3-01）・遅延比較契約（T24）解消** — v0.8.23 徹底レビューで特定された P2 7 件すべてとクロマ一致率誤診断、非同期遅延時の比較ペア整合性、および Release workflow 起動元明示を実装しました。
 

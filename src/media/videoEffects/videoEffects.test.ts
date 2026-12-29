@@ -747,11 +747,17 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
   });
 
   it("P1-01 (v0.5.5): enabling AI effect with delayed model init keeps privacy-safe output during init and renders first processed frame before resolving configure()", async () => {
-    let resolveModelInit!: () => void;
+    const modelInitGate: { resolve: (() => void) | null } = { resolve: null };
+    const modelInitStartedGate: { resolve: (() => void) | null } = { resolve: null };
+    const modelInitStarted = new Promise<void>((r) => { modelInitStartedGate.resolve = r; });
     const segmentSpy = vi.fn((_rgba: Uint8ClampedArray, w: number, h: number) => new Uint8ClampedArray(w * h).fill(0));
     const delayedBackend: SegmentationBackend = {
       name: "delayed-ai",
-      init: () => new Promise<void>((resolve) => { resolveModelInit = resolve; }),
+      init: () =>
+        new Promise<void>((resolve) => {
+          modelInitGate.resolve = resolve;
+          modelInitStartedGate.resolve?.();
+        }),
       segment: segmentSpy,
       dispose: vi.fn(),
     };
@@ -802,12 +808,11 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         blurPreset: "strong",
         detectionMode: "ai",
       });
-      await Promise.resolve();
-      await Promise.resolve();
+      await modelInitStarted;
       expect(engine.currentPhase).toBe("initializing");
       expect(fillRectSpy).toHaveBeenCalled();
       expect(putImageDataSpy).not.toHaveBeenCalled();
-      resolveModelInit();
+      modelInitGate.resolve?.();
       const out = await cfgPromise;
       expect(out).not.toBeNull();
       expect(engine.currentPhase).toBe("active");
