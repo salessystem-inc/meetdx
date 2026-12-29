@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.21 (2026-12-29)
+- **Fix 3 `TS2552` TypeScript errors in `src/App.tsx`**: Replaced the 3 remaining `listCustomBackgrounds()` calls in `handleAddBackgroundFiles`, `handleRenameBackground`, and `handleDeleteBackgrounds` with a shared `refreshCustomBackgrounds()` helper backed by `listCustomBackgroundsWithStatus()` so `customBackgroundsStatus` and `customBackgroundsError` stay synchronized on mutations.
+
 ## v0.8.20 (2026-12-29)
 **v0.8.20 Backgrounds & Effects Overhaul (6-Item UX + Pipeline Fixes F01–F07)** — Removed global AI/Chroma Key detection selector in favor of automatic AI segmentation with solid-backdrop Chroma Key integrated into Virtual Background (`normalizeVideoEffectsSettings()` + legacy migration), moved blur intensity directly beneath blur presets, locked the live preview column with independent settings scrolling, implemented frame-locked 2-pane Before/After comparison (fixing F05 reset leak), aligned eyedropper coordinates to `object-fit: cover` on raw video, added `requestId`-tracked `onFrameRendered` preview states + custom background `loading`/`ready`/`failed` status, and added 4 Vitest regression suites + updated Playwright E2E (532 representative-OS / 630 all-3-OS tests total).
 

@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.21 (2026-12-29)
+- **TypeScript コンパイルエラー 3 件（`TS2552`）を修正 (`src/App.tsx`)**: 追加背景の追加・リネーム・削除後に旧 `listCustomBackgrounds()` を参照していた 3 箇所を、`listCustomBackgroundsWithStatus()` を用いる共通ヘルパー `refreshCustomBackgrounds()` へ置換し、一覧更新時の `customBackgroundsStatus` / `customBackgroundsError` も一貫同期するよう修正。
+
 ## v0.8.20 (2026-12-29)
 **v0.8.20 背景とエフェクト UI/UX・比較・反映信頼性の全面刷新（6項目対応・F01〜F07解消）** — 独立した背景認識方法の選択を廃止してAI人物認識を自動化し、クロマキーのバーチャル背景内統合、ぼかし強度の直下配置、常時表示プレビュー、同一フレーム2面比較、および実フレーム描画ベースの反映状態管理を実装しました。
 

@@ -2287,26 +2287,35 @@ export const App: React.FC = () => {
     await handleApplyVideoEffects({ ...videoEffectsSettingsRef.current, effect: "none" });
   };
 
+  const refreshCustomBackgrounds = async () => {
+    const res = await listCustomBackgroundsWithStatus();
+    if (res.status === "ready") {
+      setCustomBackgrounds(res.items);
+      setCustomBackgroundsStatus("ready");
+      setCustomBackgroundsError("");
+    } else {
+      setCustomBackgroundsStatus("failed");
+      setCustomBackgroundsError(res.error ?? "");
+    }
+  };
+
   const handleRetryLoadCustomBackgrounds = async () => {
     setCustomBackgroundsStatus("loading");
     setCustomBackgroundsError("");
-    const res = await listCustomBackgroundsWithStatus();
-    setCustomBackgrounds(res.items);
-    setCustomBackgroundsStatus(res.status);
-    setCustomBackgroundsError(res.error ?? "");
+    await refreshCustomBackgrounds();
   };
 
   const handleAddBackgroundFiles = async (files: File[]) => {
     const res = await addCustomBackgroundFiles(files);
     if (res.added.length > 0) {
-      setCustomBackgrounds(await listCustomBackgrounds());
+      await refreshCustomBackgrounds();
     }
     return res;
   };
 
   const handleRenameBackground = async (id: string, newName: string) => {
     await renameCustomBackground(id, newName);
-    setCustomBackgrounds(await listCustomBackgrounds());
+    await refreshCustomBackgrounds();
   };
 
   // P1-02 (v0.5.4): Strictly refuse deleting an in-use background image and NEVER reset effects to "none"!
@@ -2319,7 +2328,7 @@ export const App: React.FC = () => {
       throw new Error(t("effectsDeleteBlockedInUse"));
     }
     await deleteCustomBackgrounds(deletable);
-    setCustomBackgrounds(await listCustomBackgrounds());
+    await refreshCustomBackgrounds();
     if (deletable.length < ids.length) {
       throw new Error(t("effectsDeleteBlockedInUse"));
     }

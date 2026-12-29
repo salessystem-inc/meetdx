@@ -1,7 +1,7 @@
-# MeetDX v0.8.20 Media Quality Specification
+# MeetDX v0.8.21 Media Quality Specification
 
 ## 1. Summary & v0.7.30 Residual Fixes
-MeetDX v0.8.20 fixes FIX-01 (M30-01) and FIX-02 (N30-01), isolates C30-01 startup storage read failures, and introduces on-device video/audio quality improvements with zero external AI API or runtime CDN dependencies.
+MeetDX v0.8.21 fixes FIX-01 (M30-01) and FIX-02 (N30-01), isolates C30-01 startup storage read failures, and introduces on-device video/audio quality improvements with zero external AI API or runtime CDN dependencies.
 
 ## 2. Unified 4-Stream Media Composer (`src/media/mediaComposer.ts`)
 Separates raw capture, effective video, effective mic (at most 1 audio track), and composed outbound/recording streams across join, device switch, effect apply, camera recording, and composite meeting recording.
