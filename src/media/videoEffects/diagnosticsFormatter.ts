@@ -85,6 +85,11 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
     renderedFrame?.backgroundId ?? activeTm?.renderedBackgroundId ?? null
   );
   const selectedBg = summarizeBackgroundSelection(norm.effect, norm.backgroundId);
+  // D07: Never leak raw custom background IDs inside serialized diagnostics visualRevision!
+  const redactedVisualRevision =
+    selectedBg.kind === "custom"
+      ? computeVisualSettingsRevisionKey({ ...norm, backgroundId: "<custom>" })
+      : visualRevision;
 
   const subjectMode: "primary" | "all" = norm.recognizeOtherPeople ? "all" : "primary";
   const tmSubjectStatus: SubjectTrackingStatus =
@@ -114,7 +119,7 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
     },
     selectedSettings: {
       schemaVersion: norm.schemaVersion,
-      visualRevision,
+      visualRevision: redactedVisualRevision,
       effect: norm.effect,
       detectionMode: norm.detectionMode,
       recognizeOtherPeople: norm.recognizeOtherPeople,

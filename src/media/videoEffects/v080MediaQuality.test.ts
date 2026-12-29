@@ -1441,7 +1441,6 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
           effect: "virtual_background",
           backgroundId: "builtin_biz_bright_office",
           detectionMode: "chroma_key",
-          recognizeOtherPeople: true,
         },
       })
     );
@@ -1661,6 +1660,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
           effect: "virtual_background",
           backgroundId: "builtin_biz_bright_office",
           detectionMode: "chroma_key",
+          recognizeOtherPeople: true,
         },
         [],
         { requestId: 42 }

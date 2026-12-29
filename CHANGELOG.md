@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.1 (2026-12-30)
+- **診断 `visualRevision` 内のカスタム背景 ID マスキング＆Vitest テスト 3 件修正 (`src/media/videoEffects/diagnosticsFormatter.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**:
+  - `diagnosticsFormatter.ts` でカスタム背景選択時の `selectedSettings.visualRevision` 出力にカスタム背景 ID 生文字列が混入しないよう `<custom>` へマスク（`renderedSettingsMatchesSelection` の厳密照合は維持）。
+  - `v080MediaQuality.test.ts` の純クロマキー比較テスト（`T13/T14/T24/T25`）に `recognizeOtherPeople: true` を設定。
+  - `videoEffects.test.ts` の組み込み背景 URL 検査をキャッシュバスト用 `?v=` クエリ付き `.webp` および `thumbnailUrl` に対応。
+
 ## v0.9.0 (2026-12-30)
 **v0.9.0 背景とエフェクト新機能 3 点（診断コピー・「他の人物も認識させる」既定 OFF・組み込み背景 4 種刷新）** — 展開中のみ表示される診断コピー機能、メイン人物だけを残して背景の他人物にもぼかし／背景置換を適用する人物選別・継続追跡、および高品質な組み込み背景 4 種（フル WebP＋軽量サムネイル）を追加しました。
 

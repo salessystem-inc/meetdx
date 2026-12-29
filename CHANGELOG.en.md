@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.1 (2026-12-30)
+- **Redact custom background IDs inside serialized diagnostics `visualRevision` and fix 3 Vitest assertions (`src/media/videoEffects/diagnosticsFormatter.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: Masked custom `backgroundId` to `<custom>` inside `selectedSettings.visualRevision` in diagnostics JSON (while keeping exact `renderedSettingsMatchesSelection` matching), added `recognizeOtherPeople: true` to the pure-chroma `T13/T14/T24/T25` engine test, and updated the built-in background `.webp` suffix test to strip `?v=` revision queries and validate `thumbnailUrl`.
+
 ## v0.9.0 (2026-12-30)
 **v0.9.0 Backgrounds & Effects Feature Release (Diagnostics Copy, Primary Subject Selection Default OFF, 4 Refreshed Built-in Backgrounds)** — Added an expanded-only Copy button for Video Pipeline Diagnostics backed by a write-only native clipboard command (`src-tauri/src/clipboard.rs`), Web Clipboard API, manual-copy fallback, and redacted allowlist JSON formatter (`diagnosticsFormatter.ts`); added General Setting "Recognize other people too" (`recognizeOtherPeople: false` default, schema v3 with v1/v2 migration & v4+ preservation) with seeded instance separation, persistent primary subject tracking (`PrimarySubjectTracker.ts`), click-to-reselect, unified face targeting, hybrid chroma × primary mask, and committed/draft coordinator isolation (`primarySubjectCoordinator.ts`); replaced 4 built-in office/meeting/lounge/study backgrounds with `1672×941` WebP assets + `480×270` gallery thumbnails (`?v=<sha12>`) preserving existing IDs; and added +5 Vitest suites & +2 Rust tests (550 representative-OS / 656 all-3-OS tests total).
 
