@@ -150,9 +150,10 @@ import {
   saveVideoEffectsSettingsLocal,
 } from "./media/videoEffects/EffectsSettingsStore";
 import {
+  areVideoEffectsSettingsEqual,
+  computeVisualSettingsRevisionKey,
   createDefaultVideoEffectsSettings,
   getActiveChromaHex,
-  computeVisualSettingsRevisionKey,
   isEffectActive,
   needsBackgroundPrivacy,
   needsPrimaryMask,
@@ -4734,7 +4735,7 @@ export const App: React.FC = () => {
           onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
           subjectCoordinator={subjectCoordinatorRef.current}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.3"}
+          appVersion={runtime?.version ?? "0.9.4"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6028,7 +6029,7 @@ export const App: React.FC = () => {
         onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
         subjectCoordinator={subjectCoordinatorRef.current}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.3"}
+        appVersion={runtime?.version ?? "0.9.4"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

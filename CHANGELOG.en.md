@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.4 (2026-12-30)
+- **Fix missing `areVideoEffectsSettingsEqual` import in `src/App.tsx` (`TS2552`)**: Added `areVideoEffectsSettingsEqual` to the `./media/videoEffects/types` import list used by `handleApplyVideoEffects()`.
+
 ## v0.9.3 (2026-12-30)
 **v0.9.3 Primary Subject Handoff, Verified Apply, Touching-Bystander Exclusion & Windows Clipboard Fixes (M092-01..M092-05)** — Fixed preview-to-production subject handoff across same-revision >4s lost recovery (`handoffNonce`), post-reset intent ordering on first `configure()`, tracked-target handoff without stale click replay, and verified pre-commit Apply transaction in `App.tsx` (`M092-01`); added face-free touching/merged bystander exclusion in `PrimarySubjectTracker` (`M092-02`); locked failed explicit/anchor selection via `reselectionRequired` to prevent silent auto-reacquisition (`M092-03`); added lightweight `processFaceOnlyFrame()` for background-OFF Appearance/Auto-Framing reselection (`M092-04`); fixed Windows Win32 clipboard owner HWND using `CreateWindowExW` (`HWND_MESSAGE`) + pre-open allocation + live Windows roundtrip test (`M092-05`); added simultaneous `preview` + `production` + `applyOutcome` diagnostics, raw preview canvas during subject picking, and strict 4-ID + Windows PowerShell background collection verification (555 representative-OS / 662 all-3-OS tests total).
 

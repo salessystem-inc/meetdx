@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.4 (2026-12-30)
+- **`src/App.tsx` の `areVideoEffectsSettingsEqual` import 漏れを修正 (`TS2552`)**: `handleApplyVideoEffects()` 内のカメラ OFF 明示対象選択判定で参照している `areVideoEffectsSettingsEqual` を `./media/videoEffects/types` からインポート追加。
+
 ## v0.9.3 (2026-12-30)
 **v0.9.3 人物引き継ぎ・他人接触除外・選択失敗保持・顔処理再選定・Windows 診断コピー修正（M092-01〜M092-05 全 5 件解消）** — v0.9.2 徹底レビューで再現・特定された P1 2 件・P2 3 件のすべてと、preview／production 同時診断・選び直し時の raw 表示・Windows 背景資産検証ゲートを実装しました。
 
