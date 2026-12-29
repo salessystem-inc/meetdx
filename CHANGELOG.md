@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.23 (2026-12-29)
+- **背景・エフェクト切替直後の 1 フレーム古いプレビュー状態による誤有効化を解消 (`src/components/VideoEffectsModal.tsx`, `e2e/meeting.spec.ts`)**:
+  - `draftPreviewKey` と `appliedPreviewKey` を導入し、エフェクト種別・背景 ID・単色背景切替・再試行の直後から `useEffect` 実行前でも同期的に `effectivePreviewRenderStatus = "preparing"` として扱うよう修正（切替直後の 1 レンダーだけ旧 `"off"` / `"applied"` が残って適用ボタンが一瞬有効になる競合を解消、強度スライダー移動時の不要なちらつきも抑止）。
+  - `e2e/meeting.spec.ts` の Fail-Closed Privacy E2E でプレビューの `data-preview-status="applied"` 到達を確認してから本番エンジンのモデル読込遮断フラグを有効化するよう同期。
+
 ## v0.8.22 (2026-12-29)
 - **Vitest 同期 2 面比較テストの入力解像度修正＆Playwright Fail-Closed E2E の決定的遮断化 (`src/media/videoEffects/v080MediaQuality.test.ts`, `e2e/meeting.spec.ts`)**:
   - `v080MediaQuality.test.ts` の `T13/T14/T24/T25` テスト入力を `16×16` から `160×90` へ修正し、`computeAspectPreservingDimensions()` の最小 90px 下限による `640×360` フォールバックとモックバッファ長不一致（`Virtual background image buffer is unavailable`）を解消。

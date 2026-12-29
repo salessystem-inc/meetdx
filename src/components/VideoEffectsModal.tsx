@@ -163,6 +163,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         : "off"
   );
   const [renderedFrame, setRenderedFrame] = useState<RenderedFrameInfo | null>(null);
+  const [appliedPreviewKey, setAppliedPreviewKey] = useState<string>("");
   const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
   const [micTestSnap, setMicTestSnap] = useState<PreCallMicTestSnapshot>({
     phase: "idle",
@@ -184,6 +185,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
   const previewSeqRef = useRef(0);
+  const activePreviewKeyRef = useRef("");
+  const appliedPreviewKeyRef = useRef("");
   const lastRetryNonceRef = useRef(0);
   const lastKnownVirtualBgIdRef = useRef<string | null>(appliedSettings.backgroundId);
 
@@ -211,6 +214,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setPreviewFaceStatus(null);
       setPreviewTelemetry(null);
       setRenderedFrame(null);
+      setAppliedPreviewKey("");
+      appliedPreviewKeyRef.current = "";
+      activePreviewKeyRef.current = "";
       setPreviewRenderStatus("no_camera");
       return;
     }
@@ -234,6 +240,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setPreviewFaceStatus(null);
       setPreviewTelemetry(null);
       setRenderedFrame(null);
+      setAppliedPreviewKey("");
+      appliedPreviewKeyRef.current = "";
+      activePreviewKeyRef.current = "";
     }
   }, [open, initialTab, appliedSettings, effectiveAppliedAudio]);
 
@@ -248,6 +257,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const hasLiveCamera = Boolean(!cameraOff && rawCameraStream);
   const effectActive = isEffectActive(normalizedDraft);
   const solidBackdropOn = isSolidBackdropChromaActive(normalizedDraft);
+  const draftPreviewKey = useMemo(
+    () =>
+      `${effectActive ? "1" : "0"}|${normalizedDraft.effect}|${normalizedDraft.detectionMode}|${normalizedDraft.backgroundId ?? ""}|${previewRetryNonce}`,
+    [effectActive, normalizedDraft.effect, normalizedDraft.detectionMode, normalizedDraft.backgroundId, previewRetryNonce]
+  );
 
   const isSelectedCustomBgId = Boolean(
     normalizedDraft.effect === "virtual_background" &&
@@ -269,6 +283,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       previewEngineRef.current?.stop();
       setPreviewStream(null);
       setPreviewRenderStatus("no_camera");
+      setAppliedPreviewKey("");
+      appliedPreviewKeyRef.current = "";
+      activePreviewKeyRef.current = "";
       setRenderedFrame(null);
       setPlaybackError("");
       setCompareOriginal(false);
@@ -280,6 +297,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       previewEngineRef.current?.stop();
       setPreviewStream(rawCameraStream);
       setPreviewRenderStatus("off");
+      setAppliedPreviewKey("");
+      appliedPreviewKeyRef.current = "";
+      activePreviewKeyRef.current = "";
       setRenderedFrame(null);
       setPreviewFaceStatus(null);
       setPlaybackError("");
@@ -295,6 +315,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       previewEngineRef.current?.stop();
       setPreviewStream(null);
       setRenderedFrame(null);
+      setAppliedPreviewKey("");
+      appliedPreviewKeyRef.current = "";
       setPreviewRenderStatus("failed");
       setLocalError(
         customBackgroundsStatus === "failed"
@@ -305,7 +327,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
 
     const myPreviewSeq = ++previewSeqRef.current;
-    setPreviewRenderStatus("preparing");
+    activePreviewKeyRef.current = draftPreviewKey;
+    if (forceRetry || appliedPreviewKeyRef.current !== draftPreviewKey) {
+      setPreviewRenderStatus("preparing");
+    }
     setLocalError("");
     setPlaybackError("");
 
@@ -340,6 +365,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               previewEngineRef.current === created &&
               info.requestId === previewSeqRef.current
             ) {
+              const matchedKey = activePreviewKeyRef.current;
+              appliedPreviewKeyRef.current = matchedKey;
+              setAppliedPreviewKey(matchedKey);
               setRenderedFrame(info);
               setPreviewRenderStatus("applied");
             }
@@ -379,6 +407,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     customBackgrounds,
     customBackgroundsStatus,
     customBackgroundsError,
+    draftPreviewKey,
     previewRetryNonce,
     t,
   ]);
@@ -676,11 +705,21 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   });
   const recordingToggleBlocked = videoRecordingToggleBlocked || audioRecordingToggleBlocked;
 
+  const effectivePreviewRenderStatus: PreviewRenderStatus = !hasLiveCamera
+    ? "no_camera"
+    : !effectActive
+      ? "off"
+      : previewRenderStatus === "failed"
+        ? "failed"
+        : previewRenderStatus === "applied" && appliedPreviewKey === draftPreviewKey
+          ? "applied"
+          : "preparing";
+
   const videoApplyBlockedByPreview = Boolean(
     hasUnsavedVideo &&
       effectActive &&
       hasLiveCamera &&
-      (previewRenderStatus === "preparing" || previewRenderStatus === "failed")
+      effectivePreviewRenderStatus !== "applied"
   );
   const customBgSelectionInvalid = Boolean(
     hasUnsavedVideo &&
@@ -730,6 +769,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     } else {
       // F05 (v0.8.20): ALWAYS clear compareOriginal on video reset so hidden compare state cannot persist!
       setCompareOriginal(false);
+      setAppliedPreviewKey("");
+      appliedPreviewKeyRef.current = "";
       setDraft(createDefaultVideoEffectsSettings());
       setExplicitVideoReset(true);
     }
@@ -751,19 +792,19 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const previewStatusText = (): string => {
-    if (previewRenderStatus === "no_camera") return t("effectsPreviewStatusCameraOff");
-    if (previewRenderStatus === "off") return t("effectsStatusOff");
-    if (previewRenderStatus === "preparing") return t("effectsPreviewStatusPreparing");
-    if (previewRenderStatus === "failed") return t("effectsPreviewStatusFailed");
+    if (effectivePreviewRenderStatus === "no_camera") return t("effectsPreviewStatusCameraOff");
+    if (effectivePreviewRenderStatus === "off") return t("effectsStatusOff");
+    if (effectivePreviewRenderStatus === "preparing") return t("effectsPreviewStatusPreparing");
+    if (effectivePreviewRenderStatus === "failed") return t("effectsPreviewStatusFailed");
     return t("effectsPreviewStatusApplied");
   };
 
   const previewDotClass =
-    previewRenderStatus === "applied"
+    effectivePreviewRenderStatus === "applied"
       ? " is-on"
-      : previewRenderStatus === "preparing"
+      : effectivePreviewRenderStatus === "preparing"
         ? " is-preparing"
-        : previewRenderStatus === "failed"
+        : effectivePreviewRenderStatus === "failed"
           ? " is-failed"
           : "";
 
@@ -771,13 +812,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const fallbackMsgKey = audioRuntimeStatus ? fallbackReasonToKey(audioRuntimeStatus.fallbackReason) : null;
   const lowChromaMatch =
     solidBackdropOn &&
-    previewRenderStatus === "applied" &&
+    effectivePreviewRenderStatus === "applied" &&
     renderedFrame?.chromaKeyMatchedRatio !== undefined &&
     renderedFrame.chromaKeyMatchedRatio < 0.03;
 
   const diagnosticsPayload = {
     source: previewTelemetry ? "preview" : effectsTelemetry ? "applied" : "none",
-    previewRenderStatus,
+    previewRenderStatus: effectivePreviewRenderStatus,
     requestId: renderedFrame?.requestId ?? previewTelemetry?.requestId ?? null,
     selectedEffect: normalizedDraft.effect,
     effectiveDetectionMode: normalizedDraft.detectionMode,
@@ -896,10 +937,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         className="effects-preview-video"
                       />
                     )}
-                    {effectActive && (previewRenderStatus === "preparing" || previewRenderStatus === "failed") && (
+                    {effectActive && (effectivePreviewRenderStatus === "preparing" || effectivePreviewRenderStatus === "failed") && (
                       <div className="effects-preview-overlay-status" data-testid="effects-preview-overlay-status">
                         <span>{previewStatusText()}</span>
-                        {previewRenderStatus === "failed" && (
+                        {effectivePreviewRenderStatus === "failed" && (
                           <button
                             type="button"
                             className="small-btn"
@@ -932,10 +973,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                       className="effects-preview-video"
                     />
                   )}
-                  {effectActive && !eyedropperActive && (previewRenderStatus === "preparing" || previewRenderStatus === "failed") && (
+                  {effectActive && !eyedropperActive && (effectivePreviewRenderStatus === "preparing" || effectivePreviewRenderStatus === "failed") && (
                     <div className="effects-preview-overlay-status" data-testid="effects-preview-overlay-status">
                       <span>{previewStatusText()}</span>
-                      {previewRenderStatus === "failed" && (
+                      {effectivePreviewRenderStatus === "failed" && (
                         <button
                           type="button"
                           className="small-btn"
@@ -1004,7 +1045,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               <div
                 className="effects-status-row"
                 data-testid="effects-preview-status"
-                data-preview-status={previewRenderStatus}
+                data-preview-status={effectivePreviewRenderStatus}
               >
                 <span className={`effects-status-dot${previewDotClass}`} />
                 <strong>{previewStatusText()}</strong>

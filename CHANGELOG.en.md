@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.23 (2026-12-29)
+- **Eliminate 1-render stale preview-status window when switching effects (`src/components/VideoEffectsModal.tsx`, `e2e/meeting.spec.ts`)**: Derived `effectivePreviewRenderStatus` synchronously from `draftPreviewKey` vs. `appliedPreviewKey` so switching effect/background/solid-backdrop immediately enters `preparing` on the same render (preventing premature Apply clicks and slider flicker), and awaited `data-preview-status="applied"` before arming `blockTfliteNow` in the Fail-Closed Privacy E2E test.
+
 ## v0.8.22 (2026-12-29)
 - **Fix `T13/T14/T24/T25` Vitest fixture dimensions (`16×16` → `160×90`) and harden Fail-Closed Privacy E2E route (`src/media/videoEffects/v080MediaQuality.test.ts`, `e2e/meeting.spec.ts`)**: Used `160×90` (`>= 90` minimum in `computeAspectPreservingDimensions`) so mock RGBA/background buffers match `outCanvas` dimensions cleanly, and switched the Fail-Closed E2E `.tflite` route to a deterministic `blockTfliteNow` flag toggled right before clicking Apply.
 
