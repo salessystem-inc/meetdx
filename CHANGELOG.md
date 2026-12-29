@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.27 (2026-12-29)
+**v0.8.27 背景とエフェクト P2 全 3 件（M826-01・M826-02・M826-03）解消** — v0.8.26 徹底レビューで特定された比較往復後の `<video>` カウンタ引き継ぎ誤拒否、未選択背景一覧更新による表示期限失効、および比較描画失敗（初回／成功後の片側失敗）の回復不足と左右画素不整合を修正しました。
+
+### P2 修正（M826-01・M826-02・M826-03）
+- **M826-01 `<video>` 要素・ストリーム・トラック世代単位の提示カウンタ管理 (`src/media/videoEffects/previewDisplayAttempt.ts`, `src/components/VideoEffectsModal.tsx`)**: 単一スカラーだった `lastConfirmedPresentedFramesRef` を `WeakMap` ベースの `VideoElementPresentationTracker`（`videoEl`＋`stream`＋`outputTrackId`＋`sourceTrackSig`＋`retryNonce`）へ置き換え、`previewVideoRef.current === videoEl` も照合。比較／スポイト往復後の新規 `<video>` や再試行では基準 `-1` から開始して初回フレーム `1` を即座に承認しつつ、同一要素・同世代の古いバッファ通知は引き続き拒否。
+- **M826-02 背景一覧更新時の表示期限保持と不要再設定の抑止 (`src/media/videoEffects/previewDisplayAttempt.ts`, `src/components/VideoEffectsModal.tsx`)**: `engine.setCustomBackgrounds()` を独立 effect へ分離し、`configure()` の依存を選択中カスタム背景の存在・内容・状態に限定して未選択背景の名前変更・削除・再取得による無用な要求番号更新を抑止。さらに `activeRequestSeq` と `DisplayDeadlineTracker` を統合し、同一 `draftPreviewKey` で再設定が走っても元の 10 秒絶対期限を延長せず引き継ぐよう修正。
+- **M826-03 比較描画の初回・継続中失敗検知、左 Canvas ロールバック＆全面エラーオーバーレイ (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/videoEffects/previewDisplayAttempt.ts`, `src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/types.ts`, `src/i18n/messages.ts`, `src/styles.css`)**: 比較モードを表示期限（10 秒）の対象へ統合し、Engine に `onCompareDisplayFailure` と `lastPaintedComparePair` による片側失敗時ロールバック（左右画素の異時点混在を防止）を追加。Modal 側で `evaluateCompareFrameResult()` により初回／成功後の比較描画失敗を即座に `failed` 化し、左右全面を覆う不透明エラー表示と再試行ボタンを提示（本番送出・録画・借用トラックは非停止）。
+
+### 回帰テスト追加（代表 1 OS 計 543 件 / 3 OS 延べ 645 件 / +3 件）
+- **Vitest 394 件（+3 件）**: `v080MediaQuality.test.ts` に `M826-01`・`M826-02`・`M826-03`（実 `VideoEffectsEngine` の初回 null context および成功後の右 Canvas 例外ロールバック＋失敗通知含む）の 3 スイートを追加。
+
 ## v0.8.26 (2026-12-29)
 **v0.8.26 背景とエフェクト P2 全 3 件（M825-02・M825-01・M825-03）＋Engine 境界（C825-01/02）＋P3-01 解消** — v0.8.25 徹底レビューで特定された失敗後の `applied` 復活、可視待機期限の再延長／未設定、レスポンシブ比較内 pane の高さ不整合と CSS cascade 上書き、および Engine 入力境界 2 条件と初回スポイト案内を修正しました。
 

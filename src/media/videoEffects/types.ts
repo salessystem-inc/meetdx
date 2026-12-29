@@ -173,6 +173,17 @@ export interface RenderedFrameInfo {
   height: number;
   chromaKeyMatchedRatio?: number;
   paintedToCompareCanvases?: boolean;
+  compareCanvasesAttached?: boolean;
+  compareDrawError?: string | null;
+}
+
+export interface CompareDisplayFailureInfo {
+  requestId: number;
+  settingsKey: string;
+  frameId: number;
+  sourceTrackId: string;
+  reason: string;
+  occurredAtMs: number;
 }
 
 export interface VideoEffectPostProcessor {

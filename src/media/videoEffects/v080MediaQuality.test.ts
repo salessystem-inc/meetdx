@@ -27,6 +27,11 @@ import {
 } from "./types";
 import { FaceTracker } from "./FaceTracker";
 import { compositeVideoFrameRgba, decontaminateEdgeForegroundRgba, downsampleRgbaAreaAverage, refineMaskJointBilateralFloat } from "./VideoCompositor";
+import {
+  DisplayDeadlineTracker,
+  evaluateCompareFrameResult,
+  VideoElementPresentationTracker,
+} from "./previewDisplayAttempt";
 import { computeAspectPreservingDimensions, computeFrameMotionScore, VideoEffectsEngine } from "./VideoEffectsEngine";
 
 describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2, MediaComposer)", () => {
@@ -2386,6 +2391,306 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       eng2.dispose();
     } finally {
       vi.useRealTimers();
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
+  it("v0.8.27 [M826-01]: VideoElementPresentationTracker scopes baselines per video element & stream/track/retry generation (el1 1->900 -> new el2 accepts 1 immediately; same el1 rejects stale 900; Retry resets baseline)", () => {
+    const tracker = new VideoElementPresentationTracker();
+    const fakeStreamA = { id: "s-a" } as unknown as MediaStream;
+    const fakeStreamB = { id: "s-b" } as unknown as MediaStream;
+    const el1 = { tagName: "VIDEO", id: "v1" };
+    const el2 = { tagName: "VIDEO", id: "v2" };
+
+    const id1 = { stream: fakeStreamA, outputTrackId: "out-1", sourceTrackSig: "cam-1", retryNonce: 0 };
+
+    // 1. Initial single view on el1: baseline=-1 -> frame 1 accepted -> recorded as 1
+    expect(tracker.getBaseline(el1, id1)).toBe(-1);
+    expect(tracker.isStalePresentedFrame(1, -1)).toBe(false);
+    tracker.recordConfirmed(el1, id1, 1);
+
+    // 2. Same el1 after 30s blur intensity change: baseline=1 -> stale 1 rejected, 900 accepted -> recorded as 900
+    const bSame1 = tracker.getBaseline(el1, id1);
+    expect(bSame1).toBe(1);
+    expect(tracker.isStalePresentedFrame(1, bSame1)).toBe(true);
+    expect(tracker.isStalePresentedFrame(900, bSame1)).toBe(false);
+    tracker.recordConfirmed(el1, id1, 900);
+    expect(tracker.getBaseline(el1, id1)).toBe(900);
+    expect(tracker.isStalePresentedFrame(900, 900)).toBe(true);
+
+    // 3. Compare ON -> Compare OFF -> brand new DOM element el2 mounted:
+    //    MUST get baseline=-1 (NEVER inherits el1's 900!) -> fresh frame=1 accepted immediately!
+    const bNewEl = tracker.getBaseline(el2, id1);
+    expect(bNewEl).toBe(-1);
+    expect(tracker.isStalePresentedFrame(1, bNewEl)).toBe(false);
+    tracker.recordConfirmed(el2, id1, 1);
+    expect(tracker.getBaseline(el2, id1)).toBe(1);
+
+    // 4. Retry (retryNonce 0 -> 1) on same el1 resets baseline to -1 -> frame 301 accepted!
+    const idRetry = { ...id1, retryNonce: 1 };
+    expect(tracker.getBaseline(el1, idRetry)).toBe(-1);
+    expect(tracker.isStalePresentedFrame(301, -1)).toBe(false);
+
+    // 5. Same el2 with new sourceTrackSig or new output stream resets baseline to -1 -> fresh count=1 accepted!
+    expect(tracker.getBaseline(el2, { ...id1, sourceTrackSig: "cam-2" })).toBe(-1);
+    expect(tracker.getBaseline(el2, { ...id1, stream: fakeStreamB })).toBe(-1);
+
+    // 6. clearForElement & clearAll reset cleanly
+    tracker.clearForElement(el2);
+    expect(tracker.getBaseline(el2, id1)).toBe(-1);
+    tracker.clearAll();
+    expect(tracker.getBaseline(el1, id1)).toBe(-1);
+  });
+
+  it("v0.8.27 [M826-02]: DisplayDeadlineTracker preserves original 10s deadline across same-key refreshes (zero extension) and resets on genuinely new attempt key", () => {
+    const dt = new DisplayDeadlineTracker();
+    const keyBlur = "blur|standard|55||ai#cam-1#single#0";
+    const keyVirtual = "virtual_background|standard|55|builtin_grad_blue|ai#cam-1#single#0";
+
+    // t=1000ms: attempt starts -> deadline = 11000ms
+    const r0 = dt.getOrCreateRemainingMs(keyBlur, 1_000, 10_000);
+    expect(r0.created).toBe(true);
+    expect(r0.deadlineAt).toBe(11_000);
+    expect(r0.remainingMs).toBe(10_000);
+
+    // t=5000ms: parent background list updates with SAME keyBlur -> deadline stays 11000ms, remaining=6000ms!
+    const r5 = dt.getOrCreateRemainingMs(keyBlur, 5_000, 10_000);
+    expect(r5.created).toBe(false);
+    expect(r5.deadlineAt).toBe(11_000);
+    expect(r5.remainingMs).toBe(6_000);
+
+    // Repeated 1s refreshes up to t=11000ms NEVER extend deadlineAt past 11000ms!
+    for (let t = 6_000; t <= 11_000; t += 1_000) {
+      const rt = dt.getOrCreateRemainingMs(keyBlur, t, 10_000);
+      expect(rt.deadlineAt).toBe(11_000);
+      expect(rt.remainingMs).toBe(Math.max(0, 11_000 - t));
+    }
+
+    // Switching to genuinely new attempt key starts a fresh 10s window
+    const rNew = dt.getOrCreateRemainingMs(keyVirtual, 12_000, 10_000);
+    expect(rNew.created).toBe(true);
+    expect(rNew.deadlineAt).toBe(22_000);
+    expect(rNew.remainingMs).toBe(10_000);
+  });
+
+  it("v0.8.27 [M826-03]: compare canvas initial null-context & post-success right-side draw throw emit onCompareDisplayFailure, roll back left canvas to prevent mismatched 80/40 pixels, and invalidate Modal applied decision", async () => {
+    // 1. Pure Modal decision evaluator contract checks
+    expect(
+      evaluateCompareFrameResult({
+        isCompareMode: false,
+        alreadyAppliedForAttempt: true,
+        paintedToCompareCanvases: false,
+      })
+    ).toBe("ignore");
+    expect(
+      evaluateCompareFrameResult({
+        isCompareMode: true,
+        alreadyAppliedForAttempt: false,
+        paintedToCompareCanvases: true,
+      })
+    ).toBe("confirm_applied");
+    expect(
+      evaluateCompareFrameResult({
+        isCompareMode: true,
+        alreadyAppliedForAttempt: false,
+        paintedToCompareCanvases: false,
+        compareCanvasesAttached: true,
+        compareDrawError: "Failed to acquire 2D canvas context for comparison view.",
+      })
+    ).toBe("fail_compare");
+    expect(
+      evaluateCompareFrameResult({
+        isCompareMode: true,
+        alreadyAppliedForAttempt: true,
+        paintedToCompareCanvases: false,
+      })
+    ).toBe("fail_compare");
+    expect(
+      evaluateCompareFrameResult({
+        isCompareMode: true,
+        alreadyAppliedForAttempt: false,
+        paintedToCompareCanvases: false,
+      })
+    ).toBe("keep_preparing");
+
+    // 2. Real VideoEffectsEngine: initial null context & post-success right-side throw with atomic left rollback!
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const w = 160;
+    const h = 90;
+    let srcVal = 40;
+    const makeFill = (v: number) => {
+      const b = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        b[i * 4] = v; b[i * 4 + 1] = v; b[i * 4 + 2] = v; b[i * 4 + 3] = 255;
+      }
+      return b;
+    };
+
+    const makeTrackedCanvas = (opts?: { nullCtx?: boolean }) => {
+      const puts: number[] = [];
+      let throwPut = false;
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(),
+        getImageData: () => ({ data: makeFill(srcVal) }),
+        putImageData: (img: { data: Uint8ClampedArray }) => {
+          if (throwPut) throw new Error("INJECTED_RIGHT_COMPARE_PUT_ERROR");
+          puts.push(img.data[0]);
+        },
+      };
+      return {
+        width: w,
+        height: h,
+        puts,
+        setThrowPut: (flag: boolean) => { throwPut = flag; },
+        getContext: () => (opts?.nullCtx ? null : ctx),
+        captureStream: () =>
+          new SimpleMS([
+            {
+              kind: "video",
+              id: "m82603-out-v",
+              readyState: "live",
+              enabled: true,
+              stop: vi.fn(),
+              requestFrame: vi.fn(),
+              getSettings: () => ({ width: w, height: h }),
+            } as unknown as MediaStreamTrack,
+          ]),
+      };
+    };
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeTrackedCanvas()
+              : {
+                  muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+                  isConnected: true, readyState: 4, videoWidth: w, videoHeight: h,
+                  setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn(),
+                },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      const mockSeg = {
+        name: "mock-seg-m82603",
+        init: async () => {},
+        segment: (_r: Uint8ClampedArray, sw: number, sh: number) => new Uint8ClampedArray(sw * sh).fill(255),
+        dispose: () => {},
+      };
+      const rawStopSpy = vi.fn();
+      const rawTrack = {
+        kind: "video",
+        id: "raw-m82603",
+        readyState: "live",
+        enabled: true,
+        stop: rawStopSpy,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const rawStream = new SimpleMS([rawTrack]) as unknown as MediaStream;
+
+      // Condition A: initial null 2D contexts -> emits onCompareDisplayFailure & compareDrawError WITHOUT stopping engine/raw track
+      const cmpFailuresA: Array<{ requestId: number; reason: string }> = [];
+      const renderedA: Array<{ painted?: boolean; attached?: boolean; err?: string | null }> = [];
+      const engA = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: mockSeg,
+        callbacks: {
+          onCompareDisplayFailure: (info) => cmpFailuresA.push({ requestId: info.requestId, reason: info.reason }),
+          onFrameRendered: (info) =>
+            renderedA.push({
+              painted: info.paintedToCompareCanvases,
+              attached: info.compareCanvasesAttached,
+              err: info.compareDrawError,
+            }),
+        },
+      });
+      const nullBefore = makeTrackedCanvas({ nullCtx: true });
+      const nullAfter = makeTrackedCanvas({ nullCtx: true });
+      engA.setCompareCanvases(
+        nullBefore as unknown as HTMLCanvasElement,
+        nullAfter as unknown as HTMLCanvasElement
+      );
+      await engA.configure(
+        rawStream,
+        { ...createDefaultVideoEffectsSettings(), effect: "blur" },
+        [],
+        { requestId: 105 }
+      );
+      expect(renderedA[0]).toEqual({
+        painted: false,
+        attached: true,
+        err: "Failed to acquire 2D canvas context for comparison view.",
+      });
+      expect(cmpFailuresA.length).toBeGreaterThanOrEqual(1);
+      expect(cmpFailuresA[0].requestId).toBe(105);
+      expect(engA.currentPhase).toBe("active");
+      expect(rawStopSpy).toHaveBeenCalledTimes(0);
+      engA.dispose();
+
+      // Condition B: Frame 1 succeeds (40, 40), then right canvas putImageData throws on Frame 2 (input=80)
+      // -> left canvas MUST roll back to 40 (matching right canvas 40!) AND emit onCompareDisplayFailure!
+      srcVal = 40;
+      const cmpFailuresB: Array<{ requestId: number; reason: string }> = [];
+      const engB = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: mockSeg,
+        callbacks: {
+          onCompareDisplayFailure: (info) => cmpFailuresB.push({ requestId: info.requestId, reason: info.reason }),
+        },
+      });
+      const beforeB = makeTrackedCanvas();
+      const afterB = makeTrackedCanvas();
+      engB.setCompareCanvases(
+        beforeB as unknown as HTMLCanvasElement,
+        afterB as unknown as HTMLCanvasElement
+      );
+      await engB.configure(
+        rawStream,
+        { ...createDefaultVideoEffectsSettings(), effect: "blur" },
+        [],
+        { requestId: 106 }
+      );
+      expect(beforeB.puts.at(-1)).toBe(40);
+      expect(afterB.puts.at(-1)).toBe(40);
+      expect(cmpFailuresB.length).toBe(0);
+
+      // Inject right-side draw failure & switch input to 80
+      afterB.setThrowPut(true);
+      srcVal = 80;
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(cmpFailuresB.length).toBeGreaterThanOrEqual(1);
+      expect(cmpFailuresB[0].requestId).toBe(106);
+      expect(cmpFailuresB[0].reason).toContain("INJECTED_RIGHT_COMPARE_PUT_ERROR");
+      // Both visible compare canvases MUST remain consistent (40 == 40, NEVER mismatched 80 vs 40!)
+      expect(beforeB.puts.at(-1)).toBe(40);
+      expect(afterB.puts.at(-1)).toBe(40);
+      expect(engB.currentPhase).toBe("active");
+      expect(rawStopSpy).toHaveBeenCalledTimes(0);
+      engB.dispose();
+    } finally {
       if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
       if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);

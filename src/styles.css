@@ -2166,6 +2166,11 @@ button.net-mode-card.is-selected.is-closed {
   font-size: 12.5px;
 }
 
+.effects-preview-overlay-status.is-compare-failed {
+  z-index: 5;
+  background: rgba(15, 23, 42, 0.95);
+}
+
 .effects-mode-tabs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

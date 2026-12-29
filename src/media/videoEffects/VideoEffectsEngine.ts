@@ -26,6 +26,7 @@ import {
   type VideoEffectPostProcessor,
   type VideoEffectsEnginePhase,
   type VideoEffectsErrorCode,
+  type CompareDisplayFailureInfo,
   type RenderedFrameInfo,
   type VideoEffectsFailureInfo,
   type VideoEffectsSettings,
@@ -296,6 +297,7 @@ export interface VideoEffectsEngineCallbacks {
   onFailure?: (failure: VideoEffectsFailureInfo) => void;
   onTelemetry?: (telemetry: VideoEffectsTelemetry) => void;
   onFrameRendered?: (info: RenderedFrameInfo) => void;
+  onCompareDisplayFailure?: (info: CompareDisplayFailureInfo) => void;
   onOptionalStageDegraded?: (info: { stage: "appearance" | "face_tracker" | "low_light" | "auto_framing"; reason: string }) => void;
 }
 
@@ -394,6 +396,13 @@ export class VideoEffectsEngine {
     frameId: number;
     sourceTrackId: string;
     captureTimestampMs: number;
+  } | null = null;
+  /** M826-03 (v0.8.27): Last pair successfully written to BOTH compare canvases for atomic rollback */
+  private lastPaintedComparePair: {
+    rawRgba: Uint8ClampedArray;
+    compositedRgba: Uint8ClampedArray;
+    width: number;
+    height: number;
   } | null = null;
   private compareBeforeCanvas: HTMLCanvasElement | null = null;
   private compareAfterCanvas: HTMLCanvasElement | null = null;
@@ -533,9 +542,21 @@ export class VideoEffectsEngine {
   /**
    * V-04 (v0.8.0): Inverse-mapped eyedropper handling container aspect/letterbox, mirror flip, and active auto-framing crop!
    */
-  private paintLatestCompareAndEyedropperCanvases(): boolean {
-    if (typeof ImageData === "undefined") return false;
+  private paintLatestCompareAndEyedropperCanvases(): {
+    paintedBothCompare: boolean;
+    compareAttached: boolean;
+    compareError: string | null;
+  } {
+    const compareAttached = Boolean(this.compareBeforeCanvas && this.compareAfterCanvas);
+    if (typeof ImageData === "undefined") {
+      return {
+        paintedBothCompare: false,
+        compareAttached,
+        compareError: compareAttached ? "ImageData API is unavailable for comparison view." : null,
+      };
+    }
     let paintedBothCompare = false;
+    let compareError: string | null = null;
     const pair = this.completedComparePair;
     if (
       pair &&
@@ -545,10 +566,13 @@ export class VideoEffectsEngine {
       this.compareBeforeCanvas &&
       this.compareAfterCanvas
     ) {
+      let wroteBefore = false;
       try {
         const beforeCtx = this.compareBeforeCanvas.getContext("2d");
         const afterCtx = this.compareAfterCanvas.getContext("2d");
-        if (beforeCtx && afterCtx) {
+        if (!beforeCtx || !afterCtx) {
+          compareError = "Failed to acquire 2D canvas context for comparison view.";
+        } else {
           const { width: pw, height: ph } = pair;
           if (this.compareBeforeCanvas.width !== pw || this.compareBeforeCanvas.height !== ph) {
             this.compareBeforeCanvas.width = pw;
@@ -558,16 +582,45 @@ export class VideoEffectsEngine {
             this.compareAfterCanvas.width = pw;
             this.compareAfterCanvas.height = ph;
           }
-          beforeCtx.putImageData(new ImageData(new Uint8ClampedArray(pair.rawRgba), pw, ph), 0, 0);
-          afterCtx.putImageData(
-            new ImageData(new Uint8ClampedArray(pair.compositedRgba), pw, ph),
-            0,
-            0
-          );
+          const beforeImg = new ImageData(new Uint8ClampedArray(pair.rawRgba), pw, ph);
+          const afterImg = new ImageData(new Uint8ClampedArray(pair.compositedRgba), pw, ph);
+          beforeCtx.putImageData(beforeImg, 0, 0);
+          wroteBefore = true;
+          afterCtx.putImageData(afterImg, 0, 0);
+          this.lastPaintedComparePair = {
+            rawRgba: pair.rawRgba,
+            compositedRgba: pair.compositedRgba,
+            width: pw,
+            height: ph,
+          };
           paintedBothCompare = true;
         }
-      } catch {
+      } catch (err) {
         paintedBothCompare = false;
+        compareError = err instanceof Error ? err.message : String(err);
+        // M826-03 (v0.8.27): Roll back left canvas to last consistent pair so left & right NEVER display mismatched frames!
+        if (wroteBefore && this.compareBeforeCanvas) {
+          try {
+            const rbCtx = this.compareBeforeCanvas.getContext("2d");
+            const prev = this.lastPaintedComparePair;
+            if (rbCtx && prev) {
+              if (
+                this.compareBeforeCanvas.width !== prev.width ||
+                this.compareBeforeCanvas.height !== prev.height
+              ) {
+                this.compareBeforeCanvas.width = prev.width;
+                this.compareBeforeCanvas.height = prev.height;
+              }
+              rbCtx.putImageData(
+                new ImageData(new Uint8ClampedArray(prev.rawRgba), prev.width, prev.height),
+                0,
+                0
+              );
+            }
+          } catch {
+            // ignore rollback error
+          }
+        }
       }
     }
     if (
@@ -594,15 +647,20 @@ export class VideoEffectsEngine {
         // ignore eyedropper canvas draw error
       }
     }
-    return paintedBothCompare;
+    return { paintedBothCompare, compareAttached, compareError };
   }
 
   public setCompareCanvases(
     beforeCanvas: HTMLCanvasElement | null,
     afterCanvas: HTMLCanvasElement | null
   ): void {
+    const changed =
+      this.compareBeforeCanvas !== beforeCanvas || this.compareAfterCanvas !== afterCanvas;
     this.compareBeforeCanvas = beforeCanvas;
     this.compareAfterCanvas = afterCanvas;
+    if (!beforeCanvas || !afterCanvas || changed) {
+      this.lastPaintedComparePair = null;
+    }
     // M825-02 (v0.8.26): NEVER republish cached pair as success if engine is not healthy/active!
     if (
       beforeCanvas &&
@@ -613,16 +671,15 @@ export class VideoEffectsEngine {
       this.completedComparePair
     ) {
       const pair = this.completedComparePair;
-      const painted = this.paintLatestCompareAndEyedropperCanvases();
-      if (
-        painted &&
+      const paintRes = this.paintLatestCompareAndEyedropperCanvases();
+      const matchesCurrent =
         this.phase === "active" &&
         !this.disposed &&
         !this.lastFailure &&
         pair.requestId === this.currentRequestId &&
         pair.settingsKey === this.currentSettingsKey &&
-        pair.sourceTrackId === this.lastSourceTrackId
-      ) {
+        pair.sourceTrackId === this.lastSourceTrackId;
+      if (paintRes.paintedBothCompare && matchesCurrent) {
         this.callbacks.onFrameRendered?.({
           requestId: pair.requestId,
           settingsKey: pair.settingsKey,
@@ -637,6 +694,17 @@ export class VideoEffectsEngine {
           height: pair.height,
           chromaKeyMatchedRatio: this.lastChromaKeyMatchedRatio,
           paintedToCompareCanvases: true,
+          compareCanvasesAttached: true,
+          compareDrawError: null,
+        });
+      } else if (paintRes.compareError && matchesCurrent) {
+        this.callbacks.onCompareDisplayFailure?.({
+          requestId: pair.requestId,
+          settingsKey: pair.settingsKey,
+          frameId: pair.frameId,
+          sourceTrackId: pair.sourceTrackId,
+          reason: paintRes.compareError,
+          occurredAtMs: Date.now(),
         });
       }
     }
@@ -1291,6 +1359,7 @@ export class VideoEffectsEngine {
     this.cachedFaces = [];
     this.lastRawRgba = null;
     this.completedComparePair = null;
+      this.lastPaintedComparePair = null;
     this.firstValidFrameDeadlineMs = 0;
 
     if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
@@ -1547,6 +1616,7 @@ export class VideoEffectsEngine {
       this.cachedFaces = [];
       this.cachedFacesSourceCaptureMs = 0;
       this.completedComparePair = null;
+      this.lastPaintedComparePair = null;
       this.lowLightEnhancer.reset();
       this.autoFramer.reset();
       this.activeCrop = { ...FULL_FRAME_CROP };
@@ -1624,7 +1694,7 @@ export class VideoEffectsEngine {
         sourceTrackId: capturedSourceTrackId,
         captureTimestampMs: tickStartMs,
       };
-      const paintedBothCompare = this.paintLatestCompareAndEyedropperCanvases();
+      const paintRes = this.paintLatestCompareAndEyedropperCanvases();
 
       const renderedAtMs = Date.now();
       if (this.firstRenderedFrameAtMs === 0) {
@@ -1644,8 +1714,20 @@ export class VideoEffectsEngine {
         width: w,
         height: h,
         chromaKeyMatchedRatio: this.lastChromaKeyMatchedRatio,
-        paintedToCompareCanvases: paintedBothCompare,
+        paintedToCompareCanvases: paintRes.paintedBothCompare,
+        compareCanvasesAttached: paintRes.compareAttached,
+        compareDrawError: paintRes.compareError,
       });
+      if (paintRes.compareAttached && paintRes.compareError) {
+        this.callbacks.onCompareDisplayFailure?.({
+          requestId: capturedRequestId,
+          settingsKey: capturedSettingsKey,
+          frameId: this.frameCounter,
+          sourceTrackId: capturedSourceTrackId,
+          reason: paintRes.compareError,
+          occurredAtMs: renderedAtMs,
+        });
+      }
 
       const curAppStatus = this.currentAppearanceStatus;
       const statusChanged =
@@ -1744,6 +1826,7 @@ export class VideoEffectsEngine {
     this.processingInFlight = false;
     this.cachedAiMask = null;
     this.completedComparePair = null;
+      this.lastPaintedComparePair = null;
     if (this.outCtx && this.outCanvas && needsBackgroundPrivacy(this.settings)) {
       try {
         renderPrivacySafeCanvasFrame(
@@ -1801,6 +1884,7 @@ export class VideoEffectsEngine {
     this.activeBgRgba = null;
     this.lastRawRgba = null;
     this.completedComparePair = null;
+      this.lastPaintedComparePair = null;
     this.firstValidFrameDeadlineMs = 0;
     this.lastRawW = 0;
     this.lastRawH = 0;

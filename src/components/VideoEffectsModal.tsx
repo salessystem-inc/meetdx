@@ -43,6 +43,12 @@ import {
   type VideoEffectsTelemetry,
 } from "../media/videoEffects/types";
 import {
+  DisplayDeadlineTracker,
+  evaluateCompareFrameResult,
+  getFirstLiveVideoTrackId,
+  VideoElementPresentationTracker,
+} from "../media/videoEffects/previewDisplayAttempt";
+import {
   isCameraRecordingEffectToggleBlocked,
   VideoEffectsEngine,
 } from "../media/videoEffects/VideoEffectsEngine";
@@ -193,6 +199,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     getLiveVideoTrackSignature(rawCameraStream)
   );
   const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
+  const [activeRequestSeq, setActiveRequestSeq] = useState(0);
   const [micTestSnap, setMicTestSnap] = useState<PreCallMicTestSnapshot>({
     phase: "idle",
     elapsedSec: 0,
@@ -216,11 +223,20 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const failedRequestSeqRef = useRef<number | null>(null);
   const activePreviewKeyRef = useRef("");
   const appliedPreviewKeyRef = useRef("");
-  const lastConfirmedPresentedFramesRef = useRef<number>(-1);
-  const displayAttemptDeadlineRef = useRef<{ key: string; deadlineAt: number }>({
-    key: "",
-    deadlineAt: 0,
-  });
+  const presentationTrackerRef = useRef<VideoElementPresentationTracker | null>(null);
+  if (!presentationTrackerRef.current) {
+    presentationTrackerRef.current = new VideoElementPresentationTracker();
+  }
+  const displayDeadlineRef = useRef<DisplayDeadlineTracker | null>(null);
+  if (!displayDeadlineRef.current) {
+    displayDeadlineRef.current = new DisplayDeadlineTracker();
+  }
+  const customBackgroundsRef = useRef(customBackgrounds);
+  customBackgroundsRef.current = customBackgrounds;
+  const tRef = useRef(t);
+  tRef.current = t;
+  const compareOriginalRef = useRef(compareOriginal);
+  compareOriginalRef.current = compareOriginal;
   const lastRetryNonceRef = useRef(0);
   const lastKnownVirtualBgIdRef = useRef<string | null>(appliedSettings.backgroundId);
 
@@ -252,8 +268,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       appliedPreviewKeyRef.current = "";
       activePreviewKeyRef.current = "";
       failedRequestSeqRef.current = null;
-      lastConfirmedPresentedFramesRef.current = -1;
-      displayAttemptDeadlineRef.current = { key: "", deadlineAt: 0 };
+      presentationTrackerRef.current?.clearAll();
+      displayDeadlineRef.current?.reset();
+      setActiveRequestSeq(0);
       setPreviewRenderStatus("no_camera");
       return;
     }
@@ -281,8 +298,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       appliedPreviewKeyRef.current = "";
       activePreviewKeyRef.current = "";
       failedRequestSeqRef.current = null;
-      lastConfirmedPresentedFramesRef.current = -1;
-      displayAttemptDeadlineRef.current = { key: "", deadlineAt: 0 };
+      presentationTrackerRef.current?.clearAll();
+      displayDeadlineRef.current?.reset();
+      setActiveRequestSeq(0);
     }
   }, [open, initialTab, appliedSettings, effectiveAppliedAudio]);
 
@@ -354,14 +372,28 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     [visualSettingsKey, liveVideoTrackSig, displayModeKey, previewRetryNonce]
   );
 
+  // M826-02 (v0.8.27): Keep engine's custom backgrounds catalog fresh WITHOUT restarting configure() or invalidating display deadlines!
+  useEffect(() => {
+    previewEngineRef.current?.setCustomBackgrounds(customBackgrounds);
+  }, [customBackgrounds]);
+
   const isSelectedCustomBgId = Boolean(
     normalizedDraft.effect === "virtual_background" &&
       normalizedDraft.backgroundId &&
       !findBuiltinBackground(normalizedDraft.backgroundId)
   );
-  const selectedCustomBgExists =
-    !isSelectedCustomBgId ||
-    customBackgrounds.some((b) => b.id === normalizedDraft.backgroundId);
+  const selectedCustomBgItem = useMemo(() => {
+    if (!isSelectedCustomBgId || !normalizedDraft.backgroundId) return null;
+    return customBackgrounds.find((b) => b.id === normalizedDraft.backgroundId) ?? null;
+  }, [isSelectedCustomBgId, normalizedDraft.backgroundId, customBackgrounds]);
+  const selectedCustomBgExists = !isSelectedCustomBgId || Boolean(selectedCustomBgItem);
+  const selectedCustomBgContentSig = selectedCustomBgItem
+    ? `${selectedCustomBgItem.id}|${selectedCustomBgItem.dataUrl.length}|${selectedCustomBgItem.dataUrl.slice(0, 32)}|${selectedCustomBgItem.dataUrl.slice(-32)}`
+    : "";
+  const effectiveSelectedCustomBgStatus: CustomBackgroundsLoadStatus = isSelectedCustomBgId
+    ? customBackgroundsStatus
+    : "ready";
+  const effectiveSelectedCustomBgError = isSelectedCustomBgId ? customBackgroundsError : "";
 
   // v0.8.20: Preview engine ALWAYS reflects the real normalizedDraft (compare is strictly a display toggle!)
   useEffect(() => {
@@ -401,7 +433,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
 
     if (isSelectedCustomBgId && !selectedCustomBgExists) {
-      if (customBackgroundsStatus === "loading") {
+      if (effectiveSelectedCustomBgStatus === "loading") {
         setPreviewRenderStatus("preparing");
         return;
       }
@@ -410,16 +442,18 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setRenderedFrame(null);
       setAppliedPreviewKey("");
       appliedPreviewKeyRef.current = "";
+      displayDeadlineRef.current?.reset();
       setPreviewRenderStatus("failed");
       setLocalError(
-        customBackgroundsStatus === "failed"
-          ? customBackgroundsError || t("effectsCustomBgLoadFailed")
-          : t("effectsCustomBgMissingNotice")
+        effectiveSelectedCustomBgStatus === "failed"
+          ? effectiveSelectedCustomBgError || tRef.current("effectsCustomBgLoadFailed")
+          : tRef.current("effectsCustomBgMissingNotice")
       );
       return;
     }
 
     const myPreviewSeq = ++previewSeqRef.current;
+    setActiveRequestSeq(myPreviewSeq);
     failedRequestSeqRef.current = null;
     activePreviewKeyRef.current = draftPreviewKey;
     if (forceRetry || appliedPreviewKeyRef.current !== draftPreviewKey) {
@@ -432,6 +466,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       failedRequestSeqRef.current = previewSeqRef.current;
       appliedPreviewKeyRef.current = "";
       setAppliedPreviewKey("");
+      displayDeadlineRef.current?.reset();
       if (errMsg) setLocalError(errMsg);
       setPreviewRenderStatus("failed");
     };
@@ -449,6 +484,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
             if (previewEngineRef.current === created) {
               markCurrentRequestFailed(info.message);
             }
+          },
+          onCompareDisplayFailure: (info) => {
+            // M826-03 (v0.8.27): Surface compare canvas draw failure immediately without tearing down production/borrowed tracks!
+            if (
+              previewEngineRef.current !== created ||
+              !compareOriginalRef.current ||
+              info.requestId !== previewSeqRef.current
+            ) {
+              return;
+            }
+            markCurrentRequestFailed(tRef.current("effectsCompareDrawFailed"));
           },
           onOptionalStageDegraded: (info) => {
             if (previewEngineRef.current === created && info.stage === "face_tracker") {
@@ -472,11 +518,23 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               return;
             }
             setRenderedFrame(info);
-            if (info.paintedToCompareCanvases) {
+            // M826-03 (v0.8.27): Evaluate compare canvas draw status (initial & post-success)!
+            const compareDecision = evaluateCompareFrameResult({
+              isCompareMode: compareOriginalRef.current,
+              alreadyAppliedForAttempt:
+                appliedPreviewKeyRef.current.length > 0 &&
+                appliedPreviewKeyRef.current === activePreviewKeyRef.current,
+              paintedToCompareCanvases: info.paintedToCompareCanvases,
+              compareCanvasesAttached: info.compareCanvasesAttached,
+              compareDrawError: info.compareDrawError,
+            });
+            if (compareDecision === "confirm_applied") {
               const matchedKey = activePreviewKeyRef.current;
               appliedPreviewKeyRef.current = matchedKey;
               setAppliedPreviewKey(matchedKey);
               setPreviewRenderStatus("applied");
+            } else if (compareDecision === "fail_compare") {
+              markCurrentRequestFailed(tRef.current("effectsCompareDrawFailed"));
             }
           },
         },
@@ -485,9 +543,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
 
     const engine = previewEngineRef.current;
-    engine.setCustomBackgrounds(customBackgrounds);
+    const latestBgs = customBackgroundsRef.current;
+    engine.setCustomBackgrounds(latestBgs);
     void engine
-      .configure(rawCameraStream, normalizedDraft, customBackgrounds, {
+      .configure(rawCameraStream, normalizedDraft, latestBgs, {
         requestId: myPreviewSeq,
         forceReconfigure: forceRetry,
       })
@@ -511,12 +570,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     effectActive,
     isSelectedCustomBgId,
     selectedCustomBgExists,
-    customBackgrounds,
-    customBackgroundsStatus,
-    customBackgroundsError,
+    selectedCustomBgContentSig,
+    effectiveSelectedCustomBgStatus,
+    effectiveSelectedCustomBgError,
     draftPreviewKey,
     previewRetryNonce,
-    t,
   ]);
 
   // Attach synchronized compare / eyedropper canvases to the preview engine
@@ -533,7 +591,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       engine.setCompareCanvases(null, null);
       engine.setEyedropperRawCanvas(null);
     }
-  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream]);
+  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, previewRetryNonce]);
 
   // Attach single-view or all-OFF compare <video> streams with explicit play() state & failure propagation (M823-01)
   useEffect(() => {
@@ -588,30 +646,30 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     };
   }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, rawCameraStream, activeTab, previewRetryNonce, t]);
 
-  // M825-01 (v0.8.26): Non-extendable absolute display deadline per draftPreviewKey.
-  // Starts immediately while preparing (even if play() never resolves or engine keeps generating frames without visible presentation!).
+  // M825-01, M826-02 & M826-03 (v0.8.27): Non-extendable absolute display deadline per draftPreviewKey.
+  // Covers BOTH single `<video>` AND compare mode, and preserves original `deadlineAt` across same-key request refreshes!
   useEffect(() => {
-    if (!open || !hasLiveCamera || !effectActive || compareOriginal || eyedropperActive) {
-      displayAttemptDeadlineRef.current = { key: "", deadlineAt: 0 };
+    const tracker = displayDeadlineRef.current;
+    if (!tracker) return;
+    if (!open || !hasLiveCamera || !effectActive || eyedropperActive) {
+      tracker.reset();
       return;
     }
     if (previewRenderStatus === "failed" || Boolean(playbackError)) {
-      displayAttemptDeadlineRef.current = { key: "", deadlineAt: 0 };
+      tracker.reset();
       return;
     }
     if (previewRenderStatus === "applied" && appliedPreviewKey === draftPreviewKey) {
-      displayAttemptDeadlineRef.current = { key: "", deadlineAt: 0 };
+      tracker.reset();
       return;
     }
-    const now = Date.now();
-    if (displayAttemptDeadlineRef.current.key !== draftPreviewKey) {
-      displayAttemptDeadlineRef.current = {
-        key: draftPreviewKey,
-        deadlineAt: now + VISIBLE_PREVIEW_DISPLAY_TIMEOUT_MS,
-      };
-    }
-    const remainingMs = Math.max(0, displayAttemptDeadlineRef.current.deadlineAt - now);
+    const { remainingMs } = tracker.getOrCreateRemainingMs(
+      draftPreviewKey,
+      Date.now(),
+      VISIBLE_PREVIEW_DISPLAY_TIMEOUT_MS
+    );
     const attemptSeq = previewSeqRef.current;
+    const isCompareAttempt = compareOriginal;
     const timer = setTimeout(() => {
       if (
         previewSeqRef.current !== attemptSeq ||
@@ -621,7 +679,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         return;
       }
       failedRequestSeqRef.current = attemptSeq;
-      setPlaybackError(t("effectsPreviewPlayFailed"));
+      tracker.reset();
+      if (isCompareAttempt) {
+        setLocalError(tRef.current("effectsCompareDrawFailed"));
+      } else {
+        setPlaybackError(tRef.current("effectsPreviewPlayFailed"));
+      }
       setAppliedPreviewKey("");
       appliedPreviewKeyRef.current = "";
       setPreviewRenderStatus("failed");
@@ -637,10 +700,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     compareOriginal,
     eyedropperActive,
     draftPreviewKey,
+    activeRequestSeq,
     appliedPreviewKey,
     previewRenderStatus,
     playbackError,
-    t,
   ]);
 
   // M825-01 & M825-02 (v0.8.26): Confirm visible presentation on `<video>` (or eyedropper raw canvas) AFTER
@@ -678,10 +741,19 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
     let cancelled = false;
     let rvfcHandle: number | null = null;
-    const baselinePresentedFrames = lastConfirmedPresentedFramesRef.current;
+    const tracker = presentationTrackerRef.current;
+    const presentationIdentity = {
+      stream: previewStream,
+      outputTrackId: getFirstLiveVideoTrackId(previewStream),
+      sourceTrackSig: liveVideoTrackSig,
+      retryNonce: previewRetryNonce,
+    };
+    // M826-01 (v0.8.27): Baseline is scoped strictly to THIS `<video>` DOM element + stream/track/retry generation!
+    const baselinePresentedFrames = tracker ? tracker.getBaseline(videoEl, presentationIdentity) : -1;
 
     const isStillHealthyCurrentAttempt = (): boolean =>
       !cancelled &&
+      previewVideoRef.current === videoEl &&
       previewSeqRef.current === currentSeq &&
       failedRequestSeqRef.current !== currentSeq &&
       previewEngineRef.current?.currentPhase === "active" &&
@@ -704,9 +776,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     const confirmVisible = (presentedFrames?: number) => {
       if (!isStillHealthyCurrentAttempt()) return;
       cleanup();
-      if (typeof presentedFrames === "number" && Number.isFinite(presentedFrames)) {
-        lastConfirmedPresentedFramesRef.current = presentedFrames;
-      }
+      tracker?.recordConfirmed(videoEl, presentationIdentity, presentedFrames);
       appliedPreviewKeyRef.current = draftPreviewKey;
       setAppliedPreviewKey(draftPreviewKey);
       setPreviewRenderStatus("applied");
@@ -731,13 +801,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       rvfcHandle = videoEl.requestVideoFrameCallback((_now, meta) => {
         rvfcHandle = null;
         if (!isStillHealthyCurrentAttempt()) return;
-        // A06 (v0.8.26): If metadata reports a stale presentedFrames count (not newer than prior confirmed frame),
-        // wait for the next presented frame rather than accepting a stale buffered frame!
-        if (
-          typeof meta?.presentedFrames === "number" &&
-          baselinePresentedFrames >= 0 &&
-          meta.presentedFrames <= baselinePresentedFrames
-        ) {
+        // M826-01 & A06 (v0.8.27): Reject stale buffered frames on the SAME element+generation,
+        // while immediately accepting fresh frame=1 on a newly mounted `<video>` element or Retry!
+        if (tracker?.isStalePresentedFrame(meta?.presentedFrames, baselinePresentedFrames)) {
           registerRvfc();
           return;
         }
@@ -773,6 +839,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     playbackError,
     renderedFrame,
     visualSettingsKey,
+    liveVideoTrackSig,
+    previewRetryNonce,
     draftPreviewKey,
     previewStream,
   ]);
@@ -936,7 +1004,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
   const handleRetryPreview = () => {
     failedRequestSeqRef.current = null;
-    displayAttemptDeadlineRef.current = { key: "", deadlineAt: 0 };
+    presentationTrackerRef.current?.clearForElement(previewVideoRef.current);
+    displayDeadlineRef.current?.reset();
     setLocalError("");
     setPlaybackError("");
     if (isSelectedCustomBgId && !selectedCustomBgExists && customBackgroundsStatus === "failed") {
@@ -1226,6 +1295,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                   <span>{t("effectsPreviewUnavailable")}</span>
                 </div>
               ) : compareOriginal ? (
+                <>
                 <div className="effects-compare-grid" data-testid="effects-compare-grid">
                   <div
                     className={`effects-compare-pane${eyedropperActive ? " is-eyedropper-target" : ""}`}
@@ -1272,24 +1342,31 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         className="effects-preview-video"
                       />
                     )}
-                    {effectActive && (effectivePreviewRenderStatus === "preparing" || effectivePreviewRenderStatus === "failed") && (
+                    {effectActive && effectivePreviewRenderStatus === "preparing" && (
                       <div className="effects-preview-overlay-status" data-testid="effects-preview-overlay-status">
                         <span>{previewStatusText()}</span>
-                        {effectivePreviewRenderStatus === "failed" && (
-                          <button
-                            type="button"
-                            className="small-btn"
-                            data-testid="effects-preview-retry-btn"
-                            onClick={handleRetryPreview}
-                          >
-                            <RefreshIcon size={12} />
-                            {t("effectsRetryBtn")}
-                          </button>
-                        )}
                       </div>
                     )}
                   </div>
                 </div>
+                {effectActive && effectivePreviewRenderStatus === "failed" && (
+                  <div
+                    className="effects-preview-overlay-status is-compare-failed"
+                    data-testid="effects-preview-overlay-status"
+                  >
+                    <span>{localError || t("effectsCompareDrawFailed")}</span>
+                    <button
+                      type="button"
+                      className="small-btn"
+                      data-testid="effects-preview-retry-btn"
+                      onClick={handleRetryPreview}
+                    >
+                      <RefreshIcon size={12} />
+                      {t("effectsRetryBtn")}
+                    </button>
+                  </div>
+                )}
+              </>
               ) : (
                 <>
                   {eyedropperActive && effectActive ? (

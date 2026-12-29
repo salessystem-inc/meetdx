@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.27 (2026-12-29)
+**v0.8.27 Preview Display Attempt & Compare Recovery Hardening (M826-01, M826-02, M826-03)** — Extracted `previewDisplayAttempt.ts` (`VideoElementPresentationTracker`, `DisplayDeadlineTracker`, `evaluateCompareFrameResult()`), scoped confirmed `presentedFrames` baselines per `<video>` element + stream/track/retry generation (`M826-01`), isolated `configure()` from unselected background-list updates while preserving the original non-extendable 10s deadline across same-key refreshes (`M826-02`), included compare mode in the display deadline, added `onCompareDisplayFailure` + atomic left-canvas rollback via `lastPaintedComparePair` + opaque full-stage compare failure overlay with Retry while keeping production/recording/borrowed tracks intact (`M826-03`), and added +3 Vitest regression suites (543 representative-OS / 645 all-3-OS tests total).
+
 ## v0.8.26 (2026-12-29)
 **v0.8.26 Preview State & Responsive Compare Hardening (M825-02, M825-01, M825-03, C825-01/02, M825-P3-01)** — Cleared `completedComparePair` on `enterFailedClosed()`, required active healthy state plus both 2D contexts & `putImageData` success in `VideoEffectsEngine`, latched `failedRequestSeqRef` and removed `previewRenderStatus` from compare-canvas attach deps in `VideoEffectsModal` (`M825-02`); added a non-extendable 10s display deadline per `draftPreviewKey`, verified `presentedFrames` progression on rVFC, and removed synchronous stale-`readyState` fallback approval (`M825-01`); moved responsive `@media` rules after base styles and scaled inner compare panes inside stage height with multi-viewport E2E bounds checks (`M825-03`); enforced first-frame deadline on track loss (`C825-01`), same-stream video track replacement detection (`C825-02`), and pre-first-frame eyedropper guidance (`M825-P3-01`) with +2 Vitest suites (540 representative-OS / 642 all-3-OS tests total).
 
