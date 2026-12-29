@@ -117,6 +117,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
       effect: "virtual_background",
       backgroundId: "builtin_grad_blue",
       detectionMode: "chroma_key",
+      recognizeOtherPeople: true,
     };
     await engine.configure(null, chromaSettings);
     const out = compositeVideoFrameRgba({
@@ -446,6 +447,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         effect: "virtual_background",
         backgroundId: "builtin_biz_bright_office",
         detectionMode: "chroma_key",
+        recognizeOtherPeople: true,
       });
       await Promise.resolve();
 
@@ -455,6 +457,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         effect: "virtual_background",
         backgroundId: "builtin_grad_blue",
         detectionMode: "chroma_key",
+        recognizeOtherPeople: true,
       });
       expect(resFast).not.toBeNull();
       expect(engine.activeBackgroundDebugInfo?.firstPixel).toEqual([10, 20, 240, 255]);
@@ -589,7 +592,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         i % 3 === 0
           ? { ...createDefaultVideoEffectsSettings(), effect: "blur", detectionMode: "ai" }
           : i % 3 === 1
-            ? { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_grad_meetdx", detectionMode: "chroma_key" }
+            ? { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_grad_meetdx", detectionMode: "chroma_key", recognizeOtherPeople: true }
             : createDefaultVideoEffectsSettings();
       await engine.configure(null, mode);
     }
@@ -1261,12 +1264,14 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         effect: "virtual_background",
         backgroundId: "builtin_grad_meetdx",
         detectionMode: "chroma_key",
+        recognizeOtherPeople: true,
       };
       const bgB: VideoEffectsSettings = {
         ...createDefaultVideoEffectsSettings(),
         effect: "virtual_background",
         backgroundId: "builtin_grad_blue",
         detectionMode: "chroma_key",
+        recognizeOtherPeople: true,
       };
 
       // 1. Start with bgA (Red) & take recording snapshot

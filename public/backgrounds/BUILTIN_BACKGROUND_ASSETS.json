@@ -1,0 +1,65 @@
+{
+  "asset_pack_version": "2026-12-30-r1",
+  "assets": [
+    {
+      "id": "builtin_biz_bright_office",
+      "file": "backgrounds/biz_bright_office.webp",
+      "width": 1672,
+      "height": 941,
+      "bytes": 152162,
+      "sha256": "7e8e79659e5d8540623c6d1418b6cff8763ed8943fd4e79d318a1926cfe79110",
+      "thumbnail": {
+        "file": "backgrounds/thumbnails/biz_bright_office.webp",
+        "width": 480,
+        "height": 270,
+        "bytes": 12244,
+        "sha256": "3257a9f11db910d93d0c437eff5ed27fc8cbc1a884218141fde247c8746a35bc"
+      }
+    },
+    {
+      "id": "builtin_biz_modern_meeting",
+      "file": "backgrounds/biz_modern_meeting.webp",
+      "width": 1672,
+      "height": 941,
+      "bytes": 246828,
+      "sha256": "196fdc78181f26b0549b2464ec937b30411a4e08dd7f369099830ed42b28ad41",
+      "thumbnail": {
+        "file": "backgrounds/thumbnails/biz_modern_meeting.webp",
+        "width": 480,
+        "height": 270,
+        "bytes": 12740,
+        "sha256": "f078ce0ecf4260a3947ea9e1b1fdf01ce657a696d0905bc935fc71952ca15d68"
+      }
+    },
+    {
+      "id": "builtin_biz_executive_lounge",
+      "file": "backgrounds/biz_executive_lounge.webp",
+      "width": 1672,
+      "height": 941,
+      "bytes": 350990,
+      "sha256": "fc132d04212bc121dda9c688a15d585de162dfe62e206a95af695b924a5ef47a",
+      "thumbnail": {
+        "file": "backgrounds/thumbnails/biz_executive_lounge.webp",
+        "width": 480,
+        "height": 270,
+        "bytes": 19000,
+        "sha256": "e5e9e39916b0ecc2d6fc5075812cee872285a4cfb34ab9cd9b48ab96530eb5a4"
+      }
+    },
+    {
+      "id": "builtin_biz_simple_study",
+      "file": "backgrounds/biz_simple_study.webp",
+      "width": 1672,
+      "height": 941,
+      "bytes": 253742,
+      "sha256": "ae65075cb65e3d8066e0742fd5c122af0d2be6aceb646517cb530ca91a5b68d1",
+      "thumbnail": {
+        "file": "backgrounds/thumbnails/biz_simple_study.webp",
+        "width": 480,
+        "height": 270,
+        "bytes": 9642,
+        "sha256": "17b4176b86c6ae7c0cf5f3f0a6252205108c6ae05ae8814f9ce24a184ae7948e"
+      }
+    }
+  ]
+}

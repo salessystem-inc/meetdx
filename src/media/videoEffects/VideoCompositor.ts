@@ -329,6 +329,9 @@ export function compositeVideoFrameRgba(params: {
   aiMask?: Uint8ClampedArray | null;
   aiMaskWidth?: number;
   aiMaskHeight?: number;
+  primarySubjectMask?: Uint8ClampedArray | null;
+  primarySubjectMaskWidth?: number;
+  primarySubjectMaskHeight?: number;
   backgroundRgba?: Uint8ClampedArray | null;
   faces?: ReadonlyArray<TrackedFaceRegion>;
   lowLightEnhancer?: LowLightEnhancer | null;
@@ -350,7 +353,6 @@ export function compositeVideoFrameRgba(params: {
   if (hasBgPrivacy) {
     if (settings.detectionMode === "chroma_key") {
       const chromaMask = computeChromaKeyMask(foregroundRgba, width, height, settings.chromaKey, undefined, fgWorking);
-      maskUint8ForAux = chromaMask;
       maskFloat = new Float32Array(pixelCount);
       let keyMatchedSum = 0;
       for (let i = 0; i < pixelCount; i += 1) {
@@ -360,6 +362,32 @@ export function compositeVideoFrameRgba(params: {
       }
       if (params.metricsOut) {
         params.metricsOut.chromaKeyMatchedRatio = pixelCount > 0 ? keyMatchedSum / pixelCount : 0;
+      }
+      if (!settings.recognizeOtherPeople) {
+        const subjSrc = params.primarySubjectMask ?? params.aiMask;
+        const subjW = params.primarySubjectMaskWidth ?? params.aiMaskWidth;
+        const subjH = params.primarySubjectMaskHeight ?? params.aiMaskHeight;
+        if (subjSrc && subjW && subjH) {
+          const primaryFloat = refineMaskJointBilateralFloat({
+            srcMask: subjSrc,
+            srcW: subjW,
+            srcH: subjH,
+            guideRgba: foregroundRgba,
+            dstW: width,
+            dstH: height,
+            radius: params.edgeRefineRadius ?? 2,
+          });
+          maskUint8ForAux = new Uint8ClampedArray(pixelCount);
+          for (let i = 0; i < pixelCount; i += 1) {
+            const combined = maskFloat[i] * primaryFloat[i];
+            maskFloat[i] = combined;
+            maskUint8ForAux[i] = Math.round(combined * 255);
+          }
+        } else {
+          maskUint8ForAux = chromaMask;
+        }
+      } else {
+        maskUint8ForAux = chromaMask;
       }
     } else {
       if (!params.aiMask || !params.aiMaskWidth || !params.aiMaskHeight) {

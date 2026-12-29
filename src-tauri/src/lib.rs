@@ -1,4 +1,5 @@
 mod backgrounds;
+mod clipboard;
 mod i18n;
 mod media;
 mod portable;
@@ -141,6 +142,7 @@ pub fn run() {
             backgrounds::bg_add_custom_background,
             backgrounds::bg_rename_custom_background,
             backgrounds::bg_delete_custom_backgrounds,
+            clipboard::clipboard_write_text,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MeetDX desktop application");

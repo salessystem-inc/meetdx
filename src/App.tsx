@@ -162,6 +162,10 @@ import {
   type VideoEffectsTelemetry,
 } from "./media/videoEffects/types";
 import {
+  PrimarySubjectCoordinator,
+  type ApplySubjectSnapshot,
+} from "./media/videoEffects/primarySubjectCoordinator";
+import {
   isCameraRecordingEffectToggleBlocked,
   VideoEffectsEngine,
 } from "./media/videoEffects/VideoEffectsEngine";
@@ -622,6 +626,11 @@ export const App: React.FC = () => {
   const [processedCameraStream, setProcessedCameraStream] = useState<MediaStream | null>(null);
   const [effectsFailure, setEffectsFailure] = useState<VideoEffectsFailureInfo | null>(null);
   const effectsEngineRef = useRef<VideoEffectsEngine | null>(null);
+  const subjectCoordinatorRef = useRef<PrimarySubjectCoordinator | null>(null);
+  if (!subjectCoordinatorRef.current) {
+    subjectCoordinatorRef.current = new PrimarySubjectCoordinator();
+  }
+  const [committedSubjectRevision, setCommittedSubjectRevision] = useState(0);
   const micProcessorRef = useRef<MicAudioProcessor | null>(null);
   const effectiveMicTrackRef = useRef<MediaStreamTrack | null>(null);
   const effectiveMicStreamRef = useRef<MediaStream | null>(null);
@@ -1870,6 +1879,14 @@ export const App: React.FC = () => {
     if (localCameraStream) {
       clientRef.current?.registerRawCameraStream(localCameraStream);
     }
+    const camTrackKey = localCameraStream
+      ? `${localCameraStream.id}:${localCameraStream
+          .getVideoTracks()
+          .filter((tr) => tr.readyState === "live")
+          .map((tr) => tr.id)
+          .join(",")}`
+      : "";
+    subjectCoordinatorRef.current?.syncCameraSource(camTrackKey);
     const effectEnabled = isEffectActive(videoEffectsSettings);
     clientRef.current?.setCameraEffectsRequired(effectEnabled);
 
@@ -1914,7 +1931,9 @@ export const App: React.FC = () => {
     }
 
     void engine
-      .configure(localCameraStream, videoEffectsSettings, customBackgrounds)
+      .configure(localCameraStream, videoEffectsSettings, customBackgrounds, {
+        selectionIntent: subjectCoordinatorRef.current?.committedIntent ?? null,
+      })
       .then(async (processed) => {
         if (effectsApplySeqRef.current !== mySeq) return;
         const camMutedNow = inCall
@@ -1966,6 +1985,7 @@ export const App: React.FC = () => {
     joinMutedVideo,
     localCameraStream,
     videoEffectsSettings,
+    committedSubjectRevision,
     customBackgrounds,
     customBackgroundsStatus,
     ensureProductionEffectsEngine,
@@ -2011,7 +2031,10 @@ export const App: React.FC = () => {
     return t("effectsTooltipVirtualBg", { name: bgName });
   }, [videoEffectsSettings, customBackgrounds, t]);
 
-  const handleApplyVideoEffects = async (next: VideoEffectsSettings) => {
+  const handleApplyVideoEffects = async (
+    next: VideoEffectsSettings,
+    applySubject?: ApplySubjectSnapshot | null
+  ) => {
     const normalized = normalizeVideoEffectsSettings(next);
 
     // P2-02 (v0.5.4): Prevent toggling none <-> active while recording camera stream
@@ -2028,6 +2051,20 @@ export const App: React.FC = () => {
     const wasActive = isEffectActive(videoEffectsSettingsRef.current);
     const willBeActive = isEffectActive(normalized);
     const mySeq = ++effectsApplySeqRef.current;
+    const rawForEpoch = mediaCtrlRef.current?.stream ?? localCameraStream;
+    const camOffForEpoch = inCall ? videoMuted : joinMutedVideo;
+    if (applySubject && subjectCoordinatorRef.current) {
+      // 3.6 item 4/7: Never commit a new explicit subject selection while camera is OFF or cameraSourceEpoch changed!
+      const isExplicitSubject =
+        applySubject.selectionIntent.mode === "explicit_point" ||
+        applySubject.selectionIntent.mode === "reselect";
+      if (!isExplicitSubject || (!camOffForEpoch && Boolean(rawForEpoch))) {
+        const committedOk = subjectCoordinatorRef.current.commitApplySnapshot(applySubject);
+        if (committedOk) {
+          setCommittedSubjectRevision(subjectCoordinatorRef.current.committedIntent.selectionRevision);
+        }
+      }
+    }
     videoEffectsSettingsRef.current = normalized;
     setVideoEffectsSettings(normalized);
     setEffectsFailure(null);
@@ -2090,7 +2127,9 @@ export const App: React.FC = () => {
     }
 
     const engine = ensureProductionEffectsEngine();
-    const processed = await engine.configure(raw, normalized, customBackgroundsRef.current);
+    const processed = await engine.configure(raw, normalized, customBackgroundsRef.current, {
+      selectionIntent: subjectCoordinatorRef.current?.committedIntent ?? null,
+    });
     if (effectsApplySeqRef.current !== mySeq) return;
     const camMutedAfterApply = inCall
       ? Boolean(mediaCtrlRef.current?.isVideoMuted)
@@ -4485,6 +4524,9 @@ export const App: React.FC = () => {
           customBackgroundsStatus={customBackgroundsStatus}
           customBackgroundsError={customBackgroundsError}
           onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
+          subjectCoordinator={subjectCoordinatorRef.current}
+          appVersion={runtime?.version ?? "0.9.0"}
+          runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
           onApply={handleApplyVideoEffects}
@@ -5775,6 +5817,9 @@ export const App: React.FC = () => {
         customBackgroundsStatus={customBackgroundsStatus}
         customBackgroundsError={customBackgroundsError}
         onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
+        subjectCoordinator={subjectCoordinatorRef.current}
+        appVersion={runtime?.version ?? "0.9.0"}
+        runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}
         onApply={handleApplyVideoEffects}

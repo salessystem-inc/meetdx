@@ -4,6 +4,15 @@ import { findBuiltinBackground } from "./builtinBackgrounds";
 import { sampleChromaColorFromPreviewRect, sampleChromaColorFromRgba } from "./ChromaKey";
 import { EffectsPerformanceManager } from "./EffectsPerformanceManager";
 import { FaceTracker, type FaceTrackerBackend, type TrackedFaceRegion } from "./FaceTracker";
+import {
+  mapPreviewClickToRawPoint,
+  PRIMARY_SUBJECT_BACKEND_ID,
+  PrimarySubjectTracker,
+  selectPrimaryFaces,
+  type NormalizedPoint,
+  type PrimarySubjectAnchorGeometry,
+  type PrimarySubjectSelectionIntent,
+} from "./PrimarySubjectTracker";
 import { LowLightEnhancer } from "./LowLightEnhancer";
 import {
   areVideoEffectsSettingsEqual,
@@ -19,6 +28,8 @@ import {
   needsFaceTracker,
   needsLowLightEnhancement,
   needsPersonSegmenter,
+  needsPrimaryMask,
+  needsPrimarySelection,
   needsVideoProcessing,
   type AppearanceRuntimeStatus,
   type CropRectNormalized,
@@ -28,6 +39,7 @@ import {
   type VideoEffectsErrorCode,
   type CompareDisplayFailureInfo,
   type RenderedFrameInfo,
+  type SubjectTrackingStatus,
   type VideoEffectsFailureInfo,
   type VideoEffectsSettings,
   type VideoEffectsTelemetry,
@@ -334,6 +346,7 @@ export class VideoEffectsEngine {
   private readonly bgCache: VirtualBackgroundCache;
   private readonly lowLightEnhancer: LowLightEnhancer;
   private readonly autoFramer: AutoFramer;
+  private readonly primarySubjectTracker: PrimarySubjectTracker;
 
   private privacyPausedLabel: string;
   private settings: VideoEffectsSettings = createDefaultVideoEffectsSettings();
@@ -385,6 +398,14 @@ export class VideoEffectsEngine {
   private firstRenderedFrameAtMs = 0;
   private lastRenderedFrameAtMs = 0;
   private lastChromaKeyMatchedRatio: number | undefined = undefined;
+  private subjectSelectionIntent: PrimarySubjectSelectionIntent | null = null;
+  private currentSelectionRevision = 0;
+  private lastPrimarySubjectStatus: SubjectTrackingStatus = "off";
+  private lastObservedSubjectCount: number | null = null;
+  private lastRetainedSubjectCount: number | null = null;
+  private lastPrimarySubjectMs: number | null = null;
+  private lastPrimarySubjectErrorCode: string | null = null;
+  private lastPrimarySubjectAnchor: PrimarySubjectAnchorGeometry | null = null;
   /** T24 (v0.8.24): Atomic completed raw+processed pair from the EXACT same input frame & settings revision */
   private completedComparePair: {
     rawRgba: Uint8ClampedArray;
@@ -433,6 +454,7 @@ export class VideoEffectsEngine {
     this.perf = new EffectsPerformanceManager("auto");
     this.lowLightEnhancer = new LowLightEnhancer();
     this.autoFramer = new AutoFramer();
+    this.primarySubjectTracker = new PrimarySubjectTracker();
     this.privacyPausedLabel = options.privacyPausedLabel ?? "Camera paused for privacy";
   }
 
@@ -721,6 +743,58 @@ export class VideoEffectsEngine {
     return Boolean(this.lastRawRgba && this.lastRawW > 0 && this.lastRawH > 0);
   }
 
+  public get currentPrimarySubjectStatus(): SubjectTrackingStatus {
+    return this.lastPrimarySubjectStatus;
+  }
+
+  public get currentPrimarySubjectAnchor(): PrimarySubjectAnchorGeometry | null {
+    return this.lastPrimarySubjectAnchor ? { ...this.lastPrimarySubjectAnchor } : null;
+  }
+
+  public mapPreviewClickToRaw(params: {
+    clickNormX: number;
+    clickNormY: number;
+    containerWidth: number;
+    containerHeight: number;
+    mirrored?: boolean;
+    objectFit?: "contain" | "cover";
+    useUncroppedRaw?: boolean;
+  }): NormalizedPoint | null {
+    if (this.lastRawW <= 0 || this.lastRawH <= 0) return null;
+    return mapPreviewClickToRawPoint({
+      clickNormX: params.clickNormX,
+      clickNormY: params.clickNormY,
+      containerWidth: params.containerWidth,
+      containerHeight: params.containerHeight,
+      frameWidth: this.lastRawW,
+      frameHeight: this.lastRawH,
+      mirrored: params.mirrored ?? true,
+      crop: params.useUncroppedRaw ? FULL_FRAME_CROP : this.activeCrop,
+      objectFit: params.objectFit ?? "cover",
+    });
+  }
+
+  public setSubjectSelectionIntent(intent: PrimarySubjectSelectionIntent | null): void {
+    this.subjectSelectionIntent = intent
+      ? {
+          ...intent,
+          rawPoint: intent.rawPoint ? { ...intent.rawPoint } : null,
+          anchorGeometry: intent.anchorGeometry ? { ...intent.anchorGeometry } : null,
+        }
+      : null;
+    if (intent) {
+      const revChanged = intent.selectionRevision !== this.currentSelectionRevision;
+      this.currentSelectionRevision = intent.selectionRevision;
+      this.primarySubjectTracker.applySelectionIntent(this.subjectSelectionIntent);
+      if (revChanged) {
+        this.cachedAiMask = null;
+        this.completedComparePair = null;
+        this.lastPaintedComparePair = null;
+        this.lastPrimarySubjectAnchor = null;
+      }
+    }
+  }
+
   public sampleColorAtPreviewRect(params: {
     clickNormX: number;
     clickNormY: number;
@@ -751,7 +825,11 @@ export class VideoEffectsEngine {
     rawStream: MediaStream | null,
     nextSettings: VideoEffectsSettings,
     customBackgrounds?: ReadonlyArray<CustomBackgroundItem>,
-    options?: { requestId?: number; forceReconfigure?: boolean }
+    options?: {
+      requestId?: number;
+      forceReconfigure?: boolean;
+      selectionIntent?: PrimarySubjectSelectionIntent | null;
+    }
   ): Promise<MediaStream | null> {
     if (this.disposed) return null;
     if (customBackgrounds) this.customBackgrounds = customBackgrounds;
@@ -760,6 +838,15 @@ export class VideoEffectsEngine {
     const nextSettingsKey = computeVisualSettingsRevisionKey(normalizedNext);
     const nextRequestId = options?.requestId ?? (this.currentRequestId + 1);
     const forceReconfigure = Boolean(options?.forceReconfigure);
+    const nextSelRev =
+      options?.selectionIntent !== undefined
+        ? (options.selectionIntent?.selectionRevision ?? 0)
+        : this.currentSelectionRevision;
+    const selectionChanged =
+      options?.selectionIntent !== undefined && nextSelRev !== this.currentSelectionRevision;
+    if (options?.selectionIntent !== undefined) {
+      this.setSubjectSelectionIntent(options.selectionIntent);
+    }
 
     const currentLiveTrackIdForFastPath =
       rawStream
@@ -780,6 +867,7 @@ export class VideoEffectsEngine {
       this.outputVideoTrack.readyState === "live"
     ) {
       if (
+        !selectionChanged &&
         areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
         (!needsFaceTracker(normalizedNext) || Boolean(this.faceTracker?.isInitialized))
       ) {
@@ -805,10 +893,30 @@ export class VideoEffectsEngine {
         (!needsPersonSegmenter(normalizedNext) || this.segmenter !== null);
 
       if (samePipelineTopology) {
+        const subjectModeChanged =
+          this.settings.recognizeOtherPeople !== normalizedNext.recognizeOtherPeople;
         this.currentRequestId = nextRequestId;
         this.currentSettingsKey = nextSettingsKey;
         this.settings = normalizedNext;
         this.perf.setQualityMode(normalizedNext.quality);
+        if (subjectModeChanged || selectionChanged) {
+          this.cachedAiMask = null;
+          this.completedComparePair = null;
+          this.lastPaintedComparePair = null;
+          if (normalizedNext.recognizeOtherPeople) {
+            this.lastPrimarySubjectStatus = "off";
+            this.lastObservedSubjectCount = null;
+            this.lastRetainedSubjectCount = null;
+            this.lastPrimarySubjectMs = null;
+            this.lastPrimarySubjectErrorCode = null;
+            this.lastPrimarySubjectAnchor = null;
+          } else if (subjectModeChanged) {
+            this.primarySubjectTracker.reset();
+            if (this.subjectSelectionIntent) {
+              this.primarySubjectTracker.applySelectionIntent(this.subjectSelectionIntent);
+            }
+          }
+        }
         if (!needsAutoFraming(normalizedNext)) {
           this.autoFramer.reset();
           this.activeCrop = { ...FULL_FRAME_CROP };
@@ -857,6 +965,8 @@ export class VideoEffectsEngine {
       this.cachedFacesSourceCaptureMs = 0;
       this.faceCpuFallbackAttempted = false;
       this.facePreferCpu = false;
+      this.primarySubjectTracker.reset();
+      this.lastPrimarySubjectAnchor = null;
       this.lowLightEnhancer.reset();
       this.autoFramer.reset();
       this.activeCrop = { ...FULL_FRAME_CROP };
@@ -1259,14 +1369,88 @@ export class VideoEffectsEngine {
       faceInferMs = performance.now() - tFace0;
     }
 
-    // 3. Auto-framing crop update (always safe full-frame fallback when off or failed)
+    // 2b. v0.9.0 Primary Subject Isolation & Tracking (P01..P20)
+    let effectiveAiMask: Uint8ClampedArray | null = aiMask;
+    let primarySubjectMask: Uint8ClampedArray | null = null;
+    let primaryFaceIndices: number[] | null = null;
+    const nowWallMs = Date.now();
+    const wantsPrimaryMask = needsPrimaryMask(snapSettings);
+    const wantsPrimarySelection = needsPrimarySelection(snapSettings);
+
+    if (wantsPrimaryMask && aiMask && aiMaskW > 0 && aiMaskH > 0) {
+      try {
+        const subjRes = this.primarySubjectTracker.processFrame({
+          semanticMask: aiMask,
+          maskWidth: aiMaskW,
+          maskHeight: aiMaskH,
+          rgba,
+          rgbaWidth: width,
+          rgbaHeight: height,
+          faces: this.cachedFaces,
+          nowMs: nowWallMs,
+        });
+        primarySubjectMask = subjRes.primaryMask;
+        effectiveAiMask = subjRes.primaryMask;
+        primaryFaceIndices = subjRes.primaryFaceIndices;
+        if (!this.disposed && this.runEpoch === activeEpoch) {
+          this.lastPrimarySubjectStatus = subjRes.status;
+          this.lastObservedSubjectCount = subjRes.observedSubjectCount;
+          this.lastRetainedSubjectCount = subjRes.retainedSubjectCount;
+          this.lastPrimarySubjectMs = subjRes.processingMs;
+          this.lastPrimarySubjectErrorCode = null;
+          this.lastPrimarySubjectAnchor = subjRes.anchorGeometry;
+        }
+      } catch (err) {
+        if (!this.disposed && this.runEpoch === activeEpoch) {
+          this.lastPrimarySubjectStatus = "unsupported";
+          this.lastObservedSubjectCount = null;
+          this.lastRetainedSubjectCount = 0;
+          this.lastPrimarySubjectErrorCode = "PRIMARY_SUBJECT_FAILED";
+        }
+        throw err;
+      }
+    } else if (!wantsPrimarySelection) {
+      if (!this.disposed && this.runEpoch === activeEpoch) {
+        this.lastPrimarySubjectStatus = "off";
+        this.lastObservedSubjectCount = null;
+        this.lastRetainedSubjectCount = null;
+        this.lastPrimarySubjectMs = null;
+        this.lastPrimarySubjectErrorCode = null;
+        this.lastPrimarySubjectAnchor = null;
+      }
+    }
+
+    const effectiveFaces = selectPrimaryFaces({
+      faces: this.cachedFaces,
+      recognizeOtherPeople: snapSettings.recognizeOtherPeople,
+      primaryFaceIndices,
+      primaryStatus: wantsPrimaryMask ? this.lastPrimarySubjectStatus : undefined,
+      preferredAnchor:
+        this.lastPrimarySubjectAnchor ?? this.subjectSelectionIntent?.anchorGeometry ?? null,
+    });
+    if (wantsPrimarySelection && !wantsPrimaryMask && !this.disposed && this.runEpoch === activeEpoch) {
+      this.lastPrimarySubjectStatus = effectiveFaces.length > 0 ? "tracking" : "acquiring";
+      this.lastObservedSubjectCount = this.cachedFaces.length > 0 ? this.cachedFaces.length : null;
+      this.lastRetainedSubjectCount = effectiveFaces.length;
+      if (effectiveFaces.length > 0) {
+        const f0 = effectiveFaces[0];
+        this.lastPrimarySubjectAnchor = {
+          cx: f0.center.x,
+          cy: f0.center.y,
+          width: f0.bbox.width,
+          height: f0.bbox.height,
+        };
+      }
+    }
+
+    // 3. Auto-framing smooth face-tracking crop (computed on un-cropped raw frame!)
     let crop: CropRectNormalized = FULL_FRAME_CROP;
     if (needsAutoFraming(snapSettings)) {
       try {
         crop = this.autoFramer.update({
-          faces: this.cachedFaces,
+          faces: effectiveFaces,
           settings: snapSettings.autoFraming,
-          nowMs: Date.now(),
+          nowMs: nowWallMs,
         });
       } catch (err) {
         crop = FULL_FRAME_CROP;
@@ -1287,16 +1471,19 @@ export class VideoEffectsEngine {
       width,
       height,
       settings: snapSettings,
-      aiMask,
+      aiMask: effectiveAiMask,
       aiMaskWidth: aiMaskW,
       aiMaskHeight: aiMaskH,
+      primarySubjectMask,
+      primarySubjectMaskWidth: aiMaskW,
+      primarySubjectMaskHeight: aiMaskH,
       backgroundRgba: snapBgRgba,
-      faces: this.cachedFaces,
+      faces: effectiveFaces,
       lowLightEnhancer: needsLowLightEnhancement(snapSettings) ? this.lowLightEnhancer : null,
       crop,
       edgeRefineRadius: profile.edgeRefineRadius,
       applyAppearanceThisFrame:
-        needsAppearanceEnhancement(snapSettings) && this.cachedFaces.length > 0,
+        needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0,
       postProcessors: this.postProcessors,
       metricsOut: compositeMetrics,
     });
@@ -1647,6 +1834,7 @@ export class VideoEffectsEngine {
     const capturedSettingsKey = this.currentSettingsKey;
     const capturedSettings = this.settings;
     const capturedSourceTrackId = this.lastSourceTrackId;
+    const capturedSelectionRevision = this.currentSelectionRevision;
     try {
       const w = outCanvas.width;
       const h = outCanvas.height;
@@ -1670,7 +1858,8 @@ export class VideoEffectsEngine {
         this.phase !== "active" ||
         this.currentRequestId !== capturedRequestId ||
         this.currentSettingsKey !== capturedSettingsKey ||
-        this.lastSourceTrackId !== capturedSourceTrackId
+        this.lastSourceTrackId !== capturedSourceTrackId ||
+        this.currentSelectionRevision !== capturedSelectionRevision
       ) {
         if (!this.disposed && this.runEpoch === epoch && this.phase === "active") {
           this.scheduleNextFrame(epoch, 0);
@@ -1717,6 +1906,8 @@ export class VideoEffectsEngine {
         paintedToCompareCanvases: paintRes.paintedBothCompare,
         compareCanvasesAttached: paintRes.compareAttached,
         compareDrawError: paintRes.compareError,
+        selectionRevision: capturedSelectionRevision,
+        primarySubjectStatus: this.lastPrimarySubjectStatus,
       });
       if (paintRes.compareAttached && paintRes.compareError) {
         this.callbacks.onCompareDisplayFailure?.({
@@ -1782,6 +1973,13 @@ export class VideoEffectsEngine {
           firstRenderedFrameAtMs: this.firstRenderedFrameAtMs || undefined,
           lastRenderedFrameAtMs: this.lastRenderedFrameAtMs || undefined,
           chromaKeyMatchedRatio: this.lastChromaKeyMatchedRatio,
+          primarySubjectStatus: this.lastPrimarySubjectStatus,
+          observedSubjectCount: this.lastObservedSubjectCount,
+          retainedSubjectCount: this.lastRetainedSubjectCount,
+          primarySubjectBackend: needsPrimaryMask(this.settings) ? PRIMARY_SUBJECT_BACKEND_ID : null,
+          primarySubjectMs: this.lastPrimarySubjectMs,
+          primarySubjectErrorCode: this.lastPrimarySubjectErrorCode,
+          selectionRevision: this.currentSelectionRevision,
           backend: "canvas2d",
           stageTimings: m.stageTimings,
         });
@@ -1793,7 +1991,8 @@ export class VideoEffectsEngine {
         this.runEpoch !== epoch ||
         this.currentRequestId !== capturedRequestId ||
         this.currentSettingsKey !== capturedSettingsKey ||
-        this.lastSourceTrackId !== capturedSourceTrackId
+        this.lastSourceTrackId !== capturedSourceTrackId ||
+        this.currentSelectionRevision !== capturedSelectionRevision
       ) {
         if (!this.disposed && this.runEpoch === epoch && this.phase === "active") {
           this.scheduleNextFrame(epoch, 0);
@@ -1888,6 +2087,13 @@ export class VideoEffectsEngine {
     this.firstValidFrameDeadlineMs = 0;
     this.lastRawW = 0;
     this.lastRawH = 0;
+    this.primarySubjectTracker.reset();
+    this.lastPrimarySubjectStatus = "off";
+    this.lastObservedSubjectCount = null;
+    this.lastRetainedSubjectCount = null;
+    this.lastPrimarySubjectMs = null;
+    this.lastPrimarySubjectErrorCode = null;
+    this.lastPrimarySubjectAnchor = null;
     this.lowLightEnhancer.reset();
     this.autoFramer.reset();
     this.activeCrop = { ...FULL_FRAME_CROP };

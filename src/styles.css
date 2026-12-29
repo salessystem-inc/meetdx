@@ -2080,12 +2080,68 @@ button.net-mode-card.is-selected.is-closed {
   align-items: stretch;
 }
 
+.v08-diagnostics {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.effects-diagnostics-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+
+.effects-diagnostics-status {
+  font-size: 11px;
+  color: var(--ok);
+}
+
+.effects-diagnostics-status.is-error {
+  color: var(--danger);
+}
+
 .effects-diagnostics-pre {
   white-space: pre-wrap;
   font-size: 11px;
   max-height: 110px;
   overflow-y: auto;
   margin: 4px 0 0;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.effects-diagnostics-manual-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.effects-diagnostics-manual-textarea {
+  width: 100%;
+  min-height: 76px;
+  max-height: 110px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  resize: vertical;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.effects-subject-pick-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 .effects-compare-grid {

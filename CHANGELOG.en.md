@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.0 (2026-12-30)
+**v0.9.0 Backgrounds & Effects Feature Release (Diagnostics Copy, Primary Subject Selection Default OFF, 4 Refreshed Built-in Backgrounds)** — Added an expanded-only Copy button for Video Pipeline Diagnostics backed by a write-only native clipboard command (`src-tauri/src/clipboard.rs`), Web Clipboard API, manual-copy fallback, and redacted allowlist JSON formatter (`diagnosticsFormatter.ts`); added General Setting "Recognize other people too" (`recognizeOtherPeople: false` default, schema v3 with v1/v2 migration & v4+ preservation) with seeded instance separation, persistent primary subject tracking (`PrimarySubjectTracker.ts`), click-to-reselect, unified face targeting, hybrid chroma × primary mask, and committed/draft coordinator isolation (`primarySubjectCoordinator.ts`); replaced 4 built-in office/meeting/lounge/study backgrounds with `1672×941` WebP assets + `480×270` gallery thumbnails (`?v=<sha12>`) preserving existing IDs; and added +5 Vitest suites & +2 Rust tests (550 representative-OS / 656 all-3-OS tests total).
+
 ## v0.8.27 (2026-12-29)
 **v0.8.27 Preview Display Attempt & Compare Recovery Hardening (M826-01, M826-02, M826-03)** — Extracted `previewDisplayAttempt.ts` (`VideoElementPresentationTracker`, `DisplayDeadlineTracker`, `evaluateCompareFrameResult()`), scoped confirmed `presentedFrames` baselines per `<video>` element + stream/track/retry generation (`M826-01`), isolated `configure()` from unselected background-list updates while preserving the original non-extendable 10s deadline across same-key refreshes (`M826-02`), included compare mode in the display deadline, added `onCompareDisplayFailure` + atomic left-canvas rollback via `lastPaintedComparePair` + opaque full-stage compare failure overlay with Retry while keeping production/recording/borrowed tracks intact (`M826-03`), and added +3 Vitest regression suites (543 representative-OS / 645 all-3-OS tests total).
 

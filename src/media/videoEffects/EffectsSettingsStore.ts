@@ -41,7 +41,7 @@ export function parseVideoEffectsSettingsStrict(raw: unknown): VideoEffectsSetti
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const schemaVer = obj.schemaVersion;
-  if (schemaVer !== undefined && schemaVer !== 1 && schemaVer !== 2) {
+  if (schemaVer !== undefined && schemaVer !== 1 && schemaVer !== 2 && schemaVer !== 3) {
     return null;
   }
   const effect = obj.effect;
@@ -119,9 +119,17 @@ export function parseVideoEffectsSettingsStrict(raw: unknown): VideoEffectsSetti
     };
   }
 
+  let recognizeOtherPeople = false;
+  if (obj.recognizeOtherPeople !== undefined) {
+    if (typeof obj.recognizeOtherPeople !== "boolean") return null;
+    recognizeOtherPeople = obj.recognizeOtherPeople;
+  } else if (schemaVer === 3) {
+    return null;
+  }
+
   const defaults = createDefaultChromaKeySettings();
   return normalizeVideoEffectsSettings({
-    schemaVersion: 2,
+    schemaVersion: 3,
     effect: effect as VideoEffectKind,
     blurPreset: blurPreset as BlurPreset,
     blurIntensity: clampInt(obj.blurIntensity, 0, 100, BLUR_PRESET_INTENSITY[blurPreset]),
@@ -136,6 +144,7 @@ export function parseVideoEffectsSettingsStrict(raw: unknown): VideoEffectsSetti
     },
     quality: quality as ProcessingQualityMode,
     rememberSettings: obj.rememberSettings,
+    recognizeOtherPeople,
     appearance,
     lowLight,
     autoFraming,
@@ -145,7 +154,7 @@ export function parseVideoEffectsSettingsStrict(raw: unknown): VideoEffectsSetti
 function isFutureSchemaVersion(raw: unknown): boolean {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const ver = (raw as Record<string, unknown>).schemaVersion;
-  return typeof ver === "number" && Number.isFinite(ver) && ver > 2;
+  return typeof ver === "number" && Number.isFinite(ver) && ver > 3;
 }
 
 export function loadVideoEffectsSettings(desktopSettingsPayload?: unknown): LoadEffectsSettingsResult {
@@ -172,7 +181,7 @@ export function loadVideoEffectsSettings(desktopSettingsPayload?: unknown): Load
     return {
       settings: parsed.rememberSettings ? parsed : createDefaultVideoEffectsSettings(),
       corrupted: false,
-      ...(rawVer === 1 ? { migratedFromVersion: 1 } : {}),
+      ...(rawVer === 1 || rawVer === 2 ? { migratedFromVersion: rawVer } : {}),
     };
   }
 
@@ -204,7 +213,7 @@ export function loadVideoEffectsSettings(desktopSettingsPayload?: unknown): Load
     return {
       settings: parsed.rememberSettings ? parsed : createDefaultVideoEffectsSettings(),
       corrupted: false,
-      ...(rawVer === 1 ? { migratedFromVersion: 1 } : {}),
+      ...(rawVer === 1 || rawVer === 2 ? { migratedFromVersion: rawVer } : {}),
     };
   } catch (err) {
     return {
@@ -232,7 +241,7 @@ export function saveVideoEffectsSettingsLocal(
     }
     const payload: VideoEffectsSettings = {
       ...normalizeVideoEffectsSettings(settings),
-      schemaVersion: 2,
+      schemaVersion: 3,
     };
     localStorage.setItem(WEB_EFFECTS_STORAGE_KEY, JSON.stringify(payload));
     return true;

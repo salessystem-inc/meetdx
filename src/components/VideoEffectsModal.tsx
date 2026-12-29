@@ -8,6 +8,8 @@ import type {
 } from "../media/audio/audioTypes";
 import { createDefaultAudioProcessingSettings } from "../media/audio/audioTypes";
 import { isCameraRecordingAudioModeToggleBlocked } from "../media/audio/MicAudioProcessor";
+import { writeClipboardText } from "../media/clipboard";
+import { isTauriRuntime } from "../media/platformMedia";
 import {
   PRE_CALL_MIC_TEST_DEFAULT_SEC,
   PreCallMicTestController,
@@ -42,18 +44,25 @@ import {
   type VideoEffectsSettings,
   type VideoEffectsTelemetry,
 } from "../media/videoEffects/types";
+import { serializeEffectsDiagnostics } from "../media/videoEffects/diagnosticsFormatter";
 import {
   DisplayDeadlineTracker,
   evaluateCompareFrameResult,
   getFirstLiveVideoTrackId,
   VideoElementPresentationTracker,
 } from "../media/videoEffects/previewDisplayAttempt";
+import type {
+  ApplySubjectSnapshot,
+  PrimarySubjectCoordinator,
+} from "../media/videoEffects/primarySubjectCoordinator";
+import type { PrimarySubjectSelectionIntent } from "../media/videoEffects/PrimarySubjectTracker";
 import {
   isCameraRecordingEffectToggleBlocked,
   VideoEffectsEngine,
 } from "../media/videoEffects/VideoEffectsEngine";
 import {
   CheckIcon,
+  CopyIcon,
   EditIcon,
   ImagePlusIcon,
   MicIcon,
@@ -62,6 +71,7 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
   TrashIcon,
+  UsersIcon,
   VideoOffIcon,
   XIcon,
 } from "./Icons";
@@ -82,10 +92,16 @@ export interface VideoEffectsModalProps {
   customBackgrounds: ReadonlyArray<CustomBackgroundItem>;
   customBackgroundsStatus?: CustomBackgroundsLoadStatus;
   customBackgroundsError?: string;
+  subjectCoordinator?: PrimarySubjectCoordinator | null;
+  appVersion?: string;
+  runtimeOs?: string;
   initialTab?: "video" | "audio";
   t: (key: MessageKey, params?: Record<string, string | number>) => string;
   onClose: () => void;
-  onApply: (nextSettings: VideoEffectsSettings) => Promise<void> | void;
+  onApply: (
+    nextSettings: VideoEffectsSettings,
+    applySubject?: ApplySubjectSnapshot | null
+  ) => Promise<void> | void;
   onApplyAudio?: (nextAudio: AudioProcessingSettings) => Promise<void> | void;
   onAddBackgroundFiles: (files: File[]) => Promise<{ added: CustomBackgroundItem[]; errors: string[] }>;
   onRenameBackground: (id: string, newName: string) => Promise<void>;
@@ -145,6 +161,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   customBackgrounds,
   customBackgroundsStatus = "ready",
   customBackgroundsError = "",
+  subjectCoordinator = null,
+  appVersion = "0.9.0",
+  runtimeOs = "web",
   initialTab = "video",
   t,
   onClose,
@@ -200,6 +219,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   );
   const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
   const [activeRequestSeq, setActiveRequestSeq] = useState(0);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copying" | "copied" | "error">("idle");
+  const [manualCopyText, setManualCopyText] = useState<string | null>(null);
+  const [selectingPrimarySubject, setSelectingPrimarySubject] = useState(false);
+  const [draftSelectionIntent, setDraftSelectionIntent] =
+    useState<PrimarySubjectSelectionIntent | null>(null);
+  const [initialCommittedSelRev, setInitialCommittedSelRev] = useState(0);
   const [micTestSnap, setMicTestSnap] = useState<PreCallMicTestSnapshot>({
     phase: "idle",
     elapsedSec: 0,
@@ -237,6 +263,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   tRef.current = t;
   const compareOriginalRef = useRef(compareOriginal);
   compareOriginalRef.current = compareOriginal;
+  const copyOpGenRef = useRef(0);
+  const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const manualCopyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastRetryNonceRef = useRef(0);
   const lastKnownVirtualBgIdRef = useRef<string | null>(appliedSettings.backgroundId);
 
@@ -270,6 +299,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       failedRequestSeqRef.current = null;
       presentationTrackerRef.current?.clearAll();
       displayDeadlineRef.current?.reset();
+      copyOpGenRef.current += 1;
+      if (copyResetTimerRef.current !== null) {
+        clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
+      subjectCoordinator?.cancelPreviewDraft();
+      setDiagnosticsOpen(false);
+      setCopyStatus("idle");
+      setManualCopyText(null);
+      setSelectingPrimarySubject(false);
+      setDraftSelectionIntent(null);
       setActiveRequestSeq(0);
       setPreviewRenderStatus("no_camera");
       return;
@@ -300,9 +340,26 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       failedRequestSeqRef.current = null;
       presentationTrackerRef.current?.clearAll();
       displayDeadlineRef.current?.reset();
+      copyOpGenRef.current += 1;
+      if (copyResetTimerRef.current !== null) {
+        clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
+      setDiagnosticsOpen(false);
+      setCopyStatus("idle");
+      setManualCopyText(null);
+      setSelectingPrimarySubject(false);
+      if (subjectCoordinator) {
+        const started = subjectCoordinator.beginPreviewDraft();
+        setDraftSelectionIntent(started);
+        setInitialCommittedSelRev(subjectCoordinator.committedIntent.selectionRevision);
+      } else {
+        setDraftSelectionIntent(null);
+        setInitialCommittedSelRev(0);
+      }
       setActiveRequestSeq(0);
     }
-  }, [open, initialTab, appliedSettings, effectiveAppliedAudio]);
+  }, [open, initialTab, appliedSettings, effectiveAppliedAudio, subjectCoordinator]);
 
   // Discard any pre-call mic loopback when entering a call
   useEffect(() => {
@@ -366,10 +423,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     [normalizedDraft]
   );
   const displayModeKey = compareOriginal ? "compare" : eyedropperActive ? "eyedropper" : "single";
-  // M823-01 & M823-02 (v0.8.24): Full revision key covers ALL visual settings + live video track sig + display target + retry!
+  const activeSelectionRevision = draftSelectionIntent?.selectionRevision ?? 0;
+  // M823-01, M823-02 & v0.9.0 (3.6 item 6): Covers visual settings + live track sig + display target + explicit selectionRevision + retry
+  // (NEVER includes per-frame bbox/motion updates so 10s display deadline is never reset by normal tracking!)
   const draftPreviewKey = useMemo(
-    () => `${visualSettingsKey}#${liveVideoTrackSig}#${displayModeKey}#${previewRetryNonce}`,
-    [visualSettingsKey, liveVideoTrackSig, displayModeKey, previewRetryNonce]
+    () =>
+      `${visualSettingsKey}#${liveVideoTrackSig}#${displayModeKey}#s${activeSelectionRevision}#${previewRetryNonce}`,
+    [visualSettingsKey, liveVideoTrackSig, displayModeKey, activeSelectionRevision, previewRetryNonce]
   );
 
   // M826-02 (v0.8.27): Keep engine's custom backgrounds catalog fresh WITHOUT restarting configure() or invalidating display deadlines!
@@ -518,6 +578,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               return;
             }
             setRenderedFrame(info);
+            if (subjectCoordinator && created.currentPrimarySubjectAnchor) {
+              subjectCoordinator.updateDraftObservedAnchor(created.currentPrimarySubjectAnchor);
+            }
             // M826-03 (v0.8.27): Evaluate compare canvas draw status (initial & post-success)!
             const compareDecision = evaluateCompareFrameResult({
               isCompareMode: compareOriginalRef.current,
@@ -549,6 +612,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       .configure(rawCameraStream, normalizedDraft, latestBgs, {
         requestId: myPreviewSeq,
         forceReconfigure: forceRetry,
+        selectionIntent: draftSelectionIntent,
       })
       .then((out) => {
         if (previewSeqRef.current !== myPreviewSeq) return;
@@ -574,6 +638,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     effectiveSelectedCustomBgStatus,
     effectiveSelectedCustomBgError,
     draftPreviewKey,
+    draftSelectionIntent,
     previewRetryNonce,
   ]);
 
@@ -847,6 +912,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
   useEffect(() => {
     return () => {
+      copyOpGenRef.current += 1;
+      if (copyResetTimerRef.current !== null) {
+        clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
       previewEngineRef.current?.setCompareCanvases(null, null);
       previewEngineRef.current?.setEyedropperRawCanvas(null);
       previewEngineRef.current?.dispose();
@@ -855,9 +925,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     };
   }, []);
 
+  const explicitSubjectSelectionChanged = Boolean(
+    draftSelectionIntent &&
+      draftSelectionIntent.selectionRevision !== initialCommittedSelRev &&
+      !normalizedDraft.recognizeOtherPeople
+  );
   const hasUnsavedVideo = useMemo(
-    () => explicitVideoReset || !areVideoEffectsSettingsEqual(normalizedDraft, normalizedAppliedSettings),
-    [normalizedDraft, normalizedAppliedSettings, explicitVideoReset]
+    () =>
+      explicitVideoReset ||
+      explicitSubjectSelectionChanged ||
+      !areVideoEffectsSettingsEqual(normalizedDraft, normalizedAppliedSettings),
+    [normalizedDraft, normalizedAppliedSettings, explicitVideoReset, explicitSubjectSelectionChanged]
   );
   const hasUnsavedAudio =
     explicitAudioReset || draftAudio.noiseSuppressionMode !== effectiveAppliedAudio.noiseSuppressionMode;
@@ -867,6 +945,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
   const requestClose = () => {
     if (hasUnsavedChanges && !window.confirm(t("effectsUnsavedConfirm"))) return;
+    subjectCoordinator?.cancelPreviewDraft();
     micTestCtrlRef.current?.discard();
     onClose();
   };
@@ -969,7 +1048,49 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }));
   };
 
+  const handlePrimarySubjectPickEvent = (ev: React.MouseEvent<HTMLElement>) => {
+    if (!selectingPrimarySubject || !hasLiveCamera) return;
+    const engine = previewEngineRef.current;
+    if (!engine || !engine.hasRawSampleFrame) {
+      setLocalError(t("effectsEyedropperWaitFrame"));
+      return;
+    }
+    const rect = ev.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const clickNormX = (ev.clientX - rect.left) / rect.width;
+    const clickNormY = (ev.clientY - rect.top) / rect.height;
+    const rawPt = engine.mapPreviewClickToRaw({
+      clickNormX,
+      clickNormY,
+      containerWidth: rect.width,
+      containerHeight: rect.height,
+      mirrored: true,
+      objectFit: "cover",
+      useUncroppedRaw: compareOriginal,
+    });
+    if (!rawPt) return;
+    setLocalError("");
+    if (subjectCoordinator) {
+      const nextIntent = subjectCoordinator.selectDraftExplicitPoint(rawPt);
+      setDraftSelectionIntent(nextIntent);
+    } else {
+      setDraftSelectionIntent((prev) => ({
+        mode: "explicit_point",
+        cameraSourceEpoch: prev?.cameraSourceEpoch ?? 0,
+        selectionRevision: (prev?.selectionRevision ?? 0) + 1,
+        rawPoint: rawPt,
+        anchorGeometry: null,
+        issuedAtMs: Date.now(),
+      }));
+    }
+    setSelectingPrimarySubject(false);
+  };
+
   const sampleColorFromRectEvent = (ev: React.MouseEvent<HTMLElement>) => {
+    if (selectingPrimarySubject) {
+      handlePrimarySubjectPickEvent(ev);
+      return;
+    }
     if (!eyedropperActive || !hasLiveCamera) return;
     const engine = previewEngineRef.current;
     if (!engine || !engine.hasRawSampleFrame) {
@@ -1148,7 +1269,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     setApplying(true);
     try {
       if (hasUnsavedVideo) {
-        await onApply(normalizedDraft);
+        if (subjectCoordinator && previewEngineRef.current?.currentPrimarySubjectAnchor) {
+          subjectCoordinator.updateDraftObservedAnchor(
+            previewEngineRef.current.currentPrimarySubjectAnchor
+          );
+        }
+        const applySnapshot = subjectCoordinator ? subjectCoordinator.createApplySnapshot() : null;
+        await onApply(normalizedDraft, applySnapshot);
         setExplicitVideoReset(false);
       }
       if (onApplyAudio && hasUnsavedAudio) {
@@ -1173,8 +1300,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     } else {
       // F05 (v0.8.20): ALWAYS clear compareOriginal on video reset so hidden compare state cannot persist!
       setCompareOriginal(false);
+      setSelectingPrimarySubject(false);
       setAppliedPreviewKey("");
       appliedPreviewKeyRef.current = "";
+      if (subjectCoordinator) {
+        setDraftSelectionIntent(subjectCoordinator.resetDraftToAuto());
+      }
       setDraft(createDefaultVideoEffectsSettings());
       setExplicitVideoReset(true);
     }
@@ -1220,18 +1351,55 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     renderedFrame?.chromaKeyMatchedRatio !== undefined &&
     renderedFrame.chromaKeyMatchedRatio < 0.03;
 
-  const diagnosticsPayload = {
-    source: previewTelemetry ? "preview" : effectsTelemetry ? "applied" : "none",
+  const formattedDiagnosticsJson = serializeEffectsDiagnostics({
+    environment: {
+      appVersion,
+      runtime: isTauriRuntime() ? "desktop" : "web",
+      os: runtimeOs,
+    },
+    selectedSettings: normalizedDraft,
     previewRenderStatus: effectivePreviewRenderStatus,
-    requestId: renderedFrame?.requestId ?? previewTelemetry?.requestId ?? null,
-    selectedEffect: normalizedDraft.effect,
-    effectiveDetectionMode: normalizedDraft.detectionMode,
-    selectedBackgroundId: normalizedDraft.backgroundId,
-    renderedBackgroundId: renderedFrame?.backgroundId ?? previewTelemetry?.renderedBackgroundId ?? null,
-    firstRenderedFrameAtMs: previewTelemetry?.firstRenderedFrameAtMs ?? null,
-    lastRenderedFrameAtMs: renderedFrame?.renderedAtMs ?? previewTelemetry?.lastRenderedFrameAtMs ?? null,
+    compareMode: compareOriginal,
+    activeRequestSeq,
+    appliedMatchesSelection: appliedPreviewKey === draftPreviewKey && effectivePreviewRenderStatus === "applied",
     customBackgroundsStatus,
-    telemetry: previewTelemetry ?? effectsTelemetry ?? null,
+    previewTelemetry,
+    appliedTelemetry: effectsTelemetry,
+    renderedFrame,
+    selectionRevision: activeSelectionRevision,
+  });
+
+  const handleCopyDiagnostics = async (ev: React.MouseEvent<HTMLButtonElement>) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (copyStatus === "copying") return;
+    const frozenSnapshot = formattedDiagnosticsJson;
+    const myCopyGen = ++copyOpGenRef.current;
+    if (copyResetTimerRef.current !== null) {
+      clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+    setCopyStatus("copying");
+    const res = await writeClipboardText(frozenSnapshot);
+    if (copyOpGenRef.current !== myCopyGen) return;
+    if (res.ok) {
+      setManualCopyText(null);
+      setCopyStatus("copied");
+      copyResetTimerRef.current = setTimeout(() => {
+        if (copyOpGenRef.current === myCopyGen) {
+          setCopyStatus("idle");
+        }
+      }, 3_000);
+    } else {
+      setCopyStatus("error");
+      setManualCopyText(frozenSnapshot);
+      setTimeout(() => {
+        if (copyOpGenRef.current === myCopyGen && manualCopyTextareaRef.current) {
+          manualCopyTextareaRef.current.focus();
+          manualCopyTextareaRef.current.select();
+        }
+      }, 0);
+    }
   };
 
   return (
@@ -1285,7 +1453,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         <div className="effects-body">
           <div className="effects-preview-col" data-testid="effects-preview-col">
             <div
-              className={`effects-preview-stage${compareOriginal && hasLiveCamera ? " is-compare" : ""}${eyedropperActive && !compareOriginal ? " is-eyedropper" : ""}`}
+              className={`effects-preview-stage${compareOriginal && hasLiveCamera ? " is-compare" : ""}${(eyedropperActive || selectingPrimarySubject) && !compareOriginal ? " is-eyedropper" : ""}`}
               data-testid="effects-preview-stage"
               onClick={!compareOriginal ? sampleColorFromRectEvent : undefined}
             >
@@ -1410,6 +1578,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                   <span>{t("effectsEyedropperRawHint")}</span>
                 </div>
               )}
+              {selectingPrimarySubject && !eyedropperActive && hasLiveCamera && (
+                <div className="effects-eyedropper-banner" data-testid="effects-primary-pick-banner">
+                  <UsersIcon size={14} />
+                  <span>{t("effectsReselectPrimaryHint")}</span>
+                </div>
+              )}
             </div>
 
             <div className="effects-preview-actions-row">
@@ -1495,11 +1669,87 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                 <ShieldCheckIcon size={14} />
                 <span>{t("effectsLocalProcessingNote")}</span>
               </div>
-              <details className="v08-diagnostics" data-testid="effects-diagnostics-panel">
-                <summary className="effects-hint-text">{t("effectsDiagnosticsLabel")}</summary>
-                <pre className="effects-hint-text effects-diagnostics-pre">
-                  {JSON.stringify(diagnosticsPayload, null, 2)}
-                </pre>
+              {!normalizedDraft.recognizeOtherPeople &&
+                previewTelemetry?.primarySubjectStatus === "lost" &&
+                hasLiveCamera && (
+                  <div className="effects-hint-text" data-testid="effects-primary-lost-hint">
+                    {t("effectsPrimarySubjectLostHint")}
+                  </div>
+                )}
+              <details
+                className="v08-diagnostics"
+                data-testid="effects-diagnostics-panel"
+                open={diagnosticsOpen}
+                onToggle={(e) => {
+                  const isNowOpen = e.currentTarget.open;
+                  setDiagnosticsOpen(isNowOpen);
+                  if (!isNowOpen) {
+                    copyOpGenRef.current += 1;
+                    if (copyResetTimerRef.current !== null) {
+                      clearTimeout(copyResetTimerRef.current);
+                      copyResetTimerRef.current = null;
+                    }
+                    setCopyStatus("idle");
+                    setManualCopyText(null);
+                  }
+                }}
+              >
+                <summary className="effects-hint-text" data-testid="effects-diagnostics-summary">
+                  {t("effectsDiagnosticsLabel")}
+                </summary>
+                {diagnosticsOpen && (
+                  <>
+                    <div className="effects-diagnostics-toolbar" data-testid="effects-diagnostics-toolbar">
+                      <span
+                        className={`effects-diagnostics-status${copyStatus === "error" ? " is-error" : ""}`}
+                        role="status"
+                        aria-live="polite"
+                        data-testid="effects-diagnostics-copy-status"
+                      >
+                        {copyStatus === "copied"
+                          ? t("effectsDiagnosticsCopied")
+                          : copyStatus === "error"
+                            ? t("effectsDiagnosticsCopyFailed")
+                            : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="small-btn"
+                        data-testid="effects-diagnostics-copy-btn"
+                        disabled={copyStatus === "copying"}
+                        onClick={(ev) => void handleCopyDiagnostics(ev)}
+                      >
+                        <CopyIcon size={12} />
+                        {copyStatus === "copying"
+                          ? t("effectsDiagnosticsCopying")
+                          : t("effectsDiagnosticsCopyBtn")}
+                      </button>
+                    </div>
+                    {manualCopyText !== null && (
+                      <div className="effects-diagnostics-manual-box" data-testid="effects-diagnostics-manual-box">
+                        <label className="effects-hint-text" htmlFor="effects-diagnostics-manual-textarea">
+                          {t("effectsDiagnosticsManualHint")}
+                        </label>
+                        <textarea
+                          id="effects-diagnostics-manual-textarea"
+                          ref={manualCopyTextareaRef}
+                          readOnly
+                          aria-label={t("effectsDiagnosticsManualLabel")}
+                          data-testid="effects-diagnostics-manual-textarea"
+                          className="effects-diagnostics-manual-textarea"
+                          value={manualCopyText}
+                          onFocus={(ev) => ev.currentTarget.select()}
+                        />
+                      </div>
+                    )}
+                    <pre
+                      className="effects-hint-text effects-diagnostics-pre"
+                      data-testid="effects-diagnostics-pre"
+                    >
+                      {formattedDiagnosticsJson}
+                    </pre>
+                  </>
+                )}
               </details>
             </div>
           </div>
@@ -1788,7 +2038,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                           title={label}
                           onClick={() => handleSelectBackground(bg.id)}
                         >
-                          <img src={bg.url} alt={label} className="effect-card-img" loading="lazy" />
+                          <img src={bg.thumbnailUrl ?? bg.url} alt={label} className="effect-card-img" loading="lazy" />
                           <span className="effect-card-label">{label}</span>
                           {selected && (
                             <span className="effect-card-check" aria-hidden="true">
@@ -1944,6 +2194,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                           {lowChromaMatch && (
                             <p className="effects-hint-text" data-testid="effects-solid-backdrop-low-match">
                               {t("effectsSolidBackdropLowMatchHint")}
+                            </p>
+                          )}
+                          {!normalizedDraft.recognizeOtherPeople && (
+                            <p className="effects-hint-text" data-testid="effects-chroma-primary-ai-note">
+                              {t("effectsRecognizeOthersChromaAiNote")}
                             </p>
                           )}
                           <p className="effects-hint-text">{t("effectsSolidBackdropSameColorNote")}</p>
@@ -2105,6 +2360,47 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         </button>
                       ))}
                     </div>
+                  </div>
+
+                  <div className="effects-subject-pick-row">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        data-testid="effects-recognize-others-checkbox"
+                        checked={normalizedDraft.recognizeOtherPeople}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          if (checked) setSelectingPrimarySubject(false);
+                          setDraft((prev) =>
+                            normalizeVideoEffectsSettings({
+                              ...prev,
+                              recognizeOtherPeople: checked,
+                            })
+                          );
+                        }}
+                      />
+                      <strong>{t("effectsRecognizeOthersLabel")}</strong>
+                    </label>
+                    <p className="effects-hint-text">{t("effectsRecognizeOthersDesc")}</p>
+                    {!normalizedDraft.recognizeOtherPeople && effectActive && (
+                      <div>
+                        <button
+                          type="button"
+                          className={`small-btn${selectingPrimarySubject ? " is-active-pill" : ""}`}
+                          data-testid="effects-reselect-primary-btn"
+                          disabled={!hasLiveCamera}
+                          onClick={() => {
+                            setEyedropperActive(false);
+                            setSelectingPrimarySubject((v) => !v);
+                          }}
+                        >
+                          <UsersIcon size={13} />
+                          {selectingPrimarySubject
+                            ? t("effectsReselectPrimaryCancel")
+                            : t("effectsReselectPrimaryBtn")}
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <label className="checkbox-row">

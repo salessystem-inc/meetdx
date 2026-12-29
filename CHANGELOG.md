@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.0 (2026-12-30)
+**v0.9.0 背景とエフェクト新機能 3 点（診断コピー・「他の人物も認識させる」既定 OFF・組み込み背景 4 種刷新）** — 展開中のみ表示される診断コピー機能、メイン人物だけを残して背景の他人物にもぼかし／背景置換を適用する人物選別・継続追跡、および高品質な組み込み背景 4 種（フル WebP＋軽量サムネイル）を追加しました。
+
+### 新機能・改善
+- **開発者向け診断の「コピーする」ボタン＆安全シリアライザ (`src-tauri/src/clipboard.rs`, `src/media/clipboard.ts`, `src/media/videoEffects/diagnosticsFormatter.ts`, `src/components/VideoEffectsModal.tsx`)**: 診断欄を展開したときだけ本文上部に「コピーする」を表示。クリック時点の全文スナップショットを許可リスト形式で整形（URL・トークン・個人パス・カスタム背景名/dataURL を除外）し、デスクトップ版では書込み専用ネイティブコマンド（Windows Win32 `CF_UNICODETEXT` / macOS `pbcopy` / Linux `wl-copy`・`xclip`・`xsel`）、Web 版では `navigator.clipboard.writeText` でコピー。書込み成功時のみ「コピーしました」を表示し、失敗時は固定内容の手動コピー用 `<textarea>` を提示。
+- **共通設定「他の人物も認識させる」（既定 OFF）＋メイン人物の継続追跡＆選び直し (`src/media/videoEffects/PrimarySubjectTracker.ts`, `src/media/videoEffects/primarySubjectCoordinator.ts`, `src/media/videoEffects/types.ts`, `src/media/videoEffects/EffectsSettingsStore.ts`, `src/media/videoEffects/VideoCompositor.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`, `src/App.tsx`, `src/components/VideoEffectsModal.tsx`)**: schema v3（`recognizeOtherPeople: false` 既定・v1/v2→v3 自動移行・v4+ 将来スキーマ保護）を導入。マルチシード空間＋色勾配による人物別分離と位置・速度・面積・上半身色ヒストグラムによる継続追跡を実装し、後方人物への自動乗換なし・横向き維持・退出時 `lost`（空マスク）・クリックによる「メインの人物を選び直す」・肌補正／自動フレーミング対象統一・単色背景 OFF 時の `chromaMask × primarySubjectMask` ハイブリッド合成・本番 `committed` とプレビュー `draft` の完全分離を実現。
+- **組み込み背景 4 種の高品質 WebP 差し替え＋軽量サムネイル (`public/backgrounds/`, `src/media/videoEffects/builtinBackgrounds.ts`, `src/components/VideoEffectsModal.tsx`)**: 「明るいオフィス」「モダンな会議室」「高級感のある応接室」「シンプルな書斎」を新規生成 WebP（`1672×941`・SHA-256 先頭 12 桁 `?v=` 付き）と軽量サムネイル（`480×270`）へ刷新。既存 ID・表示名キー・既定背景 ID（`builtin_biz_bright_office`）および他 8 背景を完全維持。
+
+### 回帰テスト追加（代表 1 OS 計 550 件 / 3 OS 延べ 656 件 / +7 件）
+- **Vitest 399 件（+5 件）**・**Tauri Rust 44 件（+2 件）**・**Playwright E2E 21 件（D01/P01/B02 検証追加）**。
+
 ## v0.8.27 (2026-12-29)
 **v0.8.27 背景とエフェクト P2 全 3 件（M826-01・M826-02・M826-03）解消** — v0.8.26 徹底レビューで特定された比較往復後の `<video>` カウンタ引き継ぎ誤拒否、未選択背景一覧更新による表示期限失効、および比較描画失敗（初回／成功後の片側失敗）の回復不足と左右画素不整合を修正しました。
 

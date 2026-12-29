@@ -3,10 +3,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { VideoEffectsModal } from "../../components/VideoEffectsModal";
 import { translate } from "../../i18n/messages";
+import { writeClipboardText } from "../clipboard";
 import { composeEffectiveCameraStream } from "../mediaComposer";
 import { applyAppearanceEnhancementRgba } from "./AppearanceEnhancer";
 import { AutoFramer, cropRgbaBilinear } from "./AutoFramer";
 import { applyMaskWeightedBoxBlur } from "./BackgroundBlur";
+import { BUILTIN_BACKGROUNDS, DEFAULT_VIRTUAL_BACKGROUND_ID, isLocalOnlyAssetUrl } from "./builtinBackgrounds";
+import { buildEffectsDiagnosticsSnapshot, serializeEffectsDiagnostics } from "./diagnosticsFormatter";
+import { PrimarySubjectCoordinator } from "./primarySubjectCoordinator";
+import { mapPreviewClickToRawPoint, PrimarySubjectTracker, selectPrimaryFaces } from "./PrimarySubjectTracker";
 import { refineConfidenceMaskToUint8 } from "./BackgroundSegmenter";
 import { sampleChromaColorFromPreviewRect } from "./ChromaKey";
 import { EffectsPerformanceManager } from "./EffectsPerformanceManager";
@@ -23,6 +28,8 @@ import {
   needsFaceTracker,
   needsLowLightEnhancement,
   needsPersonSegmenter,
+  needsPrimaryMask,
+  needsPrimarySelection,
   needsVideoProcessing,
 } from "./types";
 import { FaceTracker } from "./FaceTracker";
@@ -294,7 +301,8 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     };
     const migrated = parseVideoEffectsSettingsStrict(v1Payload);
     expect(migrated).not.toBeNull();
-    expect(migrated?.schemaVersion).toBe(2);
+    expect(migrated?.schemaVersion).toBe(3);
+    expect(migrated?.recognizeOtherPeople).toBe(false);
     expect(migrated?.effect).toBe("virtual_background");
     expect(migrated?.backgroundId).toBe("builtin_biz_bright_office");
     expect(migrated?.quality).toBe("high_quality");
@@ -1343,7 +1351,8 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     const parsedVirtual = parseVideoEffectsSettingsStrict(legacyVirtualChroma);
     expect(parsedVirtual!.detectionMode).toBe("chroma_key");
     expect(isSolidBackdropChromaActive(parsedVirtual!)).toBe(true);
-    expect(needsPersonSegmenter(parsedVirtual!)).toBe(false);
+    expect(needsPersonSegmenter(parsedVirtual!)).toBe(true); // v0.9.0 hybrid primary AI when recognizeOtherPeople=false
+    expect(needsPersonSegmenter({ ...parsedVirtual!, recognizeOtherPeople: true })).toBe(false);
     const switchedBg = normalizeVideoEffectsSettings({
       ...parsedVirtual!,
       backgroundId: "builtin_biz_bright_office",
@@ -1432,6 +1441,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
           effect: "virtual_background",
           backgroundId: "builtin_biz_bright_office",
           detectionMode: "chroma_key",
+          recognizeOtherPeople: true,
         },
       })
     );
@@ -2695,5 +2705,442 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
     }
+  });
+  it("v0.9.0 [D03, D04, D06..D09]: writeClipboardText handles Tauri native, Web secure context, and strict failure without faking success; serializeEffectsDiagnostics redacts secrets/paths/custom dataUrls and separates preview vs applied", async () => {
+    // 1. Tauri native write succeeds cleanly
+    const nativeCalls: Array<{ cmd: string; text: string }> = [];
+    const resTauri = await writeClipboardText('{"hello":"日本語"}', {
+      isTauri: () => true,
+      invokeNative: async (cmd, args) => {
+        nativeCalls.push({ cmd, text: args.text });
+      },
+      isSecureContext: () => false,
+      webWriteText: null,
+    });
+    expect(resTauri).toEqual({ ok: true, method: "tauri_native" });
+    expect(nativeCalls).toEqual([{ cmd: "clipboard_write_text", text: '{"hello":"日本語"}' }]);
+
+    // 2. Web HTTPS secure context write succeeds
+    let writtenWeb = "";
+    const resWeb = await writeClipboardText("diag-payload", {
+      isTauri: () => false,
+      isSecureContext: () => true,
+      webWriteText: async (txt) => {
+        writtenWeb = txt;
+      },
+    });
+    expect(resWeb).toEqual({ ok: true, method: "web_clipboard" });
+    expect(writtenWeb).toBe("diag-payload");
+
+    // 3. Web permission rejection MUST return ok=false (never fake success!)
+    const resDenied = await writeClipboardText("diag-payload", {
+      isTauri: () => false,
+      isSecureContext: () => true,
+      webWriteText: async () => {
+        throw new Error("NotAllowedError");
+      },
+    });
+    expect(resDenied.ok).toBe(false);
+    expect(resDenied.method).toBe("none");
+    expect(resDenied.error).toContain("NotAllowedError");
+
+    // 4. Non-secure context / missing API returns ok=false cleanly
+    const resInsecure = await writeClipboardText("diag-payload", {
+      isTauri: () => false,
+      isSecureContext: () => false,
+      webWriteText: null,
+    });
+    expect(resInsecure.ok).toBe(false);
+
+    // 5. Diagnostics allowlist & redaction (D06 / D07)
+    const jsonStr = serializeEffectsDiagnostics({
+      environment: { appVersion: "0.9.0", runtime: "desktop", os: "windows" },
+      selectedSettings: {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "custom_secret_bg_99",
+      },
+      previewRenderStatus: "failed",
+      compareMode: false,
+      activeRequestSeq: 7,
+      appliedMatchesSelection: false,
+      customBackgroundsStatus: "ready",
+      previewTelemetry: {
+        phase: "failed_closed",
+        detectionMode: "ai",
+        effect: "virtual_background",
+        effectiveFps: 0,
+        avgInferenceMs: 12,
+        avgCompositeMs: 4,
+        maskWidth: 192,
+        maskHeight: 108,
+        frameSkip: 1,
+        droppedFrames: 0,
+        degradedReason: "token=supersecret https://private.example.com/room?k=1 C:\\Users\\Tomoya\\secret.png",
+        lastFaceError: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+        primarySubjectStatus: "lost",
+        observedSubjectCount: 2,
+        retainedSubjectCount: 0,
+        backend: "canvas2d",
+      },
+      appliedTelemetry: {
+        phase: "active",
+        detectionMode: "ai",
+        effect: "blur",
+        effectiveFps: 30,
+        avgInferenceMs: 5,
+        avgCompositeMs: 3,
+        maskWidth: 192,
+        maskHeight: 108,
+        frameSkip: 1,
+        droppedFrames: 0,
+        backend: "canvas2d",
+      },
+      renderedFrame: null,
+      selectionRevision: 3,
+    });
+    const parsed = JSON.parse(jsonStr) as Record<string, any>;
+    expect(parsed.environment).toEqual({ appVersion: "0.9.0", runtime: "desktop", os: "windows" });
+    expect(parsed.runtime.source).toBe("preview");
+    expect(parsed.runtime.effectiveFps).toBe(0); // Never mixed with appliedTelemetry's 30!
+    expect(parsed.selectedSettings.background).toEqual({
+      kind: "custom",
+      builtinId: null,
+      hasSelected: true,
+    });
+    expect(jsonStr).not.toContain("custom_secret_bg_99");
+    expect(jsonStr).not.toContain("supersecret");
+    expect(jsonStr).not.toContain("private.example.com");
+    expect(jsonStr).not.toContain("C:\\Users\\Tomoya");
+    expect(jsonStr).not.toContain("iVBORw0KGgo");
+    expect(parsed.subjectSelection.mode).toBe("primary");
+    expect(parsed.subjectSelection.status).toBe("lost");
+    expect(parsed.subjectSelection.observedSubjectCount).toBe(2);
+    expect(parsed.subjectSelection.retainedSubjectCount).toBe(0);
+
+    // Unobserved counts remain null (never falsely reported as 0!)
+    const snapNone = buildEffectsDiagnosticsSnapshot({
+      environment: { appVersion: "0.9.0", runtime: "web", os: "web" },
+      selectedSettings: createDefaultVideoEffectsSettings(),
+      previewRenderStatus: "no_camera",
+      compareMode: false,
+      activeRequestSeq: 0,
+      appliedMatchesSelection: false,
+      customBackgroundsStatus: "ready",
+      previewTelemetry: null,
+      appliedTelemetry: null,
+      renderedFrame: null,
+      selectionRevision: 0,
+    }) as Record<string, any>;
+    expect(snapNone.subjectSelection.observedSubjectCount).toBeNull();
+    expect(snapNone.subjectSelection.retainedSubjectCount).toBeNull();
+  });
+
+  it("v0.9.0 [P01]: schema v3 defaults recognizeOtherPeople=false, migrates v1/v2 cleanly, rejects string 'false', preserves future v4+, and updates visual revision key & predicates", () => {
+    const def = createDefaultVideoEffectsSettings();
+    expect(def.schemaVersion).toBe(3);
+    expect(def.recognizeOtherPeople).toBe(false);
+    expect(needsPrimarySelection(def)).toBe(false);
+    expect(needsPrimaryMask(def)).toBe(false);
+
+    // v2 payload without recognizeOtherPeople migrates cleanly to v3 with recognizeOtherPeople=false
+    const v2Payload = {
+      ...def,
+      schemaVersion: 2,
+      effect: "blur" as const,
+      blurIntensity: 77,
+    };
+    delete (v2Payload as Record<string, unknown>).recognizeOtherPeople;
+    const migratedV2 = parseVideoEffectsSettingsStrict(v2Payload);
+    expect(migratedV2).not.toBeNull();
+    expect(migratedV2!.schemaVersion).toBe(3);
+    expect(migratedV2!.recognizeOtherPeople).toBe(false);
+    expect(migratedV2!.blurIntensity).toBe(77);
+
+    // v3 rejects string "false" (never coerces truthy!) and rejects missing recognizeOtherPeople
+    expect(
+      parseVideoEffectsSettingsStrict({ ...def, schemaVersion: 3, recognizeOtherPeople: "false" })
+    ).toBeNull();
+    const missingFieldV3: Record<string, unknown> = { ...def, schemaVersion: 3 };
+    delete missingFieldV3.recognizeOtherPeople;
+    expect(parseVideoEffectsSettingsStrict(missingFieldV3)).toBeNull();
+
+    // v4+ future schema is strictly preserved without overwriting
+    const futureV4 = loadVideoEffectsSettings({ schemaVersion: 4, effect: "blur", newV4Flag: 123 });
+    expect(futureV4.futureVersionDetected).toBe(true);
+    expect(futureV4.rawPayload).toEqual({ schemaVersion: 4, effect: "blur", newV4Flag: 123 });
+
+    // Visual key & predicates distinguish recognizeOtherPeople OFF vs ON
+    const blurOff = { ...def, effect: "blur" as const, recognizeOtherPeople: false };
+    const blurOn = { ...def, effect: "blur" as const, recognizeOtherPeople: true };
+    expect(computeVisualSettingsRevisionKey(blurOff)).not.toBe(computeVisualSettingsRevisionKey(blurOn));
+    expect(needsPrimaryMask(blurOff)).toBe(true);
+    expect(needsPrimaryMask(blurOn)).toBe(false);
+    expect(needsPrimarySelection({ ...def, appearance: { enabled: true, strength: 40 }, recognizeOtherPeople: false })).toBe(true);
+    expect(needsPrimaryMask({ ...def, appearance: { enabled: true, strength: 40 }, recognizeOtherPeople: false })).toBe(false);
+  });
+
+  it("v0.9.0 [P02..P09, P13]: PrimarySubjectTracker keeps ONLY primary person A (even when touching/approached/turned away), goes lost with empty mask on A exit (NEVER hijacks B), supports explicit click reselection, and aligns face targets", () => {
+    const w = 120;
+    const h = 80;
+    const paintScene = (
+      people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 200; rgba[i * 4 + 1] = 200; rgba[i * 4 + 2] = 200; rgba[i * 4 + 3] = 255;
+      }
+      for (const p of people) {
+        for (let y = p.y0; y < p.y1; y += 1) {
+          for (let x = p.x0; x < p.x1; x += 1) {
+            const idx = y * w + x;
+            mask[idx] = 255;
+            rgba[idx * 4] = p.rgb[0];
+            rgba[idx * 4 + 1] = p.rgb[1];
+            rgba[idx * 4 + 2] = p.rgb[2];
+          }
+        }
+      }
+      return { mask, rgba };
+    };
+
+    const makeFace = (cx: number, cy: number, fw = 0.12, fh = 0.2) => ({
+      bbox: { x: cx - fw / 2, y: cy - fh / 2, width: fw, height: fh },
+      center: { x: cx, y: cy },
+      confidence: 0.9,
+    });
+
+    const tracker = new PrimarySubjectTracker();
+
+    // P02: Person A (center-left, blue shirt) + separated background Person B (right, red shirt)
+    const s1 = paintScene([
+      { x0: 36, x1: 66, y0: 14, y1: 78, rgb: [30, 70, 210] }, // A
+      { x0: 88, x1: 112, y0: 22, y1: 78, rgb: [215, 40, 40] }, // B
+    ]);
+    const faceA = makeFace(51 / w, 24 / h);
+    const faceB = makeFace(100 / w, 30 / h);
+    const r1 = tracker.processFrame({
+      semanticMask: s1.mask, maskWidth: w, maskHeight: h,
+      rgba: s1.rgba, rgbaWidth: w, rgbaHeight: h,
+      faces: [faceA, faceB], nowMs: 1_000,
+    });
+    expect(r1.status).toBe("tracking");
+    expect(r1.observedSubjectCount).toBe(2);
+    expect(r1.retainedSubjectCount).toBe(1);
+    expect(r1.primaryMask[45 * w + 50]).toBe(255); // A retained
+    expect(r1.primaryMask[45 * w + 100]).toBe(0);  // B masked out!
+    // P13: Face filter returns ONLY A's face
+    const f1 = selectPrimaryFaces({
+      faces: [faceA, faceB],
+      recognizeOtherPeople: false,
+      primaryFaceIndices: r1.primaryFaceIndices,
+      primaryStatus: r1.status,
+    });
+    expect(f1).toEqual([faceA]);
+
+    // P03 & P05: Person B moves closer/larger and TOUCHES Person A (single merged connected component!)
+    const sTouch = paintScene([
+      { x0: 34, x1: 64, y0: 14, y1: 78, rgb: [30, 70, 210] }, // A stays left
+      { x0: 64, x1: 106, y0: 10, y1: 78, rgb: [215, 40, 40] }, // B touches A at x=64 & is LARGER!
+    ]);
+    const faceBTouch = makeFace(85 / w, 22 / h, 0.16, 0.24);
+    const rTouch = tracker.processFrame({
+      semanticMask: sTouch.mask, maskWidth: w, maskHeight: h,
+      rgba: sTouch.rgba, rgbaWidth: w, rgbaHeight: h,
+      faces: [faceA, faceBTouch], nowMs: 1_100,
+    });
+    expect(rTouch.status).toBe("tracking");
+    expect(rTouch.observedSubjectCount).toBe(2);
+    expect(rTouch.primaryMask[45 * w + 48]).toBe(255); // A STILL retained!
+    expect(rTouch.primaryMask[45 * w + 92]).toBe(0);   // Touching larger B STILL excluded!
+
+    // P06: Person A turns away (0 faces detected for A, only B's face visible) -> body tracking holds A!
+    const rTurn = tracker.processFrame({
+      semanticMask: s1.mask, maskWidth: w, maskHeight: h,
+      rgba: s1.rgba, rgbaWidth: w, rgbaHeight: h,
+      faces: [faceB], nowMs: 1_200,
+    });
+    expect(rTurn.status).toBe("tracking");
+    expect(rTurn.primaryMask[45 * w + 50]).toBe(255);
+    expect(rTurn.primaryMask[45 * w + 100]).toBe(0);
+    // Face filter returns [] so skin smoothing/auto-framing NEVER jump onto background B!
+    expect(
+      selectPrimaryFaces({
+        faces: [faceB],
+        recognizeOtherPeople: false,
+        primaryFaceIndices: rTurn.primaryFaceIndices,
+        primaryStatus: rTurn.status,
+      })
+    ).toEqual([]);
+
+    // P07: Person A leaves completely, only Person B remains -> status MUST become "lost" with EMPTY mask!
+    const sOnlyB = paintScene([{ x0: 88, x1: 112, y0: 22, y1: 78, rgb: [215, 40, 40] }]);
+    const rLost = tracker.processFrame({
+      semanticMask: sOnlyB.mask, maskWidth: w, maskHeight: h,
+      rgba: sOnlyB.rgba, rgbaWidth: w, rgbaHeight: h,
+      faces: [faceB], nowMs: 1_400,
+    });
+    expect(rLost.status).toBe("lost");
+    expect(rLost.retainedSubjectCount).toBe(0);
+    expect(rLost.primaryMask.every((v) => v === 0)).toBe(true); // Zero leak of B or stale A hole!
+
+    // P09: Explicit click on Person B in mirrored preview switches target to B!
+    const rawClickB = mapPreviewClickToRawPoint({
+      clickNormX: 1 - 100 / w, // Mirrored X
+      clickNormY: 45 / h,
+      containerWidth: 160,
+      containerHeight: 90,
+      frameWidth: w,
+      frameHeight: h,
+      mirrored: true,
+      objectFit: "cover",
+    });
+    expect(rawClickB).not.toBeNull();
+    tracker.applySelectionIntent({
+      mode: "explicit_point",
+      cameraSourceEpoch: 1,
+      selectionRevision: 2,
+      rawPoint: rawClickB,
+      issuedAtMs: 1_500,
+    });
+    const rPickedB = tracker.processFrame({
+      semanticMask: s1.mask, maskWidth: w, maskHeight: h,
+      rgba: s1.rgba, rgbaWidth: w, rgbaHeight: h,
+      faces: [faceA, faceB], nowMs: 1_550,
+    });
+    expect(rPickedB.status).toBe("tracking");
+    expect(rPickedB.primaryMask[45 * w + 100]).toBe(255); // B now retained!
+    expect(rPickedB.primaryMask[45 * w + 50]).toBe(0);    // A now excluded!
+  });
+
+  it("v0.9.0 [P15, P20]: hybrid chroma_key x primarySubjectMask keeps pure chromaKeyMatchedRatio, and PrimarySubjectCoordinator isolates preview draft from committed production until Apply", () => {
+    // 1. P15: Hybrid chroma_key + recognizeOtherPeople=false
+    const w = 16;
+    const h = 16;
+    const fg = new Uint8ClampedArray(w * h * 4);
+    const bg = new Uint8ClampedArray(w * h * 4);
+    const primaryMask = new Uint8ClampedArray(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = y * w + x;
+        // Left half: green backdrop (#00b140); Top-right: person A (#d28c64, primary=255); Bottom-right: intruder B (#3250c8, primary=0)
+        if (x < 8) {
+          fg[i * 4] = 0; fg[i * 4 + 1] = 177; fg[i * 4 + 2] = 64; fg[i * 4 + 3] = 255;
+        } else if (y < 8) {
+          fg[i * 4] = 210; fg[i * 4 + 1] = 140; fg[i * 4 + 2] = 100; fg[i * 4 + 3] = 255;
+          primaryMask[i] = 255;
+        } else {
+          fg[i * 4] = 50; fg[i * 4 + 1] = 80; fg[i * 4 + 2] = 200; fg[i * 4 + 3] = 255;
+          primaryMask[i] = 0;
+        }
+        bg[i * 4] = 230; bg[i * 4 + 1] = 24; bg[i * 4 + 2] = 204; bg[i * 4 + 3] = 255;
+      }
+    }
+    const hybridMetrics: { chromaKeyMatchedRatio?: number } = {};
+    const outHybrid = compositeVideoFrameRgba({
+      foregroundRgba: fg,
+      width: w,
+      height: h,
+      settings: {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "builtin_biz_bright_office",
+        detectionMode: "chroma_key",
+        recognizeOtherPeople: false,
+      },
+      primarySubjectMask: primaryMask,
+      primarySubjectMaskWidth: w,
+      primarySubjectMaskHeight: h,
+      backgroundRgba: bg,
+      metricsOut: hybridMetrics,
+    });
+    // Left half green -> replaced (magenta); Top-right A -> kept; Bottom-right intruder B -> replaced (magenta)!
+    expect(outHybrid[(2 * w + 2) * 4]).toBe(230);
+    expect(outHybrid[(2 * w + 12) * 4]).toBe(210);
+    expect(outHybrid[(12 * w + 12) * 4]).toBe(230);
+    // Pure chromaKeyMatchedRatio stays ~0.5 (ONLY the green left half, NOT inflated to 0.75 by primaryMask!)
+    expect(hybridMetrics.chromaKeyMatchedRatio).toBeCloseTo(0.5, 1);
+
+    // 2. P20: PrimarySubjectCoordinator draft/committed isolation, Cancel preservation, Apply commit & epoch staleness
+    const coord = new PrimarySubjectCoordinator();
+    coord.syncCameraSource("stream-1:track-a");
+    const committedBefore = coord.committedIntent;
+
+    coord.beginPreviewDraft();
+    expect(coord.hasExplicitDraftChange).toBe(false);
+    // Updating live observed anchor does NOT mark explicit draft change (3.6 item 6!)
+    coord.updateDraftObservedAnchor({ cx: 0.4, cy: 0.5, width: 0.2, height: 0.6 });
+    expect(coord.hasExplicitDraftChange).toBe(false);
+
+    // User picks person B in preview -> draft changes, committed production stays untouched!
+    coord.selectDraftExplicitPoint({ x: 0.8, y: 0.5 });
+    expect(coord.hasExplicitDraftChange).toBe(true);
+    expect(coord.committedIntent.selectionRevision).toBe(committedBefore.selectionRevision);
+
+    // Cancel discards draft cleanly
+    coord.cancelPreviewDraft();
+    expect(coord.hasExplicitDraftChange).toBe(false);
+    expect(coord.committedIntent.selectionRevision).toBe(committedBefore.selectionRevision);
+
+    // Reopen, pick B, create snapshot, and Apply -> commits cleanly
+    coord.beginPreviewDraft();
+    const pickedB = coord.selectDraftExplicitPoint({ x: 0.82, y: 0.48 });
+    const snap = coord.createApplySnapshot();
+    expect(coord.commitApplySnapshot(snap)).toBe(true);
+    expect(coord.committedIntent.selectionRevision).toBe(pickedB.selectionRevision);
+
+    // Camera switch invalidates stale snapshot from old cameraSourceEpoch
+    coord.beginPreviewDraft();
+    coord.selectDraftExplicitPoint({ x: 0.25, y: 0.5 });
+    const staleSnap = coord.createApplySnapshot();
+    coord.syncCameraSource("stream-2:track-b");
+    expect(coord.commitApplySnapshot(staleSnap)).toBe(false);
+  });
+
+  it("v0.9.0 [B01..B06, D01]: updated 4 builtin backgrounds preserve IDs/default/local URLs with hash revision & thumbnails, and VideoEffectsModal renders recognizeOtherPeople unchecked by default and hides Copy button while diagnostics are collapsed", () => {
+    expect(DEFAULT_VIRTUAL_BACKGROUND_ID).toBe("builtin_biz_bright_office");
+    expect(BUILTIN_BACKGROUNDS).toHaveLength(12);
+    const updated4 = BUILTIN_BACKGROUNDS.filter((b) =>
+      [
+        "builtin_biz_bright_office",
+        "builtin_biz_modern_meeting",
+        "builtin_biz_executive_lounge",
+        "builtin_biz_simple_study",
+      ].includes(b.id)
+    );
+    expect(updated4).toHaveLength(4);
+    for (const bg of updated4) {
+      expect(isLocalOnlyAssetUrl(bg.url)).toBe(true);
+      expect(bg.url).toMatch(/^\.\/backgrounds\/biz_[a-z_]+\.webp\?v=[0-9a-f]{12}$/);
+      expect(bg.thumbnailUrl).toMatch(/^\.\/backgrounds\/thumbnails\/biz_[a-z_]+\.webp\?v=[0-9a-f]{12}$/);
+      expect(bg.url).not.toBe(bg.thumbnailUrl);
+    }
+
+    const html = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        rawCameraStream: null,
+        cameraOff: true,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+        customBackgrounds: [],
+        initialTab: "video",
+        t: (key, params) => translate("ja", key, params),
+        onClose: () => {},
+        onApply: () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    // D01: Diagnostics collapsed by default -> Copy button MUST NOT be in DOM!
+    expect(html).toContain('data-testid="effects-diagnostics-panel"');
+    expect(html).not.toContain('data-testid="effects-diagnostics-copy-btn"');
+    // P01: "他の人物も認識させる" checkbox present & unchecked by default
+    expect(html).toContain('data-testid="effects-recognize-others-checkbox"');
+    expect(html).not.toContain('data-testid="effects-recognize-others-checkbox" checked=""');
+    // B02: Thumbnail URL used in gallery card (not full 1672x941 image)
+    expect(html).toContain("./backgrounds/thumbnails/biz_bright_office.webp?v=3257a9f11db9");
   });
 });

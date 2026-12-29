@@ -7,6 +7,7 @@ export type LowLightMode = "off" | "auto" | "manual";
 export type AppearanceRuntimeStatus = "off" | "initializing" | "no_face" | "active" | "failed";
 export type CustomBackgroundsLoadStatus = "loading" | "ready" | "failed";
 export type PreviewRenderStatus = "no_camera" | "off" | "preparing" | "applied" | "failed";
+export type SubjectTrackingStatus = "off" | "acquiring" | "tracking" | "lost" | "unsupported";
 
 export interface ChromaKeySettings {
   colorPreset: ChromaKeyColorPreset;
@@ -37,7 +38,7 @@ export interface AutoFramingSettings {
 }
 
 export interface VideoEffectsSettings {
-  schemaVersion: 1 | 2;
+  schemaVersion: 1 | 2 | 3;
   effect: VideoEffectKind;
   blurPreset: BlurPreset;
   blurIntensity: number;
@@ -46,6 +47,7 @@ export interface VideoEffectsSettings {
   chromaKey: ChromaKeySettings;
   quality: ProcessingQualityMode;
   rememberSettings: boolean;
+  recognizeOtherPeople: boolean;
   appearance: AppearanceEnhancementSettings;
   lowLight: LowLightEnhancementSettings;
   autoFraming: AutoFramingSettings;
@@ -58,6 +60,7 @@ export interface BuiltinBackgroundItem {
   category: BuiltinBackgroundCategory;
   labelKey: string;
   url: string;
+  thumbnailUrl?: string;
   builtin: true;
 }
 
@@ -155,6 +158,13 @@ export interface VideoEffectsTelemetry {
   firstRenderedFrameAtMs?: number;
   lastRenderedFrameAtMs?: number;
   chromaKeyMatchedRatio?: number;
+  primarySubjectStatus?: SubjectTrackingStatus;
+  observedSubjectCount?: number | null;
+  retainedSubjectCount?: number | null;
+  primarySubjectBackend?: string | null;
+  primarySubjectMs?: number | null;
+  primarySubjectErrorCode?: string | null;
+  selectionRevision?: number;
   backend: "canvas2d" | "webgl2" | "software";
   stageTimings?: StageTimingBreakdown;
 }
@@ -175,6 +185,8 @@ export interface RenderedFrameInfo {
   paintedToCompareCanvases?: boolean;
   compareCanvasesAttached?: boolean;
   compareDrawError?: string | null;
+  selectionRevision?: number;
+  primarySubjectStatus?: SubjectTrackingStatus;
 }
 
 export interface CompareDisplayFailureInfo {
@@ -250,7 +262,7 @@ export function createDefaultAutoFramingSettings(): AutoFramingSettings {
 
 export function createDefaultVideoEffectsSettings(): VideoEffectsSettings {
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     effect: "none",
     blurPreset: "standard",
     blurIntensity: BLUR_PRESET_INTENSITY.standard,
@@ -259,6 +271,7 @@ export function createDefaultVideoEffectsSettings(): VideoEffectsSettings {
     chromaKey: createDefaultChromaKeySettings(),
     quality: "auto",
     rememberSettings: true,
+    recognizeOtherPeople: false,
     appearance: createDefaultAppearanceSettings(),
     lowLight: createDefaultLowLightSettings(),
     autoFraming: createDefaultAutoFramingSettings(),
@@ -288,6 +301,8 @@ export function normalizeVideoEffectsSettings(
   settings: VideoEffectsSettings
 ): VideoEffectsSettings {
   const cloned = cloneVideoEffectsSettings(settings);
+  cloned.schemaVersion = 3;
+  cloned.recognizeOtherPeople = cloned.recognizeOtherPeople === true;
   if (cloned.effect !== "virtual_background") {
     cloned.detectionMode = "ai";
   }
@@ -314,6 +329,7 @@ export function computeVisualSettingsRevisionKey(settings: VideoEffectsSettings)
     s.chromaKey.edgeSoftness,
     s.chromaKey.spillRemoval,
     s.quality,
+    s.recognizeOtherPeople ? "1" : "0",
     s.appearance.enabled ? "1" : "0",
     s.appearance.strength,
     s.lowLight.mode,
@@ -323,9 +339,25 @@ export function computeVisualSettingsRevisionKey(settings: VideoEffectsSettings)
   ].join("|");
 }
 
+export function needsPrimarySelection(settings: VideoEffectsSettings): boolean {
+  if (settings.recognizeOtherPeople) return false;
+  return (
+    needsBackgroundPrivacy(settings) ||
+    needsAppearanceEnhancement(settings) ||
+    needsAutoFraming(settings)
+  );
+}
+
+export function needsPrimaryMask(settings: VideoEffectsSettings): boolean {
+  return !settings.recognizeOtherPeople && needsBackgroundPrivacy(settings);
+}
+
 export function needsPersonSegmenter(settings: VideoEffectsSettings): boolean {
   if (settings.effect === "blur") return true;
-  return settings.effect === "virtual_background" && settings.detectionMode === "ai";
+  if (settings.effect === "virtual_background") {
+    return settings.detectionMode === "ai" || !settings.recognizeOtherPeople;
+  }
+  return false;
 }
 
 export function needsAppearanceEnhancement(settings: VideoEffectsSettings): boolean {
@@ -368,6 +400,7 @@ export function areVideoEffectsSettingsEqual(a: VideoEffectsSettings, b: VideoEf
     a.detectionMode === b.detectionMode &&
     a.quality === b.quality &&
     a.rememberSettings === b.rememberSettings &&
+    a.recognizeOtherPeople === b.recognizeOtherPeople &&
     a.chromaKey.colorPreset === b.chromaKey.colorPreset &&
     a.chromaKey.customColor === b.chromaKey.customColor &&
     a.chromaKey.tolerance === b.chromaKey.tolerance &&
