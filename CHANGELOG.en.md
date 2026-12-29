@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.8.20 (2026-12-29)
+**v0.8.20 Backgrounds & Effects Overhaul (6-Item UX + Pipeline Fixes F01–F07)** — Removed global AI/Chroma Key detection selector in favor of automatic AI segmentation with solid-backdrop Chroma Key integrated into Virtual Background (`normalizeVideoEffectsSettings()` + legacy migration), moved blur intensity directly beneath blur presets, locked the live preview column with independent settings scrolling, implemented frame-locked 2-pane Before/After comparison (fixing F05 reset leak), aligned eyedropper coordinates to `object-fit: cover` on raw video, added `requestId`-tracked `onFrameRendered` preview states + custom background `loading`/`ready`/`failed` status, and added 4 Vitest regression suites + updated Playwright E2E (532 representative-OS / 630 all-3-OS tests total).
+
 ## v0.8.19 (2026-12-29)
 - **Fix microtask unwrap order in `M817-01a` late-lobby cleanup test and unify `invokeOpenStreamBounded()` track protection (`src/media/callMediaController.test.ts`, `src/media/callMediaController.ts`)**: Returned a direct Promise from the mock `openStream` and flushed the microtask queue before asserting `camLobbyLate.readyState === "ended"`, and switched late-resolution cleanup in `invokeOpenStreamBounded()` to `stopUnprotectedTracks()`.
 

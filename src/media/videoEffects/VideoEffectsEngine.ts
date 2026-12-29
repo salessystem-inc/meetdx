@@ -7,10 +7,11 @@ import { FaceTracker, type FaceTrackerBackend, type TrackedFaceRegion } from "./
 import { LowLightEnhancer } from "./LowLightEnhancer";
 import {
   areVideoEffectsSettingsEqual,
-  cloneVideoEffectsSettings,
   createDefaultVideoEffectsSettings,
   FULL_FRAME_CROP,
   isEffectActive,
+  isSolidBackdropChromaActive,
+  normalizeVideoEffectsSettings,
   needsAppearanceEnhancement,
   needsAutoFraming,
   needsBackgroundPrivacy,
@@ -24,6 +25,7 @@ import {
   type VideoEffectPostProcessor,
   type VideoEffectsEnginePhase,
   type VideoEffectsErrorCode,
+  type RenderedFrameInfo,
   type VideoEffectsFailureInfo,
   type VideoEffectsSettings,
   type VideoEffectsTelemetry,
@@ -292,6 +294,7 @@ export interface VideoEffectsEngineCallbacks {
   onPhaseChange?: (phase: VideoEffectsEnginePhase) => void;
   onFailure?: (failure: VideoEffectsFailureInfo) => void;
   onTelemetry?: (telemetry: VideoEffectsTelemetry) => void;
+  onFrameRendered?: (info: RenderedFrameInfo) => void;
   onOptionalStageDegraded?: (info: { stage: "appearance" | "face_tracker" | "low_light" | "auto_framing"; reason: string }) => void;
 }
 
@@ -367,9 +370,17 @@ export class VideoEffectsEngine {
   private lastCaptureToPublishMs = 0;
   private activeCrop: CropRectNormalized = { ...FULL_FRAME_CROP };
   private lastRawRgba: Uint8ClampedArray | null = null;
+  private lastCompositedRgba: Uint8ClampedArray | null = null;
   private lastRawW = 0;
   private lastRawH = 0;
   private lastSourceTrackId = "";
+  private currentRequestId = 0;
+  private firstRenderedFrameAtMs = 0;
+  private lastRenderedFrameAtMs = 0;
+  private lastChromaKeyMatchedRatio: number | undefined = undefined;
+  private compareBeforeCanvas: HTMLCanvasElement | null = null;
+  private compareAfterCanvas: HTMLCanvasElement | null = null;
+  private eyedropperRawCanvas: HTMLCanvasElement | null = null;
 
   private frameCounter = 0;
   private processingInFlight = false;
@@ -504,6 +515,60 @@ export class VideoEffectsEngine {
   /**
    * V-04 (v0.8.0): Inverse-mapped eyedropper handling container aspect/letterbox, mirror flip, and active auto-framing crop!
    */
+  private paintLatestCompareAndEyedropperCanvases(): void {
+    if (typeof ImageData === "undefined" || this.lastRawW <= 0 || this.lastRawH <= 0) return;
+    const w = this.lastRawW;
+    const h = this.lastRawH;
+    if (this.lastRawRgba && (this.compareBeforeCanvas || this.eyedropperRawCanvas)) {
+      const rawImg = new ImageData(new Uint8ClampedArray(this.lastRawRgba), w, h);
+      if (this.compareBeforeCanvas) {
+        if (this.compareBeforeCanvas.width !== w || this.compareBeforeCanvas.height !== h) {
+          this.compareBeforeCanvas.width = w;
+          this.compareBeforeCanvas.height = h;
+        }
+        this.compareBeforeCanvas.getContext("2d")?.putImageData(rawImg, 0, 0);
+      }
+      if (this.eyedropperRawCanvas) {
+        if (this.eyedropperRawCanvas.width !== w || this.eyedropperRawCanvas.height !== h) {
+          this.eyedropperRawCanvas.width = w;
+          this.eyedropperRawCanvas.height = h;
+        }
+        this.eyedropperRawCanvas.getContext("2d")?.putImageData(rawImg, 0, 0);
+      }
+    }
+    if (this.lastCompositedRgba && this.compareAfterCanvas) {
+      if (this.compareAfterCanvas.width !== w || this.compareAfterCanvas.height !== h) {
+        this.compareAfterCanvas.width = w;
+        this.compareAfterCanvas.height = h;
+      }
+      this.compareAfterCanvas
+        .getContext("2d")
+        ?.putImageData(new ImageData(new Uint8ClampedArray(this.lastCompositedRgba), w, h), 0, 0);
+    }
+  }
+
+  public setCompareCanvases(
+    beforeCanvas: HTMLCanvasElement | null,
+    afterCanvas: HTMLCanvasElement | null
+  ): void {
+    this.compareBeforeCanvas = beforeCanvas;
+    this.compareAfterCanvas = afterCanvas;
+    if (beforeCanvas || afterCanvas) {
+      this.paintLatestCompareAndEyedropperCanvases();
+    }
+  }
+
+  public setEyedropperRawCanvas(canvas: HTMLCanvasElement | null): void {
+    this.eyedropperRawCanvas = canvas;
+    if (canvas) {
+      this.paintLatestCompareAndEyedropperCanvases();
+    }
+  }
+
+  public get hasRawSampleFrame(): boolean {
+    return Boolean(this.lastRawRgba && this.lastRawW > 0 && this.lastRawH > 0);
+  }
+
   public sampleColorAtPreviewRect(params: {
     clickNormX: number;
     clickNormY: number;
@@ -511,6 +576,7 @@ export class VideoEffectsEngine {
     containerHeight: number;
     mirrored?: boolean;
     objectFit?: "contain" | "cover";
+    useUncroppedRaw?: boolean;
   }): string | null {
     if (!this.lastRawRgba || this.lastRawW <= 0 || this.lastRawH <= 0) {
       return null;
@@ -524,22 +590,26 @@ export class VideoEffectsEngine {
       containerWidth: params.containerWidth,
       containerHeight: params.containerHeight,
       mirrored: params.mirrored ?? true,
-      crop: this.activeCrop,
-      objectFit: params.objectFit ?? "contain",
+      crop: params.useUncroppedRaw ? FULL_FRAME_CROP : this.activeCrop,
+      objectFit: params.objectFit ?? "cover",
     });
   }
 
   public async configure(
     rawStream: MediaStream | null,
     nextSettings: VideoEffectsSettings,
-    customBackgrounds?: ReadonlyArray<CustomBackgroundItem>
+    customBackgrounds?: ReadonlyArray<CustomBackgroundItem>,
+    options?: { requestId?: number; forceReconfigure?: boolean }
   ): Promise<MediaStream | null> {
     if (this.disposed) return null;
     if (customBackgrounds) this.customBackgrounds = customBackgrounds;
 
-    const normalizedNext = cloneVideoEffectsSettings(nextSettings);
+    const normalizedNext = normalizeVideoEffectsSettings(nextSettings);
+    const nextRequestId = options?.requestId ?? (this.currentRequestId + 1);
+    const forceReconfigure = Boolean(options?.forceReconfigure);
 
     if (
+      !forceReconfigure &&
       !this.pausedForCameraOff &&
       this.phase === "active" &&
       (this.loopTimer !== null || this.processingInFlight) &&
@@ -553,6 +623,7 @@ export class VideoEffectsEngine {
         areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
         (!needsFaceTracker(normalizedNext) || Boolean(this.faceTracker?.isInitialized))
       ) {
+        this.currentRequestId = nextRequestId;
         this.syncAudioTracksFrom(rawStream);
         return this.outputStream;
       }
@@ -570,6 +641,7 @@ export class VideoEffectsEngine {
         (!needsPersonSegmenter(normalizedNext) || this.segmenter !== null);
 
       if (samePipelineTopology) {
+        this.currentRequestId = nextRequestId;
         this.settings = normalizedNext;
         this.perf.setQualityMode(normalizedNext.quality);
         if (!needsAutoFraming(normalizedNext)) {
@@ -591,6 +663,10 @@ export class VideoEffectsEngine {
     this.pausedForCameraOff = false;
     this.clearPauseKeepalive();
     const myEpoch = ++this.runEpoch;
+    this.currentRequestId = nextRequestId;
+    this.firstRenderedFrameAtMs = 0;
+    this.lastRenderedFrameAtMs = 0;
+    this.lastChromaKeyMatchedRatio = undefined;
     this.settings = normalizedNext;
     this.perf.setQualityMode(normalizedNext.quality);
 
@@ -1058,6 +1134,26 @@ export class VideoEffectsEngine {
       if (needsAppearanceEnhancement(snapSettings) && this.cachedFaces.length > 0 && !this.faceTrackerUnavailableReason) {
         this.appearanceAppliedFrames += 1;
       }
+      if (isSolidBackdropChromaActive(snapSettings) && snapBgRgba) {
+        let matched = 0;
+        const sampleStride = Math.max(1, Math.floor(Math.min(width, height) / 48));
+        let totalSamples = 0;
+        for (let sy = 0; sy < height; sy += sampleStride) {
+          const rowOffset = sy * width;
+          for (let sx = 0; sx < width; sx += sampleStride) {
+            const p = (rowOffset + sx) * 4;
+            const diff =
+              Math.abs(out[p] - rgba[p]) +
+              Math.abs(out[p + 1] - rgba[p + 1]) +
+              Math.abs(out[p + 2] - rgba[p + 2]);
+            if (diff > 18) matched += 1;
+            totalSamples += 1;
+          }
+        }
+        this.lastChromaKeyMatchedRatio = totalSamples > 0 ? matched / totalSamples : 0;
+      } else {
+        this.lastChromaKeyMatchedRatio = undefined;
+      }
       this.lastCaptureToPublishMs = Math.max(0, Math.round((performance.now() - frameCaptureMs) * 10) / 10);
       this.perf.recordStageTimings({
         personInferMs: Math.round(personInferMs * 10) / 10,
@@ -1074,7 +1170,7 @@ export class VideoEffectsEngine {
     customBackgrounds?: ReadonlyArray<CustomBackgroundItem>
   ): void {
     if (this.disposed) return;
-    const normalized = cloneVideoEffectsSettings(nextSettings);
+    const normalized = normalizeVideoEffectsSettings(nextSettings);
     this.settings = normalized;
     this.perf.setQualityMode(normalized.quality);
     if (customBackgrounds) {
@@ -1106,6 +1202,7 @@ export class VideoEffectsEngine {
     this.cachedAiMask = null;
     this.cachedFaces = [];
     this.lastRawRgba = null;
+    this.lastCompositedRgba = null;
 
     if (!this.outputStream || !this.outputVideoTrack || this.outputVideoTrack.readyState !== "live") {
       this.pausedForCameraOff = false;
@@ -1227,7 +1324,7 @@ export class VideoEffectsEngine {
       v.autoplay = true;
       v.setAttribute("aria-hidden", "true");
       v.style.cssText =
-        "position:fixed;width:2px;height:2px;opacity:0.001;pointer-events:none;left:-9999px;top:-9999px;";
+        "position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;left:0;top:0;z-index:-1;";
       if (document.body) {
         document.body.appendChild(v);
       }
@@ -1301,10 +1398,38 @@ export class VideoEffectsEngine {
       readCtx.drawImage(videoEl, 0, 0, w, h);
       const frame = readCtx.getImageData(0, 0, w, h);
       this.perf.recordStageTimings({ captureMs: Math.round((performance.now() - tCap0) * 10) / 10 });
+      const capturedRequestId = this.currentRequestId;
+      const capturedEffect = this.settings.effect;
+      const capturedDetection = this.settings.detectionMode;
+      const capturedBgId = this.settings.backgroundId;
       const composited = await this.processSingleRgbaFrame(frame.data, w, h, undefined, epoch);
       if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
-      outCtx.putImageData(new ImageData(new Uint8ClampedArray(composited), w, h), 0, 0);
+      this.lastCompositedRgba = composited;
+      const compositedImageData = new ImageData(new Uint8ClampedArray(composited), w, h);
+      outCtx.putImageData(compositedImageData, 0, 0);
       this.requestCapturedFrame();
+
+      // v0.8.20: Draw frame-locked before/after pair (EXACT same raw input frame & composited output!)
+      this.paintLatestCompareAndEyedropperCanvases();
+
+      const renderedAtMs = Date.now();
+      if (this.firstRenderedFrameAtMs === 0) {
+        this.firstRenderedFrameAtMs = renderedAtMs;
+      }
+      this.lastRenderedFrameAtMs = renderedAtMs;
+      this.callbacks.onFrameRendered?.({
+        requestId: capturedRequestId,
+        frameId: this.frameCounter,
+        effect: capturedEffect,
+        detectionMode: capturedDetection,
+        backgroundId: capturedBgId,
+        sourceTrackId: this.lastSourceTrackId,
+        captureTimestampMs: tickStartMs,
+        renderedAtMs,
+        width: w,
+        height: h,
+        chromaKeyMatchedRatio: this.lastChromaKeyMatchedRatio,
+      });
 
       const curAppStatus = this.currentAppearanceStatus;
       const statusChanged =
@@ -1354,6 +1479,11 @@ export class VideoEffectsEngine {
           lowLightActive: needsLowLightEnhancement(this.settings),
           autoFramingActive: needsAutoFraming(this.settings) && Boolean(this.faceTracker?.isInitialized) && this.cachedFaces.length > 0,
           activeZoom: this.autoFramer.activeZoom,
+          requestId: this.currentRequestId,
+          renderedBackgroundId: this.settings.effect === "virtual_background" ? this.settings.backgroundId : null,
+          firstRenderedFrameAtMs: this.firstRenderedFrameAtMs || undefined,
+          lastRenderedFrameAtMs: this.lastRenderedFrameAtMs || undefined,
+          chromaKeyMatchedRatio: this.lastChromaKeyMatchedRatio,
           backend: "canvas2d",
           stageTimings: m.stageTimings,
         });
@@ -1441,6 +1571,7 @@ export class VideoEffectsEngine {
     this.lastCaptureToPublishMs = 0;
     this.activeBgRgba = null;
     this.lastRawRgba = null;
+    this.lastCompositedRgba = null;
     this.lastRawW = 0;
     this.lastRawH = 0;
     this.lowLightEnhancer.reset();

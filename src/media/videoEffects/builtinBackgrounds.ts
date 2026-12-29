@@ -1,5 +1,7 @@
 import type { BuiltinBackgroundItem } from "./types";
 
+export const DEFAULT_VIRTUAL_BACKGROUND_ID = "builtin_biz_bright_office";
+
 export const BUILTIN_BACKGROUNDS: ReadonlyArray<BuiltinBackgroundItem> = [
   { id: "builtin_biz_bright_office", category: "business", labelKey: "bgBizBrightOffice", url: "./backgrounds/biz_bright_office.webp", builtin: true },
   { id: "builtin_biz_modern_meeting", category: "business", labelKey: "bgBizModernMeeting", url: "./backgrounds/biz_modern_meeting.webp", builtin: true },

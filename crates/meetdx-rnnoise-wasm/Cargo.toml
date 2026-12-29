@@ -1,6 +1,6 @@
 [package]
 name = "meetdx-rnnoise-wasm"
-version = "0.8.19"
+version = "0.8.20"
 edition.workspace = true
 license = "BSD-3-Clause"
 

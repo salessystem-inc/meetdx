@@ -5,6 +5,8 @@ export type ChromaKeyColorPreset = "green" | "blue" | "custom";
 export type ProcessingQualityMode = "auto" | "performance" | "high_quality";
 export type LowLightMode = "off" | "auto" | "manual";
 export type AppearanceRuntimeStatus = "off" | "initializing" | "no_face" | "active" | "failed";
+export type CustomBackgroundsLoadStatus = "loading" | "ready" | "failed";
+export type PreviewRenderStatus = "no_camera" | "off" | "preparing" | "applied" | "failed";
 
 export interface ChromaKeySettings {
   colorPreset: ChromaKeyColorPreset;
@@ -146,8 +148,27 @@ export interface VideoEffectsTelemetry {
   lowLightActive?: boolean;
   autoFramingActive?: boolean;
   activeZoom?: number;
+  requestId?: number;
+  renderedBackgroundId?: string | null;
+  firstRenderedFrameAtMs?: number;
+  lastRenderedFrameAtMs?: number;
+  chromaKeyMatchedRatio?: number;
   backend: "canvas2d" | "webgl2" | "software";
   stageTimings?: StageTimingBreakdown;
+}
+
+export interface RenderedFrameInfo {
+  requestId: number;
+  frameId: number;
+  effect: VideoEffectKind;
+  detectionMode: BackgroundDetectionMode;
+  backgroundId: string | null;
+  sourceTrackId: string;
+  captureTimestampMs: number;
+  renderedAtMs: number;
+  width: number;
+  height: number;
+  chromaKeyMatchedRatio?: number;
 }
 
 export interface VideoEffectPostProcessor {
@@ -235,8 +256,32 @@ export function needsBackgroundPrivacy(settings: VideoEffectsSettings): boolean 
   return settings.effect !== "none";
 }
 
+/**
+ * v0.8.20: Solid-backdrop chroma key is scoped strictly to `virtual_background`.
+ * Blur and None NEVER run in chroma_key mode; blur always uses on-device AI segmentation.
+ */
+export function isSolidBackdropChromaActive(settings: VideoEffectsSettings): boolean {
+  return settings.effect === "virtual_background" && settings.detectionMode === "chroma_key";
+}
+
+/**
+ * v0.8.20: Idempotent settings normalizer enforcing the unified background detection contract:
+ *  - `blur` and `none` ALWAYS normalize `detectionMode` to `"ai"` (preserving saved chromaKey colors/sliders).
+ *  - `virtual_background` preserves `"ai"` or `"chroma_key"` so existing green-screen users retain their toggle.
+ */
+export function normalizeVideoEffectsSettings(
+  settings: VideoEffectsSettings
+): VideoEffectsSettings {
+  const cloned = cloneVideoEffectsSettings(settings);
+  if (cloned.effect !== "virtual_background") {
+    cloned.detectionMode = "ai";
+  }
+  return cloned;
+}
+
 export function needsPersonSegmenter(settings: VideoEffectsSettings): boolean {
-  return settings.effect !== "none" && settings.detectionMode === "ai";
+  if (settings.effect === "blur") return true;
+  return settings.effect === "virtual_background" && settings.detectionMode === "ai";
 }
 
 export function needsAppearanceEnhancement(settings: VideoEffectsSettings): boolean {

@@ -130,7 +130,7 @@ import {
 import {
   addCustomBackgroundFiles,
   deleteCustomBackgrounds,
-  listCustomBackgrounds,
+  listCustomBackgroundsWithStatus,
   renameCustomBackground,
 } from "./media/videoEffects/BackgroundImageStore";
 import { findBuiltinBackground } from "./media/videoEffects/builtinBackgrounds";
@@ -150,12 +150,13 @@ import {
   saveVideoEffectsSettingsLocal,
 } from "./media/videoEffects/EffectsSettingsStore";
 import {
-  cloneVideoEffectsSettings,
   createDefaultVideoEffectsSettings,
   getActiveChromaHex,
   isEffectActive,
   needsBackgroundPrivacy,
+  normalizeVideoEffectsSettings,
   type CustomBackgroundItem,
+  type CustomBackgroundsLoadStatus,
   type VideoEffectsFailureInfo,
   type VideoEffectsSettings,
   type VideoEffectsTelemetry,
@@ -616,6 +617,8 @@ export const App: React.FC = () => {
   );
   const [effectsTelemetry, setEffectsTelemetry] = useState<VideoEffectsTelemetry | null>(null);
   const [customBackgrounds, setCustomBackgrounds] = useState<CustomBackgroundItem[]>([]);
+  const [customBackgroundsStatus, setCustomBackgroundsStatus] = useState<CustomBackgroundsLoadStatus>("loading");
+  const [customBackgroundsError, setCustomBackgroundsError] = useState<string>("");
   const [processedCameraStream, setProcessedCameraStream] = useState<MediaStream | null>(null);
   const [effectsFailure, setEffectsFailure] = useState<VideoEffectsFailureInfo | null>(null);
   const effectsEngineRef = useRef<VideoEffectsEngine | null>(null);
@@ -1601,7 +1604,11 @@ export const App: React.FC = () => {
         setVideoEffectsSettings(loadedEffects.settings);
       }
     });
-    void listCustomBackgrounds().then(setCustomBackgrounds).catch(() => {});
+    void listCustomBackgroundsWithStatus().then((res) => {
+      setCustomBackgrounds(res.items);
+      setCustomBackgroundsStatus(res.status);
+      setCustomBackgroundsError(res.error ?? "");
+    });
 
     void recoverIncompleteRecordings().then((list) => {
       if (list.length > 0) {
@@ -1890,6 +1897,15 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (
+      videoEffectsSettings.effect === "virtual_background" &&
+      videoEffectsSettings.backgroundId &&
+      !findBuiltinBackground(videoEffectsSettings.backgroundId) &&
+      customBackgroundsStatus === "loading"
+    ) {
+      return;
+    }
+
     const mySeq = ++effectsApplySeqRef.current;
     const engine = ensureProductionEffectsEngine();
 
@@ -1951,6 +1967,7 @@ export const App: React.FC = () => {
     localCameraStream,
     videoEffectsSettings,
     customBackgrounds,
+    customBackgroundsStatus,
     ensureProductionEffectsEngine,
     effectsFailure?.code,
   ]);
@@ -1995,7 +2012,7 @@ export const App: React.FC = () => {
   }, [videoEffectsSettings, customBackgrounds, t]);
 
   const handleApplyVideoEffects = async (next: VideoEffectsSettings) => {
-    const normalized = cloneVideoEffectsSettings(next);
+    const normalized = normalizeVideoEffectsSettings(next);
 
     // P2-02 (v0.5.4): Prevent toggling none <-> active while recording camera stream
     if (
@@ -2268,6 +2285,15 @@ export const App: React.FC = () => {
       return;
     }
     await handleApplyVideoEffects({ ...videoEffectsSettingsRef.current, effect: "none" });
+  };
+
+  const handleRetryLoadCustomBackgrounds = async () => {
+    setCustomBackgroundsStatus("loading");
+    setCustomBackgroundsError("");
+    const res = await listCustomBackgroundsWithStatus();
+    setCustomBackgrounds(res.items);
+    setCustomBackgroundsStatus(res.status);
+    setCustomBackgroundsError(res.error ?? "");
   };
 
   const handleAddBackgroundFiles = async (files: File[]) => {
@@ -4447,6 +4473,9 @@ export const App: React.FC = () => {
           activeBackgroundId={activeAppliedBackgroundId}
           isRecordingCamera={false}
           customBackgrounds={customBackgrounds}
+          customBackgroundsStatus={customBackgroundsStatus}
+          customBackgroundsError={customBackgroundsError}
+          onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
           onApply={handleApplyVideoEffects}
@@ -5734,6 +5763,9 @@ export const App: React.FC = () => {
         activeBackgroundId={activeAppliedBackgroundId}
         isRecordingCamera={isRecordingCamera}
         customBackgrounds={customBackgrounds}
+        customBackgroundsStatus={customBackgroundsStatus}
+        customBackgroundsError={customBackgroundsError}
+        onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
         t={t}
         onClose={() => setEffectsModalOpen(false)}
         onApply={handleApplyVideoEffects}

@@ -1007,15 +1007,21 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     (globalThis as unknown as { MediaStream: unknown }).MediaStream = TrackedMediaStream;
 
     try {
-      const engine = new VideoEffectsEngine();
+      const mockSeg: SegmentationBackend = {
+        name: "mock-seg-sync-audio",
+        init: async () => {},
+        segment: (_r, w, h) => new Uint8ClampedArray(w * h).fill(255),
+        dispose: () => {},
+      };
+      const engine = new VideoEffectsEngine({ segmenterBackend: mockSeg });
       const rawStream1 = new TrackedMediaStream([rawVideoTrack, audioTrack1]) as unknown as MediaStream;
 
-      // Configure chroma_key blur (effect #1)
+      // Configure blur (effect #1)
       const out1 = await engine.configure(rawStream1, {
         ...createDefaultVideoEffectsSettings(),
         effect: "blur",
         blurPreset: "light",
-        detectionMode: "chroma_key",
+        detectionMode: "ai",
       });
       expect(out1).not.toBeNull();
 
@@ -1034,7 +1040,7 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
         ...createDefaultVideoEffectsSettings(),
         effect: "blur",
         blurPreset: "strong",
-        detectionMode: "chroma_key",
+        detectionMode: "ai",
       });
       expect(removeTrackSpy).not.toHaveBeenCalled();
       expect(addTrackSpy).not.toHaveBeenCalled();
@@ -1114,13 +1120,19 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     (globalThis as unknown as { ImageData: unknown }).ImageData = SimpleImageData;
 
     try {
-      const engine = new VideoEffectsEngine();
+      const mockSeg: SegmentationBackend = {
+        name: "mock-seg-pause-resume",
+        init: async () => {},
+        segment: (_r, w, h) => new Uint8ClampedArray(w * h).fill(255),
+        dispose: () => {},
+      };
+      const engine = new VideoEffectsEngine({ segmenterBackend: mockSeg });
       const rawStream = new SimpleMS([rawVideoTrack, micTrack]) as unknown as MediaStream;
       const settings: VideoEffectsSettings = {
         ...createDefaultVideoEffectsSettings(),
         effect: "blur",
         blurPreset: "standard",
-        detectionMode: "chroma_key",
+        detectionMode: "ai",
       };
 
       // 1. Start effects & take recording stream snapshot

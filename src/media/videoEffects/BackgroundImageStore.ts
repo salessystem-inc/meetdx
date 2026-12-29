@@ -275,16 +275,43 @@ function mapRustRecord(r: RustCustomBackgroundWithData): CustomBackgroundItem {
   };
 }
 
-export async function listCustomBackgrounds(): Promise<CustomBackgroundItem[]> {
+export interface ListCustomBackgroundsResult {
+  items: CustomBackgroundItem[];
+  status: "ready" | "failed";
+  error?: string;
+}
+
+export async function listCustomBackgroundsWithStatus(): Promise<ListCustomBackgroundsResult> {
   if (isTauriRuntime()) {
     try {
       const rows = await invoke<RustCustomBackgroundWithData[]>("bg_list_custom_backgrounds");
-      return Array.isArray(rows) ? rows.map(mapRustRecord) : [];
-    } catch {
-      return [];
+      return {
+        items: Array.isArray(rows) ? rows.map(mapRustRecord) : [],
+        status: "ready",
+      };
+    } catch (err) {
+      return {
+        items: [],
+        status: "failed",
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
-  return idbGetAll();
+  try {
+    const items = await idbGetAll();
+    return { items, status: "ready" };
+  } catch (err) {
+    return {
+      items: [],
+      status: "failed",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function listCustomBackgrounds(): Promise<CustomBackgroundItem[]> {
+  const res = await listCustomBackgroundsWithStatus();
+  return res.items;
 }
 
 export async function addCustomBackgroundFile(

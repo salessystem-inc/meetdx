@@ -14,24 +14,30 @@ import {
   type PreCallMicTestSnapshot,
 } from "../media/audio/PreCallMicTestController";
 import { blurIntensityToPreset, blurPresetToIntensity } from "../media/videoEffects/BackgroundBlur";
-import { BUILTIN_BACKGROUNDS } from "../media/videoEffects/builtinBackgrounds";
+import {
+  BUILTIN_BACKGROUNDS,
+  DEFAULT_VIRTUAL_BACKGROUND_ID,
+  findBuiltinBackground,
+} from "../media/videoEffects/builtinBackgrounds";
 import {
   areVideoEffectsSettingsEqual,
   CHROMA_PRESET_HEX,
-  cloneVideoEffectsSettings,
   createDefaultChromaKeySettings,
   createDefaultVideoEffectsSettings,
   getActiveChromaHex,
   isEffectActive,
+  isSolidBackdropChromaActive,
   needsAppearanceEnhancement,
   needsAutoFraming,
-  needsLowLightEnhancement,
-  type BackgroundDetectionMode,
+  normalizeVideoEffectsSettings,
   type BlurPreset,
   type ChromaKeyColorPreset,
   type CustomBackgroundItem,
+  type CustomBackgroundsLoadStatus,
   type LowLightMode,
+  type PreviewRenderStatus,
   type ProcessingQualityMode,
+  type RenderedFrameInfo,
   type VideoEffectsSettings,
   type VideoEffectsTelemetry,
 } from "../media/videoEffects/types";
@@ -41,7 +47,6 @@ import {
 } from "../media/videoEffects/VideoEffectsEngine";
 import {
   CheckIcon,
-  ChevronDownIcon,
   EditIcon,
   ImagePlusIcon,
   MicIcon,
@@ -68,6 +73,8 @@ export interface VideoEffectsModalProps {
   activeBackgroundId?: string | null;
   isRecordingCamera?: boolean;
   customBackgrounds: ReadonlyArray<CustomBackgroundItem>;
+  customBackgroundsStatus?: CustomBackgroundsLoadStatus;
+  customBackgroundsError?: string;
   initialTab?: "video" | "audio";
   t: (key: MessageKey, params?: Record<string, string | number>) => string;
   onClose: () => void;
@@ -76,6 +83,7 @@ export interface VideoEffectsModalProps {
   onAddBackgroundFiles: (files: File[]) => Promise<{ added: CustomBackgroundItem[]; errors: string[] }>;
   onRenameBackground: (id: string, newName: string) => Promise<void>;
   onDeleteBackgrounds: (ids: string[]) => Promise<void>;
+  onRetryLoadBackgrounds?: () => Promise<void> | void;
 }
 
 function fallbackReasonToKey(reason: AudioFallbackReason): MessageKey | null {
@@ -105,6 +113,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   activeBackgroundId = null,
   isRecordingCamera = false,
   customBackgrounds,
+  customBackgroundsStatus = "ready",
+  customBackgroundsError = "",
   initialTab = "video",
   t,
   onClose,
@@ -113,19 +123,27 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   onAddBackgroundFiles,
   onRenameBackground,
   onDeleteBackgrounds,
+  onRetryLoadBackgrounds,
 }) => {
   const effectiveAppliedAudio = useMemo(
     () => appliedAudioSettings ?? createDefaultAudioProcessingSettings(),
     [appliedAudioSettings]
   );
+  const normalizedAppliedSettings = useMemo(
+    () => normalizeVideoEffectsSettings(appliedSettings),
+    [appliedSettings]
+  );
 
   const [activeTab, setActiveTab] = useState<"video" | "audio">(initialTab);
-  const [draft, setDraft] = useState<VideoEffectsSettings>(() => cloneVideoEffectsSettings(appliedSettings));
-  const [draftAudio, setDraftAudio] = useState<AudioProcessingSettings>(() => ({ ...effectiveAppliedAudio }));
+  const [draft, setDraft] = useState<VideoEffectsSettings>(() =>
+    normalizeVideoEffectsSettings(appliedSettings)
+  );
+  const [draftAudio, setDraftAudio] = useState<AudioProcessingSettings>(() => ({
+    ...effectiveAppliedAudio,
+  }));
   const [explicitVideoReset, setExplicitVideoReset] = useState(false);
   const [explicitAudioReset, setExplicitAudioReset] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [eyedropperActive, setEyedropperActive] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedBgIds, setSelectedBgIds] = useState<string[]>([]);
@@ -133,9 +151,19 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const [busyUpload, setBusyUpload] = useState(false);
   const [applying, setApplying] = useState(false);
   const [localError, setLocalError] = useState("");
+  const [playbackError, setPlaybackError] = useState("");
   const [previewFaceStatus, setPreviewFaceStatus] = useState<string | null>(null);
   const [previewTelemetry, setPreviewTelemetry] = useState<VideoEffectsTelemetry | null>(null);
   const [previewStream, setPreviewStream] = useState<MediaStream | null>(null);
+  const [previewRenderStatus, setPreviewRenderStatus] = useState<PreviewRenderStatus>(
+    cameraOff || !rawCameraStream
+      ? "no_camera"
+      : isEffectActive(normalizedAppliedSettings)
+        ? "preparing"
+        : "off"
+  );
+  const [renderedFrame, setRenderedFrame] = useState<RenderedFrameInfo | null>(null);
+  const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
   const [micTestSnap, setMicTestSnap] = useState<PreCallMicTestSnapshot>({
     phase: "idle",
     elapsedSec: 0,
@@ -146,11 +174,18 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   });
 
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const compareBeforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compareAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compareRawBeforeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const compareRawAfterVideoRef = useRef<HTMLVideoElement | null>(null);
+  const eyedropperRawCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewEngineRef = useRef<VideoEffectsEngine | null>(null);
   const micTestCtrlRef = useRef<PreCallMicTestController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
   const previewSeqRef = useRef(0);
+  const lastRetryNonceRef = useRef(0);
+  const lastKnownVirtualBgIdRef = useRef<string | null>(appliedSettings.backgroundId);
 
   if (!micTestCtrlRef.current) {
     micTestCtrlRef.current = new PreCallMicTestController((snap) => setMicTestSnap(snap));
@@ -159,6 +194,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      previewEngineRef.current?.setCompareCanvases(null, null);
+      previewEngineRef.current?.setEyedropperRawCanvas(null);
       previewEngineRef.current?.dispose();
       previewEngineRef.current = null;
       micTestCtrlRef.current?.discard();
@@ -170,14 +207,21 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setExplicitVideoReset(false);
       setExplicitAudioReset(false);
       setLocalError("");
+      setPlaybackError("");
       setPreviewFaceStatus(null);
       setPreviewTelemetry(null);
+      setRenderedFrame(null);
+      setPreviewRenderStatus("no_camera");
       return;
     }
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
+      const initialNormalized = normalizeVideoEffectsSettings(appliedSettings);
+      if (initialNormalized.backgroundId) {
+        lastKnownVirtualBgIdRef.current = initialNormalized.backgroundId;
+      }
       setActiveTab(initialTab);
-      setDraft(cloneVideoEffectsSettings(appliedSettings));
+      setDraft(initialNormalized);
       setDraftAudio({ ...effectiveAppliedAudio });
       setCompareOriginal(false);
       setEyedropperActive(false);
@@ -186,8 +230,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setExplicitVideoReset(false);
       setExplicitAudioReset(false);
       setLocalError("");
+      setPlaybackError("");
       setPreviewFaceStatus(null);
       setPreviewTelemetry(null);
+      setRenderedFrame(null);
     }
   }, [open, initialTab, appliedSettings, effectiveAppliedAudio]);
 
@@ -198,42 +244,84 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
   }, [inCall]);
 
-  // Compare toggle ONLY suppresses optional enhancements (appearance/lowLight/autoFraming);
-  // it NEVER drops background blur/virtual background privacy protection!
-  const effectivePreviewDraft = useMemo<VideoEffectsSettings>(() => {
-    if (!compareOriginal) return draft;
-    return {
-      ...cloneVideoEffectsSettings(draft),
-      appearance: { ...draft.appearance, enabled: false },
-      lowLight: { ...draft.lowLight, mode: "off" },
-      autoFraming: { ...draft.autoFraming, enabled: false },
-    };
-  }, [draft, compareOriginal]);
+  const normalizedDraft = useMemo(() => normalizeVideoEffectsSettings(draft), [draft]);
+  const hasLiveCamera = Boolean(!cameraOff && rawCameraStream);
+  const effectActive = isEffectActive(normalizedDraft);
+  const solidBackdropOn = isSolidBackdropChromaActive(normalizedDraft);
 
+  const isSelectedCustomBgId = Boolean(
+    normalizedDraft.effect === "virtual_background" &&
+      normalizedDraft.backgroundId &&
+      !findBuiltinBackground(normalizedDraft.backgroundId)
+  );
+  const selectedCustomBgExists =
+    !isSelectedCustomBgId ||
+    customBackgrounds.some((b) => b.id === normalizedDraft.backgroundId);
+
+  // v0.8.20: Preview engine ALWAYS reflects the real normalizedDraft (compare is strictly a display toggle!)
   useEffect(() => {
     if (!open) return;
+
+    const forceRetry = lastRetryNonceRef.current !== previewRetryNonce;
+    lastRetryNonceRef.current = previewRetryNonce;
+
     if (cameraOff || !rawCameraStream) {
       previewEngineRef.current?.stop();
       setPreviewStream(null);
+      setPreviewRenderStatus("no_camera");
+      setRenderedFrame(null);
+      setPlaybackError("");
+      setCompareOriginal(false);
+      setEyedropperActive(false);
       return;
     }
-    if (!isEffectActive(effectivePreviewDraft)) {
+
+    if (!effectActive) {
       previewEngineRef.current?.stop();
       setPreviewStream(rawCameraStream);
+      setPreviewRenderStatus("off");
+      setRenderedFrame(null);
       setPreviewFaceStatus(null);
+      setPlaybackError("");
+      setEyedropperActive(false);
+      return;
+    }
+
+    if (isSelectedCustomBgId && !selectedCustomBgExists) {
+      if (customBackgroundsStatus === "loading") {
+        setPreviewRenderStatus("preparing");
+        return;
+      }
+      previewEngineRef.current?.stop();
+      setPreviewStream(null);
+      setRenderedFrame(null);
+      setPreviewRenderStatus("failed");
+      setLocalError(
+        customBackgroundsStatus === "failed"
+          ? customBackgroundsError || t("effectsCustomBgLoadFailed")
+          : t("effectsCustomBgMissingNotice")
+      );
       return;
     }
 
     const myPreviewSeq = ++previewSeqRef.current;
+    setPreviewRenderStatus("preparing");
+    setLocalError("");
+    setPlaybackError("");
+
     if (!previewEngineRef.current) {
-      // V87-01 (v0.8.8): Guard callbacks by CURRENT engine instance (`previewEngineRef.current === created`),
-      // NEVER by initial `myPreviewSeq`, so slider updates keep delivering runtime errors & live telemetry!
       const created = new VideoEffectsEngine({
         isPreview: true,
         callbacks: {
+          onPhaseChange: (phase) => {
+            if (previewEngineRef.current === created && phase === "failed_closed") {
+              setPreviewRenderStatus("failed");
+            }
+          },
           onFailure: (info) => {
             if (previewEngineRef.current === created) {
               setLocalError(info.message);
+              setPreviewRenderStatus("failed");
             }
           },
           onOptionalStageDegraded: (info) => {
@@ -247,31 +335,112 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               setPreviewFaceStatus(tm.lastFaceError ?? null);
             }
           },
+          onFrameRendered: (info) => {
+            if (
+              previewEngineRef.current === created &&
+              info.requestId === previewSeqRef.current
+            ) {
+              setRenderedFrame(info);
+              setPreviewRenderStatus("applied");
+            }
+          },
         },
       });
       previewEngineRef.current = created;
     }
+
     const engine = previewEngineRef.current;
     engine.setCustomBackgrounds(customBackgrounds);
-    void engine.configure(rawCameraStream, effectivePreviewDraft, customBackgrounds).then((out) => {
-      if (previewSeqRef.current !== myPreviewSeq) return;
-      setPreviewStream(out);
-      setPreviewFaceStatus(engine.currentFaceTrackerStatus);
-    });
+    void engine
+      .configure(rawCameraStream, normalizedDraft, customBackgrounds, {
+        requestId: myPreviewSeq,
+        forceReconfigure: forceRetry,
+      })
+      .then((out) => {
+        if (previewSeqRef.current !== myPreviewSeq) return;
+        setPreviewStream(out);
+        setPreviewFaceStatus(engine.currentFaceTrackerStatus);
+        if (engine.currentPhase === "failed_closed") {
+          setPreviewRenderStatus("failed");
+        }
+      });
+
     return () => {
       previewSeqRef.current += 1;
     };
-  }, [open, cameraOff, rawCameraStream, effectivePreviewDraft, customBackgrounds]);
+  }, [
+    open,
+    cameraOff,
+    rawCameraStream,
+    normalizedDraft,
+    effectActive,
+    isSelectedCustomBgId,
+    selectedCustomBgExists,
+    customBackgrounds,
+    customBackgroundsStatus,
+    customBackgroundsError,
+    previewRetryNonce,
+    t,
+  ]);
 
+  // Attach synchronized compare / eyedropper canvases to the preview engine
   useEffect(() => {
-    const el = previewVideoRef.current;
-    if (!el) return;
-    el.srcObject = previewStream;
-    if (previewStream) void el.play().catch(() => {});
-  }, [previewStream, open, activeTab]);
+    const engine = previewEngineRef.current;
+    if (!open || !hasLiveCamera || !engine) return;
+    if (compareOriginal && effectActive) {
+      engine.setCompareCanvases(compareBeforeCanvasRef.current, compareAfterCanvasRef.current);
+      engine.setEyedropperRawCanvas(null);
+    } else if (!compareOriginal && eyedropperActive && effectActive) {
+      engine.setCompareCanvases(null, null);
+      engine.setEyedropperRawCanvas(eyedropperRawCanvasRef.current);
+    } else {
+      engine.setCompareCanvases(null, null);
+      engine.setEyedropperRawCanvas(null);
+    }
+  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, previewRenderStatus]);
+
+  // Attach single-view or all-OFF compare <video> streams with explicit play() error handling
+  useEffect(() => {
+    if (!open || !hasLiveCamera) return;
+    let cancelled = false;
+    const attachAndPlay = (el: HTMLVideoElement | null, stream: MediaStream | null) => {
+      if (!el) return;
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      if (stream) {
+        void el.play().then(
+          () => {
+            if (!cancelled) setPlaybackError("");
+          },
+          (err) => {
+            if (!cancelled) {
+              console.warn("[MeetDX] Preview video play() failed:", err);
+              setPlaybackError(t("effectsPreviewPlayFailed"));
+            }
+          }
+        );
+      }
+    };
+
+    if (compareOriginal) {
+      if (!effectActive) {
+        attachAndPlay(compareRawBeforeVideoRef.current, rawCameraStream);
+        attachAndPlay(compareRawAfterVideoRef.current, rawCameraStream);
+      }
+    } else if (!eyedropperActive || !effectActive) {
+      attachAndPlay(previewVideoRef.current, previewStream);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, rawCameraStream, activeTab, previewRetryNonce, t]);
 
   useEffect(() => {
     return () => {
+      previewEngineRef.current?.setCompareCanvases(null, null);
+      previewEngineRef.current?.setEyedropperRawCanvas(null);
       previewEngineRef.current?.dispose();
       previewEngineRef.current = null;
       micTestCtrlRef.current?.discard();
@@ -279,8 +448,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   }, []);
 
   const hasUnsavedVideo = useMemo(
-    () => explicitVideoReset || !areVideoEffectsSettingsEqual(draft, appliedSettings),
-    [draft, appliedSettings, explicitVideoReset]
+    () => explicitVideoReset || !areVideoEffectsSettingsEqual(normalizedDraft, normalizedAppliedSettings),
+    [normalizedDraft, normalizedAppliedSettings, explicitVideoReset]
   );
   const hasUnsavedAudio =
     explicitAudioReset || draftAudio.noiseSuppressionMode !== effectiveAppliedAudio.noiseSuppressionMode;
@@ -297,37 +466,80 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const handleSelectNone = () => {
     setLocalError("");
     setEyedropperActive(false);
-    setDraft((prev) => ({ ...prev, effect: "none" }));
+    setDraft((prev) => normalizeVideoEffectsSettings({ ...prev, effect: "none" }));
+  };
+
+  const handleSelectBlurMode = () => {
+    setLocalError("");
+    setEyedropperActive(false);
+    setDraft((prev) =>
+      normalizeVideoEffectsSettings({
+        ...prev,
+        effect: "blur",
+      })
+    );
   };
 
   const handleSelectBlur = (preset: BlurPreset) => {
     setLocalError("");
-    setDraft((prev) => ({
-      ...prev,
-      effect: "blur",
-      blurPreset: preset,
-      blurIntensity: blurPresetToIntensity(preset),
-    }));
+    setEyedropperActive(false);
+    setDraft((prev) =>
+      normalizeVideoEffectsSettings({
+        ...prev,
+        effect: "blur",
+        blurPreset: preset,
+        blurIntensity: blurPresetToIntensity(preset),
+      })
+    );
   };
 
   const handleBlurSliderChange = (intensity: number) => {
-    setDraft((prev) => ({
-      ...prev,
-      effect: "blur",
-      blurIntensity: intensity,
-      blurPreset: blurIntensityToPreset(intensity),
-    }));
+    setDraft((prev) =>
+      normalizeVideoEffectsSettings({
+        ...prev,
+        effect: "blur",
+        blurIntensity: intensity,
+        blurPreset: blurIntensityToPreset(intensity),
+      })
+    );
+  };
+
+  const handleSelectVirtualBgMode = () => {
+    setLocalError("");
+    setDraft((prev) => {
+      const candidateId =
+        prev.backgroundId ?? lastKnownVirtualBgIdRef.current ?? DEFAULT_VIRTUAL_BACKGROUND_ID;
+      lastKnownVirtualBgIdRef.current = candidateId;
+      return normalizeVideoEffectsSettings({
+        ...prev,
+        effect: "virtual_background",
+        backgroundId: candidateId,
+      });
+    });
   };
 
   const handleSelectBackground = (bgId: string) => {
     setLocalError("");
-    setDraft((prev) => ({ ...prev, effect: "virtual_background", backgroundId: bgId }));
+    lastKnownVirtualBgIdRef.current = bgId;
+    setDraft((prev) =>
+      normalizeVideoEffectsSettings({
+        ...prev,
+        effect: "virtual_background",
+        backgroundId: bgId,
+      })
+    );
   };
 
-  const handleSelectDetection = (mode: BackgroundDetectionMode) => {
+  const handleToggleSolidBackdrop = (enabled: boolean) => {
     setLocalError("");
-    if (mode !== "chroma_key") setEyedropperActive(false);
-    setDraft((prev) => ({ ...prev, detectionMode: mode }));
+    if (!enabled) setEyedropperActive(false);
+    setDraft((prev) => {
+      if (prev.effect !== "virtual_background") return prev;
+      return normalizeVideoEffectsSettings({
+        ...prev,
+        detectionMode: enabled ? "chroma_key" : "ai",
+      });
+    });
   };
 
   const handleChromaPreset = (preset: ChromaKeyColorPreset) => {
@@ -341,17 +553,21 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }));
   };
 
-  const handlePreviewClick = (ev: React.MouseEvent<HTMLDivElement>) => {
-    if (!eyedropperActive || !previewEngineRef.current) return;
+  const sampleColorFromRectEvent = (ev: React.MouseEvent<HTMLElement>) => {
+    if (!eyedropperActive || !previewEngineRef.current || !hasLiveCamera) return;
     const rect = ev.currentTarget.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+    const clickNormX = (ev.clientX - rect.left) / rect.width;
+    const clickNormY = (ev.clientY - rect.top) / rect.height;
+    if (clickNormX < 0 || clickNormX > 1 || clickNormY < 0 || clickNormY > 1) return;
     const sampled = previewEngineRef.current.sampleColorAtPreviewRect({
-      clickNormX: (ev.clientX - rect.left) / rect.width,
-      clickNormY: (ev.clientY - rect.top) / rect.height,
+      clickNormX,
+      clickNormY,
       containerWidth: rect.width,
       containerHeight: rect.height,
       mirrored: true,
-      objectFit: "contain",
+      objectFit: "cover",
+      useUncroppedRaw: true,
     });
     if (sampled) {
       setDraft((prev) => ({
@@ -362,6 +578,15 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     setEyedropperActive(false);
   };
 
+  const handleRetryPreview = () => {
+    setLocalError("");
+    setPlaybackError("");
+    if (isSelectedCustomBgId && !selectedCustomBgExists && customBackgroundsStatus === "failed") {
+      void onRetryLoadBackgrounds?.();
+    }
+    setPreviewRetryNonce((n) => n + 1);
+  };
+
   const handleFilesSelected = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
@@ -370,7 +595,14 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     try {
       const { added, errors } = await onAddBackgroundFiles(files);
       if (added.length > 0) {
-        setDraft((prev) => ({ ...prev, effect: "virtual_background", backgroundId: added[0].id }));
+        lastKnownVirtualBgIdRef.current = added[0].id;
+        setDraft((prev) =>
+          normalizeVideoEffectsSettings({
+            ...prev,
+            effect: "virtual_background",
+            backgroundId: added[0].id,
+          })
+        );
       }
       if (errors.length > 0) setLocalError(errors.join(" / "));
     } catch (err) {
@@ -402,7 +634,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setSelectedBgIds((prev) => prev.filter((x) => x !== bgId));
       setDraft((prev) =>
         prev.backgroundId === bgId
-          ? cloneVideoEffectsSettings(appliedSettings)
+          ? normalizeVideoEffectsSettings(appliedSettings)
           : prev
       );
     } catch (err) {
@@ -424,7 +656,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setSelectMode(false);
       setDraft((prev) =>
         prev.backgroundId && deletable.includes(prev.backgroundId)
-          ? cloneVideoEffectsSettings(appliedSettings)
+          ? normalizeVideoEffectsSettings(appliedSettings)
           : prev
       );
     } catch (err) {
@@ -434,8 +666,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
   const videoRecordingToggleBlocked = isCameraRecordingEffectToggleBlocked({
     isRecordingCamera,
-    currentSettings: appliedSettings,
-    nextSettings: draft,
+    currentSettings: normalizedAppliedSettings,
+    nextSettings: normalizedDraft,
   });
   const audioRecordingToggleBlocked = isCameraRecordingAudioModeToggleBlocked({
     isRecordingCamera,
@@ -443,6 +675,19 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     nextMode: draftAudio.noiseSuppressionMode,
   });
   const recordingToggleBlocked = videoRecordingToggleBlocked || audioRecordingToggleBlocked;
+
+  const videoApplyBlockedByPreview = Boolean(
+    hasUnsavedVideo &&
+      effectActive &&
+      hasLiveCamera &&
+      (previewRenderStatus === "preparing" || previewRenderStatus === "failed")
+  );
+  const customBgSelectionInvalid = Boolean(
+    hasUnsavedVideo &&
+      normalizedDraft.effect === "virtual_background" &&
+      (!normalizedDraft.backgroundId ||
+        (isSelectedCustomBgId && !selectedCustomBgExists && customBackgroundsStatus !== "loading"))
+  );
 
   const handleApplyClick = async () => {
     if (videoRecordingToggleBlocked) {
@@ -453,13 +698,14 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setLocalError(t("audioRecordingToggleLocked"));
       return;
     }
+    if (videoApplyBlockedByPreview || customBgSelectionInvalid) {
+      return;
+    }
     setLocalError("");
     setApplying(true);
     try {
-      // V83-02 (v0.8.8): Only invoke video onApply when video draft actually changed
-      // so audio-only Apply NEVER overwrites untouched future-schema video settings!
       if (hasUnsavedVideo) {
-        await onApply(draft);
+        await onApply(normalizedDraft);
         setExplicitVideoReset(false);
       }
       if (onApplyAudio && hasUnsavedAudio) {
@@ -482,6 +728,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setDraftAudio(createDefaultAudioProcessingSettings());
       setExplicitAudioReset(true);
     } else {
+      // F05 (v0.8.20): ALWAYS clear compareOriginal on video reset so hidden compare state cannot persist!
+      setCompareOriginal(false);
       setDraft(createDefaultVideoEffectsSettings());
       setExplicitVideoReset(true);
     }
@@ -502,12 +750,44 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     return t("audioNsEffectiveUnknown");
   };
 
-  const activeChromaHex = getActiveChromaHex(draft.chromaKey);
-  const anyEnhancementOn =
-    needsAppearanceEnhancement(draft) ||
-    needsLowLightEnhancement(draft) ||
-    needsAutoFraming(draft);
+  const previewStatusText = (): string => {
+    if (previewRenderStatus === "no_camera") return t("effectsPreviewStatusCameraOff");
+    if (previewRenderStatus === "off") return t("effectsStatusOff");
+    if (previewRenderStatus === "preparing") return t("effectsPreviewStatusPreparing");
+    if (previewRenderStatus === "failed") return t("effectsPreviewStatusFailed");
+    return t("effectsPreviewStatusApplied");
+  };
+
+  const previewDotClass =
+    previewRenderStatus === "applied"
+      ? " is-on"
+      : previewRenderStatus === "preparing"
+        ? " is-preparing"
+        : previewRenderStatus === "failed"
+          ? " is-failed"
+          : "";
+
+  const activeChromaHex = getActiveChromaHex(normalizedDraft.chromaKey);
   const fallbackMsgKey = audioRuntimeStatus ? fallbackReasonToKey(audioRuntimeStatus.fallbackReason) : null;
+  const lowChromaMatch =
+    solidBackdropOn &&
+    previewRenderStatus === "applied" &&
+    renderedFrame?.chromaKeyMatchedRatio !== undefined &&
+    renderedFrame.chromaKeyMatchedRatio < 0.03;
+
+  const diagnosticsPayload = {
+    source: previewTelemetry ? "preview" : effectsTelemetry ? "applied" : "none",
+    previewRenderStatus,
+    requestId: renderedFrame?.requestId ?? previewTelemetry?.requestId ?? null,
+    selectedEffect: normalizedDraft.effect,
+    effectiveDetectionMode: normalizedDraft.detectionMode,
+    selectedBackgroundId: normalizedDraft.backgroundId,
+    renderedBackgroundId: renderedFrame?.backgroundId ?? previewTelemetry?.renderedBackgroundId ?? null,
+    firstRenderedFrameAtMs: previewTelemetry?.firstRenderedFrameAtMs ?? null,
+    lastRenderedFrameAtMs: renderedFrame?.renderedAtMs ?? previewTelemetry?.lastRenderedFrameAtMs ?? null,
+    customBackgroundsStatus,
+    telemetry: previewTelemetry ?? effectsTelemetry ?? null,
+  };
 
   return (
     <div
@@ -558,57 +838,190 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         </div>
 
         <div className="effects-body">
-          <div className="effects-preview-col">
+          <div className="effects-preview-col" data-testid="effects-preview-col">
             <div
-              className={`effects-preview-stage${eyedropperActive ? " is-eyedropper" : ""}`}
+              className={`effects-preview-stage${compareOriginal && hasLiveCamera ? " is-compare" : ""}${eyedropperActive && !compareOriginal ? " is-eyedropper" : ""}`}
               data-testid="effects-preview-stage"
-              onClick={handlePreviewClick}
+              onClick={!compareOriginal ? sampleColorFromRectEvent : undefined}
             >
-              {previewStream && !cameraOff ? (
-                <video ref={previewVideoRef} data-testid="effects-preview-video" autoPlay playsInline muted className="effects-preview-video" />
-              ) : (
-                <div className="effects-preview-empty">
+              {!hasLiveCamera ? (
+                <div className="effects-preview-empty" data-testid="effects-preview-empty">
                   <VideoOffIcon size={28} />
                   <span>{t("effectsPreviewUnavailable")}</span>
                 </div>
-              )}
-              {compareOriginal && anyEnhancementOn && !cameraOff && (
-                <div className="effects-eyedropper-banner" data-testid="effects-compare-banner">
-                  <span>{t("effectsCompareOverlayBanner")}</span>
+              ) : compareOriginal ? (
+                <div className="effects-compare-grid" data-testid="effects-compare-grid">
+                  <div
+                    className={`effects-compare-pane${eyedropperActive ? " is-eyedropper-target" : ""}`}
+                    data-testid="effects-compare-before-pane"
+                    onClick={sampleColorFromRectEvent}
+                  >
+                    <span className="effects-compare-label" data-testid="effects-compare-before-label">
+                      {t("effectsCompareBeforeLabel")}
+                    </span>
+                    {effectActive ? (
+                      <canvas
+                        ref={compareBeforeCanvasRef}
+                        data-testid="effects-compare-before-canvas"
+                        className="effects-preview-canvas"
+                      />
+                    ) : (
+                      <video
+                        ref={compareRawBeforeVideoRef}
+                        data-testid="effects-compare-before-video"
+                        autoPlay
+                        playsInline
+                        muted
+                        className="effects-preview-video"
+                      />
+                    )}
+                  </div>
+                  <div className="effects-compare-pane" data-testid="effects-compare-after-pane">
+                    <span className="effects-compare-label" data-testid="effects-compare-after-label">
+                      {t("effectsCompareAfterLabel")}
+                    </span>
+                    {effectActive ? (
+                      <canvas
+                        ref={compareAfterCanvasRef}
+                        data-testid="effects-compare-after-canvas"
+                        className="effects-preview-canvas"
+                      />
+                    ) : (
+                      <video
+                        ref={compareRawAfterVideoRef}
+                        data-testid="effects-compare-after-video"
+                        autoPlay
+                        playsInline
+                        muted
+                        className="effects-preview-video"
+                      />
+                    )}
+                    {effectActive && (previewRenderStatus === "preparing" || previewRenderStatus === "failed") && (
+                      <div className="effects-preview-overlay-status" data-testid="effects-preview-overlay-status">
+                        <span>{previewStatusText()}</span>
+                        {previewRenderStatus === "failed" && (
+                          <button
+                            type="button"
+                            className="small-btn"
+                            data-testid="effects-preview-retry-btn"
+                            onClick={handleRetryPreview}
+                          >
+                            <RefreshIcon size={12} />
+                            {t("effectsRetryBtn")}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {eyedropperActive && effectActive ? (
+                    <canvas
+                      ref={eyedropperRawCanvasRef}
+                      data-testid="effects-eyedropper-raw-canvas"
+                      className="effects-preview-canvas"
+                    />
+                  ) : (
+                    <video
+                      ref={previewVideoRef}
+                      data-testid="effects-preview-video"
+                      autoPlay
+                      playsInline
+                      muted
+                      className="effects-preview-video"
+                    />
+                  )}
+                  {effectActive && !eyedropperActive && (previewRenderStatus === "preparing" || previewRenderStatus === "failed") && (
+                    <div className="effects-preview-overlay-status" data-testid="effects-preview-overlay-status">
+                      <span>{previewStatusText()}</span>
+                      {previewRenderStatus === "failed" && (
+                        <button
+                          type="button"
+                          className="small-btn"
+                          data-testid="effects-preview-retry-btn"
+                          onClick={handleRetryPreview}
+                        >
+                          <RefreshIcon size={12} />
+                          {t("effectsRetryBtn")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
-              {eyedropperActive && (
-                <div className="effects-eyedropper-banner">
+
+              {eyedropperActive && hasLiveCamera && (
+                <div className="effects-eyedropper-banner" data-testid="effects-eyedropper-banner">
                   <PipetteIcon size={14} />
-                  <span>{t("effectsChromaEyedropperActive")}</span>
+                  <span>{t("effectsEyedropperRawHint")}</span>
                 </div>
               )}
             </div>
 
-            {anyEnhancementOn && !cameraOff && (
+            <div className="effects-preview-actions-row">
               <button
                 type="button"
+                aria-pressed={compareOriginal}
+                disabled={!hasLiveCamera}
+                title={!hasLiveCamera ? t("effectsCompareDisabledNoCamera") : undefined}
                 className={`small-btn effects-compare-btn${compareOriginal ? " is-active-pill" : ""}`}
                 data-testid="effects-compare-toggle-btn"
                 onClick={() => setCompareOriginal((v) => !v)}
               >
-                {compareOriginal ? t("effectsCompareActive") : t("effectsCompareToggle")}
+                {compareOriginal ? t("effectsCompareBeforeAfterClose") : t("effectsCompareBeforeAfterToggle")}
               </button>
+              {playbackError && (
+                <button
+                  type="button"
+                  className="small-btn"
+                  data-testid="effects-playback-retry-btn"
+                  onClick={handleRetryPreview}
+                >
+                  <RefreshIcon size={12} />
+                  {t("effectsRetryBtn")}
+                </button>
+              )}
+            </div>
+
+            {compareOriginal && hasLiveCamera && !effectActive && (
+              <p className="effects-hint-text" data-testid="effects-compare-all-off-note">
+                {t("effectsCompareAllOffNote")}
+              </p>
+            )}
+            {compareOriginal && hasLiveCamera && hasUnsavedVideo && (
+              <p className="effects-hint-text" data-testid="effects-compare-unsaved-note">
+                {t("effectsCompareUnsavedNote")}
+              </p>
+            )}
+            {playbackError && (
+              <p className="effects-hint-text" data-testid="effects-playback-error">
+                {playbackError}
+              </p>
             )}
 
             <div className="effects-privacy-strip">
-              <div className="effects-status-row">
-                <span className={`effects-status-dot${isEffectActive(draft) ? " is-on" : ""}`} />
-                <strong>{isEffectActive(draft) ? t("effectsStatusActive") : t("effectsStatusOff")}</strong>
+              <div
+                className="effects-status-row"
+                data-testid="effects-preview-status"
+                data-preview-status={previewRenderStatus}
+              >
+                <span className={`effects-status-dot${previewDotClass}`} />
+                <strong>{previewStatusText()}</strong>
               </div>
-              {needsAppearanceEnhancement(draft) && (
+              {!hasLiveCamera && effectActive && (
+                <div className="effects-hint-text" data-testid="effects-camera-off-save-hint">
+                  {t("effectsPreviewSavedForNextCameraOn")}
+                </div>
+              )}
+              {needsAppearanceEnhancement(normalizedDraft) && (
                 <div className="effects-hint-text" data-testid="effects-appearance-runtime-status">
                   {previewFaceStatus
                     ? t("effectsAppearanceStatusFailed")
                     : previewTelemetry?.appearanceStatus === "active"
                       ? t("effectsAppearanceStatusActive", {
                           count: previewTelemetry.faceDetectedCount ?? 1,
-                          strength: draft.appearance.strength,
+                          strength: normalizedDraft.appearance.strength,
                         })
                       : previewTelemetry?.appearanceStatus === "no_face"
                         ? t("effectsAppearanceStatusNoFace")
@@ -620,7 +1033,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                   {t("effectsDegradedNotice")}
                 </div>
               )}
-              {previewFaceStatus && (needsAppearanceEnhancement(draft) || needsAutoFraming(draft)) && (
+              {previewFaceStatus && (needsAppearanceEnhancement(normalizedDraft) || needsAutoFraming(normalizedDraft)) && (
                 <div className="effects-hint-text" data-testid="effects-face-unavailable-notice">
                   {t("effectsOptionalFaceUnavailable")}
                 </div>
@@ -629,187 +1042,123 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                 <ShieldCheckIcon size={14} />
                 <span>{t("effectsLocalProcessingNote")}</span>
               </div>
+              <details className="v08-diagnostics" data-testid="effects-diagnostics-panel">
+                <summary className="effects-hint-text">{t("effectsDiagnosticsLabel")}</summary>
+                <pre className="effects-hint-text" style={{ whiteSpace: "pre-wrap", fontSize: "11px" }}>
+                  {JSON.stringify(diagnosticsPayload, null, 2)}
+                </pre>
+              </details>
             </div>
           </div>
 
-          <div className="effects-controls-col">
+          <div className="effects-controls-col" data-testid="effects-controls-col">
             {activeTab === "video" ? (
               <>
-                <div className="effects-section" data-testid="effects-enhancements-section">
-                  <h3 className="effects-section-title">{t("effectsEnhancementsTitle")}</h3>
-
-                  <div className="v08-feature-card">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        data-testid="effects-appearance-toggle"
-                        checked={draft.appearance.enabled}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            appearance: { ...prev.appearance, enabled: e.target.checked },
-                          }))
-                        }
-                      />
-                      <strong>{t("effectsAppearanceLabel")}</strong>
-                    </label>
-                    <p className="effects-hint-text">{t("effectsAppearanceDesc")}</p>
-                    <label className="effects-slider-field">
-                      <div className="effects-slider-head">
-                        <span>{t("effectsAppearanceStrength")}</span>
-                        <strong>{draft.appearance.strength}</strong>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        data-testid="effects-appearance-slider"
-                        disabled={!draft.appearance.enabled}
-                        value={draft.appearance.strength}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            appearance: { ...prev.appearance, strength: Number(e.target.value) },
-                          }))
-                        }
-                      />
-                    </label>
-                  </div>
-
-                  <div className="v08-feature-card">
-                    <span className="effects-sub-label">{t("effectsLowLightLabel")}</span>
-                    <div className="effects-quality-pills" role="radiogroup" aria-label={t("effectsLowLightLabel")}>
-                      {(["off", "auto", "manual"] as LowLightMode[]).map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          role="radio"
-                          aria-checked={draft.lowLight.mode === m}
-                          className={`small-btn${draft.lowLight.mode === m ? " is-active-pill" : ""}`}
-                          data-testid={`effects-lowlight-${m}`}
-                          onClick={() =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              lowLight: { ...prev.lowLight, mode: m },
-                            }))
-                          }
-                        >
-                          {m === "off"
-                            ? t("effectsLowLightOff")
-                            : m === "auto"
-                              ? t("effectsLowLightAuto")
-                              : t("effectsLowLightManual")}
-                        </button>
-                      ))}
-                    </div>
-                    <label className="effects-slider-field">
-                      <div className="effects-slider-head">
-                        <span>{t("effectsLowLightStrength")}</span>
-                        <strong>{draft.lowLight.strength}</strong>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        data-testid="effects-lowlight-slider"
-                        disabled={draft.lowLight.mode !== "manual"}
-                        value={draft.lowLight.strength}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            lowLight: { ...prev.lowLight, strength: Number(e.target.value) },
-                          }))
-                        }
-                      />
-                    </label>
-                  </div>
-
-                  <div className="v08-feature-card">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        data-testid="effects-autoframing-toggle"
-                        checked={draft.autoFraming.enabled}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            autoFraming: { ...prev.autoFraming, enabled: e.target.checked },
-                          }))
-                        }
-                      />
-                      <strong>{t("effectsAutoFramingLabel")}</strong>
-                    </label>
-                    <p className="effects-hint-text">{t("effectsAutoFramingDesc")}</p>
-                    <label className="effects-slider-field">
-                      <div className="effects-slider-head">
-                        <span>{t("effectsAutoFramingMaxZoom")}</span>
-                        <strong>{draft.autoFraming.maxZoom.toFixed(1)}x</strong>
-                      </div>
-                      <input
-                        type="range"
-                        min={1.0}
-                        max={1.5}
-                        step={0.1}
-                        data-testid="effects-autoframing-zoom-slider"
-                        disabled={!draft.autoFraming.enabled}
-                        value={draft.autoFraming.maxZoom}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            autoFraming: { ...prev.autoFraming, maxZoom: Number(e.target.value) },
-                          }))
-                        }
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div className="effects-section">
-                  <h3 className="effects-section-title">{t("effectsBlur")}</h3>
-                  <div className="effects-preset-grid" role="radiogroup" aria-label={t("effectsBlur")}>
+                {/* 1. Background Mode Selection + Blur Presets & Inline Intensity Slider */}
+                <div className="effects-section" data-testid="effects-background-section">
+                  <h3 className="effects-section-title">{t("effectsBackgroundTitle")}</h3>
+                  <div className="effects-mode-tabs" role="radiogroup" aria-label={t("effectsBackgroundTitle")}>
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={draft.effect === "none"}
-                      className={`effect-card${draft.effect === "none" ? " is-selected" : ""}`}
+                      aria-checked={normalizedDraft.effect === "none"}
+                      className={`small-btn${normalizedDraft.effect === "none" ? " is-active-pill" : ""}`}
                       data-testid="effect-card-none"
-                      title={t("effectsNone")}
                       onClick={handleSelectNone}
                     >
-                      <span className="effect-card-thumb effect-thumb-none"><XIcon size={20} /></span>
-                      <span className="effect-card-label">{t("effectsNone")}</span>
-                      {draft.effect === "none" && <span className="effect-card-check" aria-hidden="true"><CheckIcon size={12} /></span>}
+                      {t("effectsNone")}
                     </button>
-                    {(["light", "standard", "strong"] as BlurPreset[]).map((preset) => {
-                      const selected = draft.effect === "blur" && draft.blurPreset === preset;
-                      const labelKey: MessageKey =
-                        preset === "light" ? "effectsBlurLight" : preset === "standard" ? "effectsBlurStandard" : "effectsBlurStrong";
-                      return (
-                        <button
-                          key={preset}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          className={`effect-card${selected ? " is-selected" : ""}`}
-                          data-testid={`effect-card-blur-${preset}`}
-                          title={t(labelKey)}
-                          onClick={() => handleSelectBlur(preset)}
-                        >
-                          <span className={`effect-card-thumb effect-thumb-blur-${preset}`}><SparklesIcon size={18} /></span>
-                          <span className="effect-card-label">
-                            {t(labelKey)}
-                            {preset === "standard" && <span className="effect-rec-dot" title={t("effectsBlurRecommended")}>★</span>}
-                          </span>
-                          {selected && <span className="effect-card-check" aria-hidden="true"><CheckIcon size={12} /></span>}
-                        </button>
-                      );
-                    })}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={normalizedDraft.effect === "blur"}
+                      className={`small-btn${normalizedDraft.effect === "blur" ? " is-active-pill" : ""}`}
+                      data-testid="effect-mode-blur"
+                      onClick={handleSelectBlurMode}
+                    >
+                      {t("effectsModeBlur")}
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={normalizedDraft.effect === "virtual_background"}
+                      className={`small-btn${normalizedDraft.effect === "virtual_background" ? " is-active-pill" : ""}`}
+                      data-testid="effect-mode-virtual-bg"
+                      onClick={handleSelectVirtualBgMode}
+                    >
+                      {t("effectsModeVirtualBg")}
+                    </button>
                   </div>
-                  <p className="effects-hint-text">{t("effectsQualityNote")}</p>
+
+                  {/* 2a. Background Blur Presets + Inline Intensity Slider right underneath */}
+                  <div className="effects-blur-subsection" data-testid="effects-blur-section">
+                    <span className="effects-sub-label">{t("effectsBlur")}</span>
+                    <div className="effects-preset-grid" role="radiogroup" aria-label={t("effectsBlur")}>
+                      {(["light", "standard", "strong"] as BlurPreset[]).map((preset) => {
+                        const selected = normalizedDraft.effect === "blur" && normalizedDraft.blurPreset === preset;
+                        const labelKey: MessageKey =
+                          preset === "light"
+                            ? "effectsBlurLight"
+                            : preset === "standard"
+                              ? "effectsBlurStandard"
+                              : "effectsBlurStrong";
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            className={`effect-card${selected ? " is-selected" : ""}`}
+                            data-testid={`effect-card-blur-${preset}`}
+                            title={t(labelKey)}
+                            onClick={() => handleSelectBlur(preset)}
+                          >
+                            <span className={`effect-card-thumb effect-thumb-blur-${preset}`}>
+                              <SparklesIcon size={18} />
+                            </span>
+                            <span className="effect-card-label">
+                              {t(labelKey)}
+                              {preset === "standard" && (
+                                <span className="effect-rec-dot" title={t("effectsBlurRecommended")}>★</span>
+                              )}
+                            </span>
+                            {selected && (
+                              <span className="effect-card-check" aria-hidden="true">
+                                <CheckIcon size={12} />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {normalizedDraft.effect === "blur" && (
+                      <div className="effects-blur-inline-slider" data-testid="effects-blur-intensity-box">
+                        <label className="effects-slider-field">
+                          <div className="effects-slider-head">
+                            <span>{t("effectsBlurIntensityLabel")}</span>
+                            <strong data-testid="effects-blur-intensity-value">{normalizedDraft.blurIntensity}%</strong>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            aria-label={t("effectsBlurIntensityLabel")}
+                            data-testid="effects-blur-slider"
+                            value={normalizedDraft.blurIntensity}
+                            onChange={(e) => handleBlurSliderChange(Number(e.target.value))}
+                          />
+                        </label>
+                      </div>
+                    )}
+                    <p className="effects-hint-text">{t("effectsQualityNote")}</p>
+                  </div>
                 </div>
 
+                {/* 2b. Virtual Background Gallery + Optional Solid-Color Backdrop (Chroma Key) */}
                 <div
                   className={`effects-section${dragOver ? " is-drag-over" : ""}`}
+                  data-testid="effects-virtual-bg-section"
                   onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
                   onDragLeave={() => setDragOver(false)}
                   onDrop={(e) => {
@@ -834,6 +1183,30 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {customBackgroundsStatus === "loading" && (
+                    <p className="effects-hint-text" data-testid="effects-custom-bg-loading">
+                      {t("effectsCustomBgLoading")}
+                    </p>
+                  )}
+                  {customBackgroundsStatus === "failed" && (
+                    <div className="effects-preview-actions-row" data-testid="effects-custom-bg-failed">
+                      <span className="effects-hint-text">
+                        {customBackgroundsError || t("effectsCustomBgLoadFailed")}
+                      </span>
+                      {onRetryLoadBackgrounds && (
+                        <button
+                          type="button"
+                          className="small-btn"
+                          data-testid="effects-custom-bg-retry-btn"
+                          onClick={() => void onRetryLoadBackgrounds()}
+                        >
+                          <RefreshIcon size={12} />
+                          {t("effectsRetryBtn")}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   <p className="effects-hint-text">{t("effectsDropHint")}</p>
                   <input
@@ -862,7 +1235,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                     </button>
 
                     {customBackgrounds.map((bg) => {
-                      const selected = draft.effect === "virtual_background" && draft.backgroundId === bg.id;
+                      const selected =
+                        normalizedDraft.effect === "virtual_background" && normalizedDraft.backgroundId === bg.id;
                       const inUse = Boolean(activeBackgroundId && bg.id === activeBackgroundId);
                       const checkedForDelete = !inUse && selectedBgIds.includes(bg.id);
                       return (
@@ -947,7 +1321,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                     })}
 
                     {BUILTIN_BACKGROUNDS.map((bg) => {
-                      const selected = draft.effect === "virtual_background" && draft.backgroundId === bg.id;
+                      const selected =
+                        normalizedDraft.effect === "virtual_background" && normalizedDraft.backgroundId === bg.id;
                       const label = t(bg.labelKey as MessageKey);
                       return (
                         <button
@@ -971,119 +1346,326 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                       );
                     })}
                   </div>
+
+                  {/* Integrated optional solid-backdrop (Chroma Key) setting — ONLY available in Virtual Background mode */}
+                  {normalizedDraft.effect === "virtual_background" && (
+                    <div className="effects-solid-backdrop-box" data-testid="effects-solid-backdrop-box">
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          data-testid="effects-solid-backdrop-toggle"
+                          checked={solidBackdropOn}
+                          onChange={(e) => handleToggleSolidBackdrop(e.target.checked)}
+                        />
+                        <strong>{t("effectsSolidBackdropToggle")}</strong>
+                      </label>
+                      <p className="effects-hint-text">{t("effectsSolidBackdropDesc")}</p>
+
+                      {solidBackdropOn && (
+                        <div className="effects-chroma-bar" data-testid="effects-chroma-controls">
+                          <span className="effects-sub-label">{t("effectsChromaColor")}</span>
+                          <div className="effects-chroma-presets">
+                            {(["green", "blue", "custom"] as ChromaKeyColorPreset[]).map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                className={`small-btn${normalizedDraft.chromaKey.colorPreset === preset ? " is-active-pill" : ""}`}
+                                data-testid={`chroma-preset-${preset}`}
+                                onClick={() => handleChromaPreset(preset)}
+                              >
+                                <span
+                                  className="chroma-swatch"
+                                  style={{ background: preset === "custom" ? activeChromaHex : CHROMA_PRESET_HEX[preset] }}
+                                />
+                                {preset === "green"
+                                  ? t("effectsChromaGreen")
+                                  : preset === "blue"
+                                    ? t("effectsChromaBlue")
+                                    : t("effectsChromaCustom")}
+                              </button>
+                            ))}
+                            <input
+                              type="color"
+                              aria-label={t("effectsChromaColor")}
+                              data-testid="chroma-color-picker"
+                              className="chroma-color-input"
+                              value={activeChromaHex}
+                              onChange={(e) =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  chromaKey: {
+                                    ...prev.chromaKey,
+                                    colorPreset: "custom",
+                                    customColor: e.target.value.toLowerCase(),
+                                  },
+                                }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              disabled={!hasLiveCamera}
+                              title={!hasLiveCamera ? t("effectsEyedropperUnavailable") : undefined}
+                              className={`small-btn${eyedropperActive ? " is-active-pill" : ""}`}
+                              data-testid="chroma-eyedropper-btn"
+                              onClick={() => setEyedropperActive((v) => !v)}
+                            >
+                              <PipetteIcon size={13} />
+                              {t("effectsChromaEyedropper")}
+                            </button>
+                          </div>
+
+                          <div className="effects-chroma-advanced">
+                            <label className="effects-slider-field">
+                              <div className="effects-slider-head">
+                                <span>{t("effectsChromaTolerance")}</span>
+                                <strong>{normalizedDraft.chromaKey.tolerance}</strong>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                data-testid="chroma-tolerance-slider"
+                                value={normalizedDraft.chromaKey.tolerance}
+                                onChange={(e) =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    chromaKey: { ...prev.chromaKey, tolerance: Number(e.target.value) },
+                                  }))
+                                }
+                              />
+                            </label>
+                            <label className="effects-slider-field">
+                              <div className="effects-slider-head">
+                                <span>{t("effectsChromaSoftness")}</span>
+                                <strong>{normalizedDraft.chromaKey.edgeSoftness}</strong>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                data-testid="chroma-softness-slider"
+                                value={normalizedDraft.chromaKey.edgeSoftness}
+                                onChange={(e) =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    chromaKey: { ...prev.chromaKey, edgeSoftness: Number(e.target.value) },
+                                  }))
+                                }
+                              />
+                            </label>
+                            <label className="effects-slider-field">
+                              <div className="effects-slider-head">
+                                <span>{t("effectsChromaSpill")}</span>
+                                <strong>{normalizedDraft.chromaKey.spillRemoval}</strong>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                data-testid="chroma-spill-slider"
+                                value={normalizedDraft.chromaKey.spillRemoval}
+                                onChange={(e) =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    chromaKey: { ...prev.chromaKey, spillRemoval: Number(e.target.value) },
+                                  }))
+                                }
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="small-btn"
+                              data-testid="chroma-reset-btn"
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  chromaKey: createDefaultChromaKeySettings(),
+                                }))
+                              }
+                            >
+                              <RefreshIcon size={12} />
+                              {t("effectsChromaReset")}
+                            </button>
+                          </div>
+
+                          {lowChromaMatch && (
+                            <p className="effects-hint-text" data-testid="effects-solid-backdrop-low-match">
+                              {t("effectsSolidBackdropLowMatchHint")}
+                            </p>
+                          )}
+                          <p className="effects-hint-text">{t("effectsSolidBackdropSameColorNote")}</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
-                <div className="effects-section">
-                  <h3 className="effects-section-title">{t("effectsDetectionMode")}</h3>
-                  <div className="effects-detect-grid" role="radiogroup" aria-label={t("effectsDetectionMode")}>
-                    <button type="button" role="radio" aria-checked={draft.detectionMode === "ai"} className={`effects-detect-card${draft.detectionMode === "ai" ? " is-selected" : ""}`} data-testid="effects-detect-ai" onClick={() => handleSelectDetection("ai")}>
-                      <strong>{t("effectsDetectionAi")}</strong>
-                      <span>{t("effectsDetectionAiDesc")}</span>
-                    </button>
-                    <button type="button" role="radio" aria-checked={draft.detectionMode === "chroma_key"} className={`effects-detect-card${draft.detectionMode === "chroma_key" ? " is-selected" : ""}`} data-testid="effects-detect-chroma" onClick={() => handleSelectDetection("chroma_key")}>
-                      <strong>{t("effectsDetectionChroma")}</strong>
-                      <span>{t("effectsDetectionChromaDesc")}</span>
-                    </button>
+                {/* 3. Video Enhancements (Appearance / Low-Light / Auto Framing) */}
+                <div className="effects-section" data-testid="effects-enhancements-section">
+                  <h3 className="effects-section-title">{t("effectsEnhancementsTitle")}</h3>
+
+                  <div className="v08-feature-card">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        data-testid="effects-appearance-toggle"
+                        checked={normalizedDraft.appearance.enabled}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            appearance: { ...prev.appearance, enabled: e.target.checked },
+                          }))
+                        }
+                      />
+                      <strong>{t("effectsAppearanceLabel")}</strong>
+                    </label>
+                    <p className="effects-hint-text">{t("effectsAppearanceDesc")}</p>
+                    <label className="effects-slider-field">
+                      <div className="effects-slider-head">
+                        <span>{t("effectsAppearanceStrength")}</span>
+                        <strong>{normalizedDraft.appearance.strength}</strong>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        data-testid="effects-appearance-slider"
+                        disabled={!normalizedDraft.appearance.enabled}
+                        value={normalizedDraft.appearance.strength}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            appearance: { ...prev.appearance, strength: Number(e.target.value) },
+                          }))
+                        }
+                      />
+                    </label>
                   </div>
 
-                  {draft.detectionMode === "chroma_key" && (
-                    <div className="effects-chroma-bar" data-testid="effects-chroma-controls">
-                      <span className="effects-sub-label">{t("effectsChromaColor")}</span>
-                      <div className="effects-chroma-presets">
-                        {(["green", "blue", "custom"] as ChromaKeyColorPreset[]).map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            className={`small-btn${draft.chromaKey.colorPreset === preset ? " is-active-pill" : ""}`}
-                            data-testid={`chroma-preset-${preset}`}
-                            onClick={() => handleChromaPreset(preset)}
-                          >
-                            <span className="chroma-swatch" style={{ background: preset === "custom" ? activeChromaHex : CHROMA_PRESET_HEX[preset] }} />
-                            {preset === "green" ? t("effectsChromaGreen") : preset === "blue" ? t("effectsChromaBlue") : t("effectsChromaCustom")}
-                          </button>
-                        ))}
-                        <input
-                          type="color"
-                          aria-label={t("effectsChromaColor")}
-                          data-testid="chroma-color-picker"
-                          className="chroma-color-input"
-                          value={activeChromaHex}
-                          onChange={(e) => setDraft((prev) => ({ ...prev, chromaKey: { ...prev.chromaKey, colorPreset: "custom", customColor: e.target.value.toLowerCase() } }))}
-                        />
-                        <button type="button" className={`small-btn${eyedropperActive ? " is-active-pill" : ""}`} data-testid="chroma-eyedropper-btn" onClick={() => setEyedropperActive((v) => !v)}>
-                          <PipetteIcon size={13} />
-                          {t("effectsChromaEyedropper")}
+                  <div className="v08-feature-card">
+                    <span className="effects-sub-label">{t("effectsLowLightLabel")}</span>
+                    <div className="effects-quality-pills" role="radiogroup" aria-label={t("effectsLowLightLabel")}>
+                      {(["off", "auto", "manual"] as LowLightMode[]).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          role="radio"
+                          aria-checked={normalizedDraft.lowLight.mode === m}
+                          className={`small-btn${normalizedDraft.lowLight.mode === m ? " is-active-pill" : ""}`}
+                          data-testid={`effects-lowlight-${m}`}
+                          onClick={() =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              lowLight: { ...prev.lowLight, mode: m },
+                            }))
+                          }
+                        >
+                          {m === "off"
+                            ? t("effectsLowLightOff")
+                            : m === "auto"
+                              ? t("effectsLowLightAuto")
+                              : t("effectsLowLightManual")}
                         </button>
-                      </div>
+                      ))}
                     </div>
-                  )}
+                    <label className="effects-slider-field">
+                      <div className="effects-slider-head">
+                        <span>{t("effectsLowLightStrength")}</span>
+                        <strong>{normalizedDraft.lowLight.strength}</strong>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        data-testid="effects-lowlight-slider"
+                        disabled={normalizedDraft.lowLight.mode !== "manual"}
+                        value={normalizedDraft.lowLight.strength}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            lowLight: { ...prev.lowLight, strength: Number(e.target.value) },
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div className="v08-feature-card">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        data-testid="effects-autoframing-toggle"
+                        checked={normalizedDraft.autoFraming.enabled}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            autoFraming: { ...prev.autoFraming, enabled: e.target.checked },
+                          }))
+                        }
+                      />
+                      <strong>{t("effectsAutoFramingLabel")}</strong>
+                    </label>
+                    <p className="effects-hint-text">{t("effectsAutoFramingDesc")}</p>
+                    <label className="effects-slider-field">
+                      <div className="effects-slider-head">
+                        <span>{t("effectsAutoFramingMaxZoom")}</span>
+                        <strong>{normalizedDraft.autoFraming.maxZoom.toFixed(1)}x</strong>
+                      </div>
+                      <input
+                        type="range"
+                        min={1.0}
+                        max={1.5}
+                        step={0.1}
+                        data-testid="effects-autoframing-zoom-slider"
+                        disabled={!normalizedDraft.autoFraming.enabled}
+                        value={normalizedDraft.autoFraming.maxZoom}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            autoFraming: { ...prev.autoFraming, maxZoom: Number(e.target.value) },
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
                 </div>
 
-                <div className="effects-section">
-                  <button type="button" className="effects-accordion-btn" data-testid="effects-advanced-toggle" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen((v) => !v)}>
-                    <ChevronDownIcon size={15} className={`effects-accordion-caret${advancedOpen ? " is-open" : ""}`} />
-                    <span>{t("effectsAdvanced")}</span>
-                  </button>
-
-                  {advancedOpen && (
-                    <div className="effects-advanced-panel" data-testid="effects-advanced-panel">
-                      <label className="effects-slider-field">
-                        <div className="effects-slider-head">
-                          <span>{t("effectsBlurIntensityLabel")}</span>
-                          <strong>{draft.blurIntensity}%</strong>
-                        </div>
-                        <input type="range" min={0} max={100} data-testid="effects-blur-slider" disabled={draft.effect !== "blur"} value={draft.blurIntensity} onChange={(e) => handleBlurSliderChange(Number(e.target.value))} />
-                      </label>
-
-                      {draft.detectionMode === "chroma_key" && (
-                        <div className="effects-chroma-advanced">
-                          <label className="effects-slider-field">
-                            <div className="effects-slider-head"><span>{t("effectsChromaTolerance")}</span><strong>{draft.chromaKey.tolerance}</strong></div>
-                            <input type="range" min={0} max={100} data-testid="chroma-tolerance-slider" value={draft.chromaKey.tolerance} onChange={(e) => setDraft((prev) => ({ ...prev, chromaKey: { ...prev.chromaKey, tolerance: Number(e.target.value) } }))} />
-                          </label>
-                          <label className="effects-slider-field">
-                            <div className="effects-slider-head"><span>{t("effectsChromaSoftness")}</span><strong>{draft.chromaKey.edgeSoftness}</strong></div>
-                            <input type="range" min={0} max={100} data-testid="chroma-softness-slider" value={draft.chromaKey.edgeSoftness} onChange={(e) => setDraft((prev) => ({ ...prev, chromaKey: { ...prev.chromaKey, edgeSoftness: Number(e.target.value) } }))} />
-                          </label>
-                          <label className="effects-slider-field">
-                            <div className="effects-slider-head"><span>{t("effectsChromaSpill")}</span><strong>{draft.chromaKey.spillRemoval}</strong></div>
-                            <input type="range" min={0} max={100} data-testid="chroma-spill-slider" value={draft.chromaKey.spillRemoval} onChange={(e) => setDraft((prev) => ({ ...prev, chromaKey: { ...prev.chromaKey, spillRemoval: Number(e.target.value) } }))} />
-                          </label>
-                          <button type="button" className="small-btn" data-testid="chroma-reset-btn" onClick={() => setDraft((prev) => ({ ...prev, chromaKey: createDefaultChromaKeySettings() }))}>
-                            <RefreshIcon size={12} />
-                            {t("effectsChromaReset")}
-                          </button>
-                        </div>
-                      )}
-
-                      <div className="effects-quality-row">
-                        <span className="effects-sub-label">{t("effectsQualityLabel")}</span>
-                        <div className="effects-quality-pills">
-                          {(["auto", "performance", "high_quality"] as ProcessingQualityMode[]).map((q) => (
-                            <button key={q} type="button" className={`small-btn${draft.quality === q ? " is-active-pill" : ""}`} data-testid={`effects-quality-${q}`} onClick={() => setDraft((prev) => ({ ...prev, quality: q }))}>
-                              {q === "auto" ? t("effectsQualityAuto") : q === "performance" ? t("effectsQualityPerformance") : t("effectsQualityHigh")}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <label className="checkbox-row">
-                        <input type="checkbox" checked={draft.rememberSettings} onChange={(e) => setDraft((prev) => ({ ...prev, rememberSettings: e.target.checked }))} />
-                        <span>{t("effectsRememberLabel")}</span>
-                      </label>
-
-                      <p className="effects-hint-text">{t("effectsBlurPrivacyDisclaimer")}</p>
-                      <p className="effects-hint-text">{t("effectsFailClosedKeepAudio")}</p>
-                      {(previewTelemetry || effectsTelemetry) && (
-                        <details className="v08-diagnostics" data-testid="effects-diagnostics-panel">
-                          <summary className="effects-hint-text">{t("effectsDiagnosticsLabel")}</summary>
-                          <pre className="effects-hint-text" style={{ whiteSpace: "pre-wrap", fontSize: "11px" }}>
-                            {JSON.stringify(previewTelemetry ?? effectsTelemetry, null, 2)}
-                          </pre>
-                        </details>
-                      )}
+                {/* 4. General Settings (Processing Quality & Remember Settings) */}
+                <div className="effects-section" data-testid="effects-common-section">
+                  <h3 className="effects-section-title">{t("effectsCommonSettingsTitle")}</h3>
+                  <div className="effects-quality-row">
+                    <span className="effects-sub-label">{t("effectsQualityLabel")}</span>
+                    <div className="effects-quality-pills">
+                      {(["auto", "performance", "high_quality"] as ProcessingQualityMode[]).map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          className={`small-btn${normalizedDraft.quality === q ? " is-active-pill" : ""}`}
+                          data-testid={`effects-quality-${q}`}
+                          onClick={() => setDraft((prev) => ({ ...prev, quality: q }))}
+                        >
+                          {q === "auto"
+                            ? t("effectsQualityAuto")
+                            : q === "performance"
+                              ? t("effectsQualityPerformance")
+                              : t("effectsQualityHigh")}
+                        </button>
+                      ))}
                     </div>
-                  )}
+                  </div>
+
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      data-testid="effects-remember-checkbox"
+                      checked={normalizedDraft.rememberSettings}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, rememberSettings: e.target.checked }))}
+                    />
+                    <span>{t("effectsRememberLabel")}</span>
+                  </label>
+
+                  <p className="effects-hint-text">{t("effectsBlurPrivacyDisclaimer")}</p>
+                  <p className="effects-hint-text">{t("effectsFailClosedKeepAudio")}</p>
                 </div>
               </>
             ) : (
@@ -1204,7 +1786,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
             {activeTab === "audio" ? t("audioRecordingToggleLocked") : t("effectsRecordingToggleLocked")}
           </div>
         )}
-        {localError && <div className="banner error">{localError}</div>}
+        {localError && <div className="banner error" data-testid="effects-local-error-banner">{localError}</div>}
 
         <div className="modal-footer modal-footer--split">
           <div className="v08-reset-group">
@@ -1218,7 +1800,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
             <button type="button" data-testid="effects-cancel-btn" onClick={requestClose} disabled={applying}>
               {t("cancel")}
             </button>
-            <button type="button" className="primary" data-testid="effects-apply-btn" onClick={() => void handleApplyClick()} disabled={applying || recordingToggleBlocked}>
+            <button
+              type="button"
+              className="primary"
+              data-testid="effects-apply-btn"
+              onClick={() => void handleApplyClick()}
+              disabled={applying || recordingToggleBlocked || videoApplyBlockedByPreview || customBgSelectionInvalid}
+            >
               <CheckIcon size={15} />
               {t("effectsApply")}
             </button>

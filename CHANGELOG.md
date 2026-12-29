@@ -4,6 +4,18 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.20 (2026-12-29)
+**v0.8.20 背景とエフェクト UI/UX・比較・反映信頼性の全面刷新（6項目対応・F01〜F07解消）** — 独立した背景認識方法の選択を廃止してAI人物認識を自動化し、クロマキーのバーチャル背景内統合、ぼかし強度の直下配置、常時表示プレビュー、同一フレーム2面比較、および実フレーム描画ベースの反映状態管理を実装しました。
+
+### 主な修正内容
+- **背景認識の自動AI化＆クロマキー統合 (`src/media/videoEffects/types.ts`, `src/media/videoEffects/EffectsSettingsStore.ts`, `src/components/VideoEffectsModal.tsx`)**: 独立した「背景認識方法」二択を撤去し、`normalizeVideoEffectsSettings()` により「なし」「背景ぼかし」は常に AI 人物認識へ正規化（旧 `blur`/`none + chroma_key` の自動移行、旧 `virtual_background + chroma_key` のチェックON継承）。バーチャル背景未選択時（`null`）の既定内蔵背景自動選択、およびバーチャル背景内への「単色の背景を使う（グリーンバック等）」統合と `object-fit: cover`＋元映像ベースのスポイト採色座標統一を実装。
+- **ぼかし強度の直下配置＆常時表示プレビューレイアウト (`src/components/VideoEffectsModal.tsx`, `src/styles.css`)**: ぼかし強度スライダーを背景ぼかしプリセット直下へ移動し、品質・設定保持・診断を整理。`.effects-body` の全体スクロールを廃し、プレビュー列固定＋設定列のみ独立スクロール（小窓・高DPI時は上下独立配置）へ刷新。
+- **「適用前・適用後を比較」2面同時表示＆F05修正 (`src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: `effectivePreviewDraft` による補正OFF書き換えを廃止し、`tickFrame()` から同一入力フレームの元映像（未クロップ）と全効果合成映像を左右2面キャンバスへ同期描画。背景のみ・全OFFでも比較可能とし、映像リセット／閉鎖／カメラOFF時に比較状態を確実に解除（会議相手・録画へ一切混入せず）。
+- **AI＋バーチャル背景の実フレーム反映追跡＆追加背景読込状態 (`src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/videoEffects/BackgroundImageStore.ts`, `src/App.tsx`)**: 隠し `<video>` をビューポート内アンカーへ変更して WebView2 の画面外デコード間引きを回避、`requestId` 対応の `onFrameRendered` による `no_camera`/`off`/`preparing`/`applied`/`failed` 厳密管理、`play()` 失敗時の再試行、および追加背景一覧の `loading`/`ready`/`failed` 区別を実装。
+
+### 回帰テスト追加・E2E更新（代表 1 OS 計 532 件 / 3 OS 延べ 630 件 / +4 件）
+- **Vitest 385 件（+4 件）**: `v080MediaQuality.test.ts` に設定正規化・旧設定移行・新モーダルUI契約・`cover` 採色座標（4:3/16:9/縦長/ミラー）・同期2面比較＆`onFrameRendered` テストを追加し、`e2e/meeting.spec.ts` を新UI契約（単色背景トグル・ぼかし直下スライダー・2面比較・スクロール固定プレビュー）へ更新。
+
 ## v0.8.19 (2026-12-29)
 - **`M817-01a` Vitest テストの遅延ロビー取得解放待機と `invokeOpenStreamBounded()` の保護統一 (`src/media/callMediaController.test.ts`, `src/media/callMediaController.ts`)**:
   - `M817-01a` で `async openStream` の Promise 二重ラップにより既中断済み `pendingLobbyPromise` が遅延 `rawPromise.then()` より先に抜けていたマイクロタスク順序を解消（直接 Promise 返却＋マクロタスクフラッシュ追加）。

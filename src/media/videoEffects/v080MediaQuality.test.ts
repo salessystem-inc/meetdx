@@ -14,7 +14,9 @@ import { loadVideoEffectsSettings, parseVideoEffectsSettingsStrict, saveVideoEff
 import { LowLightEnhancer } from "./LowLightEnhancer";
 import {
   createDefaultVideoEffectsSettings,
+  isSolidBackdropChromaActive,
   needsAppearanceEnhancement,
+  normalizeVideoEffectsSettings,
   needsAutoFraming,
   needsBackgroundPrivacy,
   needsFaceTracker,
@@ -1284,6 +1286,385 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       restoreGlobal("document", origDocDesc);
       restoreGlobal("MediaStream", origMsDesc);
       restoreGlobal("ImageData", origImgDesc);
+    }
+  });
+  it("v0.8.20 [T01..T05, T22, T23]: normalizeVideoEffectsSettings & EffectsSettingsStore normalize legacy blur/none+chroma to AI, preserve virtual_background+chroma, keep idempotency, and preserve future schemas", () => {
+    // T01: Default settings use AI & no segmenter when effect=none
+    const def = createDefaultVideoEffectsSettings();
+    expect(def.detectionMode).toBe("ai");
+    expect(needsPersonSegmenter(def)).toBe(false);
+    expect(isSolidBackdropChromaActive(def)).toBe(false);
+
+    // T02: Legacy blur + chroma_key normalizes to blur + ai while keeping intensity/chromaKey/appearance, idempotently
+    const legacyBlurChroma = {
+      ...def,
+      effect: "blur" as const,
+      blurPreset: "strong" as const,
+      blurIntensity: 88,
+      detectionMode: "chroma_key" as const,
+      chromaKey: { ...def.chromaKey, colorPreset: "blue" as const, customColor: "#0047bb", tolerance: 60 },
+      appearance: { enabled: true, strength: 45 },
+    };
+    const parsedBlur = parseVideoEffectsSettingsStrict(legacyBlurChroma);
+    expect(parsedBlur).not.toBeNull();
+    expect(parsedBlur!.effect).toBe("blur");
+    expect(parsedBlur!.detectionMode).toBe("ai");
+    expect(parsedBlur!.blurIntensity).toBe(88);
+    expect(parsedBlur!.chromaKey.tolerance).toBe(60);
+    expect(parsedBlur!.appearance.strength).toBe(45);
+    expect(needsPersonSegmenter(parsedBlur!)).toBe(true);
+    expect(parseVideoEffectsSettingsStrict(parsedBlur)).toEqual(parsedBlur);
+
+    // T03: Legacy none + chroma_key normalizes to none + ai (hidden chroma never revives on later virtual_background!)
+    const legacyNoneChroma = { ...def, effect: "none" as const, detectionMode: "chroma_key" as const };
+    const parsedNone = parseVideoEffectsSettingsStrict(legacyNoneChroma);
+    expect(parsedNone!.detectionMode).toBe("ai");
+    const laterVirtual = normalizeVideoEffectsSettings({
+      ...parsedNone!,
+      effect: "virtual_background",
+      backgroundId: "builtin_biz_bright_office",
+    });
+    expect(laterVirtual.detectionMode).toBe("ai");
+    expect(needsPersonSegmenter(laterVirtual)).toBe(true);
+
+    // T04 & T22: Legacy virtual_background + chroma_key is preserved visibly & retained across switching virtual bg images
+    const legacyVirtualChroma = {
+      ...def,
+      effect: "virtual_background" as const,
+      backgroundId: "builtin_grad_blue",
+      detectionMode: "chroma_key" as const,
+    };
+    const parsedVirtual = parseVideoEffectsSettingsStrict(legacyVirtualChroma);
+    expect(parsedVirtual!.detectionMode).toBe("chroma_key");
+    expect(isSolidBackdropChromaActive(parsedVirtual!)).toBe(true);
+    expect(needsPersonSegmenter(parsedVirtual!)).toBe(false);
+    const switchedBg = normalizeVideoEffectsSettings({
+      ...parsedVirtual!,
+      backgroundId: "builtin_biz_bright_office",
+    });
+    expect(switchedBg.detectionMode).toBe("chroma_key");
+
+    // T23: Solid backdrop ON -> blur or none -> virtual_background resets back to AI!
+    const toBlur = normalizeVideoEffectsSettings({ ...parsedVirtual!, effect: "blur" });
+    expect(toBlur.detectionMode).toBe("ai");
+    const backToVirtual = normalizeVideoEffectsSettings({ ...toBlur, effect: "virtual_background" });
+    expect(backToVirtual.detectionMode).toBe("ai");
+    expect(isSolidBackdropChromaActive(backToVirtual)).toBe(false);
+
+    // T05: Future schemaVersion (>2) is strictly preserved (never overwritten)
+    const futureRes = loadVideoEffectsSettings({ schemaVersion: 99, effect: "blur", unknownFutureField: true });
+    expect(futureRes.futureVersionDetected).toBe(true);
+    expect(futureRes.rawPayload).toEqual({ schemaVersion: 99, effect: "blur", unknownFutureField: true });
+  });
+
+  it("v0.8.20 [T06..T09, T11, T17, T26]: VideoEffectsModal removes global detection radio, places blur slider inline under blur, scopes solid-backdrop toggle strictly to virtual_background, renders always-available Compare button, and exposes custom bg loading/failed states", () => {
+    const baseProps = {
+      open: true,
+      inCall: false,
+      rawCameraStream: null,
+      cameraOff: true,
+      customBackgrounds: [],
+      initialTab: "video" as const,
+      t: (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
+        translate("ja", key, params),
+      onClose: () => {},
+      onApply: () => {},
+      onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+      onRenameBackground: async () => {},
+      onDeleteBackgrounds: async () => {},
+      onRetryLoadBackgrounds: async () => {},
+    };
+
+    // 1. Default none state: NO global detection buttons, NO blur slider, NO solid-backdrop toggle, Compare button exists (disabled when cameraOff)
+    const htmlNone = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        ...baseProps,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+      })
+    );
+    expect(htmlNone).not.toContain('data-testid="effects-detect-ai"');
+    expect(htmlNone).not.toContain('data-testid="effects-detect-chroma"');
+    expect(htmlNone).not.toContain('data-testid="effects-blur-slider"');
+    expect(htmlNone).not.toContain('data-testid="effects-solid-backdrop-toggle"');
+    expect(htmlNone).toContain('data-testid="effects-compare-toggle-btn"');
+    expect(htmlNone).toContain('data-testid="effects-preview-status"');
+    expect(htmlNone).toContain('data-preview-status="no_camera"');
+
+    // 2. Blur selected: inline blur intensity slider appears directly under blur section (no advanced accordion needed!)
+    const htmlBlur = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        ...baseProps,
+        appliedSettings: { ...createDefaultVideoEffectsSettings(), effect: "blur", blurPreset: "standard", blurIntensity: 55 },
+      })
+    );
+    expect(htmlBlur).toContain('data-testid="effects-blur-slider"');
+    expect(htmlBlur).toContain('data-testid="effects-blur-intensity-value"');
+    expect(htmlBlur).not.toContain('data-testid="effects-solid-backdrop-toggle"');
+    expect(htmlBlur).toContain('data-testid="effects-camera-off-save-hint"');
+
+    // 3. Virtual background with AI: solid-backdrop checkbox appears UNCHECKED and chroma controls hidden
+    const htmlVirtualAi = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        ...baseProps,
+        appliedSettings: {
+          ...createDefaultVideoEffectsSettings(),
+          effect: "virtual_background",
+          backgroundId: "builtin_biz_bright_office",
+          detectionMode: "ai",
+        },
+      })
+    );
+    expect(htmlVirtualAi).toContain('data-testid="effects-solid-backdrop-toggle"');
+    expect(htmlVirtualAi).not.toContain('data-testid="effects-chroma-controls"');
+
+    // 4. Virtual background with solid-backdrop ON: chroma controls (presets, eyedropper, sliders, reset) appear inside Virtual Background section
+    const htmlVirtualChroma = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        ...baseProps,
+        appliedSettings: {
+          ...createDefaultVideoEffectsSettings(),
+          effect: "virtual_background",
+          backgroundId: "builtin_biz_bright_office",
+          detectionMode: "chroma_key",
+        },
+      })
+    );
+    expect(htmlVirtualChroma).toContain('data-testid="effects-solid-backdrop-toggle"');
+    expect(htmlVirtualChroma).toContain('data-testid="effects-chroma-controls"');
+    expect(htmlVirtualChroma).toContain('data-testid="chroma-eyedropper-btn"');
+    expect(htmlVirtualChroma).toContain('data-testid="chroma-tolerance-slider"');
+
+    // 5. Custom backgrounds loading & failed states are clearly distinguished (T17)
+    const htmlLoading = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        ...baseProps,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+        customBackgroundsStatus: "loading",
+      })
+    );
+    expect(htmlLoading).toContain('data-testid="effects-custom-bg-loading"');
+
+    const htmlFailed = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        ...baseProps,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+        customBackgroundsStatus: "failed",
+        customBackgroundsError: "Disk read error",
+      })
+    );
+    expect(htmlFailed).toContain('data-testid="effects-custom-bg-failed"');
+    expect(htmlFailed).toContain('data-testid="effects-custom-bg-retry-btn"');
+  });
+
+  it("v0.8.20 [T15]: sampleChromaColorFromPreviewRect with objectFit='cover' accurately maps 4:3, 16:9, and portrait mirrored coordinates onto raw pixels", () => {
+    // 4:3 raw frame (120x90) inside a 16:9 container (160x90):
+    // In cover mode, top/bottom 12.5% of the 4:3 image are cropped vertically (visible Y = 0.125..0.875).
+    const w = 120;
+    const h = 90;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const p = (y * w + x) * 4;
+        // Paint distinct quadrants on the raw image (x < 60 => red, x >= 60 => green; top cropped strip y < 11 => blue)
+        if (y < 11) {
+          rgba[p] = 0; rgba[p + 1] = 0; rgba[p + 2] = 240; rgba[p + 3] = 255;
+        } else if (x < 60) {
+          rgba[p] = 230; rgba[p + 1] = 20; rgba[p + 2] = 20; rgba[p + 3] = 255;
+        } else {
+          rgba[p] = 20; rgba[p + 1] = 220; rgba[p + 2] = 40; rgba[p + 3] = 255;
+        }
+      }
+    }
+    // Click near top-left of 16:9 mirrored container (clickNormX=0.2, clickNormY=0.05):
+    // Because objectFit="cover", y=0.05 maps into visible content y = 0.125 + 0.05*0.75 = 0.1625 (~row 14, NOT the cropped blue strip!)
+    // Because mirrored=true, clickNormX=0.2 maps to rawX=0.8 (>= 60 => GREEN #14dc28!)
+    const sampledCover43 = sampleChromaColorFromPreviewRect({
+      rgba,
+      width: w,
+      height: h,
+      clickNormX: 0.2,
+      clickNormY: 0.05,
+      containerWidth: 160,
+      containerHeight: 90,
+      mirrored: true,
+      objectFit: "cover",
+    });
+    expect(sampledCover43).toBe("#14dc28");
+
+    // Portrait raw frame (90x120) inside 16:9 container (160x90) with mirrored=true
+    const pw = 90;
+    const ph = 120;
+    const pRgba = new Uint8ClampedArray(pw * ph * 4);
+    for (let y = 0; y < ph; y += 1) {
+      for (let x = 0; x < pw; x += 1) {
+        const p = (y * pw + x) * 4;
+        const inCenterBand = y >= 40 && y < 80;
+        pRgba[p] = inCenterBand && x < 45 ? 210 : 30;
+        pRgba[p + 1] = inCenterBand && x >= 45 ? 190 : 30;
+        pRgba[p + 2] = inCenterBand ? 30 : 210;
+        pRgba[p + 3] = 255;
+      }
+    }
+    // Center click on mirrored right half (clickNormX=0.75 -> unmirrored 0.25 -> x < 45 -> red #d21e1e)
+    const sampledPortrait = sampleChromaColorFromPreviewRect({
+      rgba: pRgba,
+      width: pw,
+      height: ph,
+      clickNormX: 0.75,
+      clickNormY: 0.5,
+      containerWidth: 160,
+      containerHeight: 90,
+      mirrored: true,
+      objectFit: "cover",
+    });
+    expect(sampledPortrait).toBe("#d21e1e");
+  });
+
+  it("v0.8.20 [T13, T14, T24, T25]: VideoEffectsEngine emits requestId-matched onFrameRendered, paints frame-locked compareBefore/After canvases from identical raw frame, and computes chromaKeyMatchedRatio", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+
+    const w = 16;
+    const h = 16;
+    // Left half green (#00b140) backdrop, right half skin-tone person (#d28c64)
+    const rawPixels = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const p = (y * w + x) * 4;
+        if (x < 8) {
+          rawPixels[p] = 0; rawPixels[p + 1] = 177; rawPixels[p + 2] = 64; rawPixels[p + 3] = 255;
+        } else {
+          rawPixels[p] = 210; rawPixels[p + 1] = 140; rawPixels[p + 2] = 100; rawPixels[p + 3] = 255;
+        }
+      }
+    }
+    const bgPixels = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      bgPixels[i * 4] = 230; bgPixels[i * 4 + 1] = 24; bgPixels[i * 4 + 2] = 204; bgPixels[i * 4 + 3] = 255;
+    }
+
+    const beforePuts: Uint8ClampedArray[] = [];
+    const afterPuts: Uint8ClampedArray[] = [];
+    const makeCanvasMock = (sink?: Uint8ClampedArray[]) => {
+      const ctx = {
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(),
+        getImageData: () => ({ data: new Uint8ClampedArray(rawPixels) }),
+        putImageData: (img: { data: Uint8ClampedArray }) => {
+          sink?.push(new Uint8ClampedArray(img.data));
+        },
+      };
+      return {
+        width: w,
+        height: h,
+        getContext: () => ctx,
+        captureStream: () =>
+          new SimpleMS([
+            {
+              kind: "video",
+              id: "cmp-out-v",
+              readyState: "live",
+              enabled: true,
+              stop: vi.fn(),
+              requestFrame: vi.fn(),
+              getSettings: () => ({ width: w, height: h }),
+            } as unknown as MediaStreamTrack,
+          ]),
+      };
+    };
+
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeCanvasMock()
+              : {
+                  muted: true, playsInline: true, autoplay: true, style: { cssText: "" },
+                  isConnected: true, readyState: 4, videoWidth: w, videoHeight: h,
+                  setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn(),
+                },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      const renderedEvents: Array<{ requestId: number; backgroundId: string | null; chromaKeyMatchedRatio?: number }> = [];
+      const engine = new VideoEffectsEngine({
+        isPreview: true,
+        bgCache: {
+          loadRgba: async () => ({ rgba: bgPixels, width: w, height: h }),
+          clear: () => {},
+          size: 1,
+        } as unknown as import("./VirtualBackground").VirtualBackgroundCache,
+        callbacks: {
+          onFrameRendered: (info) => {
+            renderedEvents.push({
+              requestId: info.requestId,
+              backgroundId: info.backgroundId,
+              chromaKeyMatchedRatio: info.chromaKeyMatchedRatio,
+            });
+          },
+        },
+      });
+
+      const beforeCanvas = makeCanvasMock(beforePuts) as unknown as HTMLCanvasElement;
+      const afterCanvas = makeCanvasMock(afterPuts) as unknown as HTMLCanvasElement;
+      engine.setCompareCanvases(beforeCanvas, afterCanvas);
+
+      const rawTrack = {
+        kind: "video",
+        id: "raw-cmp-v",
+        readyState: "live",
+        enabled: true,
+        getSettings: () => ({ width: w, height: h }),
+      } as unknown as MediaStreamTrack;
+      const rawStream = new SimpleMS([rawTrack]) as unknown as MediaStream;
+
+      await engine.configure(
+        rawStream,
+        {
+          ...createDefaultVideoEffectsSettings(),
+          effect: "virtual_background",
+          backgroundId: "builtin_biz_bright_office",
+          detectionMode: "chroma_key",
+        },
+        [],
+        { requestId: 42 }
+      );
+
+      expect(renderedEvents.length).toBeGreaterThanOrEqual(1);
+      expect(renderedEvents[0].requestId).toBe(42);
+      expect(renderedEvents[0].backgroundId).toBe("builtin_biz_bright_office");
+      expect(renderedEvents[0].chromaKeyMatchedRatio).toBeGreaterThan(0.35);
+
+      // Compare Before canvas holds exact original raw green pixel at (0,0), while After canvas holds replaced magenta!
+      expect(beforePuts.length).toBeGreaterThanOrEqual(1);
+      expect(afterPuts.length).toBeGreaterThanOrEqual(1);
+      expect(beforePuts[0][1]).toBe(177); // Original green backdrop on Before pane
+      expect(afterPuts[0][0]).toBe(230);  // Replaced magenta backdrop on After pane
+      expect(afterPuts[0][(8 * w + 12) * 4]).toBe(210); // Foreground person preserved on After pane!
+      engine.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
     }
   });
 });

@@ -5,6 +5,7 @@ import {
   createDefaultChromaKeySettings,
   createDefaultLowLightSettings,
   createDefaultVideoEffectsSettings,
+  normalizeVideoEffectsSettings,
   type BackgroundDetectionMode,
   type BlurPreset,
   type ChromaKeyColorPreset,
@@ -119,7 +120,7 @@ export function parseVideoEffectsSettingsStrict(raw: unknown): VideoEffectsSetti
   }
 
   const defaults = createDefaultChromaKeySettings();
-  return {
+  return normalizeVideoEffectsSettings({
     schemaVersion: 2,
     effect: effect as VideoEffectKind,
     blurPreset: blurPreset as BlurPreset,
@@ -138,7 +139,7 @@ export function parseVideoEffectsSettingsStrict(raw: unknown): VideoEffectsSetti
     appearance,
     lowLight,
     autoFraming,
-  };
+  });
 }
 
 function isFutureSchemaVersion(raw: unknown): boolean {
@@ -230,7 +231,7 @@ export function saveVideoEffectsSettingsLocal(
       return true;
     }
     const payload: VideoEffectsSettings = {
-      ...settings,
+      ...normalizeVideoEffectsSettings(settings),
       schemaVersion: 2,
     };
     localStorage.setItem(WEB_EFFECTS_STORAGE_KEY, JSON.stringify(payload));
