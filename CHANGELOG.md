@@ -4,6 +4,24 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.3 (2026-12-30)
+**v0.9.3 人物引き継ぎ・他人接触除外・選択失敗保持・顔処理再選定・Windows 診断コピー修正（M092-01〜M092-05 全 5 件解消）** — v0.9.2 徹底レビューで再現・特定された P1 2 件・P2 3 件のすべてと、preview／production 同時診断・選び直し時の raw 表示・Windows 背景資産検証ゲートを実装しました。
+
+### P1 修正（M092-01・M092-02）
+- **M092-01 プレビュー→本番の人物引き継ぎ＆検証付き Apply トランザクション (`PrimarySubjectTracker.ts`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `VideoEffectsModal.tsx`)**:
+  - `createApplySnapshot()` で Apply 固有の `handoffNonce` を付与し、同一 `selectionRevision` のまま本番が 4 秒超 `lost` でもプレビューの追跡対象へ確実に再結合。
+  - `VideoEffectsEngine.configure()` でトラック変更リセットの**後**に `selectionIntent` を適用するよう順序を修正し、初回起動時の明示選択消失を解消。
+  - プレビューが追跡中の対象（最新 `anchorGeometry`＋一時 `colorHist`＋有効期限）を `mode: "handoff_target"`（`rawPoint: null`）で受け渡し、昔のクリック座標へ移動してきた別人への誤交代を防止。
+  - `App.tsx` の `handleApplyVideoEffects()` で事前 `validateApplySnapshot()`・本番 `configure(..., { awaitRenderedFrame: true })`・`null`/`failed_closed`/主対象未成立の拒否・React `useEffect` との直列化を行い、本番成立確認**後**のみ coordinator と設定を commit・保存。
+- **M092-02 背景のみ・顔情報なしでの接触他人除外 (`PrimarySubjectTracker.ts`)**: `faces = []` の連結領域でも、追跡中主対象の色ヒストグラム親和性と空間エンベロープ拡大から接触・侵入した他人領域を検出して別シードで分離し、接触境界の曖昧画素を前景から除外。
+
+### P2 修正・診断／UI／CI 強化（M092-03〜M092-05）
+- **M092-03 選択失敗後の無断自動選定防止 (`PrimarySubjectTracker.ts`)**: 明示クリック外れや anchor 不一致／期限切れ／曖昧時に `reselectionRequired = true` を保持し、次フレーム以降も `lost`（空マスク）を維持。
+- **M092-04 背景なし肌補正／自動フレーミングでの人物選び直し反映 (`PrimarySubjectTracker.ts`, `VideoEffectsEngine.ts`)**: `processFaceOnlyFrame()` を実装し、人物セグメンテーションを起動せず顔専用経路へ明示選択・更新番号・喪失契約を統合。
+- **M092-05 Windows ネイティブ診断コピーの所有者 HWND 修正 (`src-tauri/src/clipboard.rs`)**: クリップボードを開く前に `GlobalAlloc` でメモリ準備を完了し、`CreateWindowExW(..., HWND_MESSAGE, ...)` の有効な非 NULL 所有ウィンドウで `OpenClipboard(owner_hwnd) -> EmptyClipboard -> SetClipboardData` を実行（競合リトライ＋Windows 実機 roundtrip 単体テスト追加）。
+- **preview／production 同時診断・選び直し raw 表示・CI 検証強化 (`diagnosticsFormatter.ts`, `VideoEffectsModal.tsx`, `scripts/verify-background-collections.mjs`, `ci.yml`, `release.yml`)**: 診断 JSON（schemaVersion 2）へ `preview`・`production`・`applyOutcome` を同時出力し、選び直し中はローカル raw キャンバスを表示。旧 4 背景の必須 ID 厳格チェックと Windows PowerShell での `dist` 検証を追加。
+- **回帰テスト追加（代表 1 OS 計 555 件 / 3 OS 延べ 662 件）**: Vitest 404 件（+4 スイート）・Windows ネイティブ clipboard テスト +1 件。
+
 ## v0.9.2 (2026-12-30)
 **v0.9.2 バーチャル背景コレクション 30 種追加（ビジネス 20 種・個人宅 10 種・計 42 種）＋カテゴリ絞り込み＆「人物入り」表示** — 既存 12 種の組み込み背景・保存済み選択・カスタム背景を維持したまま、新規静止画コレクション `business-home-30-20261230-r1`（フル WebP 30 枚 `1672×941`＋軽量サムネイル 30 枚 `480×270`）を追加しました。
 

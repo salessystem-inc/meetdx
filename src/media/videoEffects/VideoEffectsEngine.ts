@@ -400,12 +400,16 @@ export class VideoEffectsEngine {
   private lastChromaKeyMatchedRatio: number | undefined = undefined;
   private subjectSelectionIntent: PrimarySubjectSelectionIntent | null = null;
   private currentSelectionRevision = 0;
+  private currentHandoffNonce = 0;
   private lastPrimarySubjectStatus: SubjectTrackingStatus = "off";
   private lastObservedSubjectCount: number | null = null;
   private lastRetainedSubjectCount: number | null = null;
   private lastPrimarySubjectMs: number | null = null;
   private lastPrimarySubjectErrorCode: string | null = null;
+  private lastPrimaryMaskCoverage: number | null = null;
+  private lastTargetAcceptedFrameId: number | null = null;
   private lastPrimarySubjectAnchor: PrimarySubjectAnchorGeometry | null = null;
+  private lastPrimarySubjectColorHist: Float32Array | null = null;
   /** T24 (v0.8.24): Atomic completed raw+processed pair from the EXACT same input frame & settings revision */
   private completedComparePair: {
     rawRgba: Uint8ClampedArray;
@@ -751,6 +755,18 @@ export class VideoEffectsEngine {
     return this.lastPrimarySubjectAnchor ? { ...this.lastPrimarySubjectAnchor } : null;
   }
 
+  public get currentPrimarySubjectColorHist(): Float32Array | null {
+    return this.lastPrimarySubjectColorHist ? new Float32Array(this.lastPrimarySubjectColorHist) : null;
+  }
+
+  public get currentLastFailure(): VideoEffectsFailureInfo | null {
+    return this.lastFailure ? { ...this.lastFailure } : null;
+  }
+
+  public get currentFrameCounter(): number {
+    return this.frameCounter;
+  }
+
   public mapPreviewClickToRaw(params: {
     clickNormX: number;
     clickNormY: number;
@@ -780,17 +796,24 @@ export class VideoEffectsEngine {
           ...intent,
           rawPoint: intent.rawPoint ? { ...intent.rawPoint } : null,
           anchorGeometry: intent.anchorGeometry ? { ...intent.anchorGeometry } : null,
+          colorHist: intent.colorHist ? new Float32Array(intent.colorHist) : null,
         }
       : null;
     if (intent) {
+      const nextNonce = intent.handoffNonce ?? this.currentHandoffNonce;
       const revChanged = intent.selectionRevision !== this.currentSelectionRevision;
+      const handoffChanged =
+        intent.handoffNonce !== undefined && intent.handoffNonce !== this.currentHandoffNonce;
       this.currentSelectionRevision = intent.selectionRevision;
+      this.currentHandoffNonce = nextNonce;
       this.primarySubjectTracker.applySelectionIntent(this.subjectSelectionIntent);
-      if (revChanged) {
+      if (revChanged || handoffChanged) {
         this.cachedAiMask = null;
         this.completedComparePair = null;
         this.lastPaintedComparePair = null;
         this.lastPrimarySubjectAnchor = null;
+        this.lastPrimarySubjectColorHist = null;
+        this.lastTargetAcceptedFrameId = null;
       }
     }
   }
@@ -829,6 +852,7 @@ export class VideoEffectsEngine {
       requestId?: number;
       forceReconfigure?: boolean;
       selectionIntent?: PrimarySubjectSelectionIntent | null;
+      awaitRenderedFrame?: boolean;
     }
   ): Promise<MediaStream | null> {
     if (this.disposed) return null;
@@ -838,15 +862,18 @@ export class VideoEffectsEngine {
     const nextSettingsKey = computeVisualSettingsRevisionKey(normalizedNext);
     const nextRequestId = options?.requestId ?? (this.currentRequestId + 1);
     const forceReconfigure = Boolean(options?.forceReconfigure);
-    const nextSelRev =
-      options?.selectionIntent !== undefined
-        ? (options.selectionIntent?.selectionRevision ?? 0)
-        : this.currentSelectionRevision;
+    const hasIncomingIntent = options?.selectionIntent !== undefined;
+    const incomingIntent = options?.selectionIntent ?? null;
+    const nextSelRev = hasIncomingIntent
+      ? (incomingIntent?.selectionRevision ?? 0)
+      : this.currentSelectionRevision;
+    const nextHandoffNonce = hasIncomingIntent
+      ? (incomingIntent?.handoffNonce ?? this.currentHandoffNonce)
+      : this.currentHandoffNonce;
     const selectionChanged =
-      options?.selectionIntent !== undefined && nextSelRev !== this.currentSelectionRevision;
-    if (options?.selectionIntent !== undefined) {
-      this.setSubjectSelectionIntent(options.selectionIntent);
-    }
+      hasIncomingIntent &&
+      (nextSelRev !== this.currentSelectionRevision ||
+        (incomingIntent?.handoffNonce !== undefined && nextHandoffNonce !== this.currentHandoffNonce));
 
     const currentLiveTrackIdForFastPath =
       rawStream
@@ -866,6 +893,10 @@ export class VideoEffectsEngine {
       this.outputVideoTrack !== null &&
       this.outputVideoTrack.readyState === "live"
     ) {
+      if (hasIncomingIntent) {
+        this.setSubjectSelectionIntent(incomingIntent);
+      }
+
       if (
         !selectionChanged &&
         areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
@@ -874,15 +905,21 @@ export class VideoEffectsEngine {
         this.currentRequestId = nextRequestId;
         this.currentSettingsKey = nextSettingsKey;
         this.syncAudioTracksFrom(rawStream);
-        if (!this.processingInFlight) {
+        if (
+          options?.awaitRenderedFrame &&
+          !this.processingInFlight &&
+          this.sourceVideoEl &&
+          this.sourceVideoEl.readyState >= 2 &&
+          this.sourceVideoEl.videoWidth > 0 &&
+          this.sourceVideoEl.videoHeight > 0
+        ) {
+          await this.tickFrame(this.runEpoch);
+        } else if (!this.processingInFlight) {
           this.scheduleNextFrame(this.runEpoch, 0);
         }
         return this.outputStream;
       }
 
-      // V88-01 (v0.8.9): Lightweight live parameter update (appearance strength slider, blur intensity,
-      // chroma sliders, lowLight, autoFraming maxZoom) while pipeline models & stream are unchanged ->
-      // update settings in-place WITHOUT aborting in-flight CPU fallback or recreating models!
       const samePipelineTopology =
         this.settings.effect === normalizedNext.effect &&
         this.settings.backgroundId === normalizedNext.backgroundId &&
@@ -909,7 +946,9 @@ export class VideoEffectsEngine {
             this.lastRetainedSubjectCount = null;
             this.lastPrimarySubjectMs = null;
             this.lastPrimarySubjectErrorCode = null;
+            this.lastPrimaryMaskCoverage = null;
             this.lastPrimarySubjectAnchor = null;
+            this.lastPrimarySubjectColorHist = null;
           } else if (subjectModeChanged) {
             this.primarySubjectTracker.reset();
             if (this.subjectSelectionIntent) {
@@ -925,7 +964,16 @@ export class VideoEffectsEngine {
           this.lowLightEnhancer.reset();
         }
         this.syncAudioTracksFrom(rawStream);
-        if (!this.processingInFlight) {
+        if (
+          (options?.awaitRenderedFrame || selectionChanged) &&
+          !this.processingInFlight &&
+          this.sourceVideoEl &&
+          this.sourceVideoEl.readyState >= 2 &&
+          this.sourceVideoEl.videoWidth > 0 &&
+          this.sourceVideoEl.videoHeight > 0
+        ) {
+          await this.tickFrame(this.runEpoch);
+        } else if (!this.processingInFlight) {
           this.scheduleNextFrame(this.runEpoch, 0);
         }
         return this.outputStream;
@@ -967,9 +1015,19 @@ export class VideoEffectsEngine {
       this.facePreferCpu = false;
       this.primarySubjectTracker.reset();
       this.lastPrimarySubjectAnchor = null;
+      this.lastPrimarySubjectColorHist = null;
+      this.lastTargetAcceptedFrameId = null;
       this.lowLightEnhancer.reset();
       this.autoFramer.reset();
       this.activeCrop = { ...FULL_FRAME_CROP };
+    }
+
+    // M092-01-B (v0.9.3): Apply incoming selectionIntent strictly AFTER track-change reset
+    // so initial Engine configure() NEVER erases explicit preview subject selection!
+    if (hasIncomingIntent) {
+      this.setSubjectSelectionIntent(incomingIntent);
+    } else if (this.subjectSelectionIntent && !normalizedNext.recognizeOtherPeople) {
+      this.primarySubjectTracker.applySelectionIntent(this.subjectSelectionIntent);
     }
 
     if (!isEffectActive(normalizedNext) || !rawStream || !liveVideoTrack) {
@@ -1377,6 +1435,8 @@ export class VideoEffectsEngine {
     const wantsPrimaryMask = needsPrimaryMask(snapSettings);
     const wantsPrimarySelection = needsPrimarySelection(snapSettings);
 
+    let effectiveFaces: TrackedFaceRegion[];
+
     if (wantsPrimaryMask && aiMask && aiMaskW > 0 && aiMaskH > 0) {
       try {
         const subjRes = this.primarySubjectTracker.processFrame({
@@ -1397,50 +1457,58 @@ export class VideoEffectsEngine {
           this.lastObservedSubjectCount = subjRes.observedSubjectCount;
           this.lastRetainedSubjectCount = subjRes.retainedSubjectCount;
           this.lastPrimarySubjectMs = subjRes.processingMs;
+          this.lastPrimaryMaskCoverage = subjRes.primaryMaskCoverage;
           this.lastPrimarySubjectErrorCode = null;
           this.lastPrimarySubjectAnchor = subjRes.anchorGeometry;
+          this.lastPrimarySubjectColorHist = subjRes.colorHist;
         }
       } catch (err) {
         if (!this.disposed && this.runEpoch === activeEpoch) {
           this.lastPrimarySubjectStatus = "unsupported";
           this.lastObservedSubjectCount = null;
           this.lastRetainedSubjectCount = 0;
+          this.lastPrimaryMaskCoverage = 0;
           this.lastPrimarySubjectErrorCode = "PRIMARY_SUBJECT_FAILED";
         }
         throw err;
       }
-    } else if (!wantsPrimarySelection) {
+      effectiveFaces = selectPrimaryFaces({
+        faces: this.cachedFaces,
+        recognizeOtherPeople: snapSettings.recognizeOtherPeople,
+        primaryFaceIndices,
+        primaryStatus: this.lastPrimarySubjectStatus,
+        preferredAnchor:
+          this.lastPrimarySubjectAnchor ?? this.subjectSelectionIntent?.anchorGeometry ?? null,
+      });
+    } else if (wantsPrimarySelection && !wantsPrimaryMask) {
+      // M092-04 (v0.9.3): Face-only primary selection for background-OFF Appearance / Auto-Framing
+      const faceRes = this.primarySubjectTracker.processFaceOnlyFrame({
+        faces: this.cachedFaces,
+        nowMs: nowWallMs,
+      });
+      effectiveFaces = faceRes.selectedFaces;
+      if (!this.disposed && this.runEpoch === activeEpoch) {
+        this.lastPrimarySubjectStatus = faceRes.status;
+        this.lastObservedSubjectCount = faceRes.observedFaceCount > 0 ? faceRes.observedFaceCount : null;
+        this.lastRetainedSubjectCount = faceRes.retainedFaceCount;
+        this.lastPrimarySubjectMs = faceRes.processingMs;
+        this.lastPrimaryMaskCoverage = null;
+        this.lastPrimarySubjectErrorCode = null;
+        this.lastPrimarySubjectAnchor = faceRes.anchorGeometry;
+        this.lastPrimarySubjectColorHist = null;
+      }
+    } else {
       if (!this.disposed && this.runEpoch === activeEpoch) {
         this.lastPrimarySubjectStatus = "off";
         this.lastObservedSubjectCount = null;
         this.lastRetainedSubjectCount = null;
         this.lastPrimarySubjectMs = null;
+        this.lastPrimaryMaskCoverage = null;
         this.lastPrimarySubjectErrorCode = null;
         this.lastPrimarySubjectAnchor = null;
+        this.lastPrimarySubjectColorHist = null;
       }
-    }
-
-    const effectiveFaces = selectPrimaryFaces({
-      faces: this.cachedFaces,
-      recognizeOtherPeople: snapSettings.recognizeOtherPeople,
-      primaryFaceIndices,
-      primaryStatus: wantsPrimaryMask ? this.lastPrimarySubjectStatus : undefined,
-      preferredAnchor:
-        this.lastPrimarySubjectAnchor ?? this.subjectSelectionIntent?.anchorGeometry ?? null,
-    });
-    if (wantsPrimarySelection && !wantsPrimaryMask && !this.disposed && this.runEpoch === activeEpoch) {
-      this.lastPrimarySubjectStatus = effectiveFaces.length > 0 ? "tracking" : "acquiring";
-      this.lastObservedSubjectCount = this.cachedFaces.length > 0 ? this.cachedFaces.length : null;
-      this.lastRetainedSubjectCount = effectiveFaces.length;
-      if (effectiveFaces.length > 0) {
-        const f0 = effectiveFaces[0];
-        this.lastPrimarySubjectAnchor = {
-          cx: f0.center.x,
-          cy: f0.center.y,
-          width: f0.bbox.width,
-          height: f0.bbox.height,
-        };
-      }
+      effectiveFaces = [...this.cachedFaces];
     }
 
     // 3. Auto-framing smooth face-tracking crop (computed on un-cropped raw frame!)
@@ -1890,6 +1958,9 @@ export class VideoEffectsEngine {
         this.firstRenderedFrameAtMs = renderedAtMs;
       }
       this.lastRenderedFrameAtMs = renderedAtMs;
+      if (this.lastPrimarySubjectStatus === "tracking" && this.lastTargetAcceptedFrameId === null) {
+        this.lastTargetAcceptedFrameId = this.frameCounter;
+      }
       this.callbacks.onFrameRendered?.({
         requestId: capturedRequestId,
         settingsKey: capturedSettingsKey,
@@ -1979,7 +2050,12 @@ export class VideoEffectsEngine {
           primarySubjectBackend: needsPrimaryMask(this.settings) ? PRIMARY_SUBJECT_BACKEND_ID : null,
           primarySubjectMs: this.lastPrimarySubjectMs,
           primarySubjectErrorCode: this.lastPrimarySubjectErrorCode,
+          primaryMaskCoverage: this.lastPrimaryMaskCoverage,
           selectionRevision: this.currentSelectionRevision,
+          handoffNonce: this.currentHandoffNonce,
+          cameraSourceEpoch: this.subjectSelectionIntent?.cameraSourceEpoch ?? undefined,
+          targetAcceptedFrameId: this.lastTargetAcceptedFrameId,
+          reselectionRequired: this.primarySubjectTracker.isReselectionRequired,
           backend: "canvas2d",
           stageTimings: m.stageTimings,
         });
@@ -2093,7 +2169,10 @@ export class VideoEffectsEngine {
     this.lastRetainedSubjectCount = null;
     this.lastPrimarySubjectMs = null;
     this.lastPrimarySubjectErrorCode = null;
+    this.lastPrimaryMaskCoverage = null;
+    this.lastTargetAcceptedFrameId = null;
     this.lastPrimarySubjectAnchor = null;
+    this.lastPrimarySubjectColorHist = null;
     this.lowLightEnhancer.reset();
     this.autoFramer.reset();
     this.activeCrop = { ...FULL_FRAME_CROP };

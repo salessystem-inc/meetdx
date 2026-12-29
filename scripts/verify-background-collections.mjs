@@ -56,13 +56,29 @@ function scanNoPng(dir) {
 }
 scanNoPng(bgRoot);
 
-// 2. Verify v0.9.0 4 refreshed assets manifest
+// 2. Verify v0.9.0 4 refreshed assets manifest (strict exact count & required 4 IDs!)
+const REQUIRED_V090_IDS = new Set([
+  "builtin_biz_bright_office",
+  "builtin_biz_modern_meeting",
+  "builtin_biz_executive_lounge",
+  "builtin_biz_simple_study",
+]);
 const v090ManifestPath = path.join(bgRoot, "BUILTIN_BACKGROUND_ASSETS.json");
 if (!fs.existsSync(v090ManifestPath)) {
   errors.push(`Missing manifest: ${v090ManifestPath}`);
 } else {
   const m = JSON.parse(fs.readFileSync(v090ManifestPath, "utf8"));
-  for (const asset of m.assets ?? []) {
+  const v090Assets = Array.isArray(m.assets) ? m.assets : [];
+  if (v090Assets.length !== REQUIRED_V090_IDS.size) {
+    errors.push(`Expected ${REQUIRED_V090_IDS.size} assets in BUILTIN_BACKGROUND_ASSETS.json, got ${v090Assets.length}`);
+  }
+  const seenV090 = new Set();
+  for (const asset of v090Assets) {
+    if (!asset?.id || seenV090.has(asset.id)) {
+      errors.push(`Duplicate/empty v0.9.0 built-in asset id: ${asset?.id}`);
+    } else {
+      seenV090.add(asset.id);
+    }
     const fp = path.join(baseDir, asset.file);
     const tp = path.join(baseDir, asset.thumbnail.file);
     if (!fs.existsSync(fp)) errors.push(`Missing built-in background: ${asset.file}`);
@@ -80,6 +96,11 @@ if (!fs.existsSync(v090ManifestPath)) {
       if (buf.byteLength !== asset.thumbnail.bytes || sha256Hex(buf) !== asset.thumbnail.sha256) {
         errors.push(`Hash/size mismatch for ${asset.thumbnail.file}`);
       }
+    }
+  }
+  for (const reqId of REQUIRED_V090_IDS) {
+    if (!seenV090.has(reqId)) {
+      errors.push(`Missing required v0.9.0 asset ID in BUILTIN_BACKGROUND_ASSETS.json: ${reqId}`);
     }
   }
 }

@@ -27,6 +27,14 @@ export interface DiagnosticsSubjectSummary {
   errorCode: string | null;
 }
 
+export interface ApplyOutcomeDiagnostic {
+  status: "idle" | "pending" | "applied" | "applied_no_face" | "rejected" | "cancelled" | "deferred";
+  reason: string | null;
+  applyRequestId: number | null;
+  cameraSourceEpoch: number | null;
+  occurredAtMs: number | null;
+}
+
 export interface EffectsDiagnosticsInput {
   environment: DiagnosticsEnvironmentInput;
   selectedSettings: VideoEffectsSettings;
@@ -39,6 +47,8 @@ export interface EffectsDiagnosticsInput {
   appliedTelemetry: VideoEffectsTelemetry | null;
   renderedFrame: RenderedFrameInfo | null;
   selectionRevision: number;
+  cameraSourceEpoch?: number | null;
+  applyOutcome?: ApplyOutcomeDiagnostic | null;
   subjectSummary?: Partial<DiagnosticsSubjectSummary> | null;
 }
 
@@ -68,6 +78,77 @@ function summarizeBackgroundSelection(
   return { kind: "custom", builtinId: null, hasSelected: true };
 }
 
+function buildEnginePipelineSection(
+  tm: VideoEffectsTelemetry | null,
+  renderedFrame: RenderedFrameInfo | null,
+  subjectMode: "primary" | "all",
+  fallbackEpoch: number | null
+): Record<string, unknown> {
+  if (!tm && !renderedFrame) {
+    return {
+      present: false,
+      phase: null,
+      requestId: null,
+      frameId: null,
+      targetAcceptedFrameId: null,
+      cameraSourceEpoch: fallbackEpoch,
+      selectionRevision: null,
+      handoffNonce: null,
+      subjectStatus: null,
+      observedSubjectCount: null,
+      retainedSubjectCount: null,
+      primaryMaskCoverage: null,
+      reselectionRequired: null,
+      effectiveFps: null,
+      avgInferenceMs: null,
+      avgCompositeMs: null,
+      maskSourceAgeMs: null,
+      faceSourceAgeMs: null,
+      backend: null,
+      errorCode: null,
+    };
+  }
+  const renderedBg = summarizeBackgroundSelection(
+    tm?.effect ?? renderedFrame?.effect ?? "none",
+    renderedFrame?.backgroundId ?? tm?.renderedBackgroundId ?? null
+  );
+  return {
+    present: true,
+    phase: tm?.phase ?? null,
+    effect: tm?.effect ?? renderedFrame?.effect ?? null,
+    detectionMode: tm?.detectionMode ?? renderedFrame?.detectionMode ?? null,
+    renderedBackground: renderedBg,
+    requestId: renderedFrame?.requestId ?? tm?.requestId ?? null,
+    frameId: renderedFrame?.frameId ?? tm?.frameId ?? null,
+    targetAcceptedFrameId: tm?.targetAcceptedFrameId ?? null,
+    cameraSourceEpoch: tm?.cameraSourceEpoch ?? fallbackEpoch,
+    selectionRevision: renderedFrame?.selectionRevision ?? tm?.selectionRevision ?? null,
+    handoffNonce: tm?.handoffNonce ?? null,
+    subjectMode,
+    subjectStatus: renderedFrame?.primarySubjectStatus ?? tm?.primarySubjectStatus ?? null,
+    observedSubjectCount: tm?.observedSubjectCount !== undefined ? tm.observedSubjectCount : null,
+    retainedSubjectCount: tm?.retainedSubjectCount !== undefined ? tm.retainedSubjectCount : null,
+    primaryMaskCoverage: tm?.primaryMaskCoverage !== undefined ? tm.primaryMaskCoverage : null,
+    reselectionRequired: tm?.reselectionRequired !== undefined ? tm.reselectionRequired : null,
+    outputWidth: renderedFrame?.width ?? tm?.outputWidth ?? null,
+    outputHeight: renderedFrame?.height ?? tm?.outputHeight ?? null,
+    effectiveFps: tm?.effectiveFps ?? null,
+    avgInferenceMs: tm?.avgInferenceMs ?? null,
+    avgCompositeMs: tm?.avgCompositeMs ?? null,
+    p50FrameMs: tm?.p50FrameMs ?? null,
+    p95FrameMs: tm?.p95FrameMs ?? null,
+    maskSourceAgeMs: tm?.maskSourceAgeMs ?? null,
+    faceSourceAgeMs: tm?.faceSourceAgeMs ?? null,
+    faceDetectedCount: tm?.faceDetectedCount ?? null,
+    appearanceStatus: tm?.appearanceStatus ?? null,
+    primarySubjectBackend: tm?.primarySubjectBackend ?? null,
+    primarySubjectMs: tm?.primarySubjectMs ?? null,
+    backend: tm?.backend ?? null,
+    degradedReason: sanitizeDiagnosticMessage(tm?.degradedReason),
+    errorCode: sanitizeDiagnosticMessage(tm?.primarySubjectErrorCode ?? tm?.lastFaceError),
+  };
+}
+
 export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput): Record<string, unknown> {
   const norm = normalizeVideoEffectsSettings(input.selectedSettings);
   const visualRevision = computeVisualSettingsRevisionKey(norm);
@@ -85,7 +166,6 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
     renderedFrame?.backgroundId ?? activeTm?.renderedBackgroundId ?? null
   );
   const selectedBg = summarizeBackgroundSelection(norm.effect, norm.backgroundId);
-  // D07: Never leak raw custom background IDs inside serialized diagnostics visualRevision!
   const redactedVisualRevision =
     selectedBg.kind === "custom"
       ? computeVisualSettingsRevisionKey({ ...norm, backgroundId: "<custom>" })
@@ -110,8 +190,11 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
         ? activeTm.retainedSubjectCount
         : null;
 
+  const fallbackEpoch = input.cameraSourceEpoch ?? null;
+
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    capturedAtMs: Date.now(),
     environment: {
       appVersion: input.environment.appVersion,
       runtime: input.environment.runtime,
@@ -135,6 +218,25 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
       autoFramingMaxZoom: norm.autoFraming.maxZoom,
       rememberSettings: norm.rememberSettings,
     },
+    // Section 8 (v0.9.3): Always include BOTH preview & production pipelines simultaneously as separate objects!
+    preview: buildEnginePipelineSection(input.previewTelemetry, input.renderedFrame, subjectMode, fallbackEpoch),
+    production: buildEnginePipelineSection(input.appliedTelemetry, null, subjectMode, fallbackEpoch),
+    applyOutcome: input.applyOutcome
+      ? {
+          status: input.applyOutcome.status,
+          reason: sanitizeDiagnosticMessage(input.applyOutcome.reason),
+          applyRequestId: input.applyOutcome.applyRequestId,
+          cameraSourceEpoch: input.applyOutcome.cameraSourceEpoch,
+          occurredAtMs: input.applyOutcome.occurredAtMs,
+        }
+      : {
+          status: "idle",
+          reason: null,
+          applyRequestId: null,
+          cameraSourceEpoch: fallbackEpoch,
+          occurredAtMs: null,
+        },
+    // Legacy summary sections kept for backward compatibility (strictly separated source)
     runtime: {
       source: telemetrySource,
       requestId: renderedFrame?.requestId ?? activeTm?.requestId ?? null,
@@ -167,6 +269,7 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
       previewRenderStatus: input.previewRenderStatus,
       compareMode: input.compareMode,
       activeRequestSeq: input.activeRequestSeq,
+      previewMatchesSelection: input.appliedMatchesSelection,
       appliedMatchesSelection: input.appliedMatchesSelection,
       customBackgroundsStatus: input.customBackgroundsStatus,
       renderedSettingsMatchesSelection:
@@ -179,6 +282,7 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
       status: tmSubjectStatus,
       observedSubjectCount: observedCount,
       retainedSubjectCount: retainedCount,
+      primaryMaskCoverage: activeTm?.primaryMaskCoverage ?? null,
       selectionRevision: input.subjectSummary?.selectionRevision ?? input.selectionRevision,
       backend: input.subjectSummary?.backend ?? activeTm?.primarySubjectBackend ?? null,
       processingMs: input.subjectSummary?.processingMs ?? activeTm?.primarySubjectMs ?? null,

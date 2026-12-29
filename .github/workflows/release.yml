@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.9.2). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.9.3). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -272,6 +272,8 @@ jobs:
           npm run prepare:models
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-background-collections.mjs --dir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $wasmFiles = @(Get-ChildItem -Path 'dist\assets\*.wasm' -ErrorAction SilentlyContinue)
           if ($wasmFiles.Count -lt 1) {

@@ -45,7 +45,10 @@ import {
   type VideoEffectsSettings,
   type VideoEffectsTelemetry,
 } from "../media/videoEffects/types";
-import { serializeEffectsDiagnostics } from "../media/videoEffects/diagnosticsFormatter";
+import {
+  serializeEffectsDiagnostics,
+  type ApplyOutcomeDiagnostic,
+} from "../media/videoEffects/diagnosticsFormatter";
 import {
   DisplayDeadlineTracker,
   evaluateCompareFrameResult,
@@ -94,6 +97,7 @@ export interface VideoEffectsModalProps {
   customBackgroundsStatus?: CustomBackgroundsLoadStatus;
   customBackgroundsError?: string;
   subjectCoordinator?: PrimarySubjectCoordinator | null;
+  applyOutcome?: ApplyOutcomeDiagnostic | null;
   appVersion?: string;
   runtimeOs?: string;
   initialTab?: "video" | "audio";
@@ -163,7 +167,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   customBackgroundsStatus = "ready",
   customBackgroundsError = "",
   subjectCoordinator = null,
-  appVersion = "0.9.2",
+  applyOutcome = null,
+  appVersion = "0.9.3",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -585,8 +590,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               return;
             }
             setRenderedFrame(info);
-            if (subjectCoordinator && created.currentPrimarySubjectAnchor) {
-              subjectCoordinator.updateDraftObservedAnchor(created.currentPrimarySubjectAnchor);
+            if (subjectCoordinator) {
+              subjectCoordinator.updateDraftObservedAnchor(
+                created.currentPrimarySubjectAnchor,
+                created.currentPrimarySubjectColorHist
+              );
             }
             // M826-03 (v0.8.27): Evaluate compare canvas draw status (initial & post-success)!
             const compareDecision = evaluateCompareFrameResult({
@@ -656,14 +664,14 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     if (compareOriginal && effectActive) {
       engine.setCompareCanvases(compareBeforeCanvasRef.current, compareAfterCanvasRef.current);
       engine.setEyedropperRawCanvas(null);
-    } else if (!compareOriginal && eyedropperActive && effectActive) {
+    } else if (!compareOriginal && (eyedropperActive || selectingPrimarySubject) && effectActive) {
       engine.setCompareCanvases(null, null);
       engine.setEyedropperRawCanvas(eyedropperRawCanvasRef.current);
     } else {
       engine.setCompareCanvases(null, null);
       engine.setEyedropperRawCanvas(null);
     }
-  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, previewRetryNonce]);
+  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, selectingPrimarySubject, effectActive, previewStream, previewRetryNonce]);
 
   // Attach single-view or all-OFF compare <video> streams with explicit play() state & failure propagation (M823-01)
   useEffect(() => {
@@ -709,21 +717,21 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         attachAndPlay(compareRawBeforeVideoRef.current, rawCameraStream, false);
         attachAndPlay(compareRawAfterVideoRef.current, rawCameraStream, false);
       }
-    } else if (!eyedropperActive || !effectActive) {
+    } else if ((!eyedropperActive && !selectingPrimarySubject) || !effectActive) {
       attachAndPlay(previewVideoRef.current, previewStream, effectActive);
     }
 
     return () => {
       cancelled = true;
     };
-  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, effectActive, previewStream, rawCameraStream, activeTab, previewRetryNonce, t]);
+  }, [open, hasLiveCamera, compareOriginal, eyedropperActive, selectingPrimarySubject, effectActive, previewStream, rawCameraStream, activeTab, previewRetryNonce, t]);
 
   // M825-01, M826-02 & M826-03 (v0.8.27): Non-extendable absolute display deadline per draftPreviewKey.
   // Covers BOTH single `<video>` AND compare mode, and preserves original `deadlineAt` across same-key request refreshes!
   useEffect(() => {
     const tracker = displayDeadlineRef.current;
     if (!tracker) return;
-    if (!open || !hasLiveCamera || !effectActive || eyedropperActive) {
+    if (!open || !hasLiveCamera || !effectActive || eyedropperActive || selectingPrimarySubject) {
       tracker.reset();
       return;
     }
@@ -771,6 +779,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     effectActive,
     compareOriginal,
     eyedropperActive,
+    selectingPrimarySubject,
     draftPreviewKey,
     activeRequestSeq,
     appliedPreviewKey,
@@ -798,7 +807,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     }
     if (appliedPreviewKeyRef.current === draftPreviewKey) return;
 
-    if (eyedropperActive) {
+    if (eyedropperActive || selectingPrimarySubject) {
       if (eyedropperRawCanvasRef.current && previewEngineRef.current?.hasRawSampleFrame) {
         appliedPreviewKeyRef.current = draftPreviewKey;
         setAppliedPreviewKey(draftPreviewKey);
@@ -906,6 +915,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     effectActive,
     compareOriginal,
     eyedropperActive,
+    selectingPrimarySubject,
     previewRenderStatus,
     videoPlaybackState,
     playbackError,
@@ -1088,7 +1098,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       containerHeight: rect.height,
       mirrored: true,
       objectFit: "cover",
-      useUncroppedRaw: compareOriginal,
+      useUncroppedRaw: true,
     });
     if (!rawPt) return;
     setLocalError("");
@@ -1291,9 +1301,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     setApplying(true);
     try {
       if (hasUnsavedVideo) {
-        if (subjectCoordinator && previewEngineRef.current?.currentPrimarySubjectAnchor) {
+        if (subjectCoordinator && previewEngineRef.current) {
           subjectCoordinator.updateDraftObservedAnchor(
-            previewEngineRef.current.currentPrimarySubjectAnchor
+            previewEngineRef.current.currentPrimarySubjectAnchor,
+            previewEngineRef.current.currentPrimarySubjectColorHist
           );
         }
         const applySnapshot = subjectCoordinator ? subjectCoordinator.createApplySnapshot() : null;
@@ -1389,6 +1400,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     appliedTelemetry: effectsTelemetry,
     renderedFrame,
     selectionRevision: activeSelectionRevision,
+    cameraSourceEpoch: subjectCoordinator?.currentCameraSourceEpoch ?? null,
+    applyOutcome,
   });
 
   const handleCopyDiagnostics = async (ev: React.MouseEvent<HTMLButtonElement>) => {
@@ -1559,10 +1572,10 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               </>
               ) : (
                 <>
-                  {eyedropperActive && effectActive ? (
+                  {(eyedropperActive || selectingPrimarySubject) && effectActive ? (
                     <canvas
                       ref={eyedropperRawCanvasRef}
-                      data-testid="effects-eyedropper-raw-canvas"
+                      data-testid={selectingPrimarySubject ? "effects-primary-pick-raw-canvas" : "effects-eyedropper-raw-canvas"}
                       className="effects-preview-canvas"
                     />
                   ) : (
@@ -1575,7 +1588,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                       className="effects-preview-video"
                     />
                   )}
-                  {effectActive && !eyedropperActive && (effectivePreviewRenderStatus === "preparing" || effectivePreviewRenderStatus === "failed") && (
+                  {effectActive && !eyedropperActive && !selectingPrimarySubject && (effectivePreviewRenderStatus === "preparing" || effectivePreviewRenderStatus === "failed") && (
                     <div className="effects-preview-overlay-status" data-testid="effects-preview-overlay-status">
                       <span>{previewStatusText()}</span>
                       {effectivePreviewRenderStatus === "failed" && (

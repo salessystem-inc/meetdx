@@ -177,7 +177,12 @@ export interface VideoEffectsTelemetry {
   primarySubjectBackend?: string | null;
   primarySubjectMs?: number | null;
   primarySubjectErrorCode?: string | null;
+  primaryMaskCoverage?: number | null;
   selectionRevision?: number;
+  handoffNonce?: number;
+  cameraSourceEpoch?: number;
+  targetAcceptedFrameId?: number | null;
+  reselectionRequired?: boolean;
   backend: "canvas2d" | "webgl2" | "software";
   stageTimings?: StageTimingBreakdown;
 }

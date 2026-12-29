@@ -152,8 +152,11 @@ import {
 import {
   createDefaultVideoEffectsSettings,
   getActiveChromaHex,
+  computeVisualSettingsRevisionKey,
   isEffectActive,
   needsBackgroundPrivacy,
+  needsPrimaryMask,
+  needsPrimarySelection,
   normalizeVideoEffectsSettings,
   type CustomBackgroundItem,
   type CustomBackgroundsLoadStatus,
@@ -161,6 +164,7 @@ import {
   type VideoEffectsSettings,
   type VideoEffectsTelemetry,
 } from "./media/videoEffects/types";
+import type { ApplyOutcomeDiagnostic } from "./media/videoEffects/diagnosticsFormatter";
 import {
   PrimarySubjectCoordinator,
   type ApplySubjectSnapshot,
@@ -631,6 +635,15 @@ export const App: React.FC = () => {
     subjectCoordinatorRef.current = new PrimarySubjectCoordinator();
   }
   const [committedSubjectRevision, setCommittedSubjectRevision] = useState(0);
+  const applyTransactionInFlightRef = useRef(false);
+  const lastDirectAppliedSigRef = useRef("");
+  const [lastApplyOutcome, setLastApplyOutcome] = useState<ApplyOutcomeDiagnostic>({
+    status: "idle",
+    reason: null,
+    applyRequestId: null,
+    cameraSourceEpoch: null,
+    occurredAtMs: null,
+  });
   const micProcessorRef = useRef<MicAudioProcessor | null>(null);
   const effectiveMicTrackRef = useRef<MediaStreamTrack | null>(null);
   const effectiveMicStreamRef = useRef<MediaStream | null>(null);
@@ -1923,6 +1936,18 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (applyTransactionInFlightRef.current) {
+      return;
+    }
+    const committedNow = subjectCoordinatorRef.current?.committedIntent ?? null;
+    const desiredSig = `${computeVisualSettingsRevisionKey(videoEffectsSettings)}#${camTrackKey}#${committedNow?.selectionRevision ?? 0}#${committedNow?.handoffNonce ?? 0}`;
+    if (
+      lastDirectAppliedSigRef.current === desiredSig &&
+      effectsEngineRef.current?.currentPhase === "active" &&
+      effectsEngineRef.current?.processedStream
+    ) {
+      return;
+    }
     const mySeq = ++effectsApplySeqRef.current;
     const engine = ensureProductionEffectsEngine();
 
@@ -2048,47 +2073,86 @@ export const App: React.FC = () => {
       throw new Error(t("effectsRecordingToggleLocked"));
     }
 
+    const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
+    const camOff = inCall ? videoMuted : joinMutedVideo;
+    const camTrackKey = raw
+      ? `${raw.id}:${raw
+          .getVideoTracks()
+          .filter((tr) => tr.readyState === "live")
+          .map((tr) => tr.id)
+          .join(",")}`
+      : "";
+    const currentEpoch = subjectCoordinatorRef.current?.syncCameraSource(camTrackKey) ?? 0;
+
     const wasActive = isEffectActive(videoEffectsSettingsRef.current);
     const willBeActive = isEffectActive(normalized);
-    const mySeq = ++effectsApplySeqRef.current;
-    const rawForEpoch = mediaCtrlRef.current?.stream ?? localCameraStream;
-    const camOffForEpoch = inCall ? videoMuted : joinMutedVideo;
+    const requiresLiveConfigure = Boolean(willBeActive && !camOff && raw);
+    const reqId = applySubject?.applyRequestId ?? Date.now();
+
+    // M092-01-D (v0.9.3): Validate Apply snapshot BEFORE mutating settings or committing coordinator!
     if (applySubject && subjectCoordinatorRef.current) {
-      // 3.6 item 4/7: Never commit a new explicit subject selection while camera is OFF or cameraSourceEpoch changed!
       const isExplicitSubject =
         applySubject.selectionIntent.mode === "explicit_point" ||
         applySubject.selectionIntent.mode === "reselect";
-      if (!isExplicitSubject || (!camOffForEpoch && Boolean(rawForEpoch))) {
-        const committedOk = subjectCoordinatorRef.current.commitApplySnapshot(applySubject);
-        if (committedOk) {
-          setCommittedSubjectRevision(subjectCoordinatorRef.current.committedIntent.selectionRevision);
+      if (requiresLiveConfigure) {
+        const validity = subjectCoordinatorRef.current.validateApplySnapshot(applySubject);
+        if (!validity.ok) {
+          setLastApplyOutcome({
+            status: "rejected",
+            reason: validity.reason ?? "stale_apply_snapshot",
+            applyRequestId: reqId,
+            cameraSourceEpoch: currentEpoch,
+            occurredAtMs: Date.now(),
+          });
+          throw new Error(t("effectsApplySubjectStale"));
+        }
+      } else if (isExplicitSubject && (camOff || !raw)) {
+        // 3.3 / T20: Camera OFF allows normal settings save, but never commits a brand-new explicit subject while OFF!
+        if (areVideoEffectsSettingsEqual(normalized, videoEffectsSettingsRef.current)) {
+          setLastApplyOutcome({
+            status: "deferred",
+            reason: "camera_off_explicit_subject_deferred",
+            applyRequestId: reqId,
+            cameraSourceEpoch: currentEpoch,
+            occurredAtMs: Date.now(),
+          });
+          throw new Error(t("effectsApplySubjectStale"));
         }
       }
     }
-    videoEffectsSettingsRef.current = normalized;
-    setVideoEffectsSettings(normalized);
-    setEffectsFailure(null);
-    videoFutureVersionRef.current = false;
-    rawFutureVideoPayloadRef.current = undefined;
-    saveVideoEffectsSettingsLocal(normalized);
-    persistCurrentSettings();
 
-    const raw = mediaCtrlRef.current?.stream ?? localCameraStream;
-    const camOff = inCall ? videoMuted : joinMutedVideo;
+    const commitSettingsState = (committedSnapshot?: ApplySubjectSnapshot | null) => {
+      if (committedSnapshot && subjectCoordinatorRef.current) {
+        const committedOk = subjectCoordinatorRef.current.commitApplySnapshot(committedSnapshot);
+        if (!committedOk) {
+          return false;
+        }
+        setCommittedSubjectRevision(subjectCoordinatorRef.current.committedIntent.selectionRevision);
+      }
+      videoEffectsSettingsRef.current = normalized;
+      setVideoEffectsSettings(normalized);
+      setEffectsFailure(null);
+      videoFutureVersionRef.current = false;
+      rawFutureVideoPayloadRef.current = undefined;
+      saveVideoEffectsSettingsLocal(normalized);
+      persistCurrentSettings();
+      return true;
+    };
 
     if (raw) {
       clientRef.current?.registerRawCameraStream(raw);
     }
-    clientRef.current?.setCameraEffectsRequired(willBeActive);
 
-    // P2-03 (v0.5.16): If camera is OFF during an active camera recording and user changes
-    // background/blur/chroma settings (willBeActive === true), NEVER call engine.stop()!
+    // P2-03 (v0.5.16): Camera OFF during active camera recording keeps outputVideoTrack alive
     if (
       willBeActive &&
       camOff &&
       recCtrlRef.current?.isCameraRecordingLocked &&
       effectsEngineRef.current?.processedStream
     ) {
+      effectsApplySeqRef.current += 1;
+      clientRef.current?.setCameraEffectsRequired(true);
+      commitSettingsState(null);
       effectsEngineRef.current.updatePendingSettingsWhilePaused(
         normalized,
         customBackgroundsRef.current
@@ -2098,13 +2162,25 @@ export const App: React.FC = () => {
         : effectsEngineRef.current.pauseForCameraOff(t("effectsCameraOffFrameLabel"));
       if (keptStream) {
         setProcessedCameraStream(keptStream);
+        setLastApplyOutcome({
+          status: "deferred",
+          reason: "camera_off_recording_kept",
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
         return;
       }
     }
 
-    if (!willBeActive || camOff || !raw) {
+    // Non-live apply (effects OFF, camera OFF, or no raw stream): commit cleanly without waiting for non-existent frames (T20 / T27)
+    if (!requiresLiveConfigure || !raw) {
+      effectsApplySeqRef.current += 1;
+      clientRef.current?.setCameraEffectsRequired(willBeActive);
+      commitSettingsState(null);
       effectsEngineRef.current?.stop();
       setProcessedCameraStream(null);
+      lastDirectAppliedSigRef.current = "";
       if (inCall && clientRef.current && raw && !willBeActive) {
         const composed = composeEffectiveCameraStream({
           rawStream: raw,
@@ -2117,55 +2193,187 @@ export const App: React.FC = () => {
         });
         await clientRef.current.replaceLocalStreamTracks("camera", composed.stream ?? raw);
       }
-      return;
-    }
-
-    if (inCall && clientRef.current && !wasActive) {
-      // P1-01 (v0.5.8): Out-of-band immediate raw video halt across ALL peers BEFORE AI init!
-      await clientRef.current.haltRawCameraVideoImmediately();
-      if (effectsApplySeqRef.current !== mySeq) return;
-    }
-
-    const engine = ensureProductionEffectsEngine();
-    const processed = await engine.configure(raw, normalized, customBackgroundsRef.current, {
-      selectionIntent: subjectCoordinatorRef.current?.committedIntent ?? null,
-    });
-    if (effectsApplySeqRef.current !== mySeq) return;
-    const camMutedAfterApply = inCall
-      ? Boolean(mediaCtrlRef.current?.isVideoMuted)
-      : joinMutedVideoRef.current;
-    const applyMuteOutcome = reconcileMutedConfigureCompletion({
-      camMutedNow: camMutedAfterApply,
-      effectActive: willBeActive,
-      isCameraRecordingLocked: Boolean(recCtrlRef.current?.isCameraRecordingLocked),
-      engine,
-      configuredStream: processed,
-      latestSettings: normalized,
-      customBackgrounds: customBackgroundsRef.current,
-      cameraOffLabel: t("effectsCameraOffFrameLabel"),
-    });
-    if (applyMuteOutcome.handledAsMuted) {
-      setProcessedCameraStream(applyMuteOutcome.keptStream);
-      return;
-    }
-    if (processed) {
-      clientRef.current?.registerProcessedCameraStream(processed);
-    }
-    setProcessedCameraStream(processed);
-
-    if (inCall && clientRef.current) {
-      const composed = composeEffectiveCameraStream({
-        rawStream: raw,
-        effectiveVideoStream: processed,
-        effectiveMicTrack: effectiveMicTrackRef.current,
-        videoProcessingRequired: true,
-        backgroundPrivacyRequired: needsBackgroundPrivacy(normalized),
-        videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
-        audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
+      setLastApplyOutcome({
+        status: willBeActive ? "deferred" : "applied",
+        reason: willBeActive ? "camera_off_saved_for_next_on" : "effects_disabled",
+        applyRequestId: reqId,
+        cameraSourceEpoch: currentEpoch,
+        occurredAtMs: Date.now(),
       });
-      if (composed.stream) {
-        await clientRef.current.replaceLocalStreamTracks("camera", composed.stream);
+      return;
+    }
+
+    // Live active effect Apply transaction: configure & VERIFY production output BEFORE committing settings/coordinator!
+    const mySeq = ++effectsApplySeqRef.current;
+    applyTransactionInFlightRef.current = true;
+    setLastApplyOutcome({
+      status: "pending",
+      reason: null,
+      applyRequestId: reqId,
+      cameraSourceEpoch: currentEpoch,
+      occurredAtMs: Date.now(),
+    });
+
+    try {
+      clientRef.current?.setCameraEffectsRequired(true);
+      if (inCall && clientRef.current && !wasActive) {
+        await clientRef.current.haltRawCameraVideoImmediately();
+        if (effectsApplySeqRef.current !== mySeq) {
+          setLastApplyOutcome({
+            status: "cancelled",
+            reason: "superseded_before_configure",
+            applyRequestId: reqId,
+            cameraSourceEpoch: currentEpoch,
+            occurredAtMs: Date.now(),
+          });
+          throw new Error(t("effectsApplySubjectStale"));
+        }
       }
+
+      const candidateIntent =
+        applySubject?.selectionIntent ?? subjectCoordinatorRef.current?.committedIntent ?? null;
+      const engine = ensureProductionEffectsEngine();
+      const processed = await engine.configure(raw, normalized, customBackgroundsRef.current, {
+        requestId: reqId,
+        selectionIntent: candidateIntent,
+        awaitRenderedFrame: true,
+      });
+
+      if (effectsApplySeqRef.current !== mySeq) {
+        setLastApplyOutcome({
+          status: "cancelled",
+          reason: "superseded_during_configure",
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        throw new Error(t("effectsApplySubjectStale"));
+      }
+
+      const camMutedAfterApply = inCall
+        ? Boolean(mediaCtrlRef.current?.isVideoMuted)
+        : joinMutedVideoRef.current;
+      const applyMuteOutcome = reconcileMutedConfigureCompletion({
+        camMutedNow: camMutedAfterApply,
+        effectActive: willBeActive,
+        isCameraRecordingLocked: Boolean(recCtrlRef.current?.isCameraRecordingLocked),
+        engine,
+        configuredStream: processed,
+        latestSettings: normalized,
+        customBackgrounds: customBackgroundsRef.current,
+        cameraOffLabel: t("effectsCameraOffFrameLabel"),
+      });
+      if (applyMuteOutcome.handledAsMuted) {
+        commitSettingsState(null);
+        setProcessedCameraStream(applyMuteOutcome.keptStream);
+        setLastApplyOutcome({
+          status: "deferred",
+          reason: "camera_muted_during_apply",
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        return;
+      }
+
+      // M092-01-D (T05 / T06): Reject null stream or failed_closed production engine!
+      if (!processed || engine.currentPhase === "failed_closed") {
+        setLastApplyOutcome({
+          status: "rejected",
+          reason: engine.currentLastFailure?.code ?? "production_stream_unavailable",
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        throw new Error(engine.currentLastFailure?.message || t("effectsApplyProductionFailed"));
+      }
+
+      // M092-01-A/D (T01 / T09 / T27 / T28): Verify primary subject resolved on production when required!
+      const requiresPrimaryMask = needsPrimaryMask(normalized);
+      const requiresPrimarySel = needsPrimarySelection(normalized);
+      const prodSubjectStatus = engine.currentPrimarySubjectStatus;
+      const hadRenderedFrame = engine.currentFrameCounter > 0;
+      const hadExplicitSubjectTarget = Boolean(
+        applySubject &&
+          (applySubject.selectionIntent.mode === "explicit_point" ||
+            applySubject.selectionIntent.mode === "handoff_target" ||
+            applySubject.selectionIntent.mode === "reselect")
+      );
+
+      if (requiresPrimaryMask && hadRenderedFrame && prodSubjectStatus !== "tracking") {
+        setLastApplyOutcome({
+          status: "rejected",
+          reason: `production_subject_${prodSubjectStatus}`,
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        throw new Error(t("effectsApplySubjectUnresolved"));
+      }
+
+      if (
+        requiresPrimarySel &&
+        !requiresPrimaryMask &&
+        hadRenderedFrame &&
+        hadExplicitSubjectTarget &&
+        prodSubjectStatus === "lost"
+      ) {
+        setLastApplyOutcome({
+          status: "rejected",
+          reason: "production_face_subject_unresolved",
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        throw new Error(t("effectsApplySubjectUnresolved"));
+      }
+
+      // Re-validate & commit coordinator + settings ONLY after production verification passed!
+      const committedOk = commitSettingsState(applySubject ?? null);
+      if (!committedOk) {
+        setLastApplyOutcome({
+          status: "rejected",
+          reason: "camera_or_revision_changed_during_apply",
+          applyRequestId: reqId,
+          cameraSourceEpoch: subjectCoordinatorRef.current?.currentCameraSourceEpoch ?? currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        throw new Error(t("effectsApplySubjectStale"));
+      }
+
+      const finalCommitted = subjectCoordinatorRef.current?.committedIntent ?? null;
+      lastDirectAppliedSigRef.current = `${computeVisualSettingsRevisionKey(normalized)}#${camTrackKey}#${finalCommitted?.selectionRevision ?? 0}#${finalCommitted?.handoffNonce ?? 0}`;
+
+      clientRef.current?.registerProcessedCameraStream(processed);
+      setProcessedCameraStream(processed);
+
+      if (inCall && clientRef.current) {
+        const composed = composeEffectiveCameraStream({
+          rawStream: raw,
+          effectiveVideoStream: processed,
+          effectiveMicTrack: effectiveMicTrackRef.current,
+          videoProcessingRequired: true,
+          backgroundPrivacyRequired: needsBackgroundPrivacy(normalized),
+          videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
+          audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
+        });
+        if (composed.stream) {
+          await clientRef.current.replaceLocalStreamTracks("camera", composed.stream);
+        }
+      }
+
+      setLastApplyOutcome({
+        status:
+          requiresPrimarySel && !requiresPrimaryMask && prodSubjectStatus !== "tracking"
+            ? "applied_no_face"
+            : "applied",
+        reason: null,
+        applyRequestId: reqId,
+        cameraSourceEpoch: currentEpoch,
+        occurredAtMs: Date.now(),
+      });
+    } finally {
+      applyTransactionInFlightRef.current = false;
     }
   };
 
@@ -4525,7 +4733,8 @@ export const App: React.FC = () => {
           customBackgroundsError={customBackgroundsError}
           onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
           subjectCoordinator={subjectCoordinatorRef.current}
-          appVersion={runtime?.version ?? "0.9.2"}
+          applyOutcome={lastApplyOutcome}
+          appVersion={runtime?.version ?? "0.9.3"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -5818,7 +6027,8 @@ export const App: React.FC = () => {
         customBackgroundsError={customBackgroundsError}
         onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
         subjectCoordinator={subjectCoordinatorRef.current}
-        appVersion={runtime?.version ?? "0.9.2"}
+        applyOutcome={lastApplyOutcome}
+        appVersion={runtime?.version ?? "0.9.3"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.3 (2026-12-30)
+**v0.9.3 Primary Subject Handoff, Verified Apply, Touching-Bystander Exclusion & Windows Clipboard Fixes (M092-01..M092-05)** — Fixed preview-to-production subject handoff across same-revision >4s lost recovery (`handoffNonce`), post-reset intent ordering on first `configure()`, tracked-target handoff without stale click replay, and verified pre-commit Apply transaction in `App.tsx` (`M092-01`); added face-free touching/merged bystander exclusion in `PrimarySubjectTracker` (`M092-02`); locked failed explicit/anchor selection via `reselectionRequired` to prevent silent auto-reacquisition (`M092-03`); added lightweight `processFaceOnlyFrame()` for background-OFF Appearance/Auto-Framing reselection (`M092-04`); fixed Windows Win32 clipboard owner HWND using `CreateWindowExW` (`HWND_MESSAGE`) + pre-open allocation + live Windows roundtrip test (`M092-05`); added simultaneous `preview` + `production` + `applyOutcome` diagnostics, raw preview canvas during subject picking, and strict 4-ID + Windows PowerShell background collection verification (555 representative-OS / 662 all-3-OS tests total).
+
 ## v0.9.2 (2026-12-30)
 **v0.9.2 Virtual Background Expansion (+30 Business & Home Stills, 42 Total Built-ins)** — Added the `business-home-30-20261230-r1` still image collection (20 Business/Office + 10 Home `1672×941` WebPs + 30 `480×270` thumbnails with `?v=<sha12>` URLs) under `public/backgrounds/collections/business-home-30/` while preserving all 12 existing built-in backgrounds and default ID; added All / Business / Home / Simple category filters, 4 Business subcategory filters, and `With people` badges on items 03/04/05/15 in `VideoEffectsModal.tsx`; added `parseBackgroundCollectionManifest()` strict validation and `scripts/verify-background-collections.mjs` wired into CI & Release; and added unit & E2E coverage (551 representative-OS / 657 all-3-OS tests total).
 
