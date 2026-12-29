@@ -2351,6 +2351,7 @@ export const App: React.FC = () => {
     let camStream = existingMedia?.stream ?? null;
     let acquiredInJoin = existingMedia?.acquiredInJoin ?? false;
     let ownedFileTransfer: FileTransferController | null = null;
+    let activeJoinClient: MeetClient | null = null;
 
     try {
       const hostForcedMuteAudio =
@@ -2393,6 +2394,7 @@ export const App: React.FC = () => {
       }
 
       if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
+        mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
         return;
       }
       syncJoinMuteToController();
@@ -2406,6 +2408,7 @@ export const App: React.FC = () => {
           { isMuted: resolveLatestJoinMuteAudio() }
         );
         if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
+          mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
           return;
         }
         // A88-01 & V89-01 (v0.8.10): Reconcile BOTH latest audio & video mute intent after awaiting mic init!
@@ -2434,6 +2437,7 @@ export const App: React.FC = () => {
           customBackgroundsRef.current
         );
         if (mediaCtrl.currentEpoch !== joinEpoch || mediaCtrl.currentPhase !== "joining") {
+          mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
           // A812-C1 (v0.8.13): Only stop shared engine if THIS join still owns effectsApplySeqRef and recording is not locked!
           if (
             effectsApplySeqRef.current === myJoinEffectsSeq &&
@@ -2834,6 +2838,7 @@ export const App: React.FC = () => {
         onShapesArchived: () => setNotice(translate(detectInitialLocale(), "collabShapesArchivedNotice")),
         onSyncError: () => setNotice(translate(detectInitialLocale(), "collabSyncFailedNotice")),
       });
+      activeJoinClient = client;
       await client.joinWithSession(joined, {
         initialStreams: outboundJoinStream ? { camera: outboundJoinStream } : undefined,
         cameraEffectsRequired: isEffectActive(videoEffectsSettingsRef.current),
@@ -2969,6 +2974,9 @@ export const App: React.FC = () => {
     } catch (e) {
       mediaCtrl.failJoin(joinEpoch, acquiredInJoin, camStream);
       disposeOwnedFileTransferController(fileTransferRef, ownedFileTransfer);
+      if (activeJoinClient && clientRef.current !== activeJoinClient) {
+        void activeJoinClient.leave().catch(() => {});
+      }
       if (joinEpoch === 0 || mediaCtrl.currentEpoch === joinEpoch) {
         setError(e instanceof Error ? e.message : String(e));
       }

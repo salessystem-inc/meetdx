@@ -4,6 +4,18 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.8.18 (2026-12-29)
+**v0.8.18 Raw Capture Ownership Fix (M817-01)** — v0.8.17 徹底レビューで特定された既存 P2 **`M817-01`**（待機室キャンセル後の再入室で旧入室の `failJoin()` が再利用中のカメラ・マイク元トラックを停止する不具合）を修正し、`M817-01a..d`〜`M817-10` の全回帰マトリクスを追加しました。
+
+### P2 修正・所有権契約の統一
+- **M817-01 `CallMediaController` のカメラ・マイク元 stream／track 所有権を一元管理 (`src/media/callMediaController.ts`, `src/App.tsx`)**:
+  - `ActiveStreamOwner`（`lobby` / `join(epoch)` / `call(epoch)`）およびトラック単位保護（`getProtectedLiveTracks()` / `stopUnprotectedTracks()`）を導入し、`requestLobbyPreview()`・`beginJoin()`（新規取得／再利用双方）・`completeJoin()`・`cancelPendingJoin()`・`switchDevices()` の各遷移で所有者を同期更新。
+  - `cancelPendingJoin()` で live な `activeStream` を同期的に `{ kind: "lobby" }` へ引き継ぎ、`failJoin()` では停止・クリア前に現在世代と所有者を照合。ロビーや新入室へ引き継がれた stream（同一トラックを別 `MediaStream` 容器へ包んだ場合も含む）を旧処理から決して停止しない一方、不採用・置換済みの旧 stream や現在入室自身の失敗時は確実に解放。
+  - `App.tsx` の `enterCallWithAdmittedSession()` で `beginJoin` / `micProc.configure` / `eng.configure` 後の旧 epoch 早期離脱にも所有権安全な `failJoin()` を接続し、`catch` 時は未接続の `activeJoinClient` を安全に `leave()`。
+
+### 回帰テスト追加（代表 1 OS 計 528 件 / 3 OS 延べ 626 件 / +3 件）
+- **Vitest 381 件（+3 件）**: `src/media/callMediaController.test.ts` に `M817-01a..d`（別容器不変性含む）・`M817-02..M817-05`・`M817-06..M817-10`（明示的到達ゲート使用・固定マイクロタスク待機なし）を追加。
+
 ## v0.8.17 (2026-12-29)
 - **`F815-01` Vitest 回帰テストの待機を明示的到達ゲートへ修正 (`src/rtc/fileTransfer.test.ts`)**: `mediaCtrl.beginJoin()` 完了後の共有 Core 待機到達を単発の `await Promise.resolve()` ではなく明示的 Promise ゲート（`oldEnteredCoreWait` / `newEnteredCoreWait` / `join3EnteredCoreWait`）で待つよう修正し、マイクロタスク段数差によるテスト失敗を解消。
 

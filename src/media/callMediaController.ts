@@ -9,6 +9,11 @@ import {
 } from "./deviceManager";
 
 export type MediaLifecyclePhase = "lobby" | "joining" | "in_call" | "leaving";
+
+export type ActiveStreamOwner =
+  | { kind: "lobby" }
+  | { kind: "join"; epoch: number }
+  | { kind: "call"; epoch: number };
 export type DeviceSwitchReason = "manual" | "auto_track_ended" | "auto_device_change" | "auto_unmute_reacquire";
 
 export interface DeviceSwitchGuardDecision {
@@ -117,6 +122,7 @@ export class CallMediaController {
   private lobbySeq = 0;
 
   private activeStream: MediaStream | null = null;
+  private activeStreamOwner: ActiveStreamOwner | null = null;
   private activeStreamActualCameraId = "";
   private activeStreamActualMicId = "";
   private activeStreamRequestedCameraId: string | null = null;
@@ -175,6 +181,10 @@ export class CallMediaController {
 
   public get stream(): MediaStream | null {
     return this.activeStream;
+  }
+
+  public get currentStreamOwner(): ActiveStreamOwner | null {
+    return this.activeStreamOwner;
   }
 
   public get isAudioMuted(): boolean {
@@ -449,16 +459,58 @@ export class CallMediaController {
   }
 
   /**
+   * M817-01 (v0.8.18): Collects all live tracks currently protected by activeStream,
+   * in-flight pendingStreams, or deferred recording leases so stopping an obsolete or
+   * alternate MediaStream container NEVER terminates a track still in active use.
+   */
+  private getProtectedLiveTracks(): Set<MediaStreamTrack> {
+    const protectedTracks = new Set<MediaStreamTrack>();
+    const collect = (st: MediaStream | null | undefined) => {
+      if (!st) return;
+      for (const tr of st.getTracks()) {
+        if (tr.readyState === "live") {
+          protectedTracks.add(tr);
+        }
+      }
+    };
+    collect(this.activeStream);
+    for (const pending of this.pendingStreams) {
+      collect(pending);
+    }
+    for (const leaseSet of this.deferredCleanupByKey.values()) {
+      for (const lease of leaseSet) {
+        collect(lease.stream);
+      }
+    }
+    return protectedTracks;
+  }
+
+  private stopUnprotectedTracks(stream: MediaStream | null | undefined): void {
+    if (!stream) return;
+    const protectedTracks = this.getProtectedLiveTracks();
+    for (const tr of stream.getTracks()) {
+      if (protectedTracks.has(tr)) continue;
+      try {
+        tr.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
    * P2-04: Records ACTUAL acquired device IDs from track.getSettings().deviceId and
    * notifies UI if a fallback device was used.
    */
   private setActiveStream(
     stream: MediaStream | null,
     reqCameraId: string | null,
-    reqMicId: string | null
+    reqMicId: string | null,
+    owner?: ActiveStreamOwner | null
   ): void {
     this.activeStream = stream;
     if (!stream) {
+      this.activeStreamOwner = null;
       this.activeStreamActualCameraId = "";
       this.activeStreamActualMicId = "";
       this.activeStreamRequestedCameraId = null;
@@ -506,6 +558,13 @@ export class CallMediaController {
       this.selectedMicId = resolvedMicId;
     }
 
+    this.activeStreamOwner =
+      owner ??
+      (this.phase === "in_call"
+        ? { kind: "call", epoch: this.callEpoch }
+        : this.phase === "joining"
+          ? { kind: "join", epoch: this.callEpoch }
+          : { kind: "lobby" });
     this.bindTrackEndedListeners(stream);
     this.callbacks.onStreamChange?.(stream);
     this.callbacks.onDeviceResolved?.({
@@ -546,7 +605,10 @@ export class CallMediaController {
     const opSet = this.partialAcquireByOp.get(opId);
     if (!opSet) return;
     this.partialAcquireByOp.delete(opId);
-    const mergedTracks = new Set(exceptStream ? exceptStream.getTracks() : []);
+    const mergedTracks = new Set<MediaStreamTrack>([
+      ...(exceptStream ? exceptStream.getTracks() : []),
+      ...this.getProtectedLiveTracks(),
+    ]);
     for (const st of opSet) {
       if (st !== exceptStream && st !== this.activeStream) {
         for (const tr of st.getTracks()) {
@@ -772,15 +834,15 @@ export class CallMediaController {
 
     if (this.getPhase() !== "lobby" || this.getLobbySeq() !== myLobbySeq) {
       this.clearTrackedPartialsForOp(myOpId, null);
-      stopAllTracks(newStream);
+      this.stopUnprotectedTracks(newStream);
       return null;
     }
     this.clearTrackedPartialsForOp(myOpId, newStream);
     this.applyAuthoritativeMuteFlags(newStream);
     const oldStream = this.activeStream;
-    this.setActiveStream(newStream, reqCamId, reqMicId);
+    this.setActiveStream(newStream, reqCamId, reqMicId, newStream ? { kind: "lobby" } : null);
     if (oldStream && oldStream !== newStream) {
-      stopAllTracks(oldStream);
+      this.stopUnprotectedTracks(oldStream);
     }
     return newStream;
   }
@@ -846,7 +908,7 @@ export class CallMediaController {
     if (!stream || !hasLiveTrack || !camMatches || !micMatches) {
       const stalePreview = stream;
       this.setActiveStream(null, null, null);
-      stopAllTracks(stalePreview);
+      this.stopUnprotectedTracks(stalePreview);
 
       const myOpId = this.beginAcquireOp();
       let fresh: MediaStream | null = null;
@@ -879,7 +941,7 @@ export class CallMediaController {
 
       if (this.getEpoch() !== joinEpoch || this.getPhase() !== "joining") {
         this.clearTrackedPartialsForOp(myOpId, null);
-        stopAllTracks(fresh);
+        this.stopUnprotectedTracks(fresh);
         return { epoch: joinEpoch, stream: null, acquiredInJoin: false };
       }
       this.clearTrackedPartialsForOp(myOpId, fresh);
@@ -887,8 +949,15 @@ export class CallMediaController {
       stream = fresh;
       acquiredInJoin = Boolean(fresh);
       this.applyAuthoritativeMuteFlags(stream);
-      this.setActiveStream(stream, reqCamId, reqMicId);
+      this.setActiveStream(
+        stream,
+        reqCamId,
+        reqMicId,
+        stream ? { kind: "join", epoch: joinEpoch } : null
+      );
     } else {
+      // M817-01 (v0.8.18): Synchronously transfer capture ownership to this join epoch on reuse!
+      this.activeStreamOwner = { kind: "join", epoch: joinEpoch };
       this.applyAuthoritativeMuteFlags(stream);
     }
 
@@ -900,6 +969,9 @@ export class CallMediaController {
       return false;
     }
     this.activeClient = client;
+    if (this.activeStream) {
+      this.activeStreamOwner = { kind: "call", epoch };
+    }
     this.applyAuthoritativeMuteFlags(this.activeStream);
     this.setPhase("in_call");
     return true;
@@ -918,24 +990,67 @@ export class CallMediaController {
     this.activeClient = null;
     this.epochMediaAbort?.abort();
     this.epochMediaAbort = null;
+    // M817-01 (v0.8.18): Transfer any live capture synchronously back to lobby ownership so
+    // stale cancelled-epoch failJoin() cleanup can NEVER stop a preview or re-join reused capture!
+    if (this.activeStream) {
+      const hasLive = this.activeStream.getTracks().some((tr) => tr.readyState === "live");
+      if (hasLive) {
+        this.activeStreamOwner = { kind: "lobby" };
+      } else {
+        this.setActiveStream(null, null, null);
+      }
+    }
     this.setPhase("lobby");
     return cancelledEpoch;
   }
 
+  /**
+   * M817-01 (v0.8.18): Ownership-safe join failure cleanup.
+   *  - NEVER stops or clears `activeStream` if ownership has already transferred to lobby
+   *    or a newer join/call epoch (even if `acquiredInJoin` was true in the stale closure).
+   *  - Stops unprotected tracks of any stale `acquiredStream` that is no longer active
+   *    (e.g. replaced by a newer lobby preview or device switch) while protecting any
+   *    track shared across alternate MediaStream wrappers.
+   *  - For a currently-owned joining epoch, releases fresh failed captures or hands a
+   *    reused lobby preview cleanly back to `{ kind: "lobby" }`.
+   */
   public failJoin(
     epoch: number,
     acquiredInJoin: boolean,
     acquiredStream: MediaStream | null
   ): void {
-    if (acquiredInJoin && acquiredStream) {
+    const isCurrentJoinEpoch =
+      this.getEpoch() === epoch && this.getPhase() === "joining";
+    const ownsActiveStream = Boolean(
+      acquiredStream &&
+        this.activeStream === acquiredStream &&
+        this.activeStreamOwner?.kind === "join" &&
+        this.activeStreamOwner.epoch === epoch
+    );
+
+    if (acquiredStream) {
       this.pendingStreams.delete(acquiredStream);
-      stopAllTracks(acquiredStream);
-      if (this.activeStream === acquiredStream) {
-        this.setActiveStream(null, null, null);
+      if (ownsActiveStream) {
+        if (acquiredInJoin) {
+          this.setActiveStream(null, null, null);
+          this.stopUnprotectedTracks(acquiredStream);
+        } else if (isCurrentJoinEpoch) {
+          this.activeStreamOwner = { kind: "lobby" };
+        }
+      } else if (acquiredInJoin && this.activeStream !== acquiredStream) {
+        this.stopUnprotectedTracks(acquiredStream);
       }
     }
-    if (this.getEpoch() === epoch && this.getPhase() === "joining") {
+
+    if (isCurrentJoinEpoch) {
       this.activeClient = null;
+      if (
+        this.activeStream &&
+        this.activeStreamOwner?.kind === "join" &&
+        this.activeStreamOwner.epoch === epoch
+      ) {
+        this.activeStreamOwner = { kind: "lobby" };
+      }
       this.setPhase("lobby");
     }
   }
@@ -1362,14 +1477,14 @@ export class CallMediaController {
               return;
             }
 
-            this.setActiveStream(newStream, nextCameraId, nextMicId);
+            this.setActiveStream(newStream, nextCameraId, nextMicId, { kind: "call", epoch: myEpoch });
             if (oldStream && oldStream !== newStream) {
               if (deferOldStreamStop) {
                 const key = deferHoldKey ?? `anon_hold_${++this.deferredHoldSeq}`;
                 this.deferStreamForRecordingHold(oldStream, key, myEpoch, myClient);
               } else {
                 myClient.releaseRawCameraStream?.(oldStream);
-                stopAllTracks(oldStream);
+                this.stopUnprotectedTracks(oldStream);
               }
             }
           } catch (err) {
@@ -1423,6 +1538,7 @@ export class CallMediaController {
     this.pendingStreams.clear();
     stopAllTracks(this.activeStream);
     this.activeStream = null;
+    this.activeStreamOwner = null;
     this.activeStreamActualCameraId = "";
     this.activeStreamActualMicId = "";
     this.activeStreamRequestedCameraId = null;

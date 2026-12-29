@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { FileTransferController } from "../rtc/fileTransfer";
+import {
+  disposeOwnedFileTransferController,
+  installOwnedFileTransferController,
+} from "../rtc/fileTransferOwnership";
 import {
   CallMediaController,
   type MediaTrackClientAdapter,
@@ -2002,5 +2007,460 @@ describe("CallMediaController (v0.2.27 full hardening suite)", () => {
     expect(ctrl2.isVideoMuted).toBe(true);
     expect(v2.enabled).toBe(false);
     ctrl2.dispose();
+  });
+  it("M817-01 (v0.8.18) [M817-01a..d + wrapper invariance]: stale old-join failJoin NEVER stops a fresh capture reused by lobby/re-join (or wrapped in another MediaStream), while all 3 controls keep tracks live", async () => {
+    let trackSeq = 0;
+    const makeTrack = (kind: "audio" | "video", deviceId: string) => {
+      const stopSpy = vi.fn(() => {
+        (tr as { readyState: string }).readyState = "ended";
+      });
+      const tr = {
+        id: `m817-${kind}-${++trackSeq}`,
+        kind,
+        readyState: "live",
+        enabled: true,
+        stop: stopSpy,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getSettings: () => ({ deviceId, width: 640, height: 360 }),
+      } as unknown as MediaStreamTrack & { stop: ReturnType<typeof vi.fn> };
+      return tr;
+    };
+    const makeStream = (id: string, tracks: MediaStreamTrack[]) =>
+      ({
+        id,
+        getTracks: () => [...tracks],
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+      }) as unknown as MediaStream;
+
+    const makeClient = (name: string) => ({
+      name,
+      replaceLocalStreamTracks: vi.fn(async () => {}),
+      updateLocalMediaState: vi.fn(),
+      leave: vi.fn(async () => {}),
+    });
+
+    // --- M817-01a: initial lobby preview fails -> old join acquires fresh stream1 -> Cancel ->
+    //     post-Cancel lobby reacquire stays pending -> new join reuses stream1 -> shared Core resolves (old -> new) ->
+    //     old stale failJoin MUST keep stream1 & its tracks LIVE and activeStream intact! ---
+    let openCallCount = 0;
+    const postCancelLobbyGate: { resolve: ((st: MediaStream) => void) | null } = { resolve: null };
+    const lobbyStartedGate: { resolve: (() => void) | null } = { resolve: null };
+    const lobbyStarted = new Promise<void>((r) => { lobbyStartedGate.resolve = r; });
+
+    const cam1 = makeTrack("video", "cam-1");
+    const mic1 = makeTrack("audio", "mic-1");
+    const freshStream1 = makeStream("fresh-stream-1", [cam1, mic1]);
+
+    const camLobbyLate = makeTrack("video", "cam-1");
+    const micLobbyLate = makeTrack("audio", "mic-1");
+    const lateLobbyStream = makeStream("late-lobby-stream", [camLobbyLate, micLobbyLate]);
+
+    const streamHistory: Array<MediaStream | null> = [];
+    const mediaCtrl = new CallMediaController(
+      { onStreamChange: (st) => streamHistory.push(st) },
+      {
+        openStream: async () => {
+          openCallCount += 1;
+          if (openCallCount === 1) {
+            throw new Error("INITIAL_LOBBY_PREVIEW_FAILED");
+          }
+          if (openCallCount === 2) {
+            return freshStream1;
+          }
+          return new Promise<MediaStream>((resolve) => {
+            postCancelLobbyGate.resolve = resolve;
+            lobbyStartedGate.resolve?.();
+          });
+        },
+      }
+    );
+
+    // 1. Initial lobby preview fails -> no capture yet
+    const initPreview = await mediaCtrl.requestLobbyPreview({
+      cameraId: "cam-1",
+      microphoneId: "mic-1",
+      audioMuted: false,
+      videoMuted: false,
+    });
+    expect(initPreview).toBeNull();
+    expect(mediaCtrl.stream).toBeNull();
+
+    // Shared Core Promise (single initializer, normal old -> new continuation order!)
+    let coreInitCalls = 0;
+    const coreGate: { resolve: (() => void) | null } = { resolve: null };
+    const sharedCore = new Promise<void>((r) => {
+      coreInitCalls += 1;
+      coreGate.resolve = r;
+    });
+    const settlementOrder: string[] = [];
+    const fileTransferRef: { current: FileTransferController | null } = { current: null };
+
+    const runAdmission = async (name: string, onCoreWait: () => void) => {
+      const join = await mediaCtrl.beginJoin({
+        cameraId: "cam-1",
+        microphoneId: "mic-1",
+        audioMuted: false,
+        videoMuted: false,
+      });
+      const ownedFt = installOwnedFileTransferController(
+        fileTransferRef,
+        new FileTransferController(() => {})
+      );
+      const client = makeClient(name);
+      onCoreWait();
+      await sharedCore;
+      settlementOrder.push(name);
+      if (mediaCtrl.currentEpoch !== join.epoch || mediaCtrl.currentPhase !== "joining") {
+        mediaCtrl.failJoin(join.epoch, join.acquiredInJoin, join.stream);
+        disposeOwnedFileTransferController(fileTransferRef, ownedFt);
+        await client.leave();
+        return { outcome: "stale" as const, join, ownedFt, client };
+      }
+      if (!mediaCtrl.completeJoin(join.epoch, client)) {
+        mediaCtrl.failJoin(join.epoch, join.acquiredInJoin, join.stream);
+        disposeOwnedFileTransferController(fileTransferRef, ownedFt);
+        await client.leave();
+        return { outcome: "complete_failed" as const, join, ownedFt, client };
+      }
+      return { outcome: "joined" as const, join, ownedFt, client };
+    };
+
+    // 2. Old join acquires freshStream1 (acquiredInJoin=true) and awaits sharedCore
+    const oldEnteredGate: { resolve: (() => void) | null } = { resolve: null };
+    const oldEntered = new Promise<void>((r) => { oldEnteredGate.resolve = r; });
+    const oldJoinPromise = runAdmission("old", () => oldEnteredGate.resolve?.());
+    await oldEntered;
+    expect(mediaCtrl.stream).toBe(freshStream1);
+    expect(mediaCtrl.currentStreamOwner).toEqual({ kind: "join", epoch: mediaCtrl.currentEpoch });
+
+    // 3. Waiting Room Cancel -> invalidates epoch synchronously, transfers freshStream1 to lobby
+    const cancelledEpoch = mediaCtrl.cancelPendingJoin();
+    expect(cancelledEpoch).not.toBeNull();
+    disposeOwnedFileTransferController(fileTransferRef, fileTransferRef.current);
+    expect(mediaCtrl.currentPhase).toBe("lobby");
+    expect(mediaCtrl.stream).toBe(freshStream1);
+    expect(mediaCtrl.currentStreamOwner).toEqual({ kind: "lobby" });
+
+    // 4. Post-Cancel lobby preview starts and remains pending
+    const pendingLobbyPromise = mediaCtrl.requestLobbyPreview({
+      cameraId: "cam-1",
+      microphoneId: "mic-1",
+      audioMuted: false,
+      videoMuted: false,
+    });
+    await lobbyStarted;
+
+    // 5. Re-join reuses freshStream1 (acquiredInJoin=false) and synchronously takes join ownership
+    const newEnteredGate: { resolve: (() => void) | null } = { resolve: null };
+    const newEntered = new Promise<void>((r) => { newEnteredGate.resolve = r; });
+    const newJoinPromise = runAdmission("new", () => newEnteredGate.resolve?.());
+    await newEntered;
+    const newFt = fileTransferRef.current;
+    expect(newFt).not.toBeNull();
+    expect(mediaCtrl.stream).toBe(freshStream1);
+    expect(mediaCtrl.currentStreamOwner).toEqual({ kind: "join", epoch: mediaCtrl.currentEpoch });
+
+    // 6. Single shared Core resolves -> old -> new continuation order
+    coreGate.resolve?.();
+    const [oldRes, newRes] = await Promise.all([oldJoinPromise, newJoinPromise]);
+    expect(coreInitCalls).toBe(1);
+    expect(settlementOrder).toEqual(["old", "new"]);
+    expect(oldRes.join.acquiredInJoin).toBe(true);
+    expect(newRes.join.acquiredInJoin).toBe(false);
+    expect(newRes.join.stream).toBe(freshStream1);
+    expect(oldRes.outcome).toBe("stale");
+    expect(newRes.outcome).toBe("joined");
+
+    // 7. M817-01a assertions: activeStream & raw tracks MUST remain LIVE, stop=0, owner=call, newFt intact!
+    expect(mediaCtrl.currentPhase).toBe("in_call");
+    expect(mediaCtrl.stream).toBe(freshStream1);
+    expect(streamHistory.at(-1)).toBe(freshStream1);
+    expect(mediaCtrl.currentStreamOwner).toEqual({ kind: "call", epoch: newRes.join.epoch });
+    expect(cam1.readyState).toBe("live");
+    expect(mic1.readyState).toBe("live");
+    expect(cam1.stop).toHaveBeenCalledTimes(0);
+    expect(mic1.stop).toHaveBeenCalledTimes(0);
+    expect(fileTransferRef.current).toBe(newFt);
+    expect(newFt!.isDisposed).toBe(false);
+    expect(oldRes.ownedFt.isDisposed).toBe(true);
+
+    // Track-container invariance (Invariant 6): a DIFFERENT MediaStream wrapper holding the same live tracks
+    // passed to stale failJoin MUST ALSO protect those live tracks!
+    const altWrapper = makeStream("alt-wrapper", [cam1, mic1]);
+    mediaCtrl.failJoin(oldRes.join.epoch, true, altWrapper);
+    expect(cam1.readyState).toBe("live");
+    expect(mic1.readyState).toBe("live");
+    expect(cam1.stop).toHaveBeenCalledTimes(0);
+    expect(mic1.stop).toHaveBeenCalledTimes(0);
+    expect(mediaCtrl.stream).toBe(freshStream1);
+
+    // Late pending lobby acquisition resolving after in_call MUST stop its own unadopted tracks & never touch freshStream1
+    postCancelLobbyGate.resolve?.(lateLobbyStream);
+    expect(await pendingLobbyPromise).toBeNull();
+    expect(camLobbyLate.readyState).toBe("ended");
+    expect(micLobbyLate.readyState).toBe("ended");
+    expect(cam1.readyState).toBe("live");
+    expect(mic1.readyState).toBe("live");
+    mediaCtrl.dispose();
+    fileTransferRef.current?.dispose();
+
+    // --- Controls M817-01b (old reused lobby), M817-01c (single fresh), M817-01d (single reused) ---
+    for (const kind of ["reused_cancel_retry", "single_fresh", "single_reused"] as const) {
+      const cCam = makeTrack("video", "cam-c");
+      const cMic = makeTrack("audio", "mic-c");
+      const cStream = makeStream(`ctrl-${kind}`, [cCam, cMic]);
+      const ctrl = new CallMediaController({}, { openStream: async () => cStream });
+      if (kind !== "single_fresh") {
+        await ctrl.requestLobbyPreview({ cameraId: "cam-c", microphoneId: "mic-c", audioMuted: false, videoMuted: false });
+      }
+      if (kind === "reused_cancel_retry") {
+        const jOld = await ctrl.beginJoin({ cameraId: "cam-c", microphoneId: "mic-c", audioMuted: false, videoMuted: false });
+        expect(jOld.acquiredInJoin).toBe(false);
+        ctrl.cancelPendingJoin();
+        const jNew = await ctrl.beginJoin({ cameraId: "cam-c", microphoneId: "mic-c", audioMuted: false, videoMuted: false });
+        ctrl.failJoin(jOld.epoch, jOld.acquiredInJoin, jOld.stream);
+        expect(ctrl.completeJoin(jNew.epoch, makeClient("c-new"))).toBe(true);
+      } else {
+        const jSingle = await ctrl.beginJoin({ cameraId: "cam-c", microphoneId: "mic-c", audioMuted: false, videoMuted: false });
+        expect(jSingle.acquiredInJoin).toBe(kind === "single_fresh");
+        expect(ctrl.completeJoin(jSingle.epoch, makeClient("c-single"))).toBe(true);
+      }
+      expect(ctrl.currentPhase).toBe("in_call");
+      expect(ctrl.stream).toBe(cStream);
+      expect(cCam.readyState).toBe("live");
+      expect(cMic.readyState).toBe("live");
+      ctrl.dispose();
+    }
+  });
+
+  it("M817-01 (v0.8.18) [M817-02..M817-05, M817-08]: lobby replacement frees old stream, cancel-only preserves lobby without resurrecting, late getUserMedia is freed, and stale catch/cancel-reply never hurt active join", async () => {
+    let seq = 0;
+    const mkTrack = (kind: "audio" | "video", deviceId: string) => {
+      const tr = {
+        id: `m2-${kind}-${++seq}`,
+        kind,
+        readyState: "live",
+        enabled: true,
+        stop: vi.fn(() => { (tr as { readyState: string }).readyState = "ended"; }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getSettings: () => ({ deviceId, width: 640, height: 360 }),
+      } as unknown as MediaStreamTrack & { stop: ReturnType<typeof vi.fn> };
+      return tr;
+    };
+    const mkStream = (id: string, tracks: MediaStreamTrack[]) =>
+      ({
+        id,
+        getTracks: () => [...tracks],
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+      }) as unknown as MediaStream;
+
+    // --- M817-02: post-Cancel lobby preview succeeds FIRST with stream2 -> old stream1 is freed, stream2 stays live! ---
+    const camOld2 = mkTrack("video", "cam-1");
+    const micOld2 = mkTrack("audio", "mic-1");
+    const streamOld2 = mkStream("m2-old", [camOld2, micOld2]);
+    const camNew2 = mkTrack("video", "cam-1");
+    const micNew2 = mkTrack("audio", "mic-1");
+    const streamNew2 = mkStream("m2-new", [camNew2, micNew2]);
+    let calls2 = 0;
+    const ctrl2 = new CallMediaController({}, {
+      openStream: async () => (++calls2 === 1 ? streamOld2 : streamNew2),
+    });
+    const j2 = await ctrl2.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    expect(j2.acquiredInJoin).toBe(true);
+    ctrl2.cancelPendingJoin();
+    const lobby2 = await ctrl2.requestLobbyPreview({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    expect(lobby2).toBe(streamNew2);
+    expect(camOld2.readyState).toBe("ended");
+    expect(micOld2.readyState).toBe("ended");
+    ctrl2.failJoin(j2.epoch, j2.acquiredInJoin, j2.stream);
+    expect(ctrl2.stream).toBe(streamNew2);
+    expect(camNew2.readyState).toBe("live");
+    expect(micNew2.readyState).toBe("live");
+    ctrl2.dispose();
+
+    // --- M817-03: Cancel ONLY without re-join -> old completion does NOT resurrect call and preserves lobby stream ---
+    const cam3 = mkTrack("video", "cam-1");
+    const mic3 = mkTrack("audio", "mic-1");
+    const stream3 = mkStream("m3-lobby", [cam3, mic3]);
+    const ctrl3 = new CallMediaController({}, { openStream: async () => stream3 });
+    const j3 = await ctrl3.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    expect(ctrl3.cancelPendingJoin()).toBe(j3.epoch);
+    ctrl3.failJoin(j3.epoch, j3.acquiredInJoin, j3.stream);
+    expect(ctrl3.completeJoin(j3.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() })).toBe(false);
+    expect(ctrl3.currentPhase).toBe("lobby");
+    expect(ctrl3.stream).toBe(stream3);
+    expect(ctrl3.currentStreamOwner).toEqual({ kind: "lobby" });
+    expect(cam3.readyState).toBe("live");
+    expect(mic3.readyState).toBe("live");
+    ctrl3.dispose();
+
+    // --- M817-04: Old getUserMedia resolves AFTER Cancel + re-join -> unadopted old stream is stopped, new stream stays live ---
+    const camLate4 = mkTrack("video", "cam-1");
+    const micLate4 = mkTrack("audio", "mic-1");
+    const streamLate4 = mkStream("m4-late", [camLate4, micLate4]);
+    const camCur4 = mkTrack("video", "cam-1");
+    const micCur4 = mkTrack("audio", "mic-1");
+    const streamCur4 = mkStream("m4-cur", [camCur4, micCur4]);
+    const lateOpenGate: { resolve: ((st: MediaStream) => void) | null } = { resolve: null };
+    const lateOpenStartedGate: { resolve: (() => void) | null } = { resolve: null };
+    const lateOpenStarted = new Promise<void>((r) => { lateOpenStartedGate.resolve = r; });
+    let calls4 = 0;
+    const ctrl4 = new CallMediaController({}, {
+      openStream: () => {
+        calls4 += 1;
+        if (calls4 === 1) {
+          return new Promise<MediaStream>((resolve) => {
+            lateOpenGate.resolve = resolve;
+            lateOpenStartedGate.resolve?.();
+          });
+        }
+        return Promise.resolve(streamCur4);
+      },
+    });
+    const oldJoin4 = ctrl4.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    await lateOpenStarted;
+    ctrl4.cancelPendingJoin();
+    const newJoin4 = await ctrl4.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    expect(ctrl4.stream).toBe(streamCur4);
+    lateOpenGate.resolve?.(streamLate4);
+    const oldRes4 = await oldJoin4;
+    expect(oldRes4.stream).toBeNull();
+    expect(camLate4.readyState).toBe("ended");
+    expect(micLate4.readyState).toBe("ended");
+    expect(ctrl4.stream).toBe(streamCur4);
+    expect(camCur4.readyState).toBe("live");
+    expect(micCur4.readyState).toBe("live");
+    expect(ctrl4.completeJoin(newJoin4.epoch, { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() })).toBe(true);
+    ctrl4.dispose();
+
+    // --- M817-05 & M817-08: Stale setup catch AND delayed cancelJoin reply never touch active new join ---
+    const cam5 = mkTrack("video", "cam-1");
+    const mic5 = mkTrack("audio", "mic-1");
+    const stream5 = mkStream("m5-live", [cam5, mic5]);
+    const ctrl5 = new CallMediaController({}, { openStream: async () => stream5 });
+    const ftRef5: { current: FileTransferController | null } = { current: null };
+    let errorMsg = "";
+    const jOld5 = await ctrl5.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    const ftOld5 = installOwnedFileTransferController(ftRef5, new FileTransferController(() => {}));
+    const delayedCancelReply: { resolve: (() => void) | null } = { resolve: null };
+    const cancelTask5 = (async () => {
+      ctrl5.cancelPendingJoin();
+      disposeOwnedFileTransferController(ftRef5, ftRef5.current);
+      await new Promise<void>((r) => { delayedCancelReply.resolve = r; });
+    })();
+    const jNew5 = await ctrl5.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    const ftNew5 = installOwnedFileTransferController(ftRef5, new FileTransferController(() => {}));
+    ctrl5.failJoin(jOld5.epoch, jOld5.acquiredInJoin, jOld5.stream);
+    disposeOwnedFileTransferController(ftRef5, ftOld5);
+    if (ctrl5.currentEpoch === jOld5.epoch) {
+      errorMsg = "STALE_ERROR";
+    }
+    delayedCancelReply.resolve?.();
+    await cancelTask5;
+    expect(errorMsg).toBe("");
+    expect(ctrl5.currentPhase).toBe("joining");
+    expect(ctrl5.currentEpoch).toBe(jNew5.epoch);
+    expect(ctrl5.stream).toBe(stream5);
+    expect(cam5.readyState).toBe("live");
+    expect(ftRef5.current).toBe(ftNew5);
+    expect(ftNew5.isDisposed).toBe(false);
+    ctrl5.dispose();
+    ftNew5.dispose();
+  });
+
+  it("M817-01 (v0.8.18) [M817-06, M817-07, M817-09, M817-10]: current join failure releases/returns cleanly, repeated failJoin is idempotent, device switch frees old device, and leaveCall/dispose clean up without resurrection", async () => {
+    let seq = 0;
+    const mkTrack = (kind: "audio" | "video", deviceId: string) => {
+      const tr = {
+        id: `m6-${kind}-${++seq}`,
+        kind,
+        readyState: "live",
+        enabled: true,
+        stop: vi.fn(() => { (tr as { readyState: string }).readyState = "ended"; }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        getSettings: () => ({ deviceId, width: 640, height: 360 }),
+      } as unknown as MediaStreamTrack & { stop: ReturnType<typeof vi.fn> };
+      return tr;
+    };
+    const mkStream = (id: string, tracks: MediaStreamTrack[]) =>
+      ({
+        id,
+        getTracks: () => [...tracks],
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+      }) as unknown as MediaStream;
+
+    // --- M817-06 (fresh fail -> releases stream & activeStream=null; reused fail -> hands live stream back to lobby) ---
+    const cam6a = mkTrack("video", "cam-1");
+    const mic6a = mkTrack("audio", "mic-1");
+    const st6a = mkStream("m6-fresh", [cam6a, mic6a]);
+    const ctrl6a = new CallMediaController({}, { openStream: async () => st6a });
+    const j6a = await ctrl6a.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    expect(j6a.acquiredInJoin).toBe(true);
+    ctrl6a.failJoin(j6a.epoch, j6a.acquiredInJoin, j6a.stream);
+    expect(ctrl6a.currentPhase).toBe("lobby");
+    expect(ctrl6a.stream).toBeNull();
+    expect(ctrl6a.currentStreamOwner).toBeNull();
+    expect(cam6a.readyState).toBe("ended");
+    expect(mic6a.readyState).toBe("ended");
+    // M817-07: repeated failJoin is strictly idempotent
+    ctrl6a.failJoin(j6a.epoch, j6a.acquiredInJoin, j6a.stream);
+    expect(ctrl6a.currentPhase).toBe("lobby");
+    expect(ctrl6a.stream).toBeNull();
+    ctrl6a.dispose();
+
+    const cam6b = mkTrack("video", "cam-1");
+    const mic6b = mkTrack("audio", "mic-1");
+    const st6b = mkStream("m6-reused", [cam6b, mic6b]);
+    const ctrl6b = new CallMediaController({}, { openStream: async () => st6b });
+    await ctrl6b.requestLobbyPreview({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    const j6b = await ctrl6b.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    expect(j6b.acquiredInJoin).toBe(false);
+    ctrl6b.failJoin(j6b.epoch, j6b.acquiredInJoin, j6b.stream);
+    expect(ctrl6b.currentPhase).toBe("lobby");
+    expect(ctrl6b.stream).toBe(st6b);
+    expect(ctrl6b.currentStreamOwner).toEqual({ kind: "lobby" });
+    expect(cam6b.readyState).toBe("live");
+    expect(mic6b.readyState).toBe("live");
+    ctrl6b.dispose();
+
+    // --- M817-09: device change between cancelled old join (cam-1) and new join (cam-2) ---
+    const camDev1 = mkTrack("video", "cam-1");
+    const micDev1 = mkTrack("audio", "mic-1");
+    const stDev1 = mkStream("dev-1", [camDev1, micDev1]);
+    const camDev2 = mkTrack("video", "cam-2");
+    const micDev2 = mkTrack("audio", "mic-2");
+    const stDev2 = mkStream("dev-2", [camDev2, micDev2]);
+    const ctrl9 = new CallMediaController({}, {
+      openStream: async (sel) => (sel.cameraId === "cam-2" ? stDev2 : stDev1),
+    });
+    const jDev1 = await ctrl9.beginJoin({ cameraId: "cam-1", microphoneId: "mic-1", audioMuted: false, videoMuted: false });
+    ctrl9.cancelPendingJoin();
+    const jDev2 = await ctrl9.beginJoin({ cameraId: "cam-2", microphoneId: "mic-2", audioMuted: false, videoMuted: false });
+    expect(camDev1.readyState).toBe("ended");
+    expect(micDev1.readyState).toBe("ended");
+    ctrl9.failJoin(jDev1.epoch, jDev1.acquiredInJoin, jDev1.stream);
+    expect(ctrl9.stream).toBe(stDev2);
+    expect(camDev2.readyState).toBe("live");
+    expect(micDev2.readyState).toBe("live");
+
+    // --- M817-10: leaveCall + dispose cleans all resources & prevents late resurrection ---
+    const client9 = { replaceLocalStreamTracks: vi.fn(async () => {}), updateLocalMediaState: vi.fn() };
+    expect(ctrl9.completeJoin(jDev2.epoch, client9)).toBe(true);
+    ctrl9.leaveCall();
+    expect(ctrl9.currentPhase).toBe("lobby");
+    expect(ctrl9.stream).toBeNull();
+    expect(ctrl9.currentStreamOwner).toBeNull();
+    expect(camDev2.readyState).toBe("ended");
+    expect(micDev2.readyState).toBe("ended");
+    expect(ctrl9.completeJoin(jDev2.epoch, client9)).toBe(false);
+    ctrl9.dispose();
+    expect(ctrl9.stream).toBeNull();
+    expect(ctrl9.currentStreamOwner).toBeNull();
   });
 });
