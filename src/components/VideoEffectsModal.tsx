@@ -34,6 +34,7 @@ import {
   needsAutoFraming,
   normalizeVideoEffectsSettings,
   type BlurPreset,
+  type BuiltinBackgroundSubcategory,
   type ChromaKeyColorPreset,
   type CustomBackgroundItem,
   type CustomBackgroundsLoadStatus,
@@ -162,7 +163,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   customBackgroundsStatus = "ready",
   customBackgroundsError = "",
   subjectCoordinator = null,
-  appVersion = "0.9.1",
+  appVersion = "0.9.2",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -226,6 +227,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const [draftSelectionIntent, setDraftSelectionIntent] =
     useState<PrimarySubjectSelectionIntent | null>(null);
   const [initialCommittedSelRev, setInitialCommittedSelRev] = useState(0);
+  const [bgCategoryFilter, setBgCategoryFilter] = useState<"all" | "business" | "home" | "simple">("all");
+  const [bgSubcategoryFilter, setBgSubcategoryFilter] = useState<"all" | BuiltinBackgroundSubcategory>("all");
   const [micTestSnap, setMicTestSnap] = useState<PreCallMicTestSnapshot>({
     phase: "idle",
     elapsedSec: 0,
@@ -310,6 +313,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setManualCopyText(null);
       setSelectingPrimarySubject(false);
       setDraftSelectionIntent(null);
+      setBgCategoryFilter("all");
+      setBgSubcategoryFilter("all");
       setActiveRequestSeq(0);
       setPreviewRenderStatus("no_camera");
       return;
@@ -349,6 +354,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setCopyStatus("idle");
       setManualCopyText(null);
       setSelectingPrimarySubject(false);
+      setBgCategoryFilter("all");
+      setBgSubcategoryFilter("all");
       if (subjectCoordinator) {
         const started = subjectCoordinator.beginPreviewDraft();
         setDraftSelectionIntent(started);
@@ -939,6 +946,21 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   );
   const hasUnsavedAudio =
     explicitAudioReset || draftAudio.noiseSuppressionMode !== effectiveAppliedAudio.noiseSuppressionMode;
+  const filteredBuiltinBackgrounds = useMemo(() => {
+    return BUILTIN_BACKGROUNDS.filter((bg) => {
+      if (bgCategoryFilter === "all") return true;
+      if (bgCategoryFilter === "simple") {
+        return bg.category === "simple" || bg.category === "gradient";
+      }
+      if (bgCategoryFilter === "home") {
+        return bg.category === "home";
+      }
+      if (bg.category !== "business") return false;
+      if (bgSubcategoryFilter === "all") return true;
+      return bg.subcategory === bgSubcategoryFilter;
+    });
+  }, [bgCategoryFilter, bgSubcategoryFilter]);
+
   const hasUnsavedChanges = hasUnsavedVideo || hasUnsavedAudio;
 
   if (!open) return null;
@@ -1925,6 +1947,67 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                     }}
                   />
 
+                  <div
+                    className="effects-bg-filter-row"
+                    role="tablist"
+                    aria-label={t("effectsVirtualBg")}
+                    data-testid="effects-bg-category-filters"
+                  >
+                    {(
+                      [
+                        ["all", "effectsBgFilterAll"],
+                        ["business", "effectsBgFilterBusiness"],
+                        ["home", "effectsBgFilterHome"],
+                        ["simple", "effectsBgFilterSimple"],
+                      ] as const
+                    ).map(([catKey, labelKey]) => (
+                      <button
+                        key={catKey}
+                        type="button"
+                        role="tab"
+                        aria-selected={bgCategoryFilter === catKey}
+                        className={`small-btn${bgCategoryFilter === catKey ? " is-active-pill" : ""}`}
+                        data-testid={`effects-bg-filter-${catKey}`}
+                        onClick={() => {
+                          setBgCategoryFilter(catKey);
+                          if (catKey !== "business") {
+                            setBgSubcategoryFilter("all");
+                          }
+                        }}
+                      >
+                        {t(labelKey)}
+                      </button>
+                    ))}
+                  </div>
+                  {bgCategoryFilter === "business" && (
+                    <div
+                      className="effects-bg-subfilter-row"
+                      role="group"
+                      aria-label={t("effectsBgFilterBusiness")}
+                      data-testid="effects-bg-subcategory-filters"
+                    >
+                      {(
+                        [
+                          ["all", "effectsBgSubAll"],
+                          ["corporate_office", "effectsBgSubCorporate"],
+                          ["dev_research", "effectsBgSubDevResearch"],
+                          ["meeting_reception", "effectsBgSubMeeting"],
+                          ["lounge_training", "effectsBgSubLounge"],
+                        ] as const
+                      ).map(([subKey, labelKey]) => (
+                        <button
+                          key={subKey}
+                          type="button"
+                          className={`small-btn${bgSubcategoryFilter === subKey ? " is-active-pill" : ""}`}
+                          data-testid={`effects-bg-subfilter-${subKey}`}
+                          onClick={() => setBgSubcategoryFilter(subKey)}
+                        >
+                          {t(labelKey)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="effects-bg-grid" role="radiogroup" aria-label={t("effectsVirtualBg")}>
                     <button
                       type="button"
@@ -2023,10 +2106,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                       );
                     })}
 
-                    {BUILTIN_BACKGROUNDS.map((bg) => {
+                    {filteredBuiltinBackgrounds.map((bg) => {
                       const selected =
                         normalizedDraft.effect === "virtual_background" && normalizedDraft.backgroundId === bg.id;
                       const label = t(bg.labelKey as MessageKey);
+                      const cardTitle = bg.containsPeople
+                        ? `${label} — ${t("effectsBgContainsPeopleNote")}`
+                        : label;
                       return (
                         <button
                           key={bg.id}
@@ -2035,10 +2121,18 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                           aria-checked={selected}
                           className={`effect-card${selected ? " is-selected" : ""}`}
                           data-testid={`effect-card-${bg.id}`}
-                          title={label}
+                          title={cardTitle}
                           onClick={() => handleSelectBackground(bg.id)}
                         >
                           <img src={bg.thumbnailUrl ?? bg.url} alt={label} className="effect-card-img" loading="lazy" />
+                          {bg.containsPeople && (
+                            <span
+                              className="effect-people-badge"
+                              data-testid={`effect-people-badge-${bg.id}`}
+                            >
+                              {t("effectsBgContainsPeopleBadge")}
+                            </span>
+                          )}
                           <span className="effect-card-label">{label}</span>
                           {selected && (
                             <span className="effect-card-check" aria-hidden="true">

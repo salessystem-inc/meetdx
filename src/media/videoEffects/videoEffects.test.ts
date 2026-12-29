@@ -164,14 +164,14 @@ describe("MeetDX v0.5.4 Video Effects Engine (Trained MediaPipe AI + Fail-Closed
     expect(tallTo169.sy).toBeCloseTo((1600 - 506.25) / 2, 1);
   });
 
-  it("ships 12 local built-in WebP backgrounds and strictly rejects external CDN URLs for model & WASM", () => {
-    expect(BUILTIN_BACKGROUNDS.length).toBe(12);
+  it("ships 42 local built-in WebP backgrounds (12 core + 30 business-home collection) and strictly rejects external CDN URLs for model & WASM", () => {
+    expect(BUILTIN_BACKGROUNDS.length).toBe(42);
     for (const bg of BUILTIN_BACKGROUNDS) {
       expect(bg.url.startsWith("./backgrounds/")).toBe(true);
       expect(bg.url.split("?")[0].endsWith(".webp")).toBe(true);
       expect(isLocalOnlyAssetUrl(bg.url)).toBe(true);
       if (bg.thumbnailUrl) {
-        expect(bg.thumbnailUrl.startsWith("./backgrounds/thumbnails/")).toBe(true);
+        expect(bg.thumbnailUrl.startsWith("./backgrounds/") && bg.thumbnailUrl.includes("/thumbnails/")).toBe(true);
         expect(bg.thumbnailUrl.split("?")[0].endsWith(".webp")).toBe(true);
         expect(isLocalOnlyAssetUrl(bg.thumbnailUrl)).toBe(true);
       }

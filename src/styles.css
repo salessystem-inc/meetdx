@@ -2458,10 +2458,48 @@ button.net-mode-card.is-selected.is-closed {
   gap: 8px;
 }
 
+.effects-bg-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.effects-bg-subfilter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.effects-bg-subfilter-row .small-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
 .effects-bg-grid {
-  max-height: 228px;
+  max-height: 248px;
   overflow-y: auto;
   padding-right: 2px;
+}
+
+.effect-people-badge {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 2;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84);
+  color: #f8fafc;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  pointer-events: none;
+  max-width: calc(100% - 34px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (max-width: 520px) {

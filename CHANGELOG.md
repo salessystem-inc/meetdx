@@ -4,6 +4,14 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.2 (2026-12-30)
+**v0.9.2 バーチャル背景コレクション 30 種追加（ビジネス 20 種・個人宅 10 種・計 42 種）＋カテゴリ絞り込み＆「人物入り」表示** — 既存 12 種の組み込み背景・保存済み選択・カスタム背景を維持したまま、新規静止画コレクション `business-home-30-20261230-r1`（フル WebP 30 枚 `1672×941`＋軽量サムネイル 30 枚 `480×270`）を追加しました。
+
+### 新機能・改善
+- **30 種バーチャル背景コレクション同梱 (`public/backgrounds/collections/business-home-30/`, `src/media/videoEffects/builtinBackgrounds.ts`, `src/media/videoEffects/types.ts`, `src/i18n/messages.ts`)**: ビジネス（オフィス）20 種・個人宅 10 種の全 30 静止画を一意 ID（`builtin_biz20_*` / `builtin_home10_*`）・日英タイトル・SHA-256 先頭 12 桁 `?v=` 付き URL・軽量サムネイル URL で登録（PNG 原本・動画は非混入）。`parseBackgroundCollectionManifest()` による厳密なマニフェスト検証も実装。
+- **カテゴリ／細分類絞り込み＆「人物入り」バッジ (`src/components/VideoEffectsModal.tsx`, `src/styles.css`)**: バーチャル背景ギャラリーに「すべて」「ビジネス（オフィス）」「個人宅」「シンプル・その他」の絞り込みタブと、ビジネス選択時の 4 細分類（「企業オフィス」「開発・研究」「会議・応接」「ラウンジ・研修」）を追加。架空のスタッフを含む 4 種（03・04・05・15）には「人物入り」バッジを表示し、一覧はサムネイル遅延読込・合成はフル WebP（LRU キャッシュ上限 12 件）で処理。カメラ raw 映像の人物選別（`PrimarySubjectTracker`）と背景素材内の人物は完全に分離。
+- **CI / Release 資産整合ゲート＆回帰テスト追加 (`scripts/verify-background-collections.mjs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `v080MediaQuality.test.ts`, `videoEffects.test.ts`, `e2e/meeting.spec.ts`)**: `public/` およびビルド後 `dist/` の全 42 背景・サムネイルの WebP マジックバイトと `?v=` SHA-256 一致を CI/Release で自動検証。代表 1 OS 計 551 件（Vitest 400 件 / +1 スイート＋E2E カテゴリ・バッジ検証追加）。
+
 ## v0.9.1 (2026-12-30)
 - **診断 `visualRevision` 内のカスタム背景 ID マスキング＆Vitest テスト 3 件修正 (`src/media/videoEffects/diagnosticsFormatter.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**:
   - `diagnosticsFormatter.ts` でカスタム背景選択時の `selectedSettings.visualRevision` 出力にカスタム背景 ID 生文字列が混入しないよう `<custom>` へマスク（`renderedSettingsMatchesSelection` の厳密照合は維持）。

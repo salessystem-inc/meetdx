@@ -102,6 +102,8 @@ jobs:
             echo "::error::Missing bundled local MediaPipe WASM in dist/models/mediapipe/wasm/"
             exit 1
           }
+          node scripts/verify-background-collections.mjs --dir public
+          node scripts/verify-background-collections.mjs --dir dist
           node -e 'import("./scripts/prepare-mediapipe-assets.mjs").then((m) => m.verifyFullApache2LicenseFile("dist/models/mediapipe/LICENSE.txt"))'
           node -e 'import("./scripts/build-rnnoise-wasm.mjs").then((m) => m.verifyFullBsd3LicenseFile("dist/models/audio/LICENSE.txt"))'
       - name: Assemble & verify Web FTP ZIP contents (P1-02 / CI-01)

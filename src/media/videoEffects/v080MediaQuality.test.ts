@@ -8,7 +8,14 @@ import { composeEffectiveCameraStream } from "../mediaComposer";
 import { applyAppearanceEnhancementRgba } from "./AppearanceEnhancer";
 import { AutoFramer, cropRgbaBilinear } from "./AutoFramer";
 import { applyMaskWeightedBoxBlur } from "./BackgroundBlur";
-import { BUILTIN_BACKGROUNDS, DEFAULT_VIRTUAL_BACKGROUND_ID, isLocalOnlyAssetUrl } from "./builtinBackgrounds";
+import {
+  BUILTIN_BACKGROUNDS,
+  BUSINESS_HOME_30_COLLECTION_ID,
+  DEFAULT_VIRTUAL_BACKGROUND_ID,
+  findBuiltinBackground,
+  isLocalOnlyAssetUrl,
+  parseBackgroundCollectionManifest,
+} from "./builtinBackgrounds";
 import { buildEffectsDiagnosticsSnapshot, serializeEffectsDiagnostics } from "./diagnosticsFormatter";
 import { PrimarySubjectCoordinator } from "./primarySubjectCoordinator";
 import { mapPreviewClickToRawPoint, PrimarySubjectTracker, selectPrimaryFaces } from "./PrimarySubjectTracker";
@@ -3100,7 +3107,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
 
   it("v0.9.0 [B01..B06, D01]: updated 4 builtin backgrounds preserve IDs/default/local URLs with hash revision & thumbnails, and VideoEffectsModal renders recognizeOtherPeople unchecked by default and hides Copy button while diagnostics are collapsed", () => {
     expect(DEFAULT_VIRTUAL_BACKGROUND_ID).toBe("builtin_biz_bright_office");
-    expect(BUILTIN_BACKGROUNDS).toHaveLength(12);
+    expect(BUILTIN_BACKGROUNDS).toHaveLength(42);
     const updated4 = BUILTIN_BACKGROUNDS.filter((b) =>
       [
         "builtin_biz_bright_office",
@@ -3142,5 +3149,142 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(html).not.toContain('data-testid="effects-recognize-others-checkbox" checked=""');
     // B02: Thumbnail URL used in gallery card (not full 1672x941 image)
     expect(html).toContain("./backgrounds/thumbnails/biz_bright_office.webp?v=3257a9f11db9");
+  });
+  it("v0.9.2 [business-home-30]: preserves all 12 legacy backgrounds, registers 30 new still WebPs (20 business + 10 home) with exact 4 containsPeople badges, validates manifests strictly, and isolates camera subject selection from background-image people", () => {
+    expect(DEFAULT_VIRTUAL_BACKGROUND_ID).toBe("builtin_biz_bright_office");
+    const legacy12 = [
+      "builtin_biz_bright_office", "builtin_biz_modern_meeting", "builtin_biz_executive_lounge",
+      "builtin_biz_simple_study", "builtin_biz_minimal_office", "builtin_simple_white",
+      "builtin_simple_light_gray", "builtin_simple_dark_gray", "builtin_simple_navy_blue",
+      "builtin_grad_blue", "builtin_grad_green", "builtin_grad_meetdx",
+    ];
+    for (const id of legacy12) {
+      expect(findBuiltinBackground(id)).not.toBeNull();
+    }
+
+    const col30 = BUILTIN_BACKGROUNDS.filter((b) => b.collectionId === BUSINESS_HOME_30_COLLECTION_ID);
+    expect(col30).toHaveLength(30);
+    expect(col30.filter((b) => b.category === "business")).toHaveLength(20);
+    expect(col30.filter((b) => b.category === "home")).toHaveLength(10);
+
+    const peopleIds = col30.filter((b) => b.containsPeople).map((b) => b.id).sort();
+    expect(peopleIds).toEqual([
+      "builtin_biz20_03_engineering_team",
+      "builtin_biz20_04_startup_activity",
+      "builtin_biz20_05_software_workspace",
+      "builtin_biz20_15_design_studio",
+    ]);
+
+    for (const bg of col30) {
+      expect(bg.mediaType).toBe("image");
+      expect(isLocalOnlyAssetUrl(bg.url)).toBe(true);
+      expect(bg.url).toMatch(/^\.\/backgrounds\/collections\/business-home-30\/(?:biz20|home10)_[0-9a-z_]+\.webp\?v=[0-9a-f]{12}$/);
+      expect(bg.thumbnailUrl).toMatch(/^\.\/backgrounds\/collections\/business-home-30\/thumbnails\/(?:biz20|home10)_[0-9a-z_]+\.webp\?v=[0-9a-f]{12}$/);
+      expect(bg.url).not.toBe(bg.thumbnailUrl);
+      const jaLabel = translate("ja", bg.labelKey as import("../../i18n/messages").MessageKey);
+      const enLabel = translate("en", bg.labelKey as import("../../i18n/messages").MessageKey);
+      expect(jaLabel.length).toBeGreaterThan(2);
+      expect(enLabel.length).toBeGreaterThan(2);
+      expect(jaLabel).not.toBe(bg.labelKey);
+      expect(enLabel).not.toBe(bg.labelKey);
+    }
+
+    const parsedStrict = parseBackgroundCollectionManifest({
+      assets: [
+        {
+          id: "builtin_biz20_01_headquarters_skyline",
+          collection: "business",
+          catalog_category: "企業オフィス",
+          contains_people: false,
+          type: "image",
+          url: "./backgrounds/collections/business-home-30/biz20_01_headquarters_skyline.webp?v=eebf9137c239",
+          thumbnailUrl: "./backgrounds/collections/business-home-30/thumbnails/biz20_01_headquarters_skyline.webp?v=794bd159a85d",
+        },
+        {
+          id: "builtin_bad_video",
+          collection: "business",
+          contains_people: false,
+          type: "video",
+          url: "./backgrounds/bad.mp4",
+          thumbnailUrl: "./backgrounds/bad.webp",
+        },
+        {
+          id: "builtin_bad_cdn",
+          collection: "home",
+          contains_people: false,
+          type: "image",
+          url: "https://evil.example/bg.webp",
+          thumbnailUrl: "./backgrounds/t.webp",
+        },
+        {
+          id: "builtin_bad_traversal",
+          collection: "home",
+          contains_people: "false",
+          type: "image",
+          url: "./backgrounds/../secret.webp",
+          thumbnailUrl: "./backgrounds/t.webp",
+        },
+      ],
+    });
+    expect(parsedStrict).toHaveLength(1);
+    expect(parsedStrict[0].id).toBe("builtin_biz20_01_headquarters_skyline");
+    expect(parsedStrict[0].subcategory).toBe("corporate_office");
+
+    const html = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        rawCameraStream: null,
+        cameraOff: true,
+        appliedSettings: createDefaultVideoEffectsSettings(),
+        customBackgrounds: [],
+        initialTab: "video",
+        t: (key, params) => translate("ja", key, params),
+        onClose: () => {},
+        onApply: () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    expect(html).toContain('data-testid="effects-bg-filter-all"');
+    expect(html).toContain('data-testid="effects-bg-filter-business"');
+    expect(html).toContain('data-testid="effects-bg-filter-home"');
+    expect(html).toContain('data-testid="effects-bg-filter-simple"');
+    expect(html).toContain('data-testid="effect-people-badge-builtin_biz20_03_engineering_team"');
+    expect(html).not.toContain('data-testid="effect-people-badge-builtin_biz20_01_headquarters_skyline"');
+    expect(html).toContain("./backgrounds/collections/business-home-30/thumbnails/home10_21_compact_apartment.webp?v=");
+
+    const w = 16;
+    const h = 16;
+    const rawCam = new Uint8ClampedArray(w * h * 4);
+    const bgWithPeopleArtwork = new Uint8ClampedArray(w * h * 4);
+    const primaryMask = new Uint8ClampedArray(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = y * w + x;
+        rawCam[i * 4] = 20; rawCam[i * 4 + 1] = 80; rawCam[i * 4 + 2] = 200; rawCam[i * 4 + 3] = 255;
+        bgWithPeopleArtwork[i * 4] = 220; bgWithPeopleArtwork[i * 4 + 1] = 140; bgWithPeopleArtwork[i * 4 + 2] = 110; bgWithPeopleArtwork[i * 4 + 3] = 255;
+        primaryMask[i] = x < 8 ? 255 : 0;
+      }
+    }
+    const out = compositeVideoFrameRgba({
+      foregroundRgba: rawCam,
+      width: w,
+      height: h,
+      settings: {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background",
+        backgroundId: "builtin_biz20_03_engineering_team",
+        detectionMode: "ai",
+        recognizeOtherPeople: false,
+      },
+      aiMask: primaryMask,
+      aiMaskWidth: w,
+      aiMaskHeight: h,
+      backgroundRgba: bgWithPeopleArtwork,
+    });
+    expect(out[(8 * w + 2) * 4]).toBe(20);
+    expect(out[(8 * w + 12) * 4]).toBe(220);
   });
 });

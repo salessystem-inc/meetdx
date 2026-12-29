@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.2 (2026-12-30)
+**v0.9.2 Virtual Background Expansion (+30 Business & Home Stills, 42 Total Built-ins)** — Added the `business-home-30-20261230-r1` still image collection (20 Business/Office + 10 Home `1672×941` WebPs + 30 `480×270` thumbnails with `?v=<sha12>` URLs) under `public/backgrounds/collections/business-home-30/` while preserving all 12 existing built-in backgrounds and default ID; added All / Business / Home / Simple category filters, 4 Business subcategory filters, and `With people` badges on items 03/04/05/15 in `VideoEffectsModal.tsx`; added `parseBackgroundCollectionManifest()` strict validation and `scripts/verify-background-collections.mjs` wired into CI & Release; and added unit & E2E coverage (551 representative-OS / 657 all-3-OS tests total).
+
 ## v0.9.1 (2026-12-30)
 - **Redact custom background IDs inside serialized diagnostics `visualRevision` and fix 3 Vitest assertions (`src/media/videoEffects/diagnosticsFormatter.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`, `src/media/videoEffects/videoEffects.test.ts`)**: Masked custom `backgroundId` to `<custom>` inside `selectedSettings.visualRevision` in diagnostics JSON (while keeping exact `renderedSettingsMatchesSelection` matching), added `recognizeOtherPeople: true` to the pure-chroma `T13/T14/T24/T25` engine test, and updated the built-in background `.webp` suffix test to strip `?v=` revision queries and validate `thumbnailUrl`.
 

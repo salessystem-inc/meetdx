@@ -53,14 +53,27 @@ export interface VideoEffectsSettings {
   autoFraming: AutoFramingSettings;
 }
 
-export type BuiltinBackgroundCategory = "business" | "simple" | "gradient";
+export type BuiltinBackgroundCategory = "business" | "home" | "simple" | "gradient";
+
+export type BuiltinBackgroundSubcategory =
+  | "corporate_office"
+  | "dev_research"
+  | "meeting_reception"
+  | "lounge_training"
+  | "home_remote";
 
 export interface BuiltinBackgroundItem {
   id: string;
   category: BuiltinBackgroundCategory;
+  subcategory?: BuiltinBackgroundSubcategory;
+  collectionId?: string;
   labelKey: string;
   url: string;
   thumbnailUrl?: string;
+  /** True when the still background artwork contains fictional background people (never live participants) */
+  containsPeople?: boolean;
+  /** Explicitly identifies still image assets (future video backgrounds require separate verified media assets) */
+  mediaType?: "image";
   builtin: true;
 }
 

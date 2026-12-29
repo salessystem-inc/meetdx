@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.9.1). Blank uses package.json on current ref."
+        description: "Release tag to build/publish (e.g. v0.9.2). Blank uses package.json on current ref."
         required: false
         default: ""
       release_channel:
@@ -415,6 +415,7 @@ jobs:
           npm run build:rnnoise:wasm
           npm run prepare:models
           npm run build
+          node scripts/verify-background-collections.mjs --dir dist
           find dist/assets -name '*.wasm' | grep -q '\.wasm$'
 
       - name: Check optional macOS Developer ID signing & notarization secrets
@@ -553,6 +554,7 @@ jobs:
           npm run build:rnnoise:wasm
           npm run prepare:models
           npm run build
+          node scripts/verify-background-collections.mjs --dir dist
           find dist/assets -name '*.wasm' | grep -q '\.wasm$'
 
       - name: Build Linux DEB & AppImage
@@ -631,6 +633,7 @@ jobs:
           npm run build:rnnoise:wasm
           npm run prepare:models
           npm run build
+          node scripts/verify-background-collections.mjs --dir dist
 
       - name: Assemble & verify Web FTP ZIP
         env:
