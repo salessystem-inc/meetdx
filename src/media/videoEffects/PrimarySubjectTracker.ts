@@ -649,12 +649,25 @@ function partitionForegroundInstances(params: {
                 }
               }
 
-              // Prefer same-side active bystander, or an already-occluded bystander crossing to the opposite side!
+              // Prefer same-side active bystander, fallback to any same-side non-separate recent bystander
+              // (covers fast 1-frame jumps from separated -> overlapping), or an occluded crossing bystander!
+              const nonSeparateSameSideIdx = recentBystanders.findIndex((rb) => {
+                const onMatchingSide = rightSide ? rb.cx > trackedPrimary.cx : rb.cx < trackedPrimary.cx;
+                if (!onMatchingSide) return false;
+                const predRbCx = rb.cx + rb.vx;
+                const stillSeparate = comps.some((c2) => {
+                  if (c2.id === comp.id) return false;
+                  const c2Cx = ((c2.minX + c2.maxX) * 0.5) / width;
+                  return Math.abs(c2Cx - rb.cx) < 0.16 || Math.abs(c2Cx - predRbCx) < 0.22;
+                });
+                return !stillSeparate;
+              });
               const matchedIdx =
                 activeBystanderIndices.find((bi) => {
                   const rb = recentBystanders[bi];
                   return rightSide ? rb.cx > trackedPrimary.cx : rb.cx < trackedPrimary.cx;
                 }) ??
+                (nonSeparateSameSideIdx >= 0 ? nonSeparateSameSideIdx : undefined) ??
                 activeBystanderIndices.find((bi) => recentBystanders[bi].occluded) ??
                 activeBystanderIndices[0];
               const sideBystander =

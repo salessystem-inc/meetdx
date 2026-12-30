@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.21 (2026-12-31)
+- **M910-02・M915-01 の 1 フレーム急接近重なりにおける同側既知他人物フォールバックを復元 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: 横突出ありの重なり分岐（`rightSide || leftSide`）で `activeBystanderIndices` に該当がない場合、離間状態から 1 フレームで大きく重なった同側の非分離既知他人物（`nonSeparateSameSideIdx`）へフォールバック照合するよう修正し、M919-01 深い交差保護と既存 M910-02 / M915-01 回帰を両立。
+
 ## v0.9.20 (2026-12-30)
 **v0.9.20 深い人物交差の遮蔽継続・カスタム背景削除と適用の双方向排他・Apply 中比較時の停止維持（M919-01・M919-02・P3 4.1 対応）**
 

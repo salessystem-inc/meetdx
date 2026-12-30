@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.21 (2026-12-31)
+- **Restore same-side non-separate bystander fallback on protruding overlap (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: When a component protrudes horizontally (`rightSide || leftSide`), fell back to matching any non-separate same-side recent bystander (`nonSeparateSameSideIdx`) if `activeBystanderIndices` is empty (single-frame fast jump into overlap in M910-02 & M915-01) while keeping M919-01 deep-crossing protection intact.
+
 ## v0.9.20 (2026-12-30)
 **v0.9.20 Deep Bystander Crossing Protection, Custom-Background Delete/Apply Mutual Exclusion & Compare-During-Apply Suspend Persistence (M919-01, M919-02, P3 4.1)** — Decoupled known-bystander occlusion protection from outer horizontal protrusion gates with bounded `DEEP_OCCLUSION_MAX_MS = 2,000ms` fail-closed expiry, preserved bystander head `minY` in `overlapTopY`, excluded bystander heads above foreign-colored torsos, and matched cross-side emerging slivers with 100% primary restoration on separation (`M919-01`); serialized custom background deletion and Apply bidirectionally across `App.tsx` (`pendingDeleteBackgroundIdsRef` + `pendingApplySettingsRef` protection) and `VideoEffectsModal.tsx` (`busyDeleteCountRef`/`busyUploadRef` + `modalSessionGenRef` post-await guards) (`M919-02`); and preserved `VideoEffectsEngine.loopSuspended` across `configure()` during Apply (`P3 4.1`) (420 Vitest tests, +2 suites; 571 representative-OS / 678 all-3-OS total).
 
