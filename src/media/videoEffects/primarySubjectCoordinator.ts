@@ -274,6 +274,9 @@ export class PrimarySubjectCoordinator {
     } else {
       this.draft.anchorGeometry = null;
       this.draft.colorHist = null;
+      if (this.draft.mode === "handoff_target") {
+        this.draft.mode = this.draftExplicitOrigin ? "explicit_point" : "auto";
+      }
     }
   }
 
@@ -316,8 +319,15 @@ export class PrimarySubjectCoordinator {
         issuedAtMs: now,
       };
     } else {
+      const normalizedMode =
+        base.mode === "handoff_target"
+          ? explicitlySelectedByUser
+            ? "explicit_point"
+            : "auto"
+          : base.mode;
       intent = {
         ...base,
+        mode: normalizedMode,
         handoffNonce: applyRequestId,
         issuedAtMs: now,
       };

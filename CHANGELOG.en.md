@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.25 (2026-12-31)
+- **Fix mid-call effect switch `handoff_target + null anchor` mismatch & in-flight `tickFrame` contention (`primarySubjectCoordinator.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**: Normalized auto-origin `handoff_target` with `anchorGeometry: null` back to `auto` in `updateDraftObservedAnchor()` and `createApplySnapshot()` and required non-null `anchorGeometry` for `handoff_target` in `App.tsx`'s `hasResolvedTarget` check (preserving explicit-selection and M915-04 fail-closed protection); immediately scheduled newer `runEpoch` from a superseded `tickFrame`'s `finally` block; and gave non-tracking frame confirmation a 6s budget (423 Vitest tests, +1 suite).
+
 ## v0.9.24 (2026-12-31)
 - **Fix 3-person foreign+near-color chain merge & tiny occluded-sliver memory retention (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Continued horizontal-protrusion / known-bystander / deep-occlusion separation on the remaining primary-affinity `workPixels` after stripping foreign-colored pixels and out-of-envelope islands (resolving 3-person `C(foreign) + B(near-color) + A` merges while keeping both primary halves during foreign-color crossings); and registered `matchedIdx` into `deepOccludedBystanders` whenever an occluded protruding sliver has fewer than `minCompPx` pixels so visible 3rd person C never wipes B's occlusion memory.
 

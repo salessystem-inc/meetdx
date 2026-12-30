@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.25 (2026-12-31)
+- **通話中エフェクト切替（E2E #9 Strong Blur 切替）での `handoff_target + null anchor` 不整合および `processingInFlight` 競合を解消 (`primarySubjectCoordinator.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**:
+  - `primarySubjectCoordinator.ts` / `App.tsx`: `updateDraftObservedAnchor(null, null)` および `createApplySnapshot()` で `anchorGeometry === null` かつ自動選択由来の `handoff_target` を `auto` へ正規化し、`App.tsx` でも `handoff_target` は非 null の `anchorGeometry` を伴う場合のみ `hasResolvedTarget = true` とするよう整合（明示選択由来のフェイルクローズド保護および `lost` 再表示保護 M915-04 は維持）。
+  - `VideoEffectsEngine.ts` / `App.tsx`: 通話中 `configure()` 時に旧エポックの `tickFrame()` が推論実行中（`processingInFlight`）だった場合、旧フレームの `finally` から新 `runEpoch` を即時スケジュール（`delayMs = 0`）し、フレーム確認のみの待機上限を `6,000ms` へ拡張して低速 CPU 環境での確認タイムアウトを解消（Vitest 423 件 / +1 テスト）。
+
 ## v0.9.24 (2026-12-31)
 - **M921-01 の 3 人連結（異色 C＋近似色 B＋本人 A）および微小細片落ち時の遮蔽記憶保全を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - カラー高速パスで異色画素（第三者 C 等）と本人外縁外の分離アイランドを除外した後、残った主対象アイランド（`workPixels`）に対して横突出・既知他人物・深い遮蔽の分離処理を継続するよう変更（`C(異色) + B(近似色) + A` 連結時の B 1,885 画素漏れを解消し、2 人異色交差時の本人外縁内両断片も維持）。

@@ -2338,6 +2338,14 @@ export class VideoEffectsEngine {
       return;
     } finally {
       this.processingInFlight = false;
+      if (
+        this.runEpoch !== epoch &&
+        !this.disposed &&
+        !this.loopSuspended &&
+        this.phase === "active"
+      ) {
+        this.scheduleNextFrame(this.runEpoch, 0);
+      }
     }
 
     // V87-02: Subtract elapsed work duration from target frame period instead of adding full wait after work!

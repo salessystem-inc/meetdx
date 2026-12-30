@@ -2416,7 +2416,8 @@ export const App: React.FC = () => {
           (applySubject.hasResolvedTarget ||
             applySubject.explicitlySelectedByUser ||
             applySubject.selectionIntent.mode === "explicit_point" ||
-            applySubject.selectionIntent.mode === "handoff_target" ||
+            (applySubject.selectionIntent.mode === "handoff_target" &&
+              Boolean(applySubject.selectionIntent.anchorGeometry)) ||
             applySubject.selectionIntent.mode === "reselect")
       );
 
@@ -2445,7 +2446,7 @@ export const App: React.FC = () => {
           requestId: reqId,
           settingsKey: nextSettingsKey,
           requireTracking: Boolean((requiresPrimaryMask || requiresPrimarySel) && hasResolvedTarget),
-          timeoutMs: 2_600,
+          timeoutMs: hasResolvedTarget ? 2_600 : 6_000,
         });
         if (effectsApplySeqRef.current !== mySeq) {
           setLastApplyOutcome({
@@ -5010,7 +5011,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.24"}
+          appVersion={runtime?.version ?? "0.9.25"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6305,7 +6306,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.24"}
+        appVersion={runtime?.version ?? "0.9.25"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

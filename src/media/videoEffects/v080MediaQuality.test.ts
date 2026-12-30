@@ -5050,4 +5050,148 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       t += 45;
     }
   });
+  it("v0.9.25 [Mid-call blur switch & null-anchor handoff normalization]: clearing anchor on reopened auto draft normalizes handoff_target -> auto (zero false hasResolvedTarget), while explicit origin stays protected, and superseded in-flight tickFrame immediately kicks newer configure epoch", async () => {
+    // 1. Auto-origin draft reopened after lost production -> updateDraftObservedAnchor(null, null)
+    //    MUST NOT leave dangling `mode: "handoff_target"` with `anchorGeometry: null`!
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coordAuto = new PrimarySubjectCoordinator();
+      coordAuto.syncCameraSource("cam-v0925-auto");
+      coordAuto.beginPreviewDraft();
+      coordAuto.updateDraftObservedAnchor({
+        cx: 0.5, cy: 0.5, width: 0.25, height: 0.7, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000,
+      });
+      const s1 = coordAuto.createApplySnapshot();
+      expect(coordAuto.commitApplySnapshot(s1)).toBe(true);
+
+      nowMs += 30_000;
+      const reopenedAuto = coordAuto.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+      });
+      expect(reopenedAuto.mode).toBe("handoff_target");
+      expect(reopenedAuto.anchorGeometry?.expiresAtMs).toBeLessThan(nowMs);
+
+      // Preview sees empty non-person frame -> clears observed anchor
+      coordAuto.updateDraftObservedAnchor(null, null);
+      const snapBlur = coordAuto.createApplySnapshot();
+      expect(snapBlur.hasResolvedTarget).toBe(false);
+      expect(snapBlur.explicitlySelectedByUser).toBe(false);
+      expect(snapBlur.selectionIntent.anchorGeometry).toBeNull();
+      expect(snapBlur.selectionIntent.mode).toBe("auto");
+
+      // Explicit-origin draft MUST still remain explicit_point / explicitlySelectedByUser=true!
+      const coordExp = new PrimarySubjectCoordinator();
+      coordExp.syncCameraSource("cam-v0925-exp");
+      coordExp.beginPreviewDraft();
+      coordExp.selectDraftExplicitPoint({ x: 0.4, y: 0.5 });
+      coordExp.updateDraftObservedAnchor({
+        cx: 0.4, cy: 0.5, width: 0.25, height: 0.7, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000,
+      });
+      const sExp = coordExp.createApplySnapshot();
+      expect(coordExp.commitApplySnapshot(sExp)).toBe(true);
+
+      nowMs += 30_000;
+      coordExp.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+      });
+      coordExp.updateDraftObservedAnchor(null, null);
+      const snapExpAfterClear = coordExp.createApplySnapshot();
+      expect(snapExpAfterClear.explicitlySelectedByUser).toBe(true);
+      expect(snapExpAfterClear.selectionIntent.mode).toBe("explicit_point");
+      expect(snapExpAfterClear.selectionIntent.anchorGeometry).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
+    }
+
+    // 2. Superseded in-flight tickFrame immediately schedules newer configure() epoch on completion
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const w = 64;
+    const h = 36;
+    const frameRgba = new Uint8ClampedArray(w * h * 4).fill(140);
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true, writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? {
+                  width: w, height: h,
+                  getContext: () => ({
+                    save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+                    fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+                    getImageData: () => ({ data: new Uint8ClampedArray(frameRgba) }),
+                  }),
+                  captureStream: () =>
+                    new SimpleMS([{ kind: "video", id: "v0925-out", readyState: "live", enabled: true, stop: vi.fn(), requestFrame: vi.fn(), getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]),
+                }
+              : { muted: true, playsInline: true, autoplay: true, style: { cssText: "" }, isConnected: true, readyState: 4, videoWidth: w, videoHeight: h, setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn() },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      let callNum = 0;
+      let releaseSecondSeg: (() => void) | null = null;
+      const eng = new VideoEffectsEngine({
+        isPreview: false,
+        segmenterBackend: {
+          name: "async-overlap-v0925",
+          init: async () => {},
+          segment: async (_r, sw, sh) => {
+            callNum += 1;
+            if (callNum === 2) {
+              await new Promise<void>((res) => { releaseSecondSeg = res; });
+            }
+            return new Uint8ClampedArray(sw * sh);
+          },
+          dispose: () => {},
+        },
+      });
+      const raw = new SimpleMS([{ kind: "video", id: "cam-v0925", readyState: "live", enabled: true, getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]) as unknown as MediaStream;
+      const vbg = { ...createDefaultVideoEffectsSettings(), effect: "blur" as const, blurPreset: "light" as const, blurIntensity: 35, quality: "high_quality" as const };
+      const strongBlur = { ...createDefaultVideoEffectsSettings(), effect: "blur" as const, blurPreset: "strong" as const, blurIntensity: 85, quality: "high_quality" as const };
+      await eng.configure(raw, vbg, [], { requestId: 1, awaitRenderedFrame: true });
+      // Wait for frame 2 to enter in-flight async segmentation
+      await new Promise((r) => setTimeout(r, 80));
+      // Switch to strong blur with forceReconfigure while old frame 2 is still in flight
+      await eng.configure(raw, strongBlur, [], { requestId: 2, forceReconfigure: true, awaitRenderedFrame: true });
+      // Release old frame 2 -> finally MUST immediately schedule epoch 2!
+      if (releaseSecondSeg) (releaseSecondSeg as () => void)();
+      const meta = await eng.waitForRequestConfirmation({
+        requestId: 2,
+        settingsKey: computeVisualSettingsRevisionKey(strongBlur),
+        requireTracking: false,
+        timeoutMs: 1_500,
+      });
+      expect(meta).not.toBeNull();
+      expect(meta?.requestId).toBe(2);
+      expect(meta?.frameId).toBeGreaterThan(0);
+      eng.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
 });
