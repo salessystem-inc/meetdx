@@ -4883,4 +4883,171 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
     }
   });
+  it("v0.9.22 [M921-01 / 3-person crossing, C-chain & stationary entry]: visible 3rd person C never wipes deeply occluded B memory, disconnected C across foreign B is never merged into A, and stationary bystander entry leaks 0 pixels", () => {
+    const w = 160;
+    const h = 90;
+    const A = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const Bbase = { x0: 0.76, x1: 0.94, y0: 0.25, y1: 0.975 };
+    const Cbox = { x0: 0.02, x1: 0.12, y0: 0.15, y1: 0.975, rgb: [70, 190, 40] as [number, number, number] };
+    const mirrorBox = <T extends { x0: number; x1: number }>(p: T): T => ({ ...p, x0: 1 - p.x1, x1: 1 - p.x0 });
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): string | null => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return "head";
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return "neck";
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return "shoulder";
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return "torso";
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return "arm";
+      return null;
+    };
+    const render = (
+      people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>,
+      profile: "rectangle" | "anatomical"
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          for (let j = 0; j < people.length; j += 1) {
+            const p = people[j];
+            const part = profile === "anatomical"
+              ? anatomicalPart(p, nx, ny)
+              : (x >= Math.round(p.x0 * w) && x < Math.round(p.x1 * w) && y >= Math.round(p.y0 * h) && y < Math.round(p.y1 * h) ? "torso" : null);
+            if (!part) continue;
+            mask[i] = 255;
+            owners[i] = j + 1;
+            const c = profile === "anatomical" && (part === "head" || part === "neck") ? [190, 150, 115] : p.rgb;
+            rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba, owners };
+    };
+
+    // 1. 3-person crossing: A + crossing B (near & far colors) + separate C (left & right, rectangle & anatomical)
+    const xs = [0.76, 0.70, 0.65, 0.60, 0.56, 0.54, 0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.40, 0.39, 0.39, 0.39, 0.38, 0.38, 0.38, 0.36, 0.34, 0.30, 0.24, 0.16, 0.14, 0.12, 0.10];
+    for (const profile of ["rectangle", "anatomical"] as const) {
+      for (const rgb of [[35, 75, 215], [215, 40, 40]] as Array<[number, number, number]>) {
+        for (const mirrored of [false, true]) {
+          const main = mirrored ? mirrorBox(A) : A;
+          const third = mirrored ? mirrorBox(Cbox) : Cbox;
+          const tr = new PrimarySubjectTracker();
+          tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 1, rawPoint: { x: (main.x0 + main.x1) / 2, y: 0.55 }, issuedAtMs: 1_000 });
+          let finalATot = 0;
+          let finalAKept = 0;
+          for (let step = 0; step < xs.length; step += 1) {
+            const x0 = xs[step];
+            const bp = { ...Bbase, x0, x1: x0 + 0.18, rgb };
+            const bCur = mirrored ? mirrorBox(bp) : bp;
+            const sc = render([main, bCur, third], profile);
+            const res = tr.processFrame({
+              semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+              rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 + step * 45,
+            });
+            let bLeak = 0;
+            let cLeak = 0;
+            let aTot = 0;
+            let aKept = 0;
+            for (let i = 0; i < w * h; i += 1) {
+              if (sc.owners[i] === 2 && res.primaryMask[i] > 0) bLeak += 1;
+              if (sc.owners[i] === 3 && res.primaryMask[i] > 0) cLeak += 1;
+              if (sc.owners[i] === 1) {
+                aTot += 1;
+                if (res.primaryMask[i] > 0) aKept += 1;
+              }
+            }
+            expect(bLeak).toBe(0);
+            expect(cLeak).toBe(0);
+            if (step === xs.length - 1) {
+              finalATot = aTot;
+              finalAKept = aKept;
+              expect(res.status).toBe("tracking");
+            }
+          }
+          expect(finalAKept).toBe(finalATot);
+        }
+      }
+    }
+
+    // 2. Stationary bystander B entering from left (vx=0 -> 2px initial overlap at x0=0.14 -> cross -> emerge at x0=0.54)
+    const trStat = new PrimarySubjectTracker();
+    trStat.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 2, rawPoint: { x: 0.425, y: 0.55 }, issuedAtMs: 1_000 });
+    const statXs = [0.06, 0.06, 0.06, 0.14, 0.20, 0.30, 0.38, 0.46, 0.54, 0.62];
+    for (let s = 0; s < statXs.length; s += 1) {
+      const x0 = statXs[s];
+      const sc = render([A, { ...Bbase, x0, x1: x0 + 0.18, rgb: [35, 75, 215] }], "rectangle");
+      const res = trStat.processFrame({
+        semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+        rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 + s * 45,
+      });
+      let bLeak = 0;
+      for (let i = 0; i < w * h; i += 1) {
+        if (sc.owners[i] === 2 && res.primaryMask[i] > 0) bLeak += 1;
+      }
+      expect(bLeak).toBe(0);
+    }
+  });
+
+  it("v0.9.22 [M921-03]: background ON + appearance ON -> background OFF while solo A moves 0.20->0.30 -> background ON stays tracking for 67/67 continuous frames with zero phantom bystanders", () => {
+    const w = 160;
+    const h = 90;
+    const buildSolo = (cx: number) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      const x0 = cx - 0.10;
+      const x1 = cx + 0.10;
+      for (let y = Math.round(0.15 * h); y < Math.round(0.975 * h); y += 1) {
+        for (let x = Math.round(x0 * w); x < Math.round(x1 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255;
+          rgba[i * 4] = 30; rgba[i * 4 + 1] = 70; rgba[i * 4 + 2] = 210; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba };
+    };
+    const mkFace = (cx: number) => ({
+      center: { x: cx, y: 0.30 },
+      bbox: { x: cx - 0.05, y: 0.225, width: 0.10, height: 0.15 },
+      confidence: 0.94,
+    });
+
+    const tr = new PrimarySubjectTracker();
+    tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+
+    // Initial BG ON at x=0.20
+    const s0 = buildSolo(0.20);
+    const r0 = tr.processFrame({ semanticMask: s0.mask, maskWidth: w, maskHeight: h, rgba: s0.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.20)], nowMs: 1_000 });
+    expect(r0.status).toBe("tracking");
+
+    // BG OFF (face-only) for 1 second while A moves from 0.20 -> 0.30
+    let t = 1_050;
+    for (let step = 1; step <= 20; step += 1) {
+      const cx = 0.20 + (0.10 * step) / 20;
+      const rf = tr.processFaceOnlyFrame({ faces: [mkFace(cx)], nowMs: t });
+      expect(rf.status).toBe("tracking");
+      t += 50;
+    }
+
+    // BG back ON at x=0.30 (SAME selectionRevision=4) -> MUST stay tracking for ALL 67 continuous frames (>3s) with 0 phantom bystanders!
+    const sMoved = buildSolo(0.30);
+    const centerIdx = Math.floor(0.55 * h) * w + Math.floor(0.30 * w);
+    for (let f = 0; f < 67; f += 1) {
+      const rf = tr.processFrame({
+        semanticMask: sMoved.mask, maskWidth: w, maskHeight: h,
+        rgba: sMoved.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.30)], nowMs: t,
+      });
+      expect(rf.status).toBe("tracking");
+      expect(rf.reselectionRequired).toBe(false);
+      expect(rf.primaryMask[centerIdx]).toBe(255);
+      expect(tr.captureStateSnapshot().recentBystanders.length).toBe(0);
+      t += 45;
+    }
+  });
 });

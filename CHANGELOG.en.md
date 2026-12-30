@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.22 (2026-12-31)
+**v0.9.22 Multi-Bystander Deep Crossing, Delete-Committed Catalog Invalidation & Face-Only Return Continuity (M921-01..M921-03)** — Unified visible bystander updates (`nonPrimary`) and unresolved deep-occluded bystander updates (`deepOccludedBystanders`) in the same frame so visible 3rd person C never wipes deeply crossing B's memory, separated spatially disconnected `pId` islands across foreign-colored bystanders, and enabled overlap protection for `protrudeWidthPx <= fullBystanderWidthPx - 2` (`M921-01`); added `deletedBackgroundIdsRef` and `customBgRefreshSeqRef` in `App.tsx` to immediately invalidate committed deletion IDs and prune in-memory catalog state independently of list refresh failure (`M921-02`); and omitted stale pre-OFF `this.tracked` from `partitionForegroundInstances()` on `face_only -> body` return frames so moved primary subjects never split into phantom bystanders (`M921-03`) (422 Vitest tests, +2 suites; 573 representative-OS / 680 all-3-OS total).
+
 ## v0.9.21 (2026-12-31)
 - **Restore same-side non-separate bystander fallback on protruding overlap (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: When a component protrudes horizontally (`rightSide || leftSide`), fell back to matching any non-separate same-side recent bystander (`nonSeparateSameSideIdx`) if `activeBystanderIndices` is empty (single-frame fast jump into overlap in M910-02 & M915-01) while keeping M919-01 deep-crossing protection intact.
 

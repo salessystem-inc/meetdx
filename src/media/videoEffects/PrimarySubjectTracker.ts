@@ -617,6 +617,69 @@ function partitionForegroundInstances(params: {
                 }
               }
             }
+            // M921-01: Keep ONLY the spatially connected `pId` island matching primary A's predicted center;
+            // any separate `pId` island across a foreign-colored bystander (e.g. 3rd person C touching B)
+            // gets its own non-primary label so C is NEVER absorbed into A!
+            const pVisited = new Uint8Array(totalPx);
+            const pIslands: Array<{ pixels: number[]; cx: number; cy: number }> = [];
+            const pQueue: number[] = [];
+            for (const startIdx of comp.pixels) {
+              if (labelMap[startIdx] !== pId || pVisited[startIdx]) continue;
+              pVisited[startIdx] = 1;
+              pQueue.length = 0;
+              pQueue.push(startIdx);
+              const islandPix: number[] = [];
+              let sumX = 0;
+              let sumY = 0;
+              let head = 0;
+              while (head < pQueue.length) {
+                const cur = pQueue[head++];
+                islandPix.push(cur);
+                const cx0 = cur % width;
+                const cy0 = (cur - cx0) / width;
+                sumX += cx0;
+                sumY += cy0;
+                if (cx0 > 0) {
+                  const nb = cur - 1;
+                  if (labelMap[nb] === pId && !pVisited[nb]) { pVisited[nb] = 1; pQueue.push(nb); }
+                }
+                if (cx0 + 1 < width) {
+                  const nb = cur + 1;
+                  if (labelMap[nb] === pId && !pVisited[nb]) { pVisited[nb] = 1; pQueue.push(nb); }
+                }
+                if (cy0 > 0) {
+                  const nb = cur - width;
+                  if (labelMap[nb] === pId && !pVisited[nb]) { pVisited[nb] = 1; pQueue.push(nb); }
+                }
+                if (cy0 + 1 < height) {
+                  const nb = cur + width;
+                  if (labelMap[nb] === pId && !pVisited[nb]) { pVisited[nb] = 1; pQueue.push(nb); }
+                }
+              }
+              pIslands.push({
+                pixels: islandPix,
+                cx: sumX / islandPix.length / width,
+                cy: sumY / islandPix.length / height,
+              });
+            }
+            if (pIslands.length > 1) {
+              let bestIslandIdx = 0;
+              let bestIslandDist = Number.POSITIVE_INFINITY;
+              for (let ii = 0; ii < pIslands.length; ii += 1) {
+                const d = Math.hypot(pIslands[ii].cx - predNormX, pIslands[ii].cy - predNormY);
+                if (d < bestIslandDist) {
+                  bestIslandDist = d;
+                  bestIslandIdx = ii;
+                }
+              }
+              for (let ii = 0; ii < pIslands.length; ii += 1) {
+                if (ii === bestIslandIdx) continue;
+                const extraId = ++nextLabelId;
+                for (const pixIdx of pIslands[ii].pixels) {
+                  labelMap[pixIdx] = extraId;
+                }
+              }
+            }
             directPartitioned = true;
           } else if (expandedHorizontally || expandedArea || activeBystanderIndices.length > 0) {
             const hasActiveBystander = activeBystanderIndices.length > 0;
@@ -695,7 +758,7 @@ function partitionForegroundInstances(params: {
                 );
                 const hasOverlapUncertainty =
                   Boolean(sideBystander) &&
-                  (protrudeWidthPx < Math.round(fullBystanderWidthPx * 0.72) ||
+                  (protrudeWidthPx <= fullBystanderWidthPx - 2 ||
                     ((approachingPrimary || Boolean(sideBystander?.occluded)) &&
                       protrudeWidthPx <= fullBystanderWidthPx));
 
@@ -1382,6 +1445,13 @@ export class PrimarySubjectTracker {
       this.status = "lost";
     }
 
+    // M921-03 (P2): When returning from background-OFF `face_only` mode, `this.tracked` holds stale
+    // pre-OFF body coordinates while `this.trackedFaceOnly` holds the fresh moved position.
+    // Never pass stale `this.tracked` into partitioning (which would split the moved primary subject
+    // into a phantom bystander!); let fresh face seeds partition cleanly before face->body handoff!
+    const partitionTrackedPrimary =
+      this.lastActiveTrackingMode === "face_only" ? null : this.tracked;
+
     const {
       labelMap,
       instances,
@@ -1396,24 +1466,31 @@ export class PrimarySubjectTracker {
       width: maskWidth,
       height: maskHeight,
       faces,
-      trackedPrimary: this.tracked,
+      trackedPrimary: partitionTrackedPrimary,
       recentBystanders: this.recentBystanders,
     });
 
     const observedSubjectCount = instances.length;
 
-    const advanceDeepOccludedBystanders = (): void => {
-      if (deepOccludedBystanders.length === 0) return;
-      const updatedDeep: RecentBystanderMemory[] = [];
+    const buildAdvancedDeepBystanders = (
+      prevList: ReadonlyArray<RecentBystanderMemory>,
+      skipIndices?: ReadonlySet<number>
+    ): RecentBystanderMemory[] => {
+      const result: RecentBystanderMemory[] = [];
+      const seenIdx = new Set<number>();
       for (const entry of deepOccludedBystanders) {
-        const prev = this.recentBystanders[entry.bystanderIndex];
+        if (seenIdx.has(entry.bystanderIndex) || skipIndices?.has(entry.bystanderIndex)) {
+          continue;
+        }
+        const prev = prevList[entry.bystanderIndex];
         if (!prev) continue;
+        seenIdx.add(entry.bystanderIndex);
         const nextMinX = Math.max(
           entry.compMinNorm,
           Math.min(entry.compMaxNorm - prev.fullWidth, prev.minX + prev.vx)
         );
         const nextMaxX = Math.min(entry.compMaxNorm, nextMinX + prev.fullWidth);
-        updatedDeep.push({
+        result.push({
           ...prev,
           cx: (nextMinX + nextMaxX) * 0.5,
           minX: nextMinX,
@@ -1424,14 +1501,15 @@ export class PrimarySubjectTracker {
           lastSeenAtMs: nowMs,
         });
       }
-      if (updatedDeep.length > 0) {
-        this.recentBystanders = updatedDeep;
-      }
+      return result;
     };
 
     if (observedSubjectCount === 0) {
       if (deepOccludedBystanders.length > 0 && this.tracked) {
-        advanceDeepOccludedBystanders();
+        const advancedDeep = buildAdvancedDeepBystanders(this.recentBystanders);
+        if (advancedDeep.length > 0) {
+          this.recentBystanders = advancedDeep;
+        }
         this.status = "lost";
         return {
           status: this.status,
@@ -1757,9 +1835,12 @@ export class PrimarySubjectTracker {
       };
     }
 
-    // M915-01 & M919-01: Merge non-primary bystander observations (including cross-side emergence & deep occlusion)!
+    // M915-01, M919-01 & M921-01 (P1): Unified multi-bystander update from immutable `prevBystanders` snapshot!
+    // Simultaneously updates visible bystanders (e.g. separate C) AND preserves deeply occluded bystanders
+    // (e.g. B crossing inside A) in the SAME frame without index corruption, duplication, or memory loss!
     const nonPrimary = instances.filter((inst) => inst.labelId !== chosen!.labelId);
-    if (nonPrimary.length > 0) {
+    if (nonPrimary.length > 0 || deepOccludedBystanders.length > 0) {
+      const prevBystanders = this.recentBystanders;
       const updatedBystanders: RecentBystanderMemory[] = [];
       const usedPrev = new Set<number>();
       const primaryRefCx = this.tracked ? this.tracked.cx : chosen!.cx;
@@ -1768,12 +1849,20 @@ export class PrimarySubjectTracker {
         const onRight = inst.cx >= primaryRefCx;
         let matchIdx = -1;
         let bestDist = Number.POSITIVE_INFINITY;
-        for (let bi = 0; bi < this.recentBystanders.length; bi += 1) {
+        for (let bi = 0; bi < prevBystanders.length; bi += 1) {
           if (usedPrev.has(bi)) continue;
-          const prev = this.recentBystanders[bi];
+          const prev = prevBystanders[bi];
           const prevOnRight = prev.cx >= primaryRefCx;
           // Allow an already-occluded bystander to match an emerging sliver on the opposite side after crossing!
           if (isOccludedSliver && !prev.occluded && prevOnRight !== onRight) continue;
+          // Never let a separate visible bystander (e.g. C) steal an actively deep-occluded bystander's slot (e.g. B)!
+          if (
+            !isOccludedSliver &&
+            prev.deepOccludedSinceMs !== null &&
+            Math.hypot(inst.cx - prev.cx, inst.cy - prev.cy) > 0.14
+          ) {
+            continue;
+          }
           const edgeDist = isOccludedSliver
             ? Math.abs(
                 onRight
@@ -1787,7 +1876,7 @@ export class PrimarySubjectTracker {
             matchIdx = bi;
           }
         }
-        const prev = matchIdx >= 0 ? this.recentBystanders[matchIdx] : null;
+        const prev = matchIdx >= 0 ? prevBystanders[matchIdx] : null;
         if (matchIdx >= 0) usedPrev.add(matchIdx);
 
         if (isOccludedSliver && prev) {
@@ -1845,9 +1934,12 @@ export class PrimarySubjectTracker {
           });
         }
       }
+      // Preserve & advance every unresolved deep-occluded bystander (e.g. B inside A) alongside visible C!
+      const advancedDeep = buildAdvancedDeepBystanders(prevBystanders, usedPrev);
+      for (const deepMem of advancedDeep) {
+        updatedBystanders.push(deepMem);
+      }
       this.recentBystanders = updatedBystanders;
-    } else if (deepOccludedBystanders.length > 0) {
-      advanceDeepOccludedBystanders();
     }
 
     const primaryMask = new Uint8ClampedArray(totalPx);

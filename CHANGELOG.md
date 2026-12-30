@@ -4,6 +4,23 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.22 (2026-12-31)
+**v0.9.22 3 人交差時の遮蔽記憶両立・削除確定背景の一覧失敗後無効化・背景 OFF→移動→ON 復帰後の継続追跡修正（M921-01〜M921-03 全 3 件＋補足 2 条件対応）**
+
+### P1 修正（M921-01）
+- **M921-01 第三者 C がいる状態での深い交差 B 記憶消失を解消 (`PrimarySubjectTracker.ts`)**:
+  - 可視の非主対象（`nonPrimary`、例：C）の更新と、未解決の深い遮蔽対象（`deepOccludedBystanders`、例：A の内側を交差中の B）の予測継続を同一フレームの単一パスで統合更新するよう変更（C の更新で B が消えず、また C が深い遮蔽中 B のスロットを奪わないよう保護）。
+  - カラー高速パスで `pId` に分類された画素群を空間連結成分に分解し、異色 B を挟んで A から分断されている第三者 C の島を別ラベルへ分離（異色 B＋人物形状終盤の C 666 画素漏れを解消）。
+  - 既知他人物が 2px 以上食い込んだ重なり（`protrudeWidthPx <= fullBystanderWidthPx - 2`）で静止状態からの初回侵入時も重なり保護帯を有効化（縦 1 列 63 画素漏れを解消）。
+
+### P2 修正（M921-02・M921-03）
+- **M921-02 削除確定済みカスタム背景を一覧再取得の成否と独立して即無効化 (`App.tsx`)**:
+  - `deletedBackgroundIdsRef` および単調世代 `customBgRefreshSeqRef` を導入。永続削除 `deleteCustomBackgrounds()` が成功した直後に、`refreshCustomBackgrounds()` の成否に依存せず対象 ID を削除確定集合へ登録し、メモリ一覧（`customBackgroundsRef`・state）からも同期除去。
+  - `refreshCustomBackgrounds()` の遅延・古い応答が削除確定 ID を復活させないようフィルタし、Apply 入口および `commitSettingsState` 直前でも `deletedBackgroundIdsRef` を拒否。
+- **M921-03 肌補正 ON の背景 OFF→移動→ON 復帰時の架空別人生成と継続 lost 回帰を解消 (`PrimarySubjectTracker.ts`)**:
+  - `lastActiveTrackingMode === "face_only"` から身体追跡へ復帰するフレームでは、`partitionForegroundInstances()` へ古い OFF 前身体位置（`this.tracked`）を渡さないよう修正し、最新顔による正常な 1 人分割→`lockOn` 引き継ぎを実現（67/67 連続フレーム追跡維持・架空 bystander 0 件）。
+- **独立回帰テスト 2 スイート追加（Vitest 422 件 / 代表 1 OS 計 573 件 / 3 OS 延べ 680 件）**。
+
 ## v0.9.21 (2026-12-31)
 - **M910-02・M915-01 の 1 フレーム急接近重なりにおける同側既知他人物フォールバックを復元 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: 横突出ありの重なり分岐（`rightSide || leftSide`）で `activeBystanderIndices` に該当がない場合、離間状態から 1 フレームで大きく重なった同側の非分離既知他人物（`nonSeparateSameSideIdx`）へフォールバック照合するよう修正し、M919-01 深い交差保護と既存 M910-02 / M915-01 回帰を両立。
 
