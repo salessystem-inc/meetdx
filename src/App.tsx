@@ -637,6 +637,7 @@ export const App: React.FC = () => {
   }
   const [committedSubjectRevision, setCommittedSubjectRevision] = useState(0);
   const applyTransactionInFlightRef = useRef(false);
+  const pendingApplySettingsRef = useRef<VideoEffectsSettings | null>(null);
   const lastDirectAppliedSigRef = useRef("");
   const [lastApplyOutcome, setLastApplyOutcome] = useState<ApplyOutcomeDiagnostic>({
     status: "idle",
@@ -1871,8 +1872,12 @@ export const App: React.FC = () => {
               rawStream: raw,
               effectiveVideoStream: eng?.processedStream ?? null,
               effectiveMicTrack: effectiveMicTrackRef.current,
-              videoProcessingRequired: isEffectActive(videoEffectsSettingsRef.current),
-              backgroundPrivacyRequired: needsBackgroundPrivacy(videoEffectsSettingsRef.current),
+              videoProcessingRequired: isEffectActive(
+                pendingApplySettingsRef.current ?? videoEffectsSettingsRef.current
+              ),
+              backgroundPrivacyRequired: needsBackgroundPrivacy(
+                pendingApplySettingsRef.current ?? videoEffectsSettingsRef.current
+              ),
               videoMuted: Boolean(mediaCtrlRef.current?.isVideoMuted),
               audioMuted: Boolean(mediaCtrlRef.current?.isAudioMuted),
             });
@@ -1919,6 +1924,10 @@ export const App: React.FC = () => {
       }
     }
     if (!effectEnabled || camOff || !localCameraStream) {
+      if (!effectEnabled && effectsFailure) {
+        // Keep fail-closed privacy frame & banner alive after a failed Apply until user explicitly retries, turns off, or mutes camera!
+        return;
+      }
       effectsApplySeqRef.current += 1;
       effectsEngineRef.current?.stop();
       setProcessedCameraStream(null);
@@ -2207,6 +2216,7 @@ export const App: React.FC = () => {
     // Live active effect Apply transaction: configure & VERIFY production output BEFORE committing settings/coordinator!
     const mySeq = ++effectsApplySeqRef.current;
     applyTransactionInFlightRef.current = true;
+    pendingApplySettingsRef.current = normalized;
     setLastApplyOutcome({
       status: "pending",
       reason: null,
@@ -2301,7 +2311,12 @@ export const App: React.FC = () => {
             applySubject.selectionIntent.mode === "reselect")
       );
 
-      if (requiresPrimaryMask && hadRenderedFrame && prodSubjectStatus !== "tracking") {
+      // Allow auto-mode Apply on an empty scene (`acquiring` with no resolved preview anchor yet),
+      // while strictly rejecting `lost` OR any resolved/explicit preview target that failed to bind to `tracking`!
+      const primarySubjectApplyFailed =
+        prodSubjectStatus === "lost" ||
+        (hadExplicitSubjectTarget && prodSubjectStatus !== "tracking");
+      if (requiresPrimaryMask && hadRenderedFrame && primarySubjectApplyFailed) {
         setLastApplyOutcome({
           status: "rejected",
           reason: `production_subject_${prodSubjectStatus}`,
@@ -2368,12 +2383,16 @@ export const App: React.FC = () => {
           requiresPrimarySel && !requiresPrimaryMask && prodSubjectStatus !== "tracking"
             ? "applied_no_face"
             : "applied",
-        reason: null,
+        reason:
+          requiresPrimaryMask && prodSubjectStatus === "acquiring"
+            ? "auto_acquiring_subject"
+            : null,
         applyRequestId: reqId,
         cameraSourceEpoch: currentEpoch,
         occurredAtMs: Date.now(),
       });
     } finally {
+      pendingApplySettingsRef.current = null;
       applyTransactionInFlightRef.current = false;
     }
   };
@@ -4735,7 +4754,7 @@ export const App: React.FC = () => {
           onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
           subjectCoordinator={subjectCoordinatorRef.current}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.4"}
+          appVersion={runtime?.version ?? "0.9.5"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6029,7 +6048,7 @@ export const App: React.FC = () => {
         onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
         subjectCoordinator={subjectCoordinatorRef.current}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.4"}
+        appVersion={runtime?.version ?? "0.9.5"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

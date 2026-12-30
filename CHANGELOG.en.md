@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.5 (2026-12-30)
+- **Fix 2 Playwright E2E failures: preserve fail-closed banner/privacy stream on pre-commit Apply failure, allow empty-scene auto-acquiring Apply, and lock compare grid row height (`src/App.tsx`, `src/styles.css`, `e2e/meeting.spec.ts`)**: Tracked `pendingApplySettingsRef` during live Apply so `onFailure` pushes the privacy-safe frame and `useEffect` never clears `effectsFailure` while fail-closed; allowed auto-mode `acquiring` Apply when no person is in frame yet while still rejecting `lost` or unresolved explicit/handoff subjects; constrained `.effects-compare-grid` with `grid-template-rows: minmax(0, 1fr); overflow: hidden; box-sizing: border-box;`; and aligned `Fail-Closed Privacy E2E` with T06 modal retention.
+
 ## v0.9.4 (2026-12-30)
 - **Fix missing `areVideoEffectsSettingsEqual` import in `src/App.tsx` (`TS2552`)**: Added `areVideoEffectsSettingsEqual` to the `./media/videoEffects/types` import list used by `handleApplyVideoEffects()`.
 
