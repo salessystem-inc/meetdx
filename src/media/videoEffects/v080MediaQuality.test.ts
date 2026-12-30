@@ -4316,7 +4316,8 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         t: (k) => String(k),
         onClose: () => {},
         onApply: async () => {},
-        onUploadBackground: async () => { throw new Error("unused"); },
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
         onDeleteBackgrounds: async () => {},
       })
     );

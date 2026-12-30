@@ -2425,7 +2425,7 @@ export const App: React.FC = () => {
           });
           throw new Error(t("effectsApplySubjectStale"));
         }
-        if (engine.currentPhase === "failed_closed") {
+        if ((engine.currentPhase as string) === "failed_closed") {
           if (wasActive) {
             await restoreProductionOnFailure(engine);
           }
@@ -4903,7 +4903,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.14"}
+          appVersion={runtime?.version ?? "0.9.15"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6198,7 +6198,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.14"}
+        appVersion={runtime?.version ?? "0.9.15"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

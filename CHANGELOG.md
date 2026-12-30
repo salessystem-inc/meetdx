@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.15 (2026-12-30)
+- **v0.9.14 の `tsc --noEmit` 型エラー 2 件を修正 (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
+  - `App.tsx`: `await engine.waitForRequestConfirmation(...)` 後にゲッター `engine.currentPhase` が `await` 前の絞り込み型を引き継いで `TS2367` になる箇所を `(engine.currentPhase as string) === "failed_closed"` で明示比較するよう修正。
+  - `v080MediaQuality.test.ts`: v0.9.14 で追加した `VideoEffectsModal` 描画テストの未定義プロパティ `onUploadBackground` を正規の必須プロパティ `onAddBackgroundFiles` / `onRenameBackground` へ修正（`TS2769` 解消）。
+
 ## v0.9.14 (2026-12-30)
 - **Playwright E2E 失敗 3 件の根本修正（適用成功後の `applying` 残留・本番確認待機・自動取得の微小ノイズ除外） (`src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/videoEffects/PrimarySubjectTracker.ts`, `src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
   - `VideoEffectsModal.tsx` の `handleApplyClick()` 成功時に `modalSessionGenRef.current += 1` より前に `setApplying(false)` を実行し、`!open` のクリーンアップでも `setApplying(false)` を明示リセットすることで、2 回目以降の設定画面表示時に Cancel／Apply／X／Reset が無効のまま残留する不具合を解消。

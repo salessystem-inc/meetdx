@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.15 (2026-12-30)
+- **Fix 2 `tsc --noEmit` type errors from v0.9.14 (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Widened `engine.currentPhase` after `await engine.waitForRequestConfirmation(...)` to resolve `TS2367`, and replaced `onUploadBackground` with required `onAddBackgroundFiles` and `onRenameBackground` props in the v0.9.14 `VideoEffectsModal` render test (`TS2769`).
+
 ## v0.9.14 (2026-12-30)
 - **Fix 3 Playwright E2E failures (`applying` stuck-true on modal reopen, production request confirmation wait, and auto-acquisition noise speck guard) (`VideoEffectsModal.tsx`, `VideoEffectsEngine.ts`, `PrimarySubjectTracker.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**: Reset `applying` to `false` before bumping `modalSessionGenRef` on Apply success and in `!open` cleanup so reopening the modal never leaves all controls permanently disabled; added `VideoEffectsEngine.waitForRequestConfirmation()` wired into `App.tsx` so newly attached `<video>` elements, in-flight fast-path configures, and transient empty-mask `acquiring` handoffs cleanly confirm within the 2.6s grace window; and gated faceless automatic first acquisition at `MIN_AUTO_ACQUIRE_AREA_RATIO = 0.025` while preserving explicit clicks down to 0.8% (412 Vitest tests, +2 suites).
 
