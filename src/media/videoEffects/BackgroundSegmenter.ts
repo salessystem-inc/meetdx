@@ -8,6 +8,13 @@ export const DEFAULT_WASM_INIT_TIMEOUT_MS = 15_000;
 export const DEFAULT_GPU_CREATE_TIMEOUT_MS = 8_000;
 export const DEFAULT_CPU_CREATE_TIMEOUT_MS = 15_000;
 
+/**
+ * v0.9.19: Process-wide memo for real browser runtime (never used when custom test `visionLoader` is injected).
+ * Once GPU delegate creation fails/times out in this browser session (e.g. headless SwiftShader or broken GPU driver),
+ * subsequent engine instances (such as production Apply after preview) skip directly to CPU instead of burning another 8s!
+ */
+let runtimeSegmenterGpuDelegateUnavailable = false;
+
 export interface SegmentationBackend {
   readonly name: string;
   init(signal?: AbortSignal): Promise<void>;
@@ -280,6 +287,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
   private readonly wasmDirUrl: string;
   private readonly modelAssetPath: string;
   private readonly visionLoader: () => Promise<MediaPipeTasksVisionModule>;
+  private readonly hasCustomVisionLoader: boolean;
   private readonly moduleTimeoutMs: number;
   private readonly wasmTimeoutMs: number;
   private readonly gpuTimeoutMs: number;
@@ -310,6 +318,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     this.wasmTimeoutMs = options.wasmTimeoutMs ?? DEFAULT_WASM_INIT_TIMEOUT_MS;
     this.gpuTimeoutMs = options.gpuTimeoutMs ?? DEFAULT_GPU_CREATE_TIMEOUT_MS;
     this.cpuTimeoutMs = options.cpuTimeoutMs ?? DEFAULT_CPU_CREATE_TIMEOUT_MS;
+    this.hasCustomVisionLoader = Boolean(options.visionLoader);
     this.visionLoader =
       options.visionLoader ??
       (async () => (await import("@mediapipe/tasks-vision")) as unknown as MediaPipeTasksVisionModule);
@@ -358,25 +367,35 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     if (isStale()) throw makeAbortError("post-wasm-init");
 
     let created: MediaPipeImageSegmenterLike | null = null;
-    let chosenDelegate: "GPU" | "CPU" = "GPU";
+    const skipGpuDelegate = !this.hasCustomVisionLoader && runtimeSegmenterGpuDelegateUnavailable;
+    let chosenDelegate: "GPU" | "CPU" = skipGpuDelegate ? "CPU" : "GPU";
 
-    try {
-      created = await runWithTimeoutAndAbort(
-        visionMod.ImageSegmenter.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: resolvedModel, delegate: "GPU" },
-          runningMode: "VIDEO",
-          outputCategoryMask: false,
-          outputConfidenceMasks: true,
-        }),
-        this.gpuTimeoutMs,
-        "mediapipe-gpu-create",
-        signal,
-        (lateInstance) => this.closeQuietly(lateInstance)
-      );
-    } catch (gpuErr) {
-      if (isStale() || (gpuErr instanceof Error && gpuErr.name === "AbortError")) {
-        throw gpuErr;
+    if (!skipGpuDelegate) {
+      try {
+        created = await runWithTimeoutAndAbort(
+          visionMod.ImageSegmenter.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: resolvedModel, delegate: "GPU" },
+            runningMode: "VIDEO",
+            outputCategoryMask: false,
+            outputConfidenceMasks: true,
+          }),
+          this.gpuTimeoutMs,
+          "mediapipe-gpu-create",
+          signal,
+          (lateInstance) => this.closeQuietly(lateInstance)
+        );
+      } catch (gpuErr) {
+        if (isStale() || (gpuErr instanceof Error && gpuErr.name === "AbortError")) {
+          throw gpuErr;
+        }
+        if (!this.hasCustomVisionLoader) {
+          runtimeSegmenterGpuDelegateUnavailable = true;
+        }
+        chosenDelegate = "CPU";
       }
+    }
+
+    if (!created) {
       chosenDelegate = "CPU";
       created = await runWithTimeoutAndAbort(
         visionMod.ImageSegmenter.createFromOptions(fileset, {

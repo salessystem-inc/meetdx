@@ -451,6 +451,7 @@ export class VideoEffectsEngine {
   private frameCounter = 0;
   private processingInFlight = false;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
+  private loopSuspended = false;
   private pauseKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private pausedForCameraOff = false;
   private initAbortController: AbortController | null = null;
@@ -784,6 +785,34 @@ export class VideoEffectsEngine {
 
   public get currentFrameCounter(): number {
     return this.frameCounter;
+  }
+
+  public get isLoopSuspended(): boolean {
+    return this.loopSuspended;
+  }
+
+  /**
+   * v0.9.19: Temporarily suspends or resumes the preview frame timer WITHOUT tearing down
+   * streams, canvases, or loaded models so production Apply gets 100% of the main-thread WASM CPU.
+   */
+  public setLoopSuspended(suspended: boolean): void {
+    this.loopSuspended = suspended;
+    if (suspended) {
+      if (this.loopTimer) {
+        clearTimeout(this.loopTimer);
+        this.loopTimer = null;
+      }
+      return;
+    }
+    if (
+      !this.disposed &&
+      this.phase === "active" &&
+      !this.pausedForCameraOff &&
+      !this.processingInFlight &&
+      this.loopTimer === null
+    ) {
+      this.scheduleNextFrame(this.runEpoch, 0);
+    }
   }
 
   public getCompletedFrameMeta(): CompletedFrameMeta | null {
@@ -1361,6 +1390,7 @@ export class VideoEffectsEngine {
     }
     if (this.runEpoch !== myEpoch || this.disposed) return null;
 
+    this.loopSuspended = false;
     this.activeBgRgba = nextBgRgba;
     this.rawStream = rawStream;
     this.frameCounter = 0;
@@ -2011,7 +2041,7 @@ export class VideoEffectsEngine {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
     }
-    if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
+    if (this.disposed || this.loopSuspended || this.runEpoch !== epoch || this.phase !== "active") return;
     const wait = delayMs ?? Math.max(16, Math.round(1000 / this.perf.profile.targetFps));
     this.loopTimer = setTimeout(() => {
       this.loopTimer = null;
@@ -2356,6 +2386,7 @@ export class VideoEffectsEngine {
 
   private stopProcessingResources(): void {
     this.pausedForCameraOff = false;
+    this.loopSuspended = false;
     this.clearPauseKeepalive();
     this.initAbortController?.abort();
     this.initAbortController = null;

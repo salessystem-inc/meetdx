@@ -171,7 +171,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.9.18",
+  appVersion = "0.9.19",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -1339,7 +1339,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setLocalError(t("audioRecordingToggleLocked"));
       return;
     }
-    if (videoApplyBlockedByPreview || customBgSelectionInvalid) {
+    if (videoApplyBlockedByPreview || customBgSelectionInvalid || busyUpload) {
       return;
     }
     if (applyingRef.current) return;
@@ -1359,6 +1359,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
           );
         }
         const applySnapshot = subjectCoordinator ? subjectCoordinator.createApplySnapshot() : null;
+        previewEngineRef.current?.setLoopSuspended(true);
         await onApply(normalizedDraft, applySnapshot);
         if (modalSessionGenRef.current !== mySessionGen) return;
         setExplicitVideoReset(false);
@@ -1375,10 +1376,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         if (draftEditRevRef.current === myDraftRev) {
           modalSessionGenRef.current += 1;
           onClose();
+        } else {
+          previewEngineRef.current?.setLoopSuspended(false);
         }
       }
     } catch (err) {
       if (modalSessionGenRef.current === mySessionGen) {
+        previewEngineRef.current?.setLoopSuspended(false);
         setLocalError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -2733,7 +2737,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               className="primary"
               data-testid="effects-apply-btn"
               onClick={() => void handleApplyClick()}
-              disabled={applying || recordingToggleBlocked || videoApplyBlockedByPreview || customBgSelectionInvalid}
+              disabled={applying || busyUpload || recordingToggleBlocked || videoApplyBlockedByPreview || customBgSelectionInvalid}
             >
               <CheckIcon size={15} />
               {t("effectsApply")}

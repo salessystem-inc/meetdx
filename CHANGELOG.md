@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.19 (2026-12-30)
+- **Apply 中の MediaPipe 初期化競合・重複 GPU タイムアウトおよびアップロード直後 Apply 競合を解消（Playwright E2E #9 初回安定化） (`BackgroundSegmenter.ts`, `VideoEffectsEngine.ts`, `VideoEffectsModal.tsx`, `v080MediaQuality.test.ts`)**:
+  - `BackgroundSegmenter.ts`: 実ブラウザ実行時に GPU デリゲート作成が一度失敗／タイムアウトした場合、同一セッション内の後続インスタンス（プレビュー後の本番 Apply 等）で 8 秒の重複 GPU 試行を省略して即 CPU 初期化へ移行するよう改善（テスト用カスタム `visionLoader` には影響せず）。
+  - `VideoEffectsEngine.ts` / `VideoEffectsModal.tsx`: 本番 `onApply` 実行中にプレビューエンジンのフレームタイマーのみを一時停止する `setLoopSuspended(true/false)` を導入し、メインスレッドの WASM CPU 競合を解消（失敗・キャンセル時はモデル再初期化なしで即再開）。あわせて `busyUpload` 中は適用ボタンを無効化し、カスタム背景追加直後の Apply 競合を防止（Vitest 418 件 / +1 テスト）。
+
 ## v0.9.18 (2026-12-30)
 - **M915-01 段階接近時の初回 2 列重なり境界条件を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: 接近中（`approachingPrimary`）または遮蔽継続中（`occluded`）の他人物が主対象へ接触・2px 重なり始めた際の判定を `protrudeWidthPx <= fullBystanderWidthPx` へ広げ、サブピクセル丸め誤差に対する `+2px` マージンおよび非遮蔽時の 1px 量子化ゆらぎ平滑化を追加。
 

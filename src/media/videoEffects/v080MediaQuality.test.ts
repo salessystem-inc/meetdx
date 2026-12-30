@@ -4622,4 +4622,82 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(diagIdx).toBeGreaterThan(-1);
     expect(diagIdx).toBeLessThan(fsStart);
   });
+  it("v0.9.19 [Preview loop suspend during Apply]: VideoEffectsEngine.setLoopSuspended(true/false) pauses scheduled frames without disposing resources and resumes cleanly", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const w = 64;
+    const h = 36;
+    const frameRgba = new Uint8ClampedArray(w * h * 4).fill(140);
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true, writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? {
+                  width: w, height: h,
+                  getContext: () => ({
+                    save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+                    fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+                    getImageData: () => ({ data: new Uint8ClampedArray(frameRgba) }),
+                  }),
+                  captureStream: () =>
+                    new SimpleMS([{ kind: "video", id: "v0919-out", readyState: "live", enabled: true, stop: vi.fn(), requestFrame: vi.fn(), getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]),
+                }
+              : { muted: true, playsInline: true, autoplay: true, style: { cssText: "" }, isConnected: true, readyState: 4, videoWidth: w, videoHeight: h, setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn() },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      let segCalls = 0;
+      const eng = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: {
+          name: "sync-counter",
+          init: async () => {},
+          segment: (_r, sw, sh) => {
+            segCalls += 1;
+            return new Uint8ClampedArray(sw * sh);
+          },
+          dispose: () => {},
+        },
+      });
+      const raw = new SimpleMS([{ kind: "video", id: "cam-v0919", readyState: "live", enabled: true, getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]) as unknown as MediaStream;
+      const opts = { ...createDefaultVideoEffectsSettings(), effect: "blur" as const, quality: "high_quality" as const };
+      await eng.configure(raw, opts, [], { requestId: 1 });
+      expect(eng.currentPhase).toBe("active");
+      expect(segCalls).toBeGreaterThanOrEqual(1);
+
+      eng.setLoopSuspended(true);
+      expect(eng.isLoopSuspended).toBe(true);
+      const countWhileSuspended = segCalls;
+      await new Promise((r) => setTimeout(r, 90));
+      expect(segCalls).toBe(countWhileSuspended);
+      expect(eng.currentPhase).toBe("active");
+
+      eng.setLoopSuspended(false);
+      expect(eng.isLoopSuspended).toBe(false);
+      await new Promise((r) => setTimeout(r, 90));
+      expect(segCalls).toBeGreaterThan(countWhileSuspended);
+      eng.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
 });
