@@ -47,7 +47,10 @@ export async function inspectCandidateRoute(
 ): Promise<{ routeClass: CandidateRouteClass; rttMs: number | null }> {
   try {
     const stats = await pc.getStats();
+    let transportSelectedPairId: string | null = null;
     let selectedPair: Record<string, unknown> | null = null;
+    let fallbackSucceededPair: Record<string, unknown> | null = null;
+    const candidatePairs = new Map<string, Record<string, unknown>>();
     const localCandidates = new Map<string, Record<string, unknown>>();
     const remoteCandidates = new Map<string, Record<string, unknown>>();
 
@@ -58,19 +61,44 @@ export async function inspectCandidateRoute(
       } else if (rec.type === "remote-candidate" && typeof rec.id === "string") {
         remoteCandidates.set(rec.id, rec);
       } else if (
-        rec.type === "candidate-pair" &&
-        (rec.selected === true ||
-          (rec.nominated === true && rec.state === "succeeded"))
+        rec.type === "transport" &&
+        typeof rec.selectedCandidatePairId === "string" &&
+        rec.selectedCandidatePairId.length > 0
       ) {
-        selectedPair = rec;
+        transportSelectedPairId = rec.selectedCandidatePairId;
+      } else if (rec.type === "candidate-pair") {
+        if (typeof rec.id === "string") {
+          candidatePairs.set(rec.id, rec);
+        }
+        if (
+          rec.selected === true ||
+          (rec.nominated === true && rec.state === "succeeded")
+        ) {
+          selectedPair = rec;
+        } else if (rec.state === "succeeded") {
+          const prevBytes =
+            Number(fallbackSucceededPair?.bytesReceived ?? 0) +
+            Number(fallbackSucceededPair?.bytesSent ?? 0);
+          const curBytes =
+            Number(rec.bytesReceived ?? 0) + Number(rec.bytesSent ?? 0);
+          if (!fallbackSucceededPair || curBytes > prevBytes) {
+            fallbackSucceededPair = rec;
+          }
+        }
       }
     });
 
-    if (!selectedPair) {
+    const activePair: Record<string, unknown> | null =
+      (transportSelectedPairId ? candidatePairs.get(transportSelectedPairId) ?? null : null) ??
+      selectedPair ??
+      fallbackSucceededPair;
+
+    if (!activePair) {
       return { routeClass: "unknown", rttMs: null };
     }
 
-    const pair = selectedPair as Record<string, unknown>;
+    const pair = activePair;
+
     const local =
       typeof pair.localCandidateId === "string"
         ? localCandidates.get(pair.localCandidateId)

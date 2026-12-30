@@ -168,7 +168,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   customBackgroundsError = "",
   subjectCoordinator = null,
   applyOutcome = null,
-  appVersion = "0.9.6",
+  appVersion = "0.9.7",
   runtimeOs = "web",
   initialTab = "video",
   t,

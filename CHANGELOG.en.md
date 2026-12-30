@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.7 (2026-12-30)
+- **Eliminate post-recovery `routeClass` (`turn-relay`) telemetry race & E2E flake (`src/rtc/iceConfig.ts`, `src/rtc/peerLink.ts`, `src/rtc/iceConfig.test.ts`)**: Updated `inspectCandidateRoute()` to check W3C `transport.selectedCandidatePairId` first before falling back to `selected`/`nominated`/`succeeded` candidate pairs, guarded `PeerLink.emitTelemetry()` with a monotonic `telemetrySeq` against stale `getStats()` overwrites, and added a bounded follow-up probe (max 6 attempts, cleared on teardown) when `routeClass` is initially `unknown` on a connected peer (406 Vitest tests, +1 suite).
+
 ## v0.9.6 (2026-12-30)
 - **Prevent false Apply rejections on empty/non-person scenes and slow CPU WASM init (`PrimarySubjectTracker.ts`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**: Added `explicitlySelectedByUser` to `ApplySubjectSnapshot` and `currentObservedSubjectCount` to `VideoEffectsEngine` so automatic-mode Apply succeeds cleanly when 0 people are in frame (while still rejecting explicit-selection misses or unresolved subjects when >=1 person is present); reset stale `lost` to `acquiring` on empty-scene auto handoffs; raised `DEFAULT_HANDOFF_ANCHOR_TTL_MS` to 25s; and checked epoch/revision concurrency in `commitApplySnapshot()` without re-failing on post-configure TTL expiry (405 Vitest tests, +1 suite).
 

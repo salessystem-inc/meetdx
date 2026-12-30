@@ -110,6 +110,9 @@ export class PeerLink {
 
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private routeProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  private routeProbeAttempts = 0;
+  private telemetrySeq = 0;
   private disposed = false;
 
   constructor(options: {
@@ -1458,9 +1461,21 @@ export class PeerLink {
     return true;
   }
 
-  private async emitTelemetry(pc: RTCPeerConnection, gen: number): Promise<void> {
+  private async emitTelemetry(
+    pc: RTCPeerConnection,
+    gen: number,
+    isRouteRetry = false
+  ): Promise<void> {
+    const mySeq = ++this.telemetrySeq;
+    if (!isRouteRetry && this.routeProbeTimer) {
+      clearTimeout(this.routeProbeTimer);
+      this.routeProbeTimer = null;
+    }
+    if (!isRouteRetry) {
+      this.routeProbeAttempts = 0;
+    }
     const { routeClass, rttMs } = await inspectCandidateRoute(pc);
-    if (!this.isCurrentOwner(pc, gen)) return;
+    if (!this.isCurrentOwner(pc, gen) || this.telemetrySeq !== mySeq) return;
     this.callbacks.onTelemetryChange({
       peerId: this.remotePeerId,
       generation: gen,
@@ -1470,6 +1485,31 @@ export class PeerLink {
       routeClass,
       currentRoundTripTimeMs: rttMs,
     });
+
+    // v0.9.7: Right after ICE restart / coturn recovery, Chromium's getStats() candidate-pair
+    // selection can lag 100-1000ms behind `dc.onopen` / `connectionState="connected"`.
+    // Schedule a bounded follow-up probe until routeClass resolves (max 6 attempts, auto-cleared on teardown).
+    const isActive =
+      pc.connectionState === "connected" ||
+      pc.iceConnectionState === "connected" ||
+      pc.iceConnectionState === "completed" ||
+      this.isDataChannelOpen;
+    if (routeClass !== "unknown") {
+      this.routeProbeAttempts = 0;
+      if (this.routeProbeTimer) {
+        clearTimeout(this.routeProbeTimer);
+        this.routeProbeTimer = null;
+      }
+    } else if (isActive && this.routeProbeAttempts < 6 && !this.routeProbeTimer) {
+      const delays = [250, 500, 1_000, 2_000, 2_000, 2_000];
+      const delayMs = delays[this.routeProbeAttempts] ?? 2_000;
+      this.routeProbeAttempts += 1;
+      this.routeProbeTimer = setTimeout(() => {
+        this.routeProbeTimer = null;
+        if (!this.isCurrentOwner(pc, gen)) return;
+        void this.emitTelemetry(pc, gen, true);
+      }, delayMs);
+    }
   }
 
   private clearTimers(): void {
@@ -1481,9 +1521,20 @@ export class PeerLink {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = null;
     }
+    if (this.routeProbeTimer) {
+      clearTimeout(this.routeProbeTimer);
+      this.routeProbeTimer = null;
+    }
+    this.routeProbeAttempts = 0;
   }
 
   private teardownCurrentPc(): void {
+    this.telemetrySeq += 1;
+    if (this.routeProbeTimer) {
+      clearTimeout(this.routeProbeTimer);
+      this.routeProbeTimer = null;
+    }
+    this.routeProbeAttempts = 0;
     this.sendersByTag.clear();
     for (const ch of [this.controlChannel, this.transferChannel]) {
       if (!ch) continue;

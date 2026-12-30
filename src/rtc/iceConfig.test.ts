@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  inspectCandidateRoute,
   buildPhpConfigSnippet,
   computeTurnRefreshDelayMs,
   computeTurnRefreshLeadSec,
@@ -2628,6 +2629,106 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
       await vi.advanceTimersByTimeAsync(2_200);
       expect(recoveryStartedGens).toEqual([1]);
       expect(link.currentGeneration).toBe(1);
+      link.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("v0.9.7: inspectCandidateRoute resolves W3C transport.selectedCandidatePairId, and PeerLink retries route telemetry when getStats lags behind dc.onopen after recovery", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. W3C standard transport.selectedCandidatePairId works even when candidate-pair omits `selected` & `nominated`
+      const w3cStats = new Map<string, Record<string, unknown>>([
+        ["T01", { id: "T01", type: "transport", selectedCandidatePairId: "CP01" }],
+        ["CP01", { id: "CP01", type: "candidate-pair", localCandidateId: "LC01", remoteCandidateId: "RC01", state: "in-progress", currentRoundTripTime: 0.018 }],
+        ["LC01", { id: "LC01", type: "local-candidate", candidateType: "relay" }],
+        ["RC01", { id: "RC01", type: "remote-candidate", candidateType: "relay" }],
+      ]);
+      const directRoute = await inspectCandidateRoute({
+        getStats: async () => w3cStats,
+      } as unknown as RTCPeerConnection);
+      expect(directRoute).toEqual({ routeClass: "turn-relay", rttMs: 18 });
+
+      // 2. PeerLink retries telemetry probe when initial getStats() at dc.onopen returns empty, then settles on turn-relay!
+      let statsCall = 0;
+      const telemetryEvents: Array<{ routeClass: string; rttMs: number | null }> = [];
+      let createdDc: { readyState: string; onopen: (() => void) | null } | null = null;
+      let createdPc: { connectionState: string; iceConnectionState: string; onconnectionstatechange: (() => void) | null } | null = null;
+
+      const link = new PeerLink({
+        remotePeerId: "peer-route-retry",
+        role: "impolite",
+        iceServers: [{ urls: "turn:127.0.0.1:3478", username: "u", credential: "p" }],
+        iceTransportPolicy: "relay",
+        pcFactory: () => {
+          const dc = {
+            label: "meetdx-control",
+            readyState: "connecting",
+            onopen: null as (() => void) | null,
+            onclose: null as (() => void) | null,
+            onmessage: null as ((ev: MessageEvent) => void) | null,
+            send: vi.fn(),
+            close: vi.fn(),
+          };
+          const pc = {
+            connectionState: "connecting",
+            iceConnectionState: "checking",
+            signalingState: "stable",
+            localDescription: null,
+            remoteDescription: null,
+            onicecandidate: null,
+            ontrack: null,
+            onnegotiationneeded: null,
+            oniceconnectionstatechange: null,
+            onconnectionstatechange: null as (() => void) | null,
+            ondatachannel: null,
+            createDataChannel: vi.fn((label: string) => {
+              if (label === "meetdx-control") {
+                createdDc = dc;
+                return dc;
+              }
+              return { label, readyState: "connecting", onopen: null, onclose: null, onmessage: null, send: vi.fn(), close: vi.fn() };
+            }),
+            addTrack: vi.fn(),
+            getSenders: vi.fn(() => []),
+            getStats: vi.fn(async () => {
+              statsCall += 1;
+              return statsCall === 1 ? new Map() : w3cStats;
+            }),
+            close: vi.fn(),
+          };
+          createdPc = pc;
+          return pc as unknown as RTCPeerConnection;
+        },
+        callbacks: {
+          sendSignal: vi.fn(async () => {}),
+          onRemoteStream: vi.fn(),
+          onRemoteTrackEnded: vi.fn(),
+          onDataChannelState: vi.fn(),
+          onDataChannelMessage: vi.fn(),
+          onTelemetryChange: (tm) => {
+            telemetryEvents.push({ routeClass: tm.routeClass, rttMs: tm.currentRoundTripTimeMs });
+          },
+          getLocalStreams: () => new Map(),
+        },
+      });
+
+      expect(createdPc).not.toBeNull();
+      expect(createdDc).not.toBeNull();
+      createdPc!.connectionState = "connected";
+      createdPc!.iceConnectionState = "connected";
+      createdDc!.readyState = "open";
+      createdDc!.onopen?.();
+
+      // Flush initial promise -> unknown, then advance 300ms for the bounded follow-up probe -> turn-relay!
+      await vi.advanceTimersByTimeAsync(300);
+      expect(statsCall).toBeGreaterThanOrEqual(2);
+      expect(telemetryEvents.at(-1)).toEqual({ routeClass: "turn-relay", rttMs: 18 });
+
+      // Once resolved, no extra probes keep firing
+      const callsAfterResolved = statsCall;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(statsCall).toBe(callsAfterResolved);
       link.dispose();
     } finally {
       vi.useRealTimers();

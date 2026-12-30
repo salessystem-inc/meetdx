@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.7 (2026-12-30)
+- **ICE 再構築・TURN 復旧直後の `routeClass` (`turn-relay`) 検出レースと `flaky` を解消 (`src/rtc/iceConfig.ts`, `src/rtc/peerLink.ts`, `src/rtc/iceConfig.test.ts`)**:
+  - `inspectCandidateRoute()` が W3C 標準の `transport.selectedCandidatePairId` を最優先で参照し、従来の `selected` / `nominated && succeeded` / 通信量あり `succeeded` へフォールバックするよう改善。
+  - `PeerLink.emitTelemetry()` に世代シーケンス（`telemetrySeq`）を追加して遅延した古い `getStats()` による上書きを防止するとともに、接続完了直後に `getStats()` キャッシュ反映が遅れて `routeClass === "unknown"` となった場合のみ有限リトライ（最大 6 回、破棄・切断時に即時解除）を行い、復旧後も確実に `turn-relay` バッジが更新されるよう修正（Vitest 406 件 / +1 スイート）。
+
 ## v0.9.6 (2026-12-30)
 - **無人／低速 CPU 環境での自動モード Apply 誤拒否を解消 (`PrimarySubjectTracker.ts`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**:
   - `ApplySubjectSnapshot` に `explicitlySelectedByUser` を追加し、自動モードかつ本番フレームに人物が 0 人のシーン（無人室／CI のダミー映像等）では一時ノイズや前フレームの `lost` で Apply を誤拒否せず背景保護出力で正常完了するよう修正（明示選択時および本番フレームに人物が 1 人以上存在する際の `lost`／引渡し未解決拒否は維持）。

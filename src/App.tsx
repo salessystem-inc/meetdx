@@ -4761,7 +4761,7 @@ export const App: React.FC = () => {
           onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
           subjectCoordinator={subjectCoordinatorRef.current}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.6"}
+          appVersion={runtime?.version ?? "0.9.7"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6055,7 +6055,7 @@ export const App: React.FC = () => {
         onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
         subjectCoordinator={subjectCoordinatorRef.current}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.6"}
+        appVersion={runtime?.version ?? "0.9.7"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}
