@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.24 (2026-12-31)
+- **M921-01 の 3 人連結（異色 C＋近似色 B＋本人 A）および微小細片落ち時の遮蔽記憶保全を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - カラー高速パスで異色画素（第三者 C 等）と本人外縁外の分離アイランドを除外した後、残った主対象アイランド（`workPixels`）に対して横突出・既知他人物・深い遮蔽の分離処理を継続するよう変更（`C(異色) + B(近似色) + A` 連結時の B 1,885 画素漏れを解消し、2 人異色交差時の本人外縁内両断片も維持）。
+  - `hasOverlapUncertainty` で生成した突出細片 `fId` が `minCompPx` 未満で `instances` から落ちる場合、紐付いた `matchedIdx` を `deepOccludedBystanders` へ登録して次フレームへ引き継ぐよう補強（第三者 C が見えるフレームでの微小細片落ちによる B 記憶消失を解消）。
+
 ## v0.9.23 (2026-12-31)
 - **M921-01 3 人交差時の独立成分 1 対 1 割当および M910-02 flush 接触保持の境界条件を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - 独立他成分（`c2`）と `recentBystanders` の `stillSeparate` 判定を距離順 1 対 1 割当（`separateBystanderIndices`）へ変更し、第三者 C が反対側へ出現した交差中 B を誤って分離済み扱いする現象（390 画素漏れ）を解消。あわせて記憶更新時に可視非細片を細片より先に照合するよう順序化。

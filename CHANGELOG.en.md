@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.24 (2026-12-31)
+- **Fix 3-person foreign+near-color chain merge & tiny occluded-sliver memory retention (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Continued horizontal-protrusion / known-bystander / deep-occlusion separation on the remaining primary-affinity `workPixels` after stripping foreign-colored pixels and out-of-envelope islands (resolving 3-person `C(foreign) + B(near-color) + A` merges while keeping both primary halves during foreign-color crossings); and registered `matchedIdx` into `deepOccludedBystanders` whenever an occluded protruding sliver has fewer than `minCompPx` pixels so visible 3rd person C never wipes B's occlusion memory.
+
 ## v0.9.23 (2026-12-31)
 - **Fix 1-to-1 separate-component bystander assignment & flush-touching vs smooth stationary-entry boundary (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Replaced greedy `comps.some` `stillSeparate` checks with 1-to-1 closest-distance assignment (`separateBystanderIndices`) and prioritized visible non-slivers ahead of occluded slivers during bystander updates so separate 3rd person C never masks emerging B (`x0=0.16`, 390px); and introduced `movedTowardPrimarySmoothly` (`0.005 < Δ <= 0.15`) alongside the `0.72` base ratio to preserve 2,960/2,960 primary pixels on flush `same_color` touching while keeping stationary-entry bystander leaks at 0.
 

@@ -432,7 +432,6 @@ function partitionForegroundInstances(params: {
     const compW = comp.maxX - comp.minX + 1;
     const compH = comp.maxY - comp.minY + 1;
     const compNormW = compW / width;
-    const compAreaRatio = comp.pixels.length / totalPx;
 
     const colCounts = new Int32Array(compW);
     const colTopY = new Int32Array(compW).fill(height);
@@ -535,15 +534,6 @@ function partitionForegroundInstances(params: {
         if (seeds.length <= 1) {
           const envMinPx = Math.round(predMinX * width);
           const envMaxPx = Math.round(predMaxX * width);
-          const compMinNorm = comp.minX / width;
-          const compMaxNorm = (comp.maxX + 1) / width;
-          const rightProtrudeNorm = compMaxNorm - predMaxX;
-          const leftProtrudeNorm = predMinX - compMinNorm;
-          const expandedHorizontally =
-            compNormW > trackedPrimary.width * 1.09 ||
-            rightProtrudeNorm > 0.02 ||
-            leftProtrudeNorm > 0.02;
-          const expandedArea = compAreaRatio > trackedPrimary.areaRatio * 1.08;
 
           // M919-01 & M921-01 (P1): Assign each separate component (`c2.id !== comp.id`) 1-to-1 to its
           // closest matching `recentBystanders` entry so separate 3rd person C claims ONLY `rb_C` and
@@ -572,17 +562,6 @@ function partitionForegroundInstances(params: {
             separateBystanderIndices.add(pair.bi);
           }
 
-          const activeBystanderIndices: number[] = [];
-          for (let bi = 0; bi < recentBystanders.length; bi += 1) {
-            if (separateBystanderIndices.has(bi)) continue;
-            const rb = recentBystanders[bi];
-            const predRbMin = Math.max(0, Math.min(rb.minX, rb.minX + rb.vx)) - 0.04;
-            const predRbMax = Math.min(1, Math.max(rb.maxX, rb.maxX + rb.vx)) + 0.04;
-            if (rb.occluded || (predRbMax >= compMinNorm && predRbMin <= compMaxNorm)) {
-              activeBystanderIndices.push(bi);
-            }
-          }
-
           let colorForeignCount = 0;
           let primaryMatchCount = 0;
           for (const idx of comp.pixels) {
@@ -601,6 +580,13 @@ function partitionForegroundInstances(params: {
             Math.round(trackedPrimary.areaRatio * totalPx * 0.14)
           );
 
+          let workPixels: number[] = comp.pixels;
+          let workMinX = comp.minX;
+          let workMaxX = comp.maxX;
+          let workMinY = comp.minY;
+          let workColTopY = colTopY;
+
+          // Step 1: Foreign-color separation (e.g. different-colored B or 3rd person C touching A+B)
           if (colorForeignCount >= minForeignPx && primaryMatchCount >= minCompPx) {
             const pId = ++nextLabelId;
             const fId = ++nextLabelId;
@@ -637,11 +623,18 @@ function partitionForegroundInstances(params: {
                 }
               }
             }
-            // M921-01: Keep ONLY the spatially connected `pId` island matching primary A's predicted center;
-            // any separate `pId` island across a foreign-colored bystander (e.g. 3rd person C touching B)
-            // gets its own non-primary label so C is NEVER absorbed into A!
+            // M921-01 & v0.9.24: Separate spatially disconnected `pId` islands; keep ALL islands
+            // overlapping tracked primary's horizontal envelope `[predMinX - 0.02, predMaxX + 0.02]`
+            // (so foreign-color crossing splitting A temporarily keeps both halves of A), while
+            // ejecting islands strictly outside A's envelope (e.g. 3rd person C separated by B)!
             const pVisited = new Uint8Array(totalPx);
-            const pIslands: Array<{ pixels: number[]; cx: number; cy: number }> = [];
+            const pIslands: Array<{
+              pixels: number[];
+              cx: number;
+              cy: number;
+              minNormX: number;
+              maxNormX: number;
+            }> = [];
             const pQueue: number[] = [];
             for (const startIdx of comp.pixels) {
               if (labelMap[startIdx] !== pId || pVisited[startIdx]) continue;
@@ -649,6 +642,8 @@ function partitionForegroundInstances(params: {
               pQueue.length = 0;
               pQueue.push(startIdx);
               const islandPix: number[] = [];
+              let iMinX = width;
+              let iMaxX = -1;
               let sumX = 0;
               let sumY = 0;
               let head = 0;
@@ -657,6 +652,8 @@ function partitionForegroundInstances(params: {
                 islandPix.push(cur);
                 const cx0 = cur % width;
                 const cy0 = (cur - cx0) / width;
+                if (cx0 < iMinX) iMinX = cx0;
+                if (cx0 > iMaxX) iMaxX = cx0;
                 sumX += cx0;
                 sumY += cy0;
                 if (cx0 > 0) {
@@ -680,9 +677,22 @@ function partitionForegroundInstances(params: {
                 pixels: islandPix,
                 cx: sumX / islandPix.length / width,
                 cy: sumY / islandPix.length / height,
+                minNormX: iMinX / width,
+                maxNormX: (iMaxX + 1) / width,
               });
             }
-            if (pIslands.length > 1) {
+            const keptWorkPixels: number[] = [];
+            for (const isl of pIslands) {
+              if (isl.maxNormX >= predMinX - 0.02 && isl.minNormX <= predMaxX + 0.02) {
+                for (const pixIdx of isl.pixels) keptWorkPixels.push(pixIdx);
+              } else {
+                const extraId = ++nextLabelId;
+                for (const pixIdx of isl.pixels) {
+                  labelMap[pixIdx] = extraId;
+                }
+              }
+            }
+            if (keptWorkPixels.length === 0 && pIslands.length > 0) {
               let bestIslandIdx = 0;
               let bestIslandDist = Number.POSITIVE_INFINITY;
               for (let ii = 0; ii < pIslands.length; ii += 1) {
@@ -692,16 +702,82 @@ function partitionForegroundInstances(params: {
                   bestIslandIdx = ii;
                 }
               }
-              for (let ii = 0; ii < pIslands.length; ii += 1) {
-                if (ii === bestIslandIdx) continue;
-                const extraId = ++nextLabelId;
-                for (const pixIdx of pIslands[ii].pixels) {
-                  labelMap[pixIdx] = extraId;
+              for (const pixIdx of pIslands[bestIslandIdx].pixels) {
+                labelMap[pixIdx] = pId;
+                keptWorkPixels.push(pixIdx);
+              }
+            }
+            if (fMaxX >= fMinX) {
+              if (fMinX <= envMaxPx && fMaxX >= envMinPx) {
+                occludedPrimaryLabels.add(pId);
+              }
+              const strippedForeignCx = ((fMinX + fMaxX) * 0.5) / width;
+              let bestForeignBi = -1;
+              let bestForeignDist = 0.18;
+              for (let bi = 0; bi < recentBystanders.length; bi += 1) {
+                if (separateBystanderIndices.has(bi)) continue;
+                const d = Math.abs(strippedForeignCx - recentBystanders[bi].cx);
+                if (d < bestForeignDist) {
+                  bestForeignDist = d;
+                  bestForeignBi = bi;
                 }
+              }
+              if (bestForeignBi >= 0) {
+                separateBystanderIndices.add(bestForeignBi);
+              }
+            }
+            if (keptWorkPixels.length > 0) {
+              workPixels = keptWorkPixels;
+              workMinX = width;
+              workMaxX = -1;
+              workMinY = height;
+              for (const idx of workPixels) {
+                const x = idx % width;
+                const y = (idx - x) / width;
+                if (x < workMinX) workMinX = x;
+                if (x > workMaxX) workMaxX = x;
+                if (y < workMinY) workMinY = y;
+              }
+              const wLen = Math.max(1, workMaxX - workMinX + 1);
+              workColTopY = new Int32Array(wLen).fill(height);
+              for (const idx of workPixels) {
+                const x = idx % width;
+                const y = (idx - x) / width;
+                const lx = x - workMinX;
+                if (y < workColTopY[lx]) workColTopY[lx] = y;
               }
             }
             directPartitioned = true;
-          } else if (expandedHorizontally || expandedArea || activeBystanderIndices.length > 0) {
+          }
+
+          // Step 2 (v0.9.24): Continue horizontal-protrusion / known-bystander / deep-occlusion separation
+          // on `workPixels` (either the full component OR the primary-affinity island remaining after
+          // stripping a foreign-colored 3rd person C from a 3-person merge `C + B + A`!)
+          const workCompW = Math.max(1, workMaxX - workMinX + 1);
+          const workCompNormW = workCompW / width;
+          const workAreaRatio = workPixels.length / totalPx;
+          const workMinNorm = workMinX / width;
+          const workMaxNorm = (workMaxX + 1) / width;
+          const rightProtrudeNorm = workMaxNorm - predMaxX;
+          const leftProtrudeNorm = predMinX - workMinNorm;
+          const expandedHorizontally =
+            workCompNormW > trackedPrimary.width * 1.09 ||
+            rightProtrudeNorm > 0.02 ||
+            leftProtrudeNorm > 0.02;
+          const expandedArea = workAreaRatio > trackedPrimary.areaRatio * 1.08;
+
+          const activeBystanderIndices: number[] = [];
+          for (let bi = 0; bi < recentBystanders.length; bi += 1) {
+            if (separateBystanderIndices.has(bi)) continue;
+            const rb = recentBystanders[bi];
+            const predRbMin = Math.max(0, Math.min(rb.minX, rb.minX + rb.vx)) - 0.04;
+            const predRbMax = Math.min(1, Math.max(rb.maxX, rb.maxX + rb.vx)) + 0.04;
+            if (rb.occluded || (predRbMax >= workMinNorm && predRbMin <= workMaxNorm)) {
+              activeBystanderIndices.push(bi);
+            }
+          }
+
+          if (workPixels.length > 0 && (expandedHorizontally || expandedArea || activeBystanderIndices.length > 0)) {
             const hasActiveBystander = activeBystanderIndices.length > 0;
             const protrudeThresh = hasActiveBystander ? 0.004 : 0.015;
             const rightSide =
@@ -712,23 +788,23 @@ function partitionForegroundInstances(params: {
               const boundaryTargetPx = rightSide ? envMaxPx : envMinPx;
               let bestSeamX = boundaryTargetPx;
               let bestStepScore = 0;
-              let bystanderTopY = comp.minY;
+              let bystanderTopY = workMinY;
 
               const searchLo = Math.max(
-                comp.minX + 2,
+                workMinX + 2,
                 boundaryTargetPx - Math.max(4, Math.round(width * 0.04))
               );
               const searchHi = Math.min(
-                comp.maxX - 2,
+                workMaxX - 2,
                 boundaryTargetPx + Math.max(4, Math.round(width * 0.04))
               );
               for (let sx = searchLo; sx <= searchHi; sx += 1) {
-                const lx = sx - comp.minX;
-                const stepY = Math.abs(colTopY[lx] - colTopY[lx - 1]);
+                const lx = sx - workMinX;
+                const stepY = Math.abs(workColTopY[lx] - workColTopY[lx - 1]);
                 if (stepY > bestStepScore) {
                   bestStepScore = stepY;
                   bestSeamX = sx;
-                  bystanderTopY = rightSide ? colTopY[lx] : colTopY[lx - 1];
+                  bystanderTopY = rightSide ? workColTopY[lx] : workColTopY[lx - 1];
                 }
               }
 
@@ -751,8 +827,8 @@ function partitionForegroundInstances(params: {
 
               const hasClearStep = bestStepScore >= Math.max(3, Math.round(height * 0.05));
               const protrudeWidthPx = rightSide
-                ? comp.maxX - bestSeamX + 1
-                : bestSeamX - comp.minX;
+                ? workMaxX - bestSeamX + 1
+                : bestSeamX - workMinX;
 
               if (
                 hasClearStep ||
@@ -769,7 +845,7 @@ function partitionForegroundInstances(params: {
                   sideBystander &&
                     (rightSide ? sideBystander.vx < -0.005 : sideBystander.vx > 0.005)
                 );
-                const outerEdgeNow = rightSide ? (comp.maxX + 1) / width : comp.minX / width;
+                const outerEdgeNow = rightSide ? (workMaxX + 1) / width : workMinX / width;
                 const outerEdgePrev = sideBystander
                   ? rightSide
                     ? sideBystander.maxX
@@ -797,25 +873,27 @@ function partitionForegroundInstances(params: {
                     : Math.round(sideBystander.minY * height)
                   : hasClearStep
                     ? bystanderTopY
-                    : comp.minY;
+                    : workMinY;
                 const uncertainMinX = rightSide
-                  ? Math.max(comp.minX, comp.maxX - overlapWidthPx + 1)
-                  : comp.minX;
+                  ? Math.max(workMinX, workMaxX - overlapWidthPx + 1)
+                  : workMinX;
                 const uncertainMaxX = rightSide
-                  ? comp.maxX
-                  : Math.min(comp.maxX, comp.minX + overlapWidthPx - 1);
+                  ? workMaxX
+                  : Math.min(workMaxX, workMinX + overlapWidthPx - 1);
 
                 if (hasOverlapUncertainty) {
                   occludedFragmentLabels.add(fId);
                   occludedPrimaryLabels.add(pId);
                 }
 
-                for (const idx of comp.pixels) {
+                let sliverPxCount = 0;
+                for (const idx of workPixels) {
                   const x = idx % width;
                   const y = (idx - x) / width;
                   const isProtruding = rightSide ? x >= bestSeamX : x < bestSeamX;
                   if (isProtruding) {
                     labelMap[idx] = fId;
+                    sliverPxCount += 1;
                   } else if (
                     hasOverlapUncertainty &&
                     x >= uncertainMinX &&
@@ -826,6 +904,16 @@ function partitionForegroundInstances(params: {
                   } else {
                     labelMap[idx] = pId;
                   }
+                }
+                // v0.9.24 (M921-01): If an occluded protruding sliver is too tiny (< minCompPx) to survive
+                // instance aggregation, register `matchedIdx` in `deepOccludedBystanders` so visible 3rd person C
+                // can NEVER wipe B's occlusion memory!
+                if (hasOverlapUncertainty && matchedIdx !== undefined && sliverPxCount < minCompPx) {
+                  deepOccludedBystanders.push({
+                    bystanderIndex: matchedIdx,
+                    compMinNorm: workMinNorm,
+                    compMaxNorm: workMaxNorm,
+                  });
                 }
                 directPartitioned = true;
               }
@@ -841,12 +929,12 @@ function partitionForegroundInstances(params: {
                 minBystanderY = Math.min(minBystanderY, Math.round(recentBystanders[bi].minY * height));
                 deepOccludedBystanders.push({
                   bystanderIndex: bi,
-                  compMinNorm,
-                  compMaxNorm,
+                  compMinNorm: workMinNorm,
+                  compMaxNorm: workMaxNorm,
                 });
               }
-              const overlapTopY = Math.max(comp.minY, minBystanderY - 1);
-              for (const idx of comp.pixels) {
+              const overlapTopY = Math.max(workMinY, minBystanderY - 1);
+              for (const idx of workPixels) {
                 const y = (idx - (idx % width)) / width;
                 labelMap[idx] = y >= overlapTopY ? -1 : pId;
               }
