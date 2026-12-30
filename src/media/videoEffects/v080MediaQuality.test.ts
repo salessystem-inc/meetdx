@@ -3901,10 +3901,11 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       prod.dispose();
 
       // A05: Superseded async segmenter frame MUST NOT contaminate newer Apply target B!
-      let resolveHeld: ((m: Uint8ClampedArray) => void) | null = null;
+      const heldResolvers: Array<() => void> = [];
       let holdNext = false;
       let peopleAsync = [A];
       activeScene = buildScene(peopleAsync);
+      const highOpts = { ...opts, quality: "high_quality" as const };
       const asyncEng = new VideoEffectsEngine({
         isPreview: false,
         segmenterBackend: {
@@ -3921,7 +3922,9 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
               }
             }
             if (holdNext) {
-              return new Promise<Uint8ClampedArray>((res) => { resolveHeld = res; });
+              return new Promise<Uint8ClampedArray>((res) => {
+                heldResolvers.push(() => res(out));
+              });
             }
             return out;
           },
@@ -3929,7 +3932,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         },
         bgCache: fakeBgCache,
       });
-      await asyncEng.configure(rawStream, { ...opts, quality: "high" }, [], {
+      await asyncEng.configure(rawStream, highOpts, [], {
         requestId: 10,
         selectionIntent: { mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: fakeNowMs },
       });
@@ -3938,9 +3941,9 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       holdNext = true;
       const stalePromise = asyncEng.processSingleRgbaFrame(
         activeScene.rgba, w, h, undefined, undefined, undefined,
-        { requestId: 10, settingsKey: computeVisualSettingsRevisionKey({ ...opts, quality: "high" }), selectionRevision: 1, handoffNonce: 0, sourceTrackId: "cam-m910" }
+        { requestId: 10, settingsKey: computeVisualSettingsRevisionKey(highOpts), selectionRevision: 1, handoffNonce: 0, sourceTrackId: "cam-m910" }
       );
-      expect(resolveHeld).not.toBeNull();
+      expect(heldResolvers.length).toBe(1);
 
       peopleAsync = [A, B];
       activeScene = buildScene(peopleAsync);
@@ -3948,12 +3951,12 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       bTr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 2, rawPoint: { x: 0.85, y: 0.55 }, issuedAtMs: fakeNowMs });
       const bRes = bTr.processFrame({ semanticMask: activeScene.mask, maskWidth: w, maskHeight: h, rgba: activeScene.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: fakeNowMs });
       holdNext = false;
-      await asyncEng.configure(rawStream, { ...opts, quality: "high" }, [], {
+      await asyncEng.configure(rawStream, highOpts, [], {
         requestId: 11,
         selectionIntent: { mode: "handoff_target", cameraSourceEpoch: 1, selectionRevision: 2, handoffNonce: 1, rawPoint: null, anchorGeometry: bRes.anchorGeometry, colorHist: bRes.colorHist, issuedAtMs: fakeNowMs },
         awaitRenderedFrame: true,
       });
-      resolveHeld!(buildScene([A]).mask);
+      heldResolvers[0]();
       await stalePromise;
       expect(asyncEng.currentPrimarySubjectStatus).toBe("tracking");
       expect(asyncEng.hasCompletedFrameForRequest(11)).toBe(true);

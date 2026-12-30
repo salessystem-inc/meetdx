@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.12 (2026-12-30)
+- **`src/media/videoEffects/v080MediaQuality.test.ts` の `ProcessingQualityMode` リテラル型エラーを修正 (`TS2322`)**: v0.9.11 で追加した非同期競合テストの `quality: "high"` を正規の `"high_quality"` へ修正し、保留マスク解決も推論解像度と一致する `heldResolvers` 配列へ整理。
+
 ## v0.9.11 (2026-12-30)
 **v0.9.11 人物引き継ぎ・初回接触／同色重なり除外・25 秒超の再表示・背景 ON/OFF 保持・失敗ロールバック修正（M910-01〜M910-05・R910-01・R910-02 対応）**
 
