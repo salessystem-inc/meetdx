@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.13 (2026-12-30)
+- **Fix missing microtask flush in A05 async-race test (`src/media/videoEffects/v080MediaQuality.test.ts`)**: Flushed microtasks before asserting `heldResolvers.length === 1` because `BackgroundSegmenter.segmentFrame()` always awaits `ensureInitialized()`, made `holdNext` one-shot so background ticks cannot stall, and asserted subject A remains masked out after the stale request resolves.
+
 ## v0.9.12 (2026-12-30)
 - **Fix `ProcessingQualityMode` literal in `src/media/videoEffects/v080MediaQuality.test.ts` (`TS2322`)**: Replaced `quality: "high"` with valid `"high_quality"` in the v0.9.11 async race test and stored the exact inference-sized mask resolver in a typed array.
 

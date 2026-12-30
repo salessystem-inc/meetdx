@@ -3922,6 +3922,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
               }
             }
             if (holdNext) {
+              holdNext = false;
               return new Promise<Uint8ClampedArray>((res) => {
                 heldResolvers.push(() => res(out));
               });
@@ -3943,6 +3944,11 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         activeScene.rgba, w, h, undefined, undefined, undefined,
         { requestId: 10, settingsKey: computeVisualSettingsRevisionKey(highOpts), selectionRevision: 1, handoffNonce: 0, sourceTrackId: "cam-m910" }
       );
+      // BackgroundSegmenter.segmentFrame() awaits ensureInitialized() (returns Promise.resolve()),
+      // so yield microtasks before asserting backend.segment() was entered.
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
       expect(heldResolvers.length).toBe(1);
 
       peopleAsync = [A, B];
@@ -3962,6 +3968,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(asyncEng.hasCompletedFrameForRequest(11)).toBe(true);
       const outB = await asyncEng.processSingleRgbaFrame(activeScene.rgba, w, h);
       expect(Array.from(outB.slice(xy(0.85) * 4, xy(0.85) * 4 + 3))).toEqual(B.rgb);
+      expect(Array.from(outB.slice(xy(0.425) * 4, xy(0.425) * 4 + 3))).toEqual([20, 60, 220]);
       asyncEng.dispose();
     } finally {
       dateSpy.mockRestore();

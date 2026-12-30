@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.13 (2026-12-30)
+- **`src/media/videoEffects/v080MediaQuality.test.ts` の非同期競合テスト（A05）のマイクロタスク待機漏れを修正**: `BackgroundSegmenter.segmentFrame()` が内部で `await this.ensureInitialized(signal)` を実行して 1 マイクロタスク譲るため、`heldResolvers.length === 1` の確認前にマイクロタスクをフラッシュし、`holdNext` をワンショット化するとともに、旧要求完了後に人物 A が背景置換されたまま維持される検証を追加。
+
 ## v0.9.12 (2026-12-30)
 - **`src/media/videoEffects/v080MediaQuality.test.ts` の `ProcessingQualityMode` リテラル型エラーを修正 (`TS2322`)**: v0.9.11 で追加した非同期競合テストの `quality: "high"` を正規の `"high_quality"` へ修正し、保留マスク解決も推論解像度と一致する `heldResolvers` 配列へ整理。
 
