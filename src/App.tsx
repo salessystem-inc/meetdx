@@ -2303,19 +2303,26 @@ export const App: React.FC = () => {
       const requiresPrimaryMask = needsPrimaryMask(normalized);
       const requiresPrimarySel = needsPrimarySelection(normalized);
       const prodSubjectStatus = engine.currentPrimarySubjectStatus;
+      const prodObservedSubjects = engine.currentObservedSubjectCount ?? 0;
       const hadRenderedFrame = engine.currentFrameCounter > 0;
+      const explicitlySelectedByUser = Boolean(applySubject?.explicitlySelectedByUser);
       const hadExplicitSubjectTarget = Boolean(
         applySubject &&
-          (applySubject.selectionIntent.mode === "explicit_point" ||
+          (explicitlySelectedByUser ||
+            applySubject.selectionIntent.mode === "explicit_point" ||
             applySubject.selectionIntent.mode === "handoff_target" ||
             applySubject.selectionIntent.mode === "reselect")
       );
 
-      // Allow auto-mode Apply on an empty scene (`acquiring` with no resolved preview anchor yet),
-      // while strictly rejecting `lost` OR any resolved/explicit preview target that failed to bind to `tracking`!
-      const primarySubjectApplyFailed =
-        prodSubjectStatus === "lost" ||
-        (hadExplicitSubjectTarget && prodSubjectStatus !== "tracking");
+      // M092-01-A/D (v0.9.6):
+      // - Explicit user selection MUST confirm `tracking` on production.
+      // - Whenever production observes >=1 person in frame, `lost` or failed handoff MUST be rejected (T01 / T09).
+      // - In automatic mode (`!explicitlySelectedByUser`) on an empty/non-person scene (`prodObservedSubjects === 0`),
+      //   allow Apply to complete cleanly with privacy-safe 100% background output!
+      const primarySubjectApplyFailed = explicitlySelectedByUser
+        ? prodSubjectStatus !== "tracking"
+        : prodObservedSubjects > 0 &&
+          (prodSubjectStatus === "lost" || (hadExplicitSubjectTarget && prodSubjectStatus !== "tracking"));
       if (requiresPrimaryMask && hadRenderedFrame && primarySubjectApplyFailed) {
         setLastApplyOutcome({
           status: "rejected",
@@ -4754,7 +4761,7 @@ export const App: React.FC = () => {
           onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
           subjectCoordinator={subjectCoordinatorRef.current}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.5"}
+          appVersion={runtime?.version ?? "0.9.6"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6048,7 +6055,7 @@ export const App: React.FC = () => {
         onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
         subjectCoordinator={subjectCoordinatorRef.current}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.5"}
+        appVersion={runtime?.version ?? "0.9.6"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

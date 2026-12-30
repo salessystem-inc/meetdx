@@ -3708,4 +3708,53 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(snap.applyOutcome.status).toBe("rejected");
     expect(snap.applyOutcome.reason).toBe("production_subject_lost");
   });
+  it("v0.9.6 [M092-01 / Empty-Scene Auto & Slow-CPU Handoff]: fresh empty-scene auto handoff clears stale lost to acquiring, explicitlySelectedByUser distinguishes auto vs user-picked snapshots, and commitApplySnapshot does not falsely fail after slow configure", () => {
+    const w = 120;
+    const h = 80;
+    const emptyMask = new Uint8ClampedArray(w * h);
+    const emptyRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    const onePersonMask = new Uint8ClampedArray(w * h);
+    const onePersonRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    for (let y = 12; y < 78; y += 1) {
+      for (let x = 36; x < 66; x += 1) {
+        const i = y * w + x;
+        onePersonMask[i] = 255;
+        onePersonRgba[i * 4] = 30; onePersonRgba[i * 4 + 1] = 70; onePersonRgba[i * 4 + 2] = 210; onePersonRgba[i * 4 + 3] = 255;
+      }
+    }
+
+    // 1. Tracker had transient blob -> became lost -> fresh empty-scene auto handoff clears stale lost to acquiring
+    const tr = new PrimarySubjectTracker();
+    tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, handoffNonce: 1, issuedAtMs: 1_000 });
+    expect(tr.processFrame({ semanticMask: onePersonMask, maskWidth: w, maskHeight: h, rgba: onePersonRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 }).status).toBe("tracking");
+    expect(tr.processFrame({ semanticMask: emptyMask, maskWidth: w, maskHeight: h, rgba: emptyRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_200 }).status).toBe("lost");
+
+    tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, handoffNonce: 2, anchorGeometry: null, issuedAtMs: 2_000 });
+    const afterEmptyAuto = tr.processFrame({ semanticMask: emptyMask, maskWidth: w, maskHeight: h, rgba: emptyRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 2_050 });
+    expect(afterEmptyAuto.status).toBe("acquiring");
+    expect(afterEmptyAuto.observedSubjectCount).toBe(0);
+
+    // 2. Coordinator sets explicitlySelectedByUser=false in auto mode, true after explicit point pick
+    const coord = new PrimarySubjectCoordinator();
+    coord.syncCameraSource("cam-a");
+    coord.beginPreviewDraft();
+    coord.updateDraftObservedAnchor({ cx: 0.4, cy: 0.5, width: 0.2, height: 0.6, observedAtMs: 1_000, expiresAtMs: 26_000 });
+    const autoSnap = coord.createApplySnapshot();
+    expect(autoSnap.explicitlySelectedByUser).toBe(false);
+    expect(autoSnap.selectionIntent.mode).toBe("handoff_target");
+
+    // Even if wall clock passes expiresAtMs while slow CPU configure() runs, commitApplySnapshot still succeeds on matching epoch+revision!
+    const dateSpy = vi.spyOn(Date, "now").mockReturnValue(99_000);
+    try {
+      expect(coord.validateApplySnapshot(autoSnap).ok).toBe(false); // Pre-configure check still catches expired snapshot!
+      expect(coord.commitApplySnapshot(autoSnap)).toBe(true);       // Post-configure commit honors verified epoch+revision!
+    } finally {
+      dateSpy.mockRestore();
+    }
+
+    coord.beginPreviewDraft();
+    coord.selectDraftExplicitPoint({ x: 0.5, y: 0.5 });
+    const explicitSnap = coord.createApplySnapshot();
+    expect(explicitSnap.explicitlySelectedByUser).toBe(true);
+  });
 });

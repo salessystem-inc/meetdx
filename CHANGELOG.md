@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.6 (2026-12-30)
+- **無人／低速 CPU 環境での自動モード Apply 誤拒否を解消 (`PrimarySubjectTracker.ts`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**:
+  - `ApplySubjectSnapshot` に `explicitlySelectedByUser` を追加し、自動モードかつ本番フレームに人物が 0 人のシーン（無人室／CI のダミー映像等）では一時ノイズや前フレームの `lost` で Apply を誤拒否せず背景保護出力で正常完了するよう修正（明示選択時および本番フレームに人物が 1 人以上存在する際の `lost`／引渡し未解決拒否は維持）。
+  - `PrimarySubjectTracker.applySelectionIntent()` で無人自動 Apply（`mode: "auto"`・`anchorGeometry: null`）受信時に古い `lost` 状態を `acquiring` へリセット。
+  - CPU 環境の MediaPipe WASM 初期化中にアンカーが失効しないよう `DEFAULT_HANDOFF_ANCHOR_TTL_MS` を 25 秒へ引き上げ、本番 `configure()` 検証成功後の `commitApplySnapshot()` では `cameraSourceEpoch` と `baseCommittedRevision` の整合のみを検証するよう修正（Vitest 405 件 / +1 スイート）。
+
 ## v0.9.5 (2026-12-30)
 - **Playwright E2E 失敗 2 件の原因修正（fail-closed 保持・無人時の自動取得 Apply 許容・比較グリッド行高制約） (`src/App.tsx`, `src/styles.css`, `e2e/meeting.spec.ts`)**:
   - `App.tsx` に `pendingApplySettingsRef` を追加し、本番 `configure()` が `MODEL_LOAD_FAILED` 等で `failed_closed` になった際に `onFailure` が背景保護フレームを確実に送信し、未 commit 状態の React `useEffect` が `effectsFailure` バナーや保護ストリームを消去しないよう修正。

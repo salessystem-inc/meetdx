@@ -9,6 +9,8 @@ export interface ApplySubjectSnapshot {
   applyRequestId: number;
   cameraSourceEpoch: number;
   baseCommittedRevision: number;
+  /** True only when the user explicitly clicked/reselected a person (false for default auto mode) */
+  explicitlySelectedByUser: boolean;
   selectionIntent: PrimarySubjectSelectionIntent;
 }
 
@@ -179,10 +181,13 @@ export class PrimarySubjectCoordinator {
         issuedAtMs: now,
       };
     }
+    const explicitlySelectedByUser =
+      base.mode === "explicit_point" || base.mode === "reselect";
     return {
       applyRequestId,
       cameraSourceEpoch: this.cameraSourceEpoch,
       baseCommittedRevision: this.committed.selectionRevision,
+      explicitlySelectedByUser,
       selectionIntent: intent,
     };
   }
@@ -203,7 +208,11 @@ export class PrimarySubjectCoordinator {
   }
 
   public commitApplySnapshot(snapshot: ApplySubjectSnapshot): boolean {
-    if (!this.validateApplySnapshot(snapshot).ok) {
+    // Verify epoch & revision concurrency strictly; do NOT re-fail on anchor TTL after production already verified!
+    if (snapshot.cameraSourceEpoch !== this.cameraSourceEpoch) {
+      return false;
+    }
+    if (snapshot.baseCommittedRevision !== this.committed.selectionRevision) {
       return false;
     }
     this.committed = cloneIntent(snapshot.selectionIntent);

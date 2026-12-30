@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.6 (2026-12-30)
+- **Prevent false Apply rejections on empty/non-person scenes and slow CPU WASM init (`PrimarySubjectTracker.ts`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**: Added `explicitlySelectedByUser` to `ApplySubjectSnapshot` and `currentObservedSubjectCount` to `VideoEffectsEngine` so automatic-mode Apply succeeds cleanly when 0 people are in frame (while still rejecting explicit-selection misses or unresolved subjects when >=1 person is present); reset stale `lost` to `acquiring` on empty-scene auto handoffs; raised `DEFAULT_HANDOFF_ANCHOR_TTL_MS` to 25s; and checked epoch/revision concurrency in `commitApplySnapshot()` without re-failing on post-configure TTL expiry (405 Vitest tests, +1 suite).
+
 ## v0.9.5 (2026-12-30)
 - **Fix 2 Playwright E2E failures: preserve fail-closed banner/privacy stream on pre-commit Apply failure, allow empty-scene auto-acquiring Apply, and lock compare grid row height (`src/App.tsx`, `src/styles.css`, `e2e/meeting.spec.ts`)**: Tracked `pendingApplySettingsRef` during live Apply so `onFailure` pushes the privacy-safe frame and `useEffect` never clears `effectsFailure` while fail-closed; allowed auto-mode `acquiring` Apply when no person is in frame yet while still rejecting `lost` or unresolved explicit/handoff subjects; constrained `.effects-compare-grid` with `grid-template-rows: minmax(0, 1fr); overflow: hidden; box-sizing: border-box;`; and aligned `Fail-Closed Privacy E2E` with T06 modal retention.
 

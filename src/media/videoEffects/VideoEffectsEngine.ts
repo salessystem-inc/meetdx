@@ -751,6 +751,10 @@ export class VideoEffectsEngine {
     return this.lastPrimarySubjectStatus;
   }
 
+  public get currentObservedSubjectCount(): number | null {
+    return this.lastObservedSubjectCount;
+  }
+
   public get currentPrimarySubjectAnchor(): PrimarySubjectAnchorGeometry | null {
     return this.lastPrimarySubjectAnchor ? { ...this.lastPrimarySubjectAnchor } : null;
   }

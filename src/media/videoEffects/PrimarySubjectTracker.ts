@@ -109,7 +109,7 @@ const FG_BINARY_THRESHOLD = 110;
 const MIN_SUBJECT_AREA_RATIO = 0.008;
 const SHORT_OCCLUSION_RECOVERY_MS = 1_600;
 const LONG_ABSENCE_LOCKOUT_MS = 4_000;
-export const DEFAULT_HANDOFF_ANCHOR_TTL_MS = 10_000;
+export const DEFAULT_HANDOFF_ANCHOR_TTL_MS = 25_000;
 
 function computeHistogramSimilarity(a: Float32Array, b: Float32Array): number {
   let bc = 0;
@@ -892,6 +892,15 @@ export class PrimarySubjectTracker {
       this.pendingExplicitPoint = null;
       this.pendingAnchorGeometry = { ...intent.anchorGeometry };
       this.pendingAnchorColorHist = intent.colorHist ? new Float32Array(intent.colorHist) : null;
+    } else if (intent.mode === "auto" && handoffChanged && !intent.anchorGeometry && this.status === "lost") {
+      // Fresh auto-mode Apply when preview sees an empty scene: clear stale transient `lost` state to `acquiring`
+      this.tracked = null;
+      this.trackedFaceOnly = null;
+      this.reselectionRequired = false;
+      this.status = "acquiring";
+      this.pendingExplicitPoint = null;
+      this.pendingAnchorGeometry = null;
+      this.pendingAnchorColorHist = null;
     }
   }
 
