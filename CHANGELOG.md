@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.9 (2026-12-30)
+- **`src/rtc/iceConfig.test.ts` の経路テレメトリ追試テストのデータチャネル名不整合を修正**: `PeerLink` 実装の制御チャネル名（`"control"`）に合わせてモックの `createDataChannel` 判定を修正し、`role: "polite"` および `createOffer` / `setLocalDescription` スタブを追加。
+
 ## v0.9.8 (2026-12-30)
 - **`src/rtc/iceConfig.test.ts` の `PeerLinkCallbacks.onRecoveryStarted` 不足を修正 (`TS2741`)**: v0.9.7 で追加した経路テレメトリ追試テストの `callbacks` モックへ必須項目 `onRecoveryStarted: vi.fn()` を追加し、厳格型チェック（`tsc --noEmit`）へ整合。
 

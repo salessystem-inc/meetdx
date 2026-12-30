@@ -2657,12 +2657,12 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
 
       const link = new PeerLink({
         remotePeerId: "peer-route-retry",
-        role: "impolite",
+        role: "polite",
         iceServers: [{ urls: "turn:127.0.0.1:3478", username: "u", credential: "p" }],
         iceTransportPolicy: "relay",
         pcFactory: () => {
           const dc = {
-            label: "meetdx-control",
+            label: "control",
             readyState: "connecting",
             onopen: null as (() => void) | null,
             onclose: null as (() => void) | null,
@@ -2682,8 +2682,10 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
             oniceconnectionstatechange: null,
             onconnectionstatechange: null as (() => void) | null,
             ondatachannel: null,
+            createOffer: vi.fn(async () => ({ type: "offer", sdp: "v=0" })),
+            setLocalDescription: vi.fn(async () => {}),
             createDataChannel: vi.fn((label: string) => {
-              if (label === "meetdx-control") {
+              if (label === "control") {
                 createdDcs.push(dc);
                 return dc;
               }

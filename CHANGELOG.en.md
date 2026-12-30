@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.9 (2026-12-30)
+- **Fix DataChannel label mismatch in `src/rtc/iceConfig.test.ts` route-telemetry retry test**: Matched the mock `createDataChannel` check to `PeerLink`'s actual `"control"` channel label and used `role: "polite"` with `createOffer`/`setLocalDescription` stubs.
+
 ## v0.9.8 (2026-12-30)
 - **Fix missing `onRecoveryStarted` callback in `src/rtc/iceConfig.test.ts` (`TS2741`)**: Added required `onRecoveryStarted: vi.fn()` to the v0.9.7 route-telemetry retry test mock and replaced closure-mutated nullable locals with typed arrays.
 
