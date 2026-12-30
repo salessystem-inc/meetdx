@@ -4149,4 +4149,180 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(diagSnap.preview.subjectMode).toBe("all");
     expect(diagSnap.production.subjectMode).toBe("primary");
   });
+  it("v0.9.14 [M910-01 grace wait & noise speck guard]: waitForRequestConfirmation waits through transient empty frame 1 (acquiring) until frame 2 confirms tracking, and auto-acquisition ignores <2.5% faceless noise specks while explicit clicks still work", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const w = 160;
+    const h = 90;
+    const bgBlue = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      bgBlue[i * 4] = 20; bgBlue[i * 4 + 1] = 60; bgBlue[i * 4 + 2] = 220; bgBlue[i * 4 + 3] = 255;
+    }
+
+    // 1. Auto-acquisition ignores a tiny 1.4% faceless speck (e.g. synthetic camera green dot),
+    //    whereas an explicit user click on the same small region still locks on cleanly!
+    const speckMask = new Uint8ClampedArray(w * h);
+    const speckRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    // 16 x 12 = 192 / 14400 = 1.33% (< 2.5%, >= 0.8%)
+    for (let y = 38; y < 50; y += 1) {
+      for (let x = 72; x < 88; x += 1) {
+        const i = y * w + x;
+        speckMask[i] = 255;
+        speckRgba[i * 4] = 40; speckRgba[i * 4 + 1] = 210; speckRgba[i * 4 + 2] = 60; speckRgba[i * 4 + 3] = 255;
+      }
+    }
+    const autoTr = new PrimarySubjectTracker();
+    const autoRes = autoTr.processFrame({
+      semanticMask: speckMask, maskWidth: w, maskHeight: h,
+      rgba: speckRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000,
+    });
+    expect(autoRes.status).toBe("acquiring");
+    expect(autoRes.anchorGeometry).toBeNull();
+
+    const clickTr = new PrimarySubjectTracker();
+    clickTr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 2, rawPoint: { x: 0.5, y: 0.49 }, issuedAtMs: 1_000 });
+    const clickRes = clickTr.processFrame({
+      semanticMask: speckMask, maskWidth: w, maskHeight: h,
+      rgba: speckRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_050,
+    });
+    expect(clickRes.status).toBe("tracking");
+    expect(clickRes.anchorGeometry).not.toBeNull();
+
+    // 2. waitForRequestConfirmation waits while frame 1 is empty (`acquiring`) and resolves on frame 2 (`tracking`)!
+    const personMask = new Uint8ClampedArray(w * h);
+    const personRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    for (let y = 14; y < 86; y += 1) {
+      for (let x = 48; x < 88; x += 1) {
+        const i = y * w + x;
+        personMask[i] = 255;
+        personRgba[i * 4] = 30; personRgba[i * 4 + 1] = 70; personRgba[i * 4 + 2] = 210; personRgba[i * 4 + 3] = 255;
+      }
+    }
+
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+    const makeCanvasMock = () => ({
+      width: w, height: h,
+      getContext: () => ({
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+        getImageData: () => ({ data: new Uint8ClampedArray(personRgba) }),
+      }),
+      captureStream: () =>
+        new SimpleMS([{ kind: "video", id: "v0914-out", readyState: "live", enabled: true, stop: vi.fn(), requestFrame: vi.fn(), getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]),
+    });
+
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true, writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeCanvasMock()
+              : { muted: true, playsInline: true, autoplay: true, style: { cssText: "" }, isConnected: true, readyState: 4, videoWidth: w, videoHeight: h, setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn() },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      const fakeBgCache = {
+        loadRgba: async () => ({ rgba: new Uint8ClampedArray(bgBlue), width: w, height: h }),
+        clear: () => {},
+        size: 1,
+      } as unknown as import("./VirtualBackground").VirtualBackgroundCache;
+      const rawStream = new SimpleMS([{ kind: "video", id: "cam-v0914", readyState: "live", enabled: true, getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]) as unknown as MediaStream;
+      const opts = { ...createDefaultVideoEffectsSettings(), effect: "virtual_background" as const, backgroundId: "builtin_biz20_02_global_glass_office", recognizeOtherPeople: false };
+      const settingsKey = computeVisualSettingsRevisionKey(opts);
+
+      let segCalls = 0;
+      const prod = new VideoEffectsEngine({
+        isPreview: false,
+        segmenterBackend: {
+          name: "sync-miss-then-hit",
+          init: async () => {},
+          segment: (_r, sw, sh) => {
+            segCalls += 1;
+            const out = new Uint8ClampedArray(sw * sh);
+            if (segCalls === 1) return out;
+            for (let y = 0; y < sh; y += 1) {
+              const sy = Math.min(h - 1, Math.floor((y + 0.5) * (h / sh)));
+              for (let x = 0; x < sw; x += 1) {
+                const sx = Math.min(w - 1, Math.floor((x + 0.5) * (w / sw)));
+                out[y * sw + x] = personMask[sy * w + sx];
+              }
+            }
+            return out;
+          },
+          dispose: () => {},
+        },
+        bgCache: fakeBgCache,
+      });
+
+      const now = Date.now();
+      await prod.configure(rawStream, opts, [], {
+        requestId: 99,
+        selectionIntent: {
+          mode: "handoff_target",
+          cameraSourceEpoch: 1,
+          selectionRevision: 1,
+          handoffNonce: 99,
+          rawPoint: null,
+          anchorGeometry: { cx: 0.425, cy: 0.55, width: 0.25, height: 0.80, observedAtMs: now, expiresAtMs: now + 25_000 },
+          issuedAtMs: now,
+        },
+        awaitRenderedFrame: true,
+      });
+      // Frame 1 was empty -> engine is in `acquiring`, NOT permanently `lost`
+      expect(prod.currentPrimarySubjectStatus).toBe("acquiring");
+      // Wait for frame 2 scheduled by engine's render loop -> MUST resolve to `tracking` well within 2.6s!
+      const confirmed = await prod.waitForRequestConfirmation({
+        requestId: 99,
+        settingsKey,
+        requireTracking: true,
+        timeoutMs: 2_600,
+      });
+      expect(confirmed).not.toBeNull();
+      expect(confirmed?.requestId).toBe(99);
+      expect(confirmed?.subjectStatus).toBe("tracking");
+      prod.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
+
+  it("v0.9.14 [Modal applying reset]: VideoEffectsModal renders enabled Cancel/Close/Reset controls when opened with camera off (regression guard for applying state cleanup)", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        cameraOff: true,
+        rawCameraStream: null,
+        appliedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office" },
+        customBackgrounds: [],
+        customBackgroundsStatus: "ready",
+        t: (k) => String(k),
+        onClose: () => {},
+        onApply: async () => {},
+        onUploadBackground: async () => { throw new Error("unused"); },
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    expect(html).toContain('data-testid="effects-cancel-btn"');
+    expect(html).not.toMatch(/data-testid="effects-cancel-btn"[^>]*disabled/);
+    expect(html).not.toMatch(/data-testid="effects-close-btn"[^>]*disabled/);
+    expect(html).not.toMatch(/data-testid="effects-reset-btn"[^>]*disabled/);
+  });
 });

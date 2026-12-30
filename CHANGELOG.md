@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.14 (2026-12-30)
+- **Playwright E2E 失敗 3 件の根本修正（適用成功後の `applying` 残留・本番確認待機・自動取得の微小ノイズ除外） (`src/components/VideoEffectsModal.tsx`, `src/media/videoEffects/VideoEffectsEngine.ts`, `src/media/videoEffects/PrimarySubjectTracker.ts`, `src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
+  - `VideoEffectsModal.tsx` の `handleApplyClick()` 成功時に `modalSessionGenRef.current += 1` より前に `setApplying(false)` を実行し、`!open` のクリーンアップでも `setApplying(false)` を明示リセットすることで、2 回目以降の設定画面表示時に Cancel／Apply／X／Reset が無効のまま残留する不具合を解消。
+  - `VideoEffectsEngine.ts` に `waitForRequestConfirmation()` を追加し、`App.tsx` から呼び出すことで、新規 `<video>` の初回デコード待ち・fast-path 推論中・および `handoff_target` 初回一時空マスク（`acquiring` 猶予内）の後続フレーム復帰（M910-01）を確実に確認してから確定／拒否判定するよう改善。
+  - `PrimarySubjectTracker.ts` の自動初回取得に顔なし微小ノイズ閾値（`MIN_AUTO_ACQUIRE_AREA_RATIO = 0.025`）を設け、非人物合成映像の 1〜1.5% 程度の誤検出で意図せず `handoff_target` が発行されないよう安定化（明示クリック・顔付き対象は従来通り 0.8% まで許容、Vitest 412 件 / +2 テスト）。
+
 ## v0.9.13 (2026-12-30)
 - **`src/media/videoEffects/v080MediaQuality.test.ts` の非同期競合テスト（A05）のマイクロタスク待機漏れを修正**: `BackgroundSegmenter.segmentFrame()` が内部で `await this.ensureInitialized(signal)` を実行して 1 マイクロタスク譲るため、`heldResolvers.length === 1` の確認前にマイクロタスクをフラッシュし、`holdNext` をワンショット化するとともに、旧要求完了後に人物 A が背景置換されたまま維持される検証を追加。
 

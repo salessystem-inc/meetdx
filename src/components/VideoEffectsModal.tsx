@@ -171,7 +171,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.9.13",
+  appVersion = "0.9.14",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -300,6 +300,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setSelectedBgIds([]);
       setExplicitVideoReset(false);
       setExplicitAudioReset(false);
+      setApplying(false);
       setLocalError("");
       setPlaybackError("");
       setPreviewFaceStatus(null);
@@ -1328,6 +1329,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       }
       micTestCtrlRef.current?.discard();
       if (modalSessionGenRef.current === mySessionGen) {
+        setApplying(false);
         modalSessionGenRef.current += 1;
         onClose();
       }

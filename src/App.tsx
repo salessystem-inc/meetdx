@@ -2375,25 +2375,10 @@ export const App: React.FC = () => {
         throw new Error(engine.currentLastFailure?.message || t("effectsApplyProductionFailed"));
       }
 
-      // M910-01 (A01, A02, A04): Verify request-matched production frame & resolved target confirmation!
+      // M910-01 (A01, A02, A04) & v0.9.14: Verify request-matched production frame & resolved target confirmation!
       const requiresPrimaryMask = needsPrimaryMask(normalized);
       const requiresPrimarySel = needsPrimarySelection(normalized);
       const nextSettingsKey = computeVisualSettingsRevisionKey(normalized);
-      const completedMeta =
-        typeof engine.getCompletedFrameMeta === "function" ? engine.getCompletedFrameMeta() : null;
-      const hasMatchedRenderedFrame =
-        typeof engine.getCompletedFrameMeta === "function"
-          ? Boolean(
-              completedMeta &&
-                completedMeta.requestId === reqId &&
-                completedMeta.settingsKey === nextSettingsKey &&
-                completedMeta.frameId > 0
-            )
-          : engine.currentFrameCounter > 0;
-      const prodSubjectStatus = completedMeta ? completedMeta.subjectStatus : engine.currentPrimarySubjectStatus;
-      const prodObservedSubjects =
-        (completedMeta ? completedMeta.observedSubjectCount : engine.currentObservedSubjectCount) ?? 0;
-
       const hasResolvedTarget = Boolean(
         applySubject &&
           (applySubject.hasResolvedTarget ||
@@ -2402,6 +2387,68 @@ export const App: React.FC = () => {
             applySubject.selectionIntent.mode === "handoff_target" ||
             applySubject.selectionIntent.mode === "reselect")
       );
+
+      let completedMeta =
+        typeof engine.getCompletedFrameMeta === "function" ? engine.getCompletedFrameMeta() : null;
+      let hasMatchedRenderedFrame =
+        typeof engine.getCompletedFrameMeta === "function"
+          ? Boolean(
+              completedMeta &&
+                completedMeta.requestId === reqId &&
+                completedMeta.settingsKey === nextSettingsKey &&
+                completedMeta.frameId > 0
+            )
+          : engine.currentFrameCounter > 0;
+      let prodSubjectStatus = completedMeta ? completedMeta.subjectStatus : engine.currentPrimarySubjectStatus;
+
+      const needsConfirmationWait =
+        typeof engine.waitForRequestConfirmation === "function" &&
+        (!hasMatchedRenderedFrame ||
+          ((requiresPrimaryMask || requiresPrimarySel) &&
+            hasResolvedTarget &&
+            prodSubjectStatus === "acquiring"));
+
+      if (needsConfirmationWait) {
+        completedMeta = await engine.waitForRequestConfirmation({
+          requestId: reqId,
+          settingsKey: nextSettingsKey,
+          requireTracking: Boolean((requiresPrimaryMask || requiresPrimarySel) && hasResolvedTarget),
+          timeoutMs: 2_600,
+        });
+        if (effectsApplySeqRef.current !== mySeq) {
+          setLastApplyOutcome({
+            status: "cancelled",
+            reason: "superseded_during_configure",
+            applyRequestId: reqId,
+            cameraSourceEpoch: currentEpoch,
+            occurredAtMs: Date.now(),
+          });
+          throw new Error(t("effectsApplySubjectStale"));
+        }
+        if (engine.currentPhase === "failed_closed") {
+          if (wasActive) {
+            await restoreProductionOnFailure(engine);
+          }
+          setLastApplyOutcome({
+            status: "rejected",
+            reason: engine.currentLastFailure?.code ?? "production_stream_unavailable",
+            applyRequestId: reqId,
+            cameraSourceEpoch: currentEpoch,
+            occurredAtMs: Date.now(),
+          });
+          throw new Error(engine.currentLastFailure?.message || t("effectsApplyProductionFailed"));
+        }
+        hasMatchedRenderedFrame = Boolean(
+          completedMeta &&
+            completedMeta.requestId === reqId &&
+            completedMeta.settingsKey === nextSettingsKey &&
+            completedMeta.frameId > 0
+        );
+        prodSubjectStatus = completedMeta ? completedMeta.subjectStatus : engine.currentPrimarySubjectStatus;
+      }
+
+      const prodObservedSubjects =
+        (completedMeta ? completedMeta.observedSubjectCount : engine.currentObservedSubjectCount) ?? 0;
 
       if (requiresPrimaryMask) {
         const resolvedTargetUnconfirmed =
@@ -4856,7 +4903,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.13"}
+          appVersion={runtime?.version ?? "0.9.14"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6151,7 +6198,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.13"}
+        appVersion={runtime?.version ?? "0.9.14"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

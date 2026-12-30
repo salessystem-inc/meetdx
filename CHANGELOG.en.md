@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.14 (2026-12-30)
+- **Fix 3 Playwright E2E failures (`applying` stuck-true on modal reopen, production request confirmation wait, and auto-acquisition noise speck guard) (`VideoEffectsModal.tsx`, `VideoEffectsEngine.ts`, `PrimarySubjectTracker.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**: Reset `applying` to `false` before bumping `modalSessionGenRef` on Apply success and in `!open` cleanup so reopening the modal never leaves all controls permanently disabled; added `VideoEffectsEngine.waitForRequestConfirmation()` wired into `App.tsx` so newly attached `<video>` elements, in-flight fast-path configures, and transient empty-mask `acquiring` handoffs cleanly confirm within the 2.6s grace window; and gated faceless automatic first acquisition at `MIN_AUTO_ACQUIRE_AREA_RATIO = 0.025` while preserving explicit clicks down to 0.8% (412 Vitest tests, +2 suites).
+
 ## v0.9.13 (2026-12-30)
 - **Fix missing microtask flush in A05 async-race test (`src/media/videoEffects/v080MediaQuality.test.ts`)**: Flushed microtasks before asserting `heldResolvers.length === 1` because `BackgroundSegmenter.segmentFrame()` always awaits `ensureInitialized()`, made `holdNext` one-shot so background ticks cannot stall, and asserted subject A remains masked out after the stale request resolves.
 

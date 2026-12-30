@@ -141,6 +141,7 @@ const COLOR_BINS_PER_CH = 4;
 const COLOR_HIST_LEN = COLOR_BINS_PER_CH * COLOR_BINS_PER_CH * COLOR_BINS_PER_CH;
 const FG_BINARY_THRESHOLD = 110;
 const MIN_SUBJECT_AREA_RATIO = 0.008;
+const MIN_AUTO_ACQUIRE_AREA_RATIO = 0.025;
 const SHORT_OCCLUSION_RECOVERY_MS = 1_600;
 const LONG_ABSENCE_LOCKOUT_MS = 4_000;
 const HANDOFF_EMPTY_GRACE_MS = 2_500;
@@ -1377,6 +1378,11 @@ export class PrimarySubjectTracker {
     } else {
       let bestScore = Number.NEGATIVE_INFINITY;
       for (const inst of instances) {
+        // v0.9.14: Ignore tiny face-less noise specks (<2.5% frame area) during automatic first acquisition
+        // while keeping explicit user clicks & face-backed subjects responsive down to 0.8%.
+        if (inst.areaRatio < MIN_AUTO_ACQUIRE_AREA_RATIO && inst.matchedFaceIndices.length === 0) {
+          continue;
+        }
         const centerDist = Math.hypot(inst.cx - 0.5, inst.cy - 0.52);
         const faceBonus = inst.matchedFaceIndices.length > 0 ? 0.25 : 0;
         const score = Math.sqrt(inst.areaRatio) * 1.35 + (1 - centerDist) * 0.65 + faceBonus;
@@ -1387,6 +1393,8 @@ export class PrimarySubjectTracker {
       }
       if (chosen) {
         this.lockOn(chosen, faces, nowMs);
+      } else {
+        this.status = "acquiring";
       }
     }
 

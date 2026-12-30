@@ -424,6 +424,7 @@ export class VideoEffectsEngine {
   private lastPrimarySubjectAnchor: PrimarySubjectAnchorGeometry | null = null;
   private lastPrimarySubjectColorHist: Float32Array | null = null;
   private lastCompletedFrameMeta: CompletedFrameMeta | null = null;
+  private frameCompletedWaiters = new Set<() => void>();
   /** T24 (v0.8.24): Atomic completed raw+processed pair from the EXACT same input frame & settings revision */
   private completedComparePair: {
     rawRgba: Uint8ClampedArray;
@@ -789,6 +790,79 @@ export class VideoEffectsEngine {
     return this.lastCompletedFrameMeta ? { ...this.lastCompletedFrameMeta } : null;
   }
 
+  private notifyFrameCompletedWaiters(): void {
+    if (this.frameCompletedWaiters.size === 0) return;
+    for (const cb of Array.from(this.frameCompletedWaiters)) {
+      try {
+        cb();
+      } catch {
+        // ignore listener error
+      }
+    }
+  }
+
+  /**
+   * v0.9.14 (M910-01): Awaits a rendered frame matching `(requestId, settingsKey)` and, when
+   * `requireTracking` is true, waits through the short `acquiring` grace window for transient
+   * 1-frame empty masks to resolve to `tracking` (or definitively settle to `lost` / timeout).
+   */
+  public async waitForRequestConfirmation(options: {
+    requestId: number;
+    settingsKey: string;
+    requireTracking?: boolean;
+    timeoutMs?: number;
+  }): Promise<CompletedFrameMeta | null> {
+    const { requestId, settingsKey, requireTracking = false, timeoutMs = 2_600 } = options;
+    const isSettled = (): boolean => {
+      if (
+        this.disposed ||
+        this.phase === "failed_closed" ||
+        this.phase === "idle" ||
+        this.currentRequestId !== requestId ||
+        this.currentSettingsKey !== settingsKey
+      ) {
+        return true;
+      }
+      const meta = this.lastCompletedFrameMeta;
+      if (
+        meta &&
+        meta.requestId === requestId &&
+        meta.settingsKey === settingsKey &&
+        meta.frameId > 0
+      ) {
+        if (!requireTracking) return true;
+        return meta.subjectStatus !== "acquiring";
+      }
+      return false;
+    };
+
+    if (isSettled()) {
+      return this.getCompletedFrameMeta();
+    }
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this.frameCompletedWaiters.delete(onNotify);
+        resolve();
+      };
+      const onNotify = () => {
+        if (isSettled()) finish();
+      };
+      this.frameCompletedWaiters.add(onNotify);
+      timer = setTimeout(finish, Math.max(50, timeoutMs));
+    });
+
+    return this.getCompletedFrameMeta();
+  }
+
   public hasCompletedFrameForRequest(requestId: number): boolean {
     return (
       this.lastCompletedFrameMeta !== null &&
@@ -1090,6 +1164,7 @@ export class VideoEffectsEngine {
     this.currentRequestId = nextRequestId;
     this.currentSettingsKey = nextSettingsKey;
     this.lastCompletedFrameMeta = null;
+    this.notifyFrameCompletedWaiters();
     this.firstValidFrameDeadlineMs = 0;
     this.firstRenderedFrameAtMs = 0;
     this.lastRenderedFrameAtMs = 0;
@@ -1788,6 +1863,7 @@ export class VideoEffectsEngine {
     this.stopProcessingResources();
     this.lastFailure = null;
     this.setPhase("idle");
+    this.notifyFrameCompletedWaiters();
   }
 
   public dispose(): void {
@@ -1795,6 +1871,7 @@ export class VideoEffectsEngine {
     this.disposed = true;
     this.runEpoch += 1;
     this.stopProcessingResources();
+    this.notifyFrameCompletedWaiters();
     this.bgCache.clear();
     for (const proc of this.postProcessors) proc.dispose?.();
     this.postProcessors.length = 0;
@@ -2099,6 +2176,7 @@ export class VideoEffectsEngine {
         observedSubjectCount: this.lastObservedSubjectCount,
         renderedAtMs,
       };
+      this.notifyFrameCompletedWaiters();
       if (this.lastPrimarySubjectStatus === "tracking" && this.lastTargetAcceptedFrameId === null) {
         this.lastTargetAcceptedFrameId = this.frameCounter;
       }
@@ -2272,6 +2350,7 @@ export class VideoEffectsEngine {
     const info: VideoEffectsFailureInfo = { code, message, occurredAtMs: Date.now() };
     this.lastFailure = info;
     this.setPhase("failed_closed");
+    this.notifyFrameCompletedWaiters();
     this.callbacks.onFailure?.(info);
   }
 
