@@ -424,15 +424,16 @@ function partitionForegroundInstances(params: {
     const colCounts = new Int32Array(compW);
     const colTopY = new Int32Array(compW).fill(height);
     const colBotY = new Int32Array(compW).fill(-1);
-    const colSumR = new Float32Array(compW);
-    const colSumG = new Float32Array(compW);
-    const colSumB = new Float32Array(compW);
     const colBins = new Int32Array(compW * COLOR_HIST_LEN);
     const crownMaxY = comp.minY + Math.max(4, Math.round(compH * 0.24));
     const colCrownCount = new Int32Array(compW);
     const colCrownR = new Float32Array(compW);
     const colCrownG = new Float32Array(compW);
     const colCrownB = new Float32Array(compW);
+    const colPixels: Array<Array<[number, number, number, number]>> = Array.from(
+      { length: compW },
+      () => []
+    );
 
     for (const idx of comp.pixels) {
       const x = idx % width;
@@ -442,9 +443,7 @@ function partitionForegroundInstances(params: {
       if (y < colTopY[lx]) colTopY[lx] = y;
       if (y > colBotY[lx]) colBotY[lx] = y;
       const [r, g, b] = sampleRgbAt(x, y);
-      colSumR[lx] += r;
-      colSumG[lx] += g;
-      colSumB[lx] += b;
+      colPixels[lx].push([y, r, g, b]);
       if (y <= crownMaxY) {
         colCrownCount[lx] += 1;
         colCrownR[lx] += r;
@@ -807,9 +806,21 @@ function partitionForegroundInstances(params: {
           const rightH = suffixMaxY[splitLx] - suffixMinY[splitLx] + 1;
           if (Math.min(leftH, rightH) < compH * 0.62) continue;
 
+          // M915-03 Veto 3: Single central head + symmetric shoulders (protects cardigans / open jackets / single-person shoulders!)
+          const leftTopDrop = (prefixMinY[lx] - comp.minY) / Math.max(1, compH);
+          const rightTopDrop = (suffixMinY[splitLx] - comp.minY) / Math.max(1, compH);
+          const outerRightDrop = (colTopY[compW - 1] - comp.minY) / Math.max(1, compH);
+          const outerLeftDrop = (colTopY[0] - comp.minY) / Math.max(1, compH);
+          if (
+            (leftTopDrop >= 0.20 && outerRightDrop >= 0.20) ||
+            (rightTopDrop >= 0.20 && outerLeftDrop >= 0.20)
+          ) {
+            continue;
+          }
+
           const topStepPx = Math.abs(colTopY[splitLx] - colTopY[lx]);
 
-          // M915-03 Veto 3: Single-head crown continuity & smooth head-apex veto!
+          // M915-03 Veto 4: Single-head crown continuity & smooth head-apex veto!
           const bothInCrown =
             colTopY[lx] <= comp.minY + crownApexTolerance &&
             colTopY[splitLx] <= comp.minY + crownApexTolerance;
@@ -831,22 +842,38 @@ function partitionForegroundInstances(params: {
             }
           }
 
+          // M915-03: Compare adjacent-column RGB strictly in the SHARED vertical overlap band
+          // `y >= max(colTopY[lx], colTopY[splitLx])` so a single person's head rising above a
+          // same-colored shoulder NEVER creates a spurious local color jump!
+          const sharedTopY = Math.max(colTopY[lx], colTopY[splitLx]);
+          let lShR = 0, lShG = 0, lShB = 0, lShCnt = 0;
+          for (const [py, pr, pg, pb] of colPixels[lx]) {
+            if (py >= sharedTopY) {
+              lShR += pr; lShG += pg; lShB += pb; lShCnt += 1;
+            }
+          }
+          let rShR = 0, rShG = 0, rShB = 0, rShCnt = 0;
+          for (const [py, pr, pg, pb] of colPixels[splitLx]) {
+            if (py >= sharedTopY) {
+              rShR += pr; rShG += pg; rShB += pb; rShCnt += 1;
+            }
+          }
+          if (lShCnt === 0 || rShCnt === 0) continue;
+
           for (let b = 0; b < COLOR_HIST_LEN; b += 1) {
             leftNorm[b] = leftAcc[b] / leftCount;
             rightNorm[b] = (totalHist[b] - leftAcc[b]) / rightCount;
           }
           const histSim = computeHistogramSimilarity(leftNorm, rightNorm);
 
-          const cL = Math.max(1, colCounts[lx]);
-          const cR = Math.max(1, colCounts[splitLx]);
-          const dR = (colSumR[lx] / cL - colSumR[splitLx] / cR) / 255;
-          const dG = (colSumG[lx] / cL - colSumG[splitLx] / cR) / 255;
-          const dB = (colSumB[lx] / cL - colSumB[splitLx] / cR) / 255;
+          const dR = (lShR / lShCnt - rShR / rShCnt) / 255;
+          const dG = (lShG / lShCnt - rShG / rShCnt) / 255;
+          const dB = (lShB / lShCnt - rShB / rShCnt) / 255;
           const localJump = Math.sqrt(dR * dR + dG * dG + dB * dB);
 
           const topStepNorm = topStepPx / Math.max(1, height);
 
-          const score = (1 - histSim) * 1.6 + localJump * 1.2 + topStepNorm * 2.5;
+          const score = (1 - histSim) * 1.6 + localJump * 1.4 + topStepNorm * 2.0;
           if (score > bestSplitScore) {
             bestSplitScore = score;
             bestSplitLx = splitLx;
@@ -859,7 +886,8 @@ function partitionForegroundInstances(params: {
         const strongColorSeam = bestHistSim < 0.48 && bestLocalJump >= 0.22;
         const strongContourSeam =
           bestTopStep >= Math.max(3, Math.round(height * 0.06)) &&
-          (bestHistSim < 0.72 || bestLocalJump >= 0.14 || compNormW >= 0.30);
+          bestLocalJump >= 0.16 &&
+          (bestHistSim < 0.55 || compNormW >= 0.34);
 
         if (bestSplitLx > 0 && (strongColorSeam || strongContourSeam)) {
           const splitX = comp.minX + bestSplitLx;
@@ -1581,7 +1609,7 @@ export class PrimarySubjectTracker {
                   : inst.bbox.x - prev.minX
               )
             : Math.hypot(inst.cx - prev.cx, inst.cy - prev.cy);
-          const maxMatchDist = isOccludedSliver ? 0.35 : 0.22;
+          const maxMatchDist = isOccludedSliver ? 0.65 : 0.22;
           if (edgeDist < maxMatchDist && edgeDist < bestDist) {
             bestDist = edgeDist;
             matchIdx = bi;

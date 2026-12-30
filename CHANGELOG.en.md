@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.17 (2026-12-30)
+- **Fix 2 M915-01 / M915-03 Vitest edge cases (`src/media/videoEffects/PrimarySubjectTracker.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Widened same-side occluded-sliver bystander match distance from `0.35` to `0.65` so rapid jumps into overlap (`0.356` edge delta) preserve `fullWidth` across all 40 frames; and restricted vertical seam RGB jump to the shared vertical overlap band `y >= max(colTopY[lx], colTopY[splitLx])` plus a central-head symmetric-shoulder veto so two-tone shirts, colored sleeves, cardigans, and one-sided lighting are never split at the head-shoulder step.
+
 ## v0.9.16 (2026-12-30)
 **v0.9.16 Continuous Overlap Protection, Background Roundtrip Identity, Single-Subject Preservation, Reopen Ticket Lifecycle & Apply Edit Lock (M915-01..M915-05)** — Separated unoccluded bystander `fullWidth`/`fullHeight` from occluded slivers and preserved primary geometry during overlap (`M915-01`); added `lastActiveTrackingMode` so background ON->OFF (moved)->ON transfers from the latest face target instead of stale body coordinates (`M915-02`); added face-straddle, single-head crown continuity/apex, and arm/sleeve appendage vetoes to prevent splitting single subjects with two-tone clothing or colored sleeves (`M915-03`); issued fresh `issuedAtMs`/`handoffNonce`/`expiresAtMs` preview tickets only from fresh `tracking` observations and explicitly expired tickets when `lost`/stale (`M915-04`); and locked all editable modal controls inside `<fieldset disabled={applying}>` with `applyingRef`/`draftEditRevRef`/`updateDraftGuarded` guards across click, keyboard, drag-and-drop, and async upload paths while keeping preview and diagnostics accessible (`M915-05`) (417 Vitest tests, +5 suites; 568 representative-OS / 675 all-3-OS total).
 

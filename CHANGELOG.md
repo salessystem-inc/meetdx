@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.17 (2026-12-30)
+- **M915-01・M915-03 の Vitest 境界条件 2 件を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
+  - **M915-01**: 遮蔽細片（`isOccludedSliver`）と直前非主対象の同側照合距離 `maxMatchDist` を `0.35 -> 0.65` へ拡大し、離間状態から 1 フレームで大きく重なった際（例：`x1 = 0.94 -> 0.58`、移動量 `0.356`）にも確実に `fullWidth` を引き継いで 2 フレーム目以降の漏れを 0 画素に。
+  - **M915-03**: 1D 垂直シーム探索の隣接列 RGB 跳躍を共有垂直区間 `y >= max(colTopY[lx], colTopY[splitLx])` のみで算出するよう改め、さらに単一中央頭部＋左右対称肩の拒否条件を追加することで、頭と肩の輪郭段差による二色衣服・片袖・カーディガン・片側照明の誤分割を解消（`cardigan`・`side_light` を M915-03 回帰テストへ追加）。
+
 ## v0.9.16 (2026-12-30)
 **v0.9.16 連続遮蔽保護・背景往復追従・単独人物誤分割防止・設定再表示寿命整合・Apply 中編集ロック修正（M915-01〜M915-05 全 5 件対応）**
 

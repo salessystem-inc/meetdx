@@ -4452,7 +4452,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
   it("v0.9.16 [M915-03 / R09, R10, R11]: single person silhouette with two-tone shirt, colored sleeve, or face hint is NEVER split into 2 subjects (retains 100% of body/head/arms)", () => {
     const w = 160;
     const h = 90;
-    const buildSinglePerson = (pattern: "plain" | "half" | "one_sleeve") => {
+    const buildSinglePerson = (pattern: "plain" | "half" | "one_sleeve" | "cardigan" | "side_light") => {
       const mask = new Uint8ClampedArray(w * h);
       const rgba = new Uint8ClampedArray(w * h * 4);
       let truthCount = 0;
@@ -4473,7 +4473,11 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
               ? [40, 50, 60]
               : pattern === "one_sleeve" && nx < 0.43
                 ? [40, 50, 60]
-                : [200, 210, 220];
+                : pattern === "cardigan"
+                  ? (Math.abs(nx - 0.5) < 0.05 ? [230, 230, 230] : [30, 40, 65])
+                  : pattern === "side_light"
+                    ? (nx < 0.5 ? [230, 230, 230] : [110, 110, 110])
+                    : [200, 210, 220];
           rgba[i * 4] = on ? color[0] : 180;
           rgba[i * 4 + 1] = on ? color[1] : 180;
           rgba[i * 4 + 2] = on ? color[2] : 180;
@@ -4488,7 +4492,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     };
 
     const faceHint = [{ center: { x: 0.50, y: 0.23 }, bbox: { x: 0.45, y: 0.13, width: 0.10, height: 0.20 }, confidence: 0.95 }];
-    for (const variant of ["plain", "half", "one_sleeve", "half_face_hint"] as const) {
+    for (const variant of ["plain", "half", "one_sleeve", "cardigan", "side_light", "half_face_hint"] as const) {
       const sc = buildSinglePerson(variant === "half_face_hint" ? "half" : variant);
       const tr = new PrimarySubjectTracker();
       for (let f = 0; f < 3; f += 1) {
