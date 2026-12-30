@@ -169,6 +169,7 @@ import type { ApplyOutcomeDiagnostic } from "./media/videoEffects/diagnosticsFor
 import {
   PrimarySubjectCoordinator,
   type ApplySubjectSnapshot,
+  type LiveProductionSubjectObservation,
 } from "./media/videoEffects/primarySubjectCoordinator";
 import {
   isCameraRecordingEffectToggleBlocked,
@@ -637,6 +638,7 @@ export const App: React.FC = () => {
   }
   const [committedSubjectRevision, setCommittedSubjectRevision] = useState(0);
   const applyTransactionInFlightRef = useRef(false);
+  const applyOwnerTokenRef = useRef(0);
   const pendingApplySettingsRef = useRef<VideoEffectsSettings | null>(null);
   const lastDirectAppliedSigRef = useRef("");
   const [lastApplyOutcome, setLastApplyOutcome] = useState<ApplyOutcomeDiagnostic>({
@@ -1502,7 +1504,9 @@ export const App: React.FC = () => {
         setSharePickerOpen(false);
         setDevicesModalOpen(false);
         setNetworkModalOpen(false);
-        setEffectsModalOpen(false);
+        if (!applyTransactionInFlightRef.current) {
+          setEffectsModalOpen(false);
+        }
         setCameraMenuOpen(false);
         setRecModalOpen(false);
       }
@@ -1858,6 +1862,18 @@ export const App: React.FC = () => {
         isPreview: false,
         privacyPausedLabel: t("effectsFailClosedTitle"),
         callbacks: {
+          onFrameRendered: () => {
+            const eng = effectsEngineRef.current;
+            const coord = subjectCoordinatorRef.current;
+            if (!eng || !coord) return;
+            coord.syncProductionObservation({
+              cameraSourceEpoch: coord.currentCameraSourceEpoch,
+              status: eng.currentPrimarySubjectStatus,
+              anchorGeometry: eng.currentPrimarySubjectAnchor,
+              colorHist: eng.currentPrimarySubjectColorHist,
+              observedAtMs: Date.now(),
+            });
+          },
           onTelemetry: (tm) => setEffectsTelemetry(tm),
           onOptionalStageDegraded: (info) => {
             if (info.stage === "face_tracker") {
@@ -2066,6 +2082,19 @@ export const App: React.FC = () => {
     return t("effectsTooltipVirtualBg", { name: bgName });
   }, [videoEffectsSettings, customBackgrounds, t]);
 
+  const getLiveProductionSubjectObservation = useCallback((): LiveProductionSubjectObservation | null => {
+    const eng = effectsEngineRef.current;
+    const coord = subjectCoordinatorRef.current;
+    if (!eng || !coord || eng.currentPhase !== "active") return null;
+    return {
+      cameraSourceEpoch: coord.currentCameraSourceEpoch,
+      status: eng.currentPrimarySubjectStatus,
+      anchorGeometry: eng.currentPrimarySubjectAnchor,
+      colorHist: eng.currentPrimarySubjectColorHist,
+      observedAtMs: Date.now(),
+    };
+  }, []);
+
   const handleApplyVideoEffects = async (
     next: VideoEffectsSettings,
     applySubject?: ApplySubjectSnapshot | null
@@ -2215,6 +2244,17 @@ export const App: React.FC = () => {
 
     // Live active effect Apply transaction: configure & VERIFY production output BEFORE committing settings/coordinator!
     const mySeq = ++effectsApplySeqRef.current;
+    const myApplyToken = ++applyOwnerTokenRef.current;
+    const prevSettings = videoEffectsSettingsRef.current;
+    const prevCommittedIntent = subjectCoordinatorRef.current?.committedIntent ?? null;
+    const existingEngine = effectsEngineRef.current;
+    const prevEngineSubjectSnap =
+      wasActive &&
+      existingEngine &&
+      typeof existingEngine.capturePrimarySubjectSnapshot === "function"
+        ? existingEngine.capturePrimarySubjectSnapshot()
+        : null;
+
     applyTransactionInFlightRef.current = true;
     pendingApplySettingsRef.current = normalized;
     setLastApplyOutcome({
@@ -2224,6 +2264,40 @@ export const App: React.FC = () => {
       cameraSourceEpoch: currentEpoch,
       occurredAtMs: Date.now(),
     });
+
+    const restoreProductionOnFailure = async (eng: VideoEffectsEngine) => {
+      if (effectsApplySeqRef.current !== mySeq) return;
+      if (wasActive && raw) {
+        try {
+          if (
+            prevEngineSubjectSnap &&
+            typeof eng.restorePrimarySubjectSnapshot === "function"
+          ) {
+            eng.restorePrimarySubjectSnapshot(prevEngineSubjectSnap);
+          }
+          const restored = await eng.configure(raw, prevSettings, customBackgroundsRef.current, {
+            selectionIntent: prevCommittedIntent,
+            awaitRenderedFrame: false,
+          });
+          if (
+            prevEngineSubjectSnap &&
+            typeof eng.restorePrimarySubjectSnapshot === "function"
+          ) {
+            eng.restorePrimarySubjectSnapshot(prevEngineSubjectSnap);
+          }
+          if (restored) {
+            clientRef.current?.registerProcessedCameraStream(restored);
+            setProcessedCameraStream(restored);
+          }
+        } catch {
+          // Keep fail-closed privacy protection if rollback itself fails (never fall back to raw!)
+        }
+      } else if (eng.currentPhase !== "failed_closed") {
+        eng.stop();
+        setProcessedCameraStream(null);
+        clientRef.current?.setCameraEffectsRequired(false);
+      }
+    };
 
     try {
       clientRef.current?.setCameraEffectsRequired(true);
@@ -2287,8 +2361,10 @@ export const App: React.FC = () => {
         return;
       }
 
-      // M092-01-D (T05 / T06): Reject null stream or failed_closed production engine!
       if (!processed || engine.currentPhase === "failed_closed") {
+        if (wasActive) {
+          await restoreProductionOnFailure(engine);
+        }
         setLastApplyOutcome({
           status: "rejected",
           reason: engine.currentLastFailure?.code ?? "production_stream_unavailable",
@@ -2299,51 +2375,67 @@ export const App: React.FC = () => {
         throw new Error(engine.currentLastFailure?.message || t("effectsApplyProductionFailed"));
       }
 
-      // M092-01-A/D (T01 / T09 / T27 / T28): Verify primary subject resolved on production when required!
+      // M910-01 (A01, A02, A04): Verify request-matched production frame & resolved target confirmation!
       const requiresPrimaryMask = needsPrimaryMask(normalized);
       const requiresPrimarySel = needsPrimarySelection(normalized);
-      const prodSubjectStatus = engine.currentPrimarySubjectStatus;
-      const prodObservedSubjects = engine.currentObservedSubjectCount ?? 0;
-      const hadRenderedFrame = engine.currentFrameCounter > 0;
-      const explicitlySelectedByUser = Boolean(applySubject?.explicitlySelectedByUser);
-      const hadExplicitSubjectTarget = Boolean(
+      const nextSettingsKey = computeVisualSettingsRevisionKey(normalized);
+      const completedMeta =
+        typeof engine.getCompletedFrameMeta === "function" ? engine.getCompletedFrameMeta() : null;
+      const hasMatchedRenderedFrame =
+        typeof engine.getCompletedFrameMeta === "function"
+          ? Boolean(
+              completedMeta &&
+                completedMeta.requestId === reqId &&
+                completedMeta.settingsKey === nextSettingsKey &&
+                completedMeta.frameId > 0
+            )
+          : engine.currentFrameCounter > 0;
+      const prodSubjectStatus = completedMeta ? completedMeta.subjectStatus : engine.currentPrimarySubjectStatus;
+      const prodObservedSubjects =
+        (completedMeta ? completedMeta.observedSubjectCount : engine.currentObservedSubjectCount) ?? 0;
+
+      const hasResolvedTarget = Boolean(
         applySubject &&
-          (explicitlySelectedByUser ||
+          (applySubject.hasResolvedTarget ||
+            applySubject.explicitlySelectedByUser ||
             applySubject.selectionIntent.mode === "explicit_point" ||
             applySubject.selectionIntent.mode === "handoff_target" ||
             applySubject.selectionIntent.mode === "reselect")
       );
 
-      // M092-01-A/D (v0.9.6):
-      // - Explicit user selection MUST confirm `tracking` on production.
-      // - Whenever production observes >=1 person in frame, `lost` or failed handoff MUST be rejected (T01 / T09).
-      // - In automatic mode (`!explicitlySelectedByUser`) on an empty/non-person scene (`prodObservedSubjects === 0`),
-      //   allow Apply to complete cleanly with privacy-safe 100% background output!
-      const primarySubjectApplyFailed = explicitlySelectedByUser
-        ? prodSubjectStatus !== "tracking"
-        : prodObservedSubjects > 0 &&
-          (prodSubjectStatus === "lost" || (hadExplicitSubjectTarget && prodSubjectStatus !== "tracking"));
-      if (requiresPrimaryMask && hadRenderedFrame && primarySubjectApplyFailed) {
-        setLastApplyOutcome({
-          status: "rejected",
-          reason: `production_subject_${prodSubjectStatus}`,
-          applyRequestId: reqId,
-          cameraSourceEpoch: currentEpoch,
-          occurredAtMs: Date.now(),
-        });
-        throw new Error(t("effectsApplySubjectUnresolved"));
+      if (requiresPrimaryMask) {
+        const resolvedTargetUnconfirmed =
+          hasResolvedTarget && (!hasMatchedRenderedFrame || prodSubjectStatus !== "tracking");
+        const autoTargetFailedWithPersonPresent =
+          !hasResolvedTarget && prodObservedSubjects > 0 && prodSubjectStatus === "lost";
+        if (resolvedTargetUnconfirmed || autoTargetFailedWithPersonPresent) {
+          await restoreProductionOnFailure(engine);
+          const rejectReason = !hasMatchedRenderedFrame
+            ? "production_frame_unconfirmed"
+            : `production_subject_${prodSubjectStatus}`;
+          setLastApplyOutcome({
+            status: "rejected",
+            reason: rejectReason,
+            applyRequestId: reqId,
+            cameraSourceEpoch: currentEpoch,
+            occurredAtMs: Date.now(),
+          });
+          throw new Error(t("effectsApplySubjectUnresolved"));
+        }
       }
 
       if (
         requiresPrimarySel &&
         !requiresPrimaryMask &&
-        hadRenderedFrame &&
-        hadExplicitSubjectTarget &&
-        prodSubjectStatus === "lost"
+        hasResolvedTarget &&
+        (!hasMatchedRenderedFrame || prodSubjectStatus === "lost")
       ) {
+        await restoreProductionOnFailure(engine);
         setLastApplyOutcome({
           status: "rejected",
-          reason: "production_face_subject_unresolved",
+          reason: !hasMatchedRenderedFrame
+            ? "production_frame_unconfirmed"
+            : "production_face_subject_unresolved",
           applyRequestId: reqId,
           cameraSourceEpoch: currentEpoch,
           occurredAtMs: Date.now(),
@@ -2351,12 +2443,12 @@ export const App: React.FC = () => {
         throw new Error(t("effectsApplySubjectUnresolved"));
       }
 
-      // Re-validate & commit coordinator + settings ONLY after production verification passed!
       const committedOk = commitSettingsState(applySubject ?? null);
       if (!committedOk) {
+        await restoreProductionOnFailure(engine);
         setLastApplyOutcome({
-          status: "rejected",
-          reason: "camera_or_revision_changed_during_apply",
+          status: "cancelled",
+          reason: "camera_or_draft_cancelled_during_apply",
           applyRequestId: reqId,
           cameraSourceEpoch: subjectCoordinatorRef.current?.currentCameraSourceEpoch ?? currentEpoch,
           occurredAtMs: Date.now(),
@@ -2365,7 +2457,7 @@ export const App: React.FC = () => {
       }
 
       const finalCommitted = subjectCoordinatorRef.current?.committedIntent ?? null;
-      lastDirectAppliedSigRef.current = `${computeVisualSettingsRevisionKey(normalized)}#${camTrackKey}#${finalCommitted?.selectionRevision ?? 0}#${finalCommitted?.handoffNonce ?? 0}`;
+      lastDirectAppliedSigRef.current = `${nextSettingsKey}#${camTrackKey}#${finalCommitted?.selectionRevision ?? 0}#${finalCommitted?.handoffNonce ?? 0}`;
 
       clientRef.current?.registerProcessedCameraStream(processed);
       setProcessedCameraStream(processed);
@@ -2391,7 +2483,7 @@ export const App: React.FC = () => {
             ? "applied_no_face"
             : "applied",
         reason:
-          requiresPrimaryMask && prodSubjectStatus === "acquiring"
+          requiresPrimaryMask && !hasResolvedTarget && prodSubjectStatus === "acquiring"
             ? "auto_acquiring_subject"
             : null,
         applyRequestId: reqId,
@@ -2399,8 +2491,10 @@ export const App: React.FC = () => {
         occurredAtMs: Date.now(),
       });
     } finally {
-      pendingApplySettingsRef.current = null;
-      applyTransactionInFlightRef.current = false;
+      if (applyOwnerTokenRef.current === myApplyToken) {
+        pendingApplySettingsRef.current = null;
+        applyTransactionInFlightRef.current = false;
+      }
     }
   };
 
@@ -4760,8 +4854,9 @@ export const App: React.FC = () => {
           customBackgroundsError={customBackgroundsError}
           onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
           subjectCoordinator={subjectCoordinatorRef.current}
+          getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.10"}
+          appVersion={runtime?.version ?? "0.9.11"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6054,8 +6149,9 @@ export const App: React.FC = () => {
         customBackgroundsError={customBackgroundsError}
         onRetryLoadBackgrounds={handleRetryLoadCustomBackgrounds}
         subjectCoordinator={subjectCoordinatorRef.current}
+        getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.10"}
+        appVersion={runtime?.version ?? "0.9.11"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

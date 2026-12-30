@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.11 (2026-12-30)
+**v0.9.11 Primary Subject Handoff, Touching/Overlap Isolation, Post-25s Modal Reopen, Body<->Face Continuity & Apply Rollback Fixes (M910-01..M910-05, R910-01, R910-02)** — Separated `hasResolvedTarget` from `explicitlySelectedByUser`, added a 2.5s transient empty-mask grace window for handoff anchors, enforced request-matched `CompletedFrameMeta` + pre-tracker `isSuperseded()` async isolation (`M910-01`); added optimal 1D vertical seam splitting for first-frame/narrow touching pairs, tight same-color boundary cutting, and `recentBystanders`-backed fail-closed overlap exclusion (`M910-02`); separated persistent session state from one-shot Apply TTL and synced live production observations into `beginPreviewDraft()` (`M910-03`); added bidirectional body<->face-only identity transfer (`M910-04`); implemented atomic production rollback on rejected Apply, `draftEpoch` invalidation on `cancelPreviewDraft()`, unified `applying` close lock across Cancel/X/Backdrop/Escape, and owner-guarded `finally` (`M910-05`); required >0 traffic bytes for unselected `succeeded` ICE route fallback (`R910-01`) and decoupled `production.subjectMode` from modal draft edits (`R910-02`) (410 Vitest tests, 561 representative-OS / 668 all-3-OS total).
+
 ## v0.9.10 (2026-12-30)
 - **Eliminate compare-preview first-frame layout shift (CLS) and cross-frame E2E rect measurement flake (`src/styles.css`, `e2e/meeting.spec.ts`)**: Positioned `.effects-compare-pane > .effects-preview-canvas` and `.effects-preview-video` with `position: absolute; inset: 0;` so intrinsic canvas resizing (`300×150 -> 640×360`) never shifts compare panes or stage height, unified responsive compare flex sizing (`flex-direction: column` + `flex: 1 1 0`), and updated the 3-viewport compare layout E2E check to measure all 7 bounding rects atomically in one `evaluate()` frame after reflow.
 

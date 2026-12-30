@@ -4,6 +4,25 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.11 (2026-12-30)
+**v0.9.11 人物引き継ぎ・初回接触／同色重なり除外・25 秒超の再表示・背景 ON/OFF 保持・失敗ロールバック修正（M910-01〜M910-05・R910-01・R910-02 対応）**
+
+### P1 修正（M910-01・M910-02）
+- **M910-01 解決済み対象の初回未検出保護＆要求一致フレーム検証 (`PrimarySubjectTracker.ts`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`)**:
+  - `ApplySubjectSnapshot` で `hasResolvedTarget`（自動・明示を問わずプレビュー解決済み対象あり）と `explicitlySelectedByUser` を分離。
+  - `PrimarySubjectTracker` に `pendingAnchorGeometry` 向けの一時空マスク猶予（`HANDOFF_EMPTY_GRACE_MS = 2,500ms`）を追加し、本番初回フレームだけ空マスクでも即 `reselectionRequired` に固定せず `acquiring` を維持して次フレームで復帰可能に。
+  - `VideoEffectsEngine` に `CompletedFrameMeta`（`requestId`・`settingsKey`・`selectionRevision`・`handoffNonce`・`sourceTrackId`）および非同期推論後・Tracker 更新前の `isSuperseded()` 遮断を追加し、`App.tsx` で要求一致フレーム成立と `tracking` を厳格確認。
+- **M910-02 初回接触・狭小接触・同色接触／同色重なりの他人除外 (`PrimarySubjectTracker.ts`)**:
+  - 任意の幅・非対称ペアに対応する 1D 最適垂直シーム探索（累積色ヒストグラム分離＋隣接列 RGB 跳躍＋上端輪郭段差）を実装し、`first_touching`・`first_touching_explicit`・`small_touching` を分離。
+  - 追跡中主対象の厳密境界シーム検出（`same_color`）と、直近の非主対象記憶（`recentBystanders`）に基づく同色重なり不確実帯のフェイルクローズド除外（`same_color_overlap`）を追加。
+
+### P2・P3 修正（M910-03〜M910-05・R910-01・R910-02）
+- **M910-03 一回限り Apply 期限と継続セッション状態の分離 (`primarySubjectCoordinator.ts`, `App.tsx`, `VideoEffectsModal.tsx`)**: `commitApplySnapshot()` 時にセッション保持状態から一回限り `expiresAtMs` を分離し、`onFrameRendered` で `syncProductionObservation()` を連携。25 秒以上経過後に設定を開き直しても本番の最新追跡対象から新しいプレビュー移譲を生成。
+- **M910-04 背景 ON⇔OFF 間の身体／顔専用トラッカー双方向引き継ぎ (`PrimarySubjectTracker.ts`)**: 身体追跡中の `lastPrimaryFaceCenter`／`bbox` と `trackedFaceOnly` を双方向連携し、背景を「なし」へ切り替えても明示選択した人物 A を維持（不明時は別人 B へ乗換えず補正見送り）。
+- **M910-05 適用失敗時の本番ロールバック＆閉じる操作統一 (`App.tsx`, `VideoEffectsModal.tsx`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`)**: 適用拒否時に共有本番 Engine を `capturePrimarySubjectSnapshot`／`restorePrimarySubjectSnapshot` で適用前設定・対象へ原子的に復元。`cancelPreviewDraft()` で `draftEpoch` を進めて進行中スナップショットを即無効化し、Cancel・X・背景クリック・Escape の全経路を `applying` 中に統一抑止、`applyOwnerTokenRef` と `modalSessionGenRef` で遅延 `finally`／二重 `onClose` を遮断。
+- **R910-01・R910-02 (P3)**: `iceConfig.ts` で通信量 0 バイトの未選択 `succeeded` 候補を確定経路にしないよう修正し、`diagnosticsFormatter.ts` で `production.subjectMode` を編集中設定から分離。
+- **回帰テスト追加（代表 1 OS 計 561 件 / 3 OS 延べ 668 件）**: Vitest 410 件（+4 スイート）。
+
 ## v0.9.10 (2026-12-30)
 - **比較プレビュー初回描画時のレイアウトシフト（CLS）と E2E 矩形測定レースを解消 (`src/styles.css`, `e2e/meeting.spec.ts`)**:
   - `.effects-compare-pane > .effects-preview-canvas` / `.effects-preview-video` を `position: absolute; inset: 0;` へ配置し、初回フレーム描画で Canvas の固有解像度が `300×150` から `640×360` へ変化しても比較ペイン・ステージ高さが一切揺れない構造へ改善。あわせて狭小画面 `@media` 内の `.effects-preview-stage.is-compare` を `flex-direction: column`、`.effects-compare-grid` を `flex: 1 1 0` へ統一。

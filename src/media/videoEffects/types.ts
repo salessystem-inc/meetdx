@@ -183,6 +183,12 @@ export interface VideoEffectsTelemetry {
   cameraSourceEpoch?: number;
   targetAcceptedFrameId?: number | null;
   reselectionRequired?: boolean;
+  /** R910-02 (v0.9.11): Actual pipeline recognizeOtherPeople setting (decoupled from modal draft edits) */
+  recognizeOtherPeople?: boolean;
+  /** R910-02 (v0.9.11): Actual pipeline visual settings revision key */
+  settingsKey?: string;
+  /** M910-01 (v0.9.11): Whether the pipeline currently holds a resolved target (distinct from click origin) */
+  hasResolvedTarget?: boolean;
   backend: "canvas2d" | "webgl2" | "software";
   stageTimings?: StageTimingBreakdown;
 }

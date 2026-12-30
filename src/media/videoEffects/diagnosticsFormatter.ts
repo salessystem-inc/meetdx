@@ -81,7 +81,7 @@ function summarizeBackgroundSelection(
 function buildEnginePipelineSection(
   tm: VideoEffectsTelemetry | null,
   renderedFrame: RenderedFrameInfo | null,
-  subjectMode: "primary" | "all",
+  fallbackSubjectMode: "primary" | "all" | null,
   fallbackEpoch: number | null
 ): Record<string, unknown> {
   if (!tm && !renderedFrame) {
@@ -124,7 +124,11 @@ function buildEnginePipelineSection(
     cameraSourceEpoch: tm?.cameraSourceEpoch ?? fallbackEpoch,
     selectionRevision: renderedFrame?.selectionRevision ?? tm?.selectionRevision ?? null,
     handoffNonce: tm?.handoffNonce ?? null,
-    subjectMode,
+    subjectMode:
+      tm?.recognizeOtherPeople !== undefined
+        ? (tm.recognizeOtherPeople ? "all" : "primary")
+        : fallbackSubjectMode,
+    hasResolvedTarget: tm?.hasResolvedTarget ?? null,
     subjectStatus: renderedFrame?.primarySubjectStatus ?? tm?.primarySubjectStatus ?? null,
     observedSubjectCount: tm?.observedSubjectCount !== undefined ? tm.observedSubjectCount : null,
     retainedSubjectCount: tm?.retainedSubjectCount !== undefined ? tm.retainedSubjectCount : null,
@@ -218,9 +222,9 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
       autoFramingMaxZoom: norm.autoFraming.maxZoom,
       rememberSettings: norm.rememberSettings,
     },
-    // Section 8 (v0.9.3): Always include BOTH preview & production pipelines simultaneously as separate objects!
+    // Section 8 & R910-02 (v0.9.11): Include BOTH preview & production pipelines simultaneously with independent subjectMode!
     preview: buildEnginePipelineSection(input.previewTelemetry, input.renderedFrame, subjectMode, fallbackEpoch),
-    production: buildEnginePipelineSection(input.appliedTelemetry, null, subjectMode, fallbackEpoch),
+    production: buildEnginePipelineSection(input.appliedTelemetry, null, null, fallbackEpoch),
     applyOutcome: input.applyOutcome
       ? {
           status: input.applyOutcome.status,

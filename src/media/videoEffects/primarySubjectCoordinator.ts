@@ -4,21 +4,54 @@ import {
   type PrimarySubjectAnchorGeometry,
   type PrimarySubjectSelectionIntent,
 } from "./PrimarySubjectTracker";
+import type { SubjectTrackingStatus } from "./types";
 
 export interface ApplySubjectSnapshot {
   applyRequestId: number;
   cameraSourceEpoch: number;
   baseCommittedRevision: number;
-  /** True only when the user explicitly clicked/reselected a person (false for default auto mode) */
+  /** Monotonic draft lifecycle epoch — incremented on cancelPreviewDraft() to invalidate discarded applies */
+  draftEpoch: number;
+  /** True only when the user explicitly clicked/reselected a person */
   explicitlySelectedByUser: boolean;
+  /** M910-01: True whenever preview already resolved a concrete target (auto OR explicit) or explicit pick is pending */
+  hasResolvedTarget: boolean;
   selectionIntent: PrimarySubjectSelectionIntent;
 }
 
-function cloneIntent(src: PrimarySubjectSelectionIntent): PrimarySubjectSelectionIntent {
+export interface LiveProductionSubjectObservation {
+  cameraSourceEpoch: number;
+  status: SubjectTrackingStatus;
+  anchorGeometry: PrimarySubjectAnchorGeometry | null;
+  colorHist?: Float32Array | null;
+  observedAtMs?: number;
+}
+
+function cloneAnchor(
+  anchor: PrimarySubjectAnchorGeometry | null | undefined,
+  stripOneShotExpiry = false
+): PrimarySubjectAnchorGeometry | null {
+  if (!anchor) return null;
+  if (stripOneShotExpiry) {
+    return {
+      cx: anchor.cx,
+      cy: anchor.cy,
+      width: anchor.width,
+      height: anchor.height,
+      observedAtMs: anchor.observedAtMs,
+    };
+  }
+  return { ...anchor };
+}
+
+function cloneIntent(
+  src: PrimarySubjectSelectionIntent,
+  stripOneShotExpiry = false
+): PrimarySubjectSelectionIntent {
   return {
     ...src,
     rawPoint: src.rawPoint ? { ...src.rawPoint } : null,
-    anchorGeometry: src.anchorGeometry ? { ...src.anchorGeometry } : null,
+    anchorGeometry: cloneAnchor(src.anchorGeometry, stripOneShotExpiry),
     colorHist: src.colorHist ? new Float32Array(src.colorHist) : null,
   };
 }
@@ -28,8 +61,13 @@ export class PrimarySubjectCoordinator {
   private sourceIdentityKey = "";
   private nextSelectionRevision = 1;
   private nextApplyRequestId = 1;
+  private draftEpoch = 1;
+  private minValidDraftEpoch = 1;
+  private committedExplicitOrigin = false;
+  private committedProductionStatus: SubjectTrackingStatus = "acquiring";
   private committed: PrimarySubjectSelectionIntent;
   private draft: PrimarySubjectSelectionIntent | null = null;
+  private draftExplicitOrigin = false;
 
   constructor() {
     this.committed = {
@@ -48,12 +86,13 @@ export class PrimarySubjectCoordinator {
     return this.cameraSourceEpoch;
   }
 
+  /** Persistent session selection intent (never carries an expired one-shot Apply TTL). */
   public get committedIntent(): PrimarySubjectSelectionIntent {
-    return cloneIntent(this.committed);
+    return cloneIntent(this.committed, true);
   }
 
   public get draftIntent(): PrimarySubjectSelectionIntent {
-    return cloneIntent(this.draft ?? this.committed);
+    return cloneIntent(this.draft ?? this.committed, false);
   }
 
   public get hasExplicitDraftChange(): boolean {
@@ -67,7 +106,11 @@ export class PrimarySubjectCoordinator {
     }
     this.sourceIdentityKey = identityKey;
     this.cameraSourceEpoch += 1;
+    this.draftEpoch += 1;
+    this.minValidDraftEpoch = this.draftEpoch;
     const rev = this.nextSelectionRevision++;
+    this.committedExplicitOrigin = false;
+    this.committedProductionStatus = "acquiring";
     this.committed = {
       mode: "auto",
       cameraSourceEpoch: this.cameraSourceEpoch,
@@ -79,11 +122,57 @@ export class PrimarySubjectCoordinator {
       issuedAtMs: Date.now(),
     };
     this.draft = null;
+    this.draftExplicitOrigin = false;
     return this.cameraSourceEpoch;
   }
 
-  public beginPreviewDraft(): PrimarySubjectSelectionIntent {
-    this.draft = this.committedIntent;
+  /**
+   * M910-03: Syncs live production tracking observations into persistent session memory
+   * WITHOUT incrementing `selectionRevision` (zero dirty churn!).
+   */
+  public syncProductionObservation(obs: LiveProductionSubjectObservation): void {
+    if (obs.cameraSourceEpoch !== this.cameraSourceEpoch) {
+      return;
+    }
+    this.committedProductionStatus = obs.status;
+    if (obs.status === "tracking" && obs.anchorGeometry) {
+      const obsMs = obs.observedAtMs ?? obs.anchorGeometry.observedAtMs ?? Date.now();
+      this.committed.anchorGeometry = {
+        cx: obs.anchorGeometry.cx,
+        cy: obs.anchorGeometry.cy,
+        width: obs.anchorGeometry.width,
+        height: obs.anchorGeometry.height,
+        observedAtMs: obsMs,
+      };
+      if (obs.colorHist) {
+        this.committed.colorHist = new Float32Array(obs.colorHist);
+      }
+    }
+  }
+
+  /**
+   * M910-03: Starts a new preview draft from the persistent committed session state
+   * (optionally refreshed with the live production engine's latest observation).
+   */
+  public beginPreviewDraft(liveObs?: LiveProductionSubjectObservation | null): PrimarySubjectSelectionIntent {
+    if (liveObs) {
+      this.syncProductionObservation(liveObs);
+    }
+    this.draftEpoch += 1;
+    const base = cloneIntent(this.committed, true);
+    const now = Date.now();
+    if (base.anchorGeometry && this.committedProductionStatus !== "lost") {
+      base.anchorGeometry = {
+        cx: base.anchorGeometry.cx,
+        cy: base.anchorGeometry.cy,
+        width: base.anchorGeometry.width,
+        height: base.anchorGeometry.height,
+        observedAtMs: base.anchorGeometry.observedAtMs ?? now,
+        expiresAtMs: now + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
+      };
+    }
+    this.draft = base;
+    this.draftExplicitOrigin = this.committedExplicitOrigin;
     return this.draftIntent;
   }
 
@@ -101,6 +190,7 @@ export class PrimarySubjectCoordinator {
       issuedAtMs: Date.now(),
     };
     this.draft = next;
+    this.draftExplicitOrigin = true;
     return this.draftIntent;
   }
 
@@ -115,24 +205,25 @@ export class PrimarySubjectCoordinator {
       issuedAtMs: Date.now(),
     };
     this.draft = next;
+    this.draftExplicitOrigin = false;
     return this.draftIntent;
   }
 
-  /**
-   * Updates the draft's latest observed preview target anchor & ephemeral color signature
-   * WITHOUT incrementing `selectionRevision` (prevents dirty churn & preserves 10s display deadline).
-   */
   public updateDraftObservedAnchor(
     anchor: PrimarySubjectAnchorGeometry | null,
     colorHist?: Float32Array | null
   ): void {
     if (!this.draft) {
-      this.draft = this.committedIntent;
+      this.draft = cloneIntent(this.committed, true);
+      this.draftExplicitOrigin = this.committedExplicitOrigin;
     }
     if (anchor) {
       const obsMs = anchor.observedAtMs ?? Date.now();
       this.draft.anchorGeometry = {
-        ...anchor,
+        cx: anchor.cx,
+        cy: anchor.cy,
+        width: anchor.width,
+        height: anchor.height,
         observedAtMs: obsMs,
         expiresAtMs: anchor.expiresAtMs ?? obsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
       };
@@ -143,22 +234,26 @@ export class PrimarySubjectCoordinator {
     }
   }
 
+  /**
+   * M910-05: Discards the active draft AND invalidates any previously created in-flight Apply snapshots!
+   */
   public cancelPreviewDraft(): void {
     this.draft = null;
+    this.draftExplicitOrigin = false;
+    this.draftEpoch += 1;
+    this.minValidDraftEpoch = this.draftEpoch;
   }
 
-  /**
-   * Builds an immutable Apply transaction snapshot.
-   * - Stamps a unique `handoffNonce = applyRequestId` so production ALWAYS re-binds even if
-   *   `selectionRevision` is unchanged (M092-01-A).
-   * - If preview has already resolved and tracked a live `anchorGeometry`, clears stale `rawPoint`
-   *   and emits `mode: "handoff_target"` so production binds to the CURRENTLY tracked person rather
-   *   than replaying an old click coordinate (M092-01-C)!
-   */
   public createApplySnapshot(): ApplySubjectSnapshot {
     const applyRequestId = this.nextApplyRequestId++;
     const base = this.draftIntent;
     const now = Date.now();
+    const explicitlySelectedByUser =
+      this.draftExplicitOrigin || base.mode === "explicit_point" || base.mode === "reselect";
+    const hasResolvedTarget = Boolean(
+      base.anchorGeometry || base.mode === "explicit_point" || base.mode === "reselect"
+    );
+
     let intent: PrimarySubjectSelectionIntent;
     if (base.anchorGeometry) {
       const obsMs = base.anchorGeometry.observedAtMs ?? now;
@@ -168,7 +263,10 @@ export class PrimarySubjectCoordinator {
         handoffNonce: applyRequestId,
         rawPoint: null,
         anchorGeometry: {
-          ...base.anchorGeometry,
+          cx: base.anchorGeometry.cx,
+          cy: base.anchorGeometry.cy,
+          width: base.anchorGeometry.width,
+          height: base.anchorGeometry.height,
           observedAtMs: obsMs,
           expiresAtMs: base.anchorGeometry.expiresAtMs ?? obsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
         },
@@ -181,21 +279,23 @@ export class PrimarySubjectCoordinator {
         issuedAtMs: now,
       };
     }
-    const explicitlySelectedByUser =
-      base.mode === "explicit_point" || base.mode === "reselect";
     return {
       applyRequestId,
       cameraSourceEpoch: this.cameraSourceEpoch,
       baseCommittedRevision: this.committed.selectionRevision,
+      draftEpoch: this.draftEpoch,
       explicitlySelectedByUser,
+      hasResolvedTarget,
       selectionIntent: intent,
     };
   }
 
-  /** Read-only staleness check used BEFORE starting production configure (M092-01-D). */
   public validateApplySnapshot(snapshot: ApplySubjectSnapshot): { ok: boolean; reason?: string } {
     if (snapshot.cameraSourceEpoch !== this.cameraSourceEpoch) {
       return { ok: false, reason: "camera_source_epoch_changed" };
+    }
+    if (snapshot.draftEpoch < this.minValidDraftEpoch) {
+      return { ok: false, reason: "draft_cancelled" };
     }
     if (snapshot.baseCommittedRevision !== this.committed.selectionRevision) {
       return { ok: false, reason: "committed_revision_superseded" };
@@ -208,15 +308,24 @@ export class PrimarySubjectCoordinator {
   }
 
   public commitApplySnapshot(snapshot: ApplySubjectSnapshot): boolean {
-    // Verify epoch & revision concurrency strictly; do NOT re-fail on anchor TTL after production already verified!
     if (snapshot.cameraSourceEpoch !== this.cameraSourceEpoch) {
+      return false;
+    }
+    if (snapshot.draftEpoch < this.minValidDraftEpoch) {
       return false;
     }
     if (snapshot.baseCommittedRevision !== this.committed.selectionRevision) {
       return false;
     }
-    this.committed = cloneIntent(snapshot.selectionIntent);
+    const persisted = cloneIntent(snapshot.selectionIntent, true);
+    if (persisted.mode === "handoff_target") {
+      persisted.mode = snapshot.explicitlySelectedByUser ? "explicit_point" : "auto";
+    }
+    this.committed = persisted;
+    this.committedExplicitOrigin = snapshot.explicitlySelectedByUser;
+    this.committedProductionStatus = persisted.anchorGeometry ? "tracking" : "acquiring";
     this.draft = null;
+    this.draftExplicitOrigin = false;
     return true;
   }
 }

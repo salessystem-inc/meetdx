@@ -76,13 +76,16 @@ export async function inspectCandidateRoute(
         ) {
           selectedPair = rec;
         } else if (rec.state === "succeeded") {
-          const prevBytes =
-            Number(fallbackSucceededPair?.bytesReceived ?? 0) +
-            Number(fallbackSucceededPair?.bytesSent ?? 0);
+          // R910-01 (v0.9.11): Never confirm an unselected, un-nominated zero-byte connectivity check as the active route!
           const curBytes =
             Number(rec.bytesReceived ?? 0) + Number(rec.bytesSent ?? 0);
-          if (!fallbackSucceededPair || curBytes > prevBytes) {
-            fallbackSucceededPair = rec;
+          if (curBytes > 0) {
+            const prevBytes =
+              Number(fallbackSucceededPair?.bytesReceived ?? 0) +
+              Number(fallbackSucceededPair?.bytesSent ?? 0);
+            if (!fallbackSucceededPair || curBytes > prevBytes) {
+              fallbackSucceededPair = rec;
+            }
           }
         }
       }

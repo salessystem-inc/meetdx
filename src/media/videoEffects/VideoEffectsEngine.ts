@@ -12,6 +12,7 @@ import {
   type NormalizedPoint,
   type PrimarySubjectAnchorGeometry,
   type PrimarySubjectSelectionIntent,
+  type PrimarySubjectTrackerSnapshot,
 } from "./PrimarySubjectTracker";
 import { LowLightEnhancer } from "./LowLightEnhancer";
 import {
@@ -304,6 +305,18 @@ export function isCameraRecordingEffectToggleBlocked(params: {
   return needsVideoProcessing(params.currentSettings) !== needsVideoProcessing(params.nextSettings);
 }
 
+export interface CompletedFrameMeta {
+  requestId: number;
+  settingsKey: string;
+  selectionRevision: number;
+  handoffNonce: number;
+  sourceTrackId: string;
+  frameId: number;
+  subjectStatus: SubjectTrackingStatus;
+  observedSubjectCount: number | null;
+  renderedAtMs: number;
+}
+
 export interface VideoEffectsEngineCallbacks {
   onPhaseChange?: (phase: VideoEffectsEnginePhase) => void;
   onFailure?: (failure: VideoEffectsFailureInfo) => void;
@@ -410,6 +423,7 @@ export class VideoEffectsEngine {
   private lastTargetAcceptedFrameId: number | null = null;
   private lastPrimarySubjectAnchor: PrimarySubjectAnchorGeometry | null = null;
   private lastPrimarySubjectColorHist: Float32Array | null = null;
+  private lastCompletedFrameMeta: CompletedFrameMeta | null = null;
   /** T24 (v0.8.24): Atomic completed raw+processed pair from the EXACT same input frame & settings revision */
   private completedComparePair: {
     rawRgba: Uint8ClampedArray;
@@ -771,6 +785,82 @@ export class VideoEffectsEngine {
     return this.frameCounter;
   }
 
+  public getCompletedFrameMeta(): CompletedFrameMeta | null {
+    return this.lastCompletedFrameMeta ? { ...this.lastCompletedFrameMeta } : null;
+  }
+
+  public hasCompletedFrameForRequest(requestId: number): boolean {
+    return (
+      this.lastCompletedFrameMeta !== null &&
+      this.lastCompletedFrameMeta.requestId === requestId &&
+      this.lastCompletedFrameMeta.settingsKey === this.currentSettingsKey &&
+      this.lastCompletedFrameMeta.selectionRevision === this.currentSelectionRevision &&
+      this.lastCompletedFrameMeta.handoffNonce === this.currentHandoffNonce &&
+      this.lastCompletedFrameMeta.sourceTrackId === this.lastSourceTrackId
+    );
+  }
+
+  public capturePrimarySubjectSnapshot(): {
+    tracker: PrimarySubjectTrackerSnapshot;
+    intent: PrimarySubjectSelectionIntent | null;
+    selectionRevision: number;
+    handoffNonce: number;
+    status: SubjectTrackingStatus;
+    observedCount: number | null;
+    retainedCount: number | null;
+    anchor: PrimarySubjectAnchorGeometry | null;
+    colorHist: Float32Array | null;
+  } {
+    return {
+      tracker: this.primarySubjectTracker.captureStateSnapshot(),
+      intent: this.subjectSelectionIntent
+        ? {
+            ...this.subjectSelectionIntent,
+            rawPoint: this.subjectSelectionIntent.rawPoint
+              ? { ...this.subjectSelectionIntent.rawPoint }
+              : null,
+            anchorGeometry: this.subjectSelectionIntent.anchorGeometry
+              ? { ...this.subjectSelectionIntent.anchorGeometry }
+              : null,
+            colorHist: this.subjectSelectionIntent.colorHist
+              ? new Float32Array(this.subjectSelectionIntent.colorHist)
+              : null,
+          }
+        : null,
+      selectionRevision: this.currentSelectionRevision,
+      handoffNonce: this.currentHandoffNonce,
+      status: this.lastPrimarySubjectStatus,
+      observedCount: this.lastObservedSubjectCount,
+      retainedCount: this.lastRetainedSubjectCount,
+      anchor: this.lastPrimarySubjectAnchor ? { ...this.lastPrimarySubjectAnchor } : null,
+      colorHist: this.lastPrimarySubjectColorHist
+        ? new Float32Array(this.lastPrimarySubjectColorHist)
+        : null,
+    };
+  }
+
+  public restorePrimarySubjectSnapshot(
+    snap: ReturnType<VideoEffectsEngine["capturePrimarySubjectSnapshot"]>
+  ): void {
+    this.primarySubjectTracker.restoreStateSnapshot(snap.tracker);
+    this.subjectSelectionIntent = snap.intent
+      ? {
+          ...snap.intent,
+          rawPoint: snap.intent.rawPoint ? { ...snap.intent.rawPoint } : null,
+          anchorGeometry: snap.intent.anchorGeometry ? { ...snap.intent.anchorGeometry } : null,
+          colorHist: snap.intent.colorHist ? new Float32Array(snap.intent.colorHist) : null,
+        }
+      : null;
+    this.currentSelectionRevision = snap.selectionRevision;
+    this.currentHandoffNonce = snap.handoffNonce;
+    this.lastPrimarySubjectStatus = snap.status;
+    this.lastObservedSubjectCount = snap.observedCount;
+    this.lastRetainedSubjectCount = snap.retainedCount;
+    this.lastPrimarySubjectAnchor = snap.anchor ? { ...snap.anchor } : null;
+    this.lastPrimarySubjectColorHist = snap.colorHist ? new Float32Array(snap.colorHist) : null;
+    this.cachedAiMask = null;
+  }
+
   public mapPreviewClickToRaw(params: {
     clickNormX: number;
     clickNormY: number;
@@ -815,9 +905,11 @@ export class VideoEffectsEngine {
         this.cachedAiMask = null;
         this.completedComparePair = null;
         this.lastPaintedComparePair = null;
+        this.lastPrimarySubjectStatus = this.primarySubjectTracker.currentStatus;
         this.lastPrimarySubjectAnchor = null;
         this.lastPrimarySubjectColorHist = null;
         this.lastTargetAcceptedFrameId = null;
+        this.lastCompletedFrameMeta = null;
       }
     }
   }
@@ -906,6 +998,9 @@ export class VideoEffectsEngine {
         areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
         (!needsFaceTracker(normalizedNext) || Boolean(this.faceTracker?.isInitialized))
       ) {
+        if (this.currentRequestId !== nextRequestId) {
+          this.lastCompletedFrameMeta = null;
+        }
         this.currentRequestId = nextRequestId;
         this.currentSettingsKey = nextSettingsKey;
         this.syncAudioTracksFrom(rawStream);
@@ -938,6 +1033,7 @@ export class VideoEffectsEngine {
           this.settings.recognizeOtherPeople !== normalizedNext.recognizeOtherPeople;
         this.currentRequestId = nextRequestId;
         this.currentSettingsKey = nextSettingsKey;
+        this.lastCompletedFrameMeta = null;
         this.settings = normalizedNext;
         this.perf.setQualityMode(normalizedNext.quality);
         if (subjectModeChanged || selectionChanged) {
@@ -993,6 +1089,7 @@ export class VideoEffectsEngine {
     const myEpoch = ++this.runEpoch;
     this.currentRequestId = nextRequestId;
     this.currentSettingsKey = nextSettingsKey;
+    this.lastCompletedFrameMeta = null;
     this.firstValidFrameDeadlineMs = 0;
     this.firstRenderedFrameAtMs = 0;
     this.lastRenderedFrameAtMs = 0;
@@ -1280,11 +1377,27 @@ export class VideoEffectsEngine {
     height: number,
     overrideBackgroundRgba?: Uint8ClampedArray | null,
     expectedEpoch?: number,
-    overrideSettings?: VideoEffectsSettings
+    overrideSettings?: VideoEffectsSettings,
+    expectedRequest?: {
+      requestId: number;
+      settingsKey: string;
+      selectionRevision: number;
+      handoffNonce: number;
+      sourceTrackId: string;
+    }
   ): Promise<Uint8ClampedArray> {
     if (this.disposed) throw new Error("VideoEffectsEngine is disposed.");
     const activeEpoch = expectedEpoch ?? this.runEpoch;
     const snapSettings = overrideSettings ?? this.settings;
+    const isSuperseded = (): boolean =>
+      this.disposed ||
+      this.runEpoch !== activeEpoch ||
+      (expectedRequest !== undefined &&
+        (this.currentRequestId !== expectedRequest.requestId ||
+          this.currentSettingsKey !== expectedRequest.settingsKey ||
+          this.currentSelectionRevision !== expectedRequest.selectionRevision ||
+          this.currentHandoffNonce !== expectedRequest.handoffNonce ||
+          this.lastSourceTrackId !== expectedRequest.sourceTrackId));
     const snapBgRgba = overrideBackgroundRgba ?? this.activeBgRgba?.rgba ?? null;
     if (!isEffectActive(snapSettings)) return rgba;
 
@@ -1357,7 +1470,7 @@ export class VideoEffectsEngine {
           }),
           FRAME_TIMEOUT_MS
         );
-        if (this.disposed || this.runEpoch !== activeEpoch) {
+        if (isSuperseded()) {
           return rgba;
         }
         this.cachedAiMask = mask;
@@ -1440,6 +1553,10 @@ export class VideoEffectsEngine {
     const wantsPrimarySelection = needsPrimarySelection(snapSettings);
 
     let effectiveFaces: TrackedFaceRegion[];
+
+    if (isSuperseded()) {
+      return rgba;
+    }
 
     if (wantsPrimaryMask && aiMask && aiMaskW > 0 && aiMaskH > 0) {
       try {
@@ -1907,6 +2024,7 @@ export class VideoEffectsEngine {
     const capturedSettings = this.settings;
     const capturedSourceTrackId = this.lastSourceTrackId;
     const capturedSelectionRevision = this.currentSelectionRevision;
+    const capturedHandoffNonce = this.currentHandoffNonce;
     try {
       const w = outCanvas.width;
       const h = outCanvas.height;
@@ -1921,9 +2039,16 @@ export class VideoEffectsEngine {
         h,
         undefined,
         epoch,
-        capturedSettings
+        capturedSettings,
+        {
+          requestId: capturedRequestId,
+          settingsKey: capturedSettingsKey,
+          selectionRevision: capturedSelectionRevision,
+          handoffNonce: capturedHandoffNonce,
+          sourceTrackId: capturedSourceTrackId,
+        }
       );
-      // T24 & M823-02 (v0.8.24): Reject stale output if superseded by newer epoch, requestId, settingsKey, or camera track!
+      // T24, M823-02 & M910-01: Reject stale output if superseded by newer epoch, requestId, settingsKey, selection, handoff, or camera track!
       if (
         this.disposed ||
         this.runEpoch !== epoch ||
@@ -1931,7 +2056,8 @@ export class VideoEffectsEngine {
         this.currentRequestId !== capturedRequestId ||
         this.currentSettingsKey !== capturedSettingsKey ||
         this.lastSourceTrackId !== capturedSourceTrackId ||
-        this.currentSelectionRevision !== capturedSelectionRevision
+        this.currentSelectionRevision !== capturedSelectionRevision ||
+        this.currentHandoffNonce !== capturedHandoffNonce
       ) {
         if (!this.disposed && this.runEpoch === epoch && this.phase === "active") {
           this.scheduleNextFrame(epoch, 0);
@@ -1962,6 +2088,17 @@ export class VideoEffectsEngine {
         this.firstRenderedFrameAtMs = renderedAtMs;
       }
       this.lastRenderedFrameAtMs = renderedAtMs;
+      this.lastCompletedFrameMeta = {
+        requestId: capturedRequestId,
+        settingsKey: capturedSettingsKey,
+        selectionRevision: capturedSelectionRevision,
+        handoffNonce: capturedHandoffNonce,
+        sourceTrackId: capturedSourceTrackId,
+        frameId: this.frameCounter,
+        subjectStatus: this.lastPrimarySubjectStatus,
+        observedSubjectCount: this.lastObservedSubjectCount,
+        renderedAtMs,
+      };
       if (this.lastPrimarySubjectStatus === "tracking" && this.lastTargetAcceptedFrameId === null) {
         this.lastTargetAcceptedFrameId = this.frameCounter;
       }
@@ -2060,6 +2197,11 @@ export class VideoEffectsEngine {
           cameraSourceEpoch: this.subjectSelectionIntent?.cameraSourceEpoch ?? undefined,
           targetAcceptedFrameId: this.lastTargetAcceptedFrameId,
           reselectionRequired: this.primarySubjectTracker.isReselectionRequired,
+          recognizeOtherPeople: this.settings.recognizeOtherPeople,
+          settingsKey: this.currentSettingsKey,
+          hasResolvedTarget: Boolean(
+            this.lastPrimarySubjectAnchor || this.subjectSelectionIntent?.anchorGeometry
+          ),
           backend: "canvas2d",
           stageTimings: m.stageTimings,
         });
@@ -2177,6 +2319,7 @@ export class VideoEffectsEngine {
     this.lastTargetAcceptedFrameId = null;
     this.lastPrimarySubjectAnchor = null;
     this.lastPrimarySubjectColorHist = null;
+    this.lastCompletedFrameMeta = null;
     this.lowLightEnhancer.reset();
     this.autoFramer.reset();
     this.activeCrop = { ...FULL_FRAME_CROP };

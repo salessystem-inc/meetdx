@@ -57,6 +57,7 @@ import {
 } from "../media/videoEffects/previewDisplayAttempt";
 import type {
   ApplySubjectSnapshot,
+  LiveProductionSubjectObservation,
   PrimarySubjectCoordinator,
 } from "../media/videoEffects/primarySubjectCoordinator";
 import type { PrimarySubjectSelectionIntent } from "../media/videoEffects/PrimarySubjectTracker";
@@ -97,6 +98,7 @@ export interface VideoEffectsModalProps {
   customBackgroundsStatus?: CustomBackgroundsLoadStatus;
   customBackgroundsError?: string;
   subjectCoordinator?: PrimarySubjectCoordinator | null;
+  getLiveProductionSubject?: () => LiveProductionSubjectObservation | null;
   applyOutcome?: ApplyOutcomeDiagnostic | null;
   appVersion?: string;
   runtimeOs?: string;
@@ -167,8 +169,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   customBackgroundsStatus = "ready",
   customBackgroundsError = "",
   subjectCoordinator = null,
+  getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.9.10",
+  appVersion = "0.9.11",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -253,6 +256,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const micTestCtrlRef = useRef<PreCallMicTestController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
+  const modalSessionGenRef = useRef(0);
   const previewSeqRef = useRef(0);
   const failedRequestSeqRef = useRef<number | null>(null);
   const activePreviewKeyRef = useRef("");
@@ -321,11 +325,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setBgCategoryFilter("all");
       setBgSubcategoryFilter("all");
       setActiveRequestSeq(0);
+      modalSessionGenRef.current += 1;
       setPreviewRenderStatus("no_camera");
       return;
     }
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
+      modalSessionGenRef.current += 1;
       const initialNormalized = normalizeVideoEffectsSettings(appliedSettings);
       if (initialNormalized.backgroundId) {
         lastKnownVirtualBgIdRef.current = initialNormalized.backgroundId;
@@ -362,7 +368,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setBgCategoryFilter("all");
       setBgSubcategoryFilter("all");
       if (subjectCoordinator) {
-        const started = subjectCoordinator.beginPreviewDraft();
+        const started = subjectCoordinator.beginPreviewDraft(getLiveProductionSubject?.() ?? null);
         setDraftSelectionIntent(started);
         setInitialCommittedSelRev(subjectCoordinator.committedIntent.selectionRevision);
       } else {
@@ -371,7 +377,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       }
       setActiveRequestSeq(0);
     }
-  }, [open, initialTab, appliedSettings, effectiveAppliedAudio, subjectCoordinator]);
+  }, [open, initialTab, appliedSettings, effectiveAppliedAudio, subjectCoordinator, getLiveProductionSubject]);
 
   // Discard any pre-call mic loopback when entering a call
   useEffect(() => {
@@ -976,7 +982,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   if (!open) return null;
 
   const requestClose = () => {
+    if (applying) return;
     if (hasUnsavedChanges && !window.confirm(t("effectsUnsavedConfirm"))) return;
+    modalSessionGenRef.current += 1;
     subjectCoordinator?.cancelPreviewDraft();
     micTestCtrlRef.current?.discard();
     onClose();
@@ -1297,6 +1305,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     if (videoApplyBlockedByPreview || customBgSelectionInvalid) {
       return;
     }
+    const mySessionGen = modalSessionGenRef.current;
     setLocalError("");
     setApplying(true);
     try {
@@ -1309,18 +1318,27 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         }
         const applySnapshot = subjectCoordinator ? subjectCoordinator.createApplySnapshot() : null;
         await onApply(normalizedDraft, applySnapshot);
+        if (modalSessionGenRef.current !== mySessionGen) return;
         setExplicitVideoReset(false);
       }
       if (onApplyAudio && hasUnsavedAudio) {
         await onApplyAudio(draftAudio);
+        if (modalSessionGenRef.current !== mySessionGen) return;
         setExplicitAudioReset(false);
       }
       micTestCtrlRef.current?.discard();
-      onClose();
+      if (modalSessionGenRef.current === mySessionGen) {
+        modalSessionGenRef.current += 1;
+        onClose();
+      }
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      if (modalSessionGenRef.current === mySessionGen) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setApplying(false);
+      if (modalSessionGenRef.current === mySessionGen) {
+        setApplying(false);
+      }
     }
   };
 
@@ -1480,7 +1498,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               {t("effectsTabAudio")}
             </button>
           </div>
-          <button type="button" className="icon-btn" data-testid="effects-close-btn" aria-label={t("close")} onClick={requestClose}>
+          <button type="button" className="icon-btn" data-testid="effects-close-btn" aria-label={t("close")} onClick={requestClose} disabled={applying}>
             <XIcon size={16} />
           </button>
         </div>

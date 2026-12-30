@@ -2737,4 +2737,69 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
       vi.useRealTimers();
     }
   });
+  it("v0.9.11 [R910-01]: inspectCandidateRoute returns unknown for unselected zero-byte succeeded candidate-pair so PeerLink continues bounded retry until selected TURN pair arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      const zeroByteHostStats = new Map<string, Record<string, unknown>>([
+        ["HP01", { id: "HP01", type: "candidate-pair", localCandidateId: "HL01", remoteCandidateId: "HR01", state: "succeeded", nominated: false, bytesSent: 0, bytesReceived: 0 }],
+        ["HL01", { id: "HL01", type: "local-candidate", candidateType: "host" }],
+        ["HR01", { id: "HR01", type: "remote-candidate", candidateType: "host" }],
+      ]);
+      const selectedTurnStats = new Map<string, Record<string, unknown>>([
+        ["T01", { id: "T01", type: "transport", selectedCandidatePairId: "RP01" }],
+        ["RP01", { id: "RP01", type: "candidate-pair", localCandidateId: "RL01", remoteCandidateId: "RR01", state: "succeeded", bytesSent: 64, bytesReceived: 64, currentRoundTripTime: 0.022 }],
+        ["RL01", { id: "RL01", type: "local-candidate", candidateType: "relay" }],
+        ["RR01", { id: "RR01", type: "remote-candidate", candidateType: "host" }],
+      ]);
+
+      expect(
+        await inspectCandidateRoute({ getStats: async () => zeroByteHostStats } as unknown as RTCPeerConnection)
+      ).toEqual({ routeClass: "unknown", rttMs: null });
+
+      let calls = 0;
+      const routes: string[] = [];
+      const createdDcs: Array<{ readyState: string; onopen: (() => void) | null }> = [];
+      const createdPcs: Array<{ connectionState: string; iceConnectionState: string }> = [];
+      const link = new PeerLink({
+        remotePeerId: "peer-r910-01",
+        role: "polite",
+        iceServers: [{ urls: "turn:127.0.0.1:3478", username: "u", credential: "p" }],
+        iceTransportPolicy: "relay",
+        pcFactory: () => {
+          const dc = { label: "control", readyState: "connecting", onopen: null as (() => void) | null, onclose: null, onmessage: null, send: vi.fn(), close: vi.fn() };
+          const pc = {
+            connectionState: "connecting", iceConnectionState: "checking", signalingState: "stable",
+            localDescription: null, remoteDescription: null, onicecandidate: null, ontrack: null,
+            onnegotiationneeded: null, oniceconnectionstatechange: null, onconnectionstatechange: null,
+            ondatachannel: null, createOffer: vi.fn(async () => ({ type: "offer", sdp: "v=0" })),
+            setLocalDescription: vi.fn(async () => {}),
+            createDataChannel: vi.fn((label: string) => {
+              if (label === "control") { createdDcs.push(dc); return dc; }
+              return { label, readyState: "connecting", onopen: null, onclose: null, onmessage: null, send: vi.fn(), close: vi.fn() };
+            }),
+            addTrack: vi.fn(), getSenders: vi.fn(() => []),
+            getStats: vi.fn(async () => (++calls === 1 ? zeroByteHostStats : selectedTurnStats)),
+            close: vi.fn(),
+          };
+          createdPcs.push(pc);
+          return pc as unknown as RTCPeerConnection;
+        },
+        callbacks: {
+          sendSignal: vi.fn(async () => {}), onRemoteStream: vi.fn(), onRemoteTrackEnded: vi.fn(),
+          onDataChannelState: vi.fn(), onDataChannelMessage: vi.fn(), onRecoveryStarted: vi.fn(),
+          onTelemetryChange: (tm) => routes.push(tm.routeClass), getLocalStreams: () => new Map(),
+        },
+      });
+      createdPcs[0].connectionState = "connected";
+      createdPcs[0].iceConnectionState = "connected";
+      createdDcs[0].readyState = "open";
+      createdDcs[0].onopen?.();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(calls).toBe(2);
+      expect(routes).toEqual(["unknown", "turn-relay"]);
+      link.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

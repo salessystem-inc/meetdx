@@ -3757,4 +3757,386 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     const explicitSnap = coord.createApplySnapshot();
     expect(explicitSnap.explicitlySelectedByUser).toBe(true);
   });
+  it("v0.9.11 [M910-01 / A01, A03, A05]: resolved auto handoff survives transient empty first production mask (acquiring -> tracking on frame 2, NOT permanently lost), empty auto preview acquires later, and superseded async segmenter frame NEVER contaminates newer Apply target", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const w = 160;
+    const h = 90;
+    const bgBlue = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i += 1) {
+      bgBlue[i * 4] = 20; bgBlue[i * 4 + 1] = 60; bgBlue[i * 4 + 2] = 220; bgBlue[i * 4 + 3] = 255;
+    }
+    const buildScene = (people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const pixels = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        pixels[i * 4] = 180; pixels[i * 4 + 1] = 180; pixels[i * 4 + 2] = 180; pixels[i * 4 + 3] = 255;
+      }
+      for (const p of people) {
+        for (let y = Math.round(p.y0 * h); y < Math.round(p.y1 * h); y += 1) {
+          for (let x = Math.round(p.x0 * w); x < Math.round(p.x1 * w); x += 1) {
+            const i = y * w + x;
+            mask[i] = 255;
+            pixels[i * 4] = p.rgb[0]; pixels[i * 4 + 1] = p.rgb[1]; pixels[i * 4 + 2] = p.rgb[2]; pixels[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba: pixels };
+    };
+    const A = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const B = { x0: 0.76, x1: 0.94, y0: 0.25, y1: 0.975, rgb: [215, 40, 40] as [number, number, number] };
+    const xy = (nx: number, ny = 0.55) => Math.floor(ny * h) * w + Math.floor(nx * w);
+
+    let activeScene = buildScene([A]);
+    let fakeNowMs = 1_000_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNowMs);
+
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+    const makeCanvasMock = () => ({
+      width: w, height: h,
+      getContext: () => ({
+        save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+        fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+        getImageData: () => ({ data: new Uint8ClampedArray(activeScene.rgba) }),
+      }),
+      captureStream: () =>
+        new SimpleMS([{ kind: "video", id: "m910-out", readyState: "live", enabled: true, stop: vi.fn(), requestFrame: vi.fn(), getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]),
+    });
+
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true, writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? makeCanvasMock()
+              : { muted: true, playsInline: true, autoplay: true, style: { cssText: "" }, isConnected: true, readyState: 4, videoWidth: w, videoHeight: h, setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn() },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      const fakeBgCache = {
+        loadRgba: async () => ({ rgba: new Uint8ClampedArray(bgBlue), width: w, height: h }),
+        clear: () => {},
+        size: 1,
+      } as unknown as import("./VirtualBackground").VirtualBackgroundCache;
+      const rawStream = new SimpleMS([{ kind: "video", id: "cam-m910", readyState: "live", enabled: true, getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]) as unknown as MediaStream;
+      const opts = { ...createDefaultVideoEffectsSettings(), effect: "virtual_background" as const, backgroundId: "builtin_biz20_02_global_glass_office", recognizeOtherPeople: false };
+
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-m910");
+      const preview = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: {
+          name: "sync-A",
+          init: async () => {},
+          segment: (_r, sw, sh) => {
+            const sc = buildScene([A]);
+            const out = new Uint8ClampedArray(sw * sh);
+            for (let y = 0; y < sh; y += 1) {
+              const sy = Math.min(h - 1, Math.floor((y + 0.5) * (h / sh)));
+              for (let x = 0; x < sw; x += 1) {
+                const sx = Math.min(w - 1, Math.floor((x + 0.5) * (w / sw)));
+                out[y * sw + x] = sc.mask[sy * w + sx];
+              }
+            }
+            return out;
+          },
+          dispose: () => {},
+        },
+        bgCache: fakeBgCache,
+      });
+      await preview.configure(rawStream, opts, [], { selectionIntent: coord.beginPreviewDraft() });
+      expect(preview.currentPrimarySubjectStatus).toBe("tracking");
+      coord.updateDraftObservedAnchor(preview.currentPrimarySubjectAnchor, preview.currentPrimarySubjectColorHist);
+      const snap = coord.createApplySnapshot();
+      expect(snap.hasResolvedTarget).toBe(true);
+      expect(snap.explicitlySelectedByUser).toBe(false);
+
+      let segCalls = 0;
+      const prod = new VideoEffectsEngine({
+        isPreview: false,
+        segmenterBackend: {
+          name: "sync-first-miss",
+          init: async () => {},
+          segment: (_r, sw, sh) => {
+            segCalls += 1;
+            const sc = buildScene(segCalls === 1 ? [] : [A]);
+            const out = new Uint8ClampedArray(sw * sh);
+            for (let y = 0; y < sh; y += 1) {
+              const sy = Math.min(h - 1, Math.floor((y + 0.5) * (h / sh)));
+              for (let x = 0; x < sw; x += 1) {
+                const sx = Math.min(w - 1, Math.floor((x + 0.5) * (w / sw)));
+                out[y * sw + x] = sc.mask[sy * w + sx];
+              }
+            }
+            return out;
+          },
+          dispose: () => {},
+        },
+        bgCache: fakeBgCache,
+      });
+      await prod.configure(rawStream, opts, [], { requestId: 20, selectionIntent: snap.selectionIntent, awaitRenderedFrame: true });
+      expect(prod.currentPrimarySubjectStatus).toBe("acquiring");
+      expect(prod.hasCompletedFrameForRequest(20)).toBe(true);
+
+      fakeNowMs += 200;
+      const out2 = await prod.processSingleRgbaFrame(activeScene.rgba, w, h);
+      expect(prod.currentPrimarySubjectStatus).toBe("tracking");
+      expect(Array.from(out2.slice(xy(0.425) * 4, xy(0.425) * 4 + 3))).toEqual(A.rgb);
+      preview.dispose();
+      prod.dispose();
+
+      // A05: Superseded async segmenter frame MUST NOT contaminate newer Apply target B!
+      let resolveHeld: ((m: Uint8ClampedArray) => void) | null = null;
+      let holdNext = false;
+      let peopleAsync = [A];
+      activeScene = buildScene(peopleAsync);
+      const asyncEng = new VideoEffectsEngine({
+        isPreview: false,
+        segmenterBackend: {
+          name: "async-gate",
+          init: async () => {},
+          segment: (_r, sw, sh) => {
+            const sc = buildScene(peopleAsync);
+            const out = new Uint8ClampedArray(sw * sh);
+            for (let y = 0; y < sh; y += 1) {
+              const sy = Math.min(h - 1, Math.floor((y + 0.5) * (h / sh)));
+              for (let x = 0; x < sw; x += 1) {
+                const sx = Math.min(w - 1, Math.floor((x + 0.5) * (w / sw)));
+                out[y * sw + x] = sc.mask[sy * w + sx];
+              }
+            }
+            if (holdNext) {
+              return new Promise<Uint8ClampedArray>((res) => { resolveHeld = res; });
+            }
+            return out;
+          },
+          dispose: () => {},
+        },
+        bgCache: fakeBgCache,
+      });
+      await asyncEng.configure(rawStream, { ...opts, quality: "high" }, [], {
+        requestId: 10,
+        selectionIntent: { mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: fakeNowMs },
+      });
+      expect(asyncEng.hasCompletedFrameForRequest(10)).toBe(true);
+
+      holdNext = true;
+      const stalePromise = asyncEng.processSingleRgbaFrame(
+        activeScene.rgba, w, h, undefined, undefined, undefined,
+        { requestId: 10, settingsKey: computeVisualSettingsRevisionKey({ ...opts, quality: "high" }), selectionRevision: 1, handoffNonce: 0, sourceTrackId: "cam-m910" }
+      );
+      expect(resolveHeld).not.toBeNull();
+
+      peopleAsync = [A, B];
+      activeScene = buildScene(peopleAsync);
+      const bTr = new PrimarySubjectTracker();
+      bTr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 2, rawPoint: { x: 0.85, y: 0.55 }, issuedAtMs: fakeNowMs });
+      const bRes = bTr.processFrame({ semanticMask: activeScene.mask, maskWidth: w, maskHeight: h, rgba: activeScene.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: fakeNowMs });
+      holdNext = false;
+      await asyncEng.configure(rawStream, { ...opts, quality: "high" }, [], {
+        requestId: 11,
+        selectionIntent: { mode: "handoff_target", cameraSourceEpoch: 1, selectionRevision: 2, handoffNonce: 1, rawPoint: null, anchorGeometry: bRes.anchorGeometry, colorHist: bRes.colorHist, issuedAtMs: fakeNowMs },
+        awaitRenderedFrame: true,
+      });
+      resolveHeld!(buildScene([A]).mask);
+      await stalePromise;
+      expect(asyncEng.currentPrimarySubjectStatus).toBe("tracking");
+      expect(asyncEng.hasCompletedFrameForRequest(11)).toBe(true);
+      const outB = await asyncEng.processSingleRgbaFrame(activeScene.rgba, w, h);
+      expect(Array.from(outB.slice(xy(0.85) * 4, xy(0.85) * 4 + 3))).toEqual(B.rgb);
+      asyncEng.dispose();
+    } finally {
+      dateSpy.mockRestore();
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
+
+  it("v0.9.11 [M910-02 / A13, A14, A15, A16]: excludes bystander B across first_touching, first_touching_explicit, small_touching, same_color, and same_color_overlap without FaceTracker", () => {
+    const w = 160;
+    const h = 90;
+    const buildScene = (people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const pixels = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        pixels[i * 4] = 180; pixels[i * 4 + 1] = 180; pixels[i * 4 + 2] = 180; pixels[i * 4 + 3] = 255;
+      }
+      for (const p of people) {
+        for (let y = Math.round(p.y0 * h); y < Math.round(p.y1 * h); y += 1) {
+          for (let x = Math.round(p.x0 * w); x < Math.round(p.x1 * w); x += 1) {
+            const i = y * w + x;
+            mask[i] = 255;
+            pixels[i * 4] = p.rgb[0]; pixels[i * 4 + 1] = p.rgb[1]; pixels[i * 4 + 2] = p.rgb[2]; pixels[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba: pixels };
+    };
+    const countInBox = (mask: Uint8ClampedArray, p: { x0: number; x1: number; y0: number; y1: number }) => {
+      let nonzero = 0;
+      for (let y = Math.round(p.y0 * h); y < Math.round(p.y1 * h); y += 1) {
+        for (let x = Math.round(p.x0 * w); x < Math.round(p.x1 * w); x += 1) {
+          if (mask[y * w + x] > 0) nonzero += 1;
+        }
+      }
+      return nonzero;
+    };
+    const A = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const B = { x0: 0.76, x1: 0.94, y0: 0.25, y1: 0.975, rgb: [215, 40, 40] as [number, number, number] };
+    const touchingB = { ...B, x0: 0.55, x1: 0.70 };
+
+    {
+      const tr = new PrimarySubjectTracker();
+      const sc = buildScene([A, touchingB]);
+      const r = tr.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 });
+      expect(r.status).toBe("tracking");
+      expect(countInBox(r.primaryMask, A)).toBeGreaterThan(2_500);
+      expect(countInBox(r.primaryMask, touchingB)).toBe(0);
+    }
+
+    {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 2, rawPoint: { x: 0.425, y: 0.55 }, issuedAtMs: 1_050 });
+      const sc = buildScene([A, touchingB]);
+      const r = tr.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 });
+      expect(r.status).toBe("tracking");
+      expect(countInBox(r.primaryMask, touchingB)).toBe(0);
+    }
+
+    {
+      const tr = new PrimarySubjectTracker();
+      const sA = { ...A, x0: 0.30, x1: 0.46 };
+      const sB = { ...touchingB, x0: 0.46, x1: 0.57 };
+      const sc = buildScene([sA, sB]);
+      const r = tr.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 });
+      expect(r.status).toBe("tracking");
+      expect(countInBox(r.primaryMask, sA)).toBeGreaterThan(1_500);
+      expect(countInBox(r.primaryMask, sB)).toBe(0);
+    }
+
+    {
+      const tr = new PrimarySubjectTracker();
+      const s1 = buildScene([A, B]);
+      tr.processFrame({ semanticMask: s1.mask, maskWidth: w, maskHeight: h, rgba: s1.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 });
+      const sameB = { ...touchingB, rgb: A.rgb };
+      const s2 = buildScene([A, sameB]);
+      const r2 = tr.processFrame({ semanticMask: s2.mask, maskWidth: w, maskHeight: h, rgba: s2.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 });
+      expect(r2.status).toBe("tracking");
+      expect(countInBox(r2.primaryMask, A)).toBe(2_960);
+      expect(countInBox(r2.primaryMask, sameB)).toBe(0);
+    }
+
+    {
+      const tr = new PrimarySubjectTracker();
+      const s1 = buildScene([A, B]);
+      tr.processFrame({ semanticMask: s1.mask, maskWidth: w, maskHeight: h, rgba: s1.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 });
+      const overlapB = { ...touchingB, x0: 0.45, x1: 0.58, rgb: A.rgb };
+      const s2 = buildScene([A, overlapB]);
+      const r2 = tr.processFrame({ semanticMask: s2.mask, maskWidth: w, maskHeight: h, rgba: s2.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 });
+      expect(r2.status).toBe("tracking");
+      expect(countInBox(r2.primaryMask, overlapB)).toBe(0);
+    }
+  });
+
+  it("v0.9.11 [M910-03, M910-04, M910-05, R910-02 / A18, A21, A24, A26, A30]: reopening modal >25s later preserves live subject, body->face-only preserves explicit A, cancelPreviewDraft invalidates in-flight Apply snapshot, tracker capture/restore rolls back cleanly, and production.subjectMode is decoupled from draft edits", () => {
+    const w = 160;
+    const h = 90;
+    const mask = new Uint8ClampedArray(w * h);
+    const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    for (let y = 14; y < 86; y += 1) {
+      for (let x = 16; x < 48; x += 1) {
+        const i = y * w + x;
+        mask[i] = 255; rgba[i * 4] = 30; rgba[i * 4 + 1] = 70; rgba[i * 4 + 2] = 210; rgba[i * 4 + 3] = 255;
+      }
+      for (let x = 88; x < 136; x += 1) {
+        const i = y * w + x;
+        mask[i] = 255; rgba[i * 4] = 215; rgba[i * 4 + 1] = 40; rgba[i * 4 + 2] = 40; rgba[i * 4 + 3] = 255;
+      }
+    }
+    const faceA = { center: { x: 0.20, y: 0.30 }, bbox: { x: 0.15, y: 0.225, width: 0.10, height: 0.15 }, confidence: 0.9 };
+    const faceB = { center: { x: 0.70, y: 0.25 }, bbox: { x: 0.61, y: 0.125, width: 0.18, height: 0.25 }, confidence: 0.9 };
+
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-1");
+      coord.beginPreviewDraft();
+      coord.updateDraftObservedAnchor({ cx: 0.20, cy: 0.55, width: 0.20, height: 0.80, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000 });
+      const snap = coord.createApplySnapshot();
+      expect(coord.commitApplySnapshot(snap)).toBe(true);
+
+      nowMs += 29_000;
+      const nextDraftIntent = coord.beginPreviewDraft();
+      const nextPreviewTracker = new PrimarySubjectTracker();
+      nextPreviewTracker.applySelectionIntent(nextDraftIntent);
+      const rNext = nextPreviewTracker.processFrame({ semanticMask: mask, maskWidth: w, maskHeight: h, rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA, faceB], nowMs });
+      expect(rNext.status).toBe("tracking");
+      expect(rNext.reselectionRequired).toBe(false);
+
+      const inFlightSnap = coord.createApplySnapshot();
+      expect(coord.validateApplySnapshot(inFlightSnap).ok).toBe(true);
+      coord.cancelPreviewDraft();
+      expect(coord.validateApplySnapshot(inFlightSnap).ok).toBe(false);
+      expect(coord.commitApplySnapshot(inFlightSnap)).toBe(false);
+
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: nowMs });
+      const rBody = tr.processFrame({ semanticMask: mask, maskWidth: w, maskHeight: h, rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA, faceB], nowMs });
+      expect(rBody.status).toBe("tracking");
+
+      const savedSnap = tr.captureStateSnapshot();
+      tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 5, rawPoint: { x: 0.02, y: 0.02 }, issuedAtMs: nowMs + 10 });
+      expect(tr.processFrame({ semanticMask: mask, maskWidth: w, maskHeight: h, rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA, faceB], nowMs: nowMs + 20 }).status).toBe("lost");
+      tr.restoreStateSnapshot(savedSnap);
+      expect(tr.currentStatus).toBe("tracking");
+
+      const rFace = tr.processFaceOnlyFrame({ faces: [faceA, faceB], nowMs: nowMs + 50 });
+      expect(rFace.status).toBe("tracking");
+      expect(rFace.selectedFaces).toEqual([faceA]);
+      expect(rFace.anchorGeometry?.cx).toBeCloseTo(faceA.center.x, 3);
+    } finally {
+      dateSpy.mockRestore();
+    }
+
+    const diagSnap = buildEffectsDiagnosticsSnapshot({
+      environment: { appVersion: "0.9.11", runtime: "desktop", os: "windows" },
+      selectedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", recognizeOtherPeople: true },
+      previewRenderStatus: "applied",
+      compareMode: false,
+      activeRequestSeq: 2,
+      appliedMatchesSelection: false,
+      customBackgroundsStatus: "ready",
+      previewTelemetry: {
+        phase: "active", detectionMode: "ai", effect: "virtual_background",
+        effectiveFps: 15, avgInferenceMs: 30, avgCompositeMs: 8, maskWidth: 160, maskHeight: 90,
+        frameSkip: 1, droppedFrames: 0, recognizeOtherPeople: true, primarySubjectStatus: "off", backend: "canvas2d",
+      },
+      appliedTelemetry: {
+        phase: "active", detectionMode: "ai", effect: "virtual_background",
+        effectiveFps: 15, avgInferenceMs: 30, avgCompositeMs: 8, maskWidth: 160, maskHeight: 90,
+        frameSkip: 1, droppedFrames: 0, recognizeOtherPeople: false, primarySubjectStatus: "tracking", backend: "canvas2d",
+      },
+      renderedFrame: null,
+      selectionRevision: 1,
+    }) as Record<string, any>;
+    expect(diagSnap.preview.subjectMode).toBe("all");
+    expect(diagSnap.production.subjectMode).toBe("primary");
+  });
 });
