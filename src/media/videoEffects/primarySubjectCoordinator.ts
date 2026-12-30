@@ -86,9 +86,19 @@ export class PrimarySubjectCoordinator {
     return this.cameraSourceEpoch;
   }
 
-  /** Persistent session selection intent (never carries an expired one-shot Apply TTL). */
+  /** Persistent session selection intent (fails closed if committed target is currently lost/stale). */
   public get committedIntent(): PrimarySubjectSelectionIntent {
-    return cloneIntent(this.committed, true);
+    const base = cloneIntent(this.committed, true);
+    if (base.anchorGeometry && this.committedProductionStatus === "lost") {
+      const now = Date.now();
+      const obsMs = base.anchorGeometry.observedAtMs;
+      const expiredAt =
+        typeof obsMs === "number" && Number.isFinite(obsMs)
+          ? Math.min(obsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS, now - 1)
+          : now - 1;
+      base.anchorGeometry.expiresAtMs = expiredAt;
+    }
+    return base;
   }
 
   public get draftIntent(): PrimarySubjectSelectionIntent {
@@ -154,6 +164,13 @@ export class PrimarySubjectCoordinator {
    * M910-03: Starts a new preview draft from the persistent committed session state
    * (optionally refreshed with the live production engine's latest observation).
    */
+  /**
+   * M915-04 (P2): Creates a brand-new one-shot preview draft ticket from persistent session state
+   * + optional live production observation:
+   * - Healthy tracking + fresh observation -> fresh `issuedAtMs: now`, fresh `handoffNonce`, fresh `expiresAtMs`.
+   * - Lost OR stale observation -> explicitly expired ticket (`expiresAtMs <= now - 1`), NEVER immortal!
+   * - Genuinely empty auto -> clean `mode: "auto"`, `anchorGeometry: null`, fresh `issuedAtMs: now`.
+   */
   public beginPreviewDraft(liveObs?: LiveProductionSubjectObservation | null): PrimarySubjectSelectionIntent {
     if (liveObs) {
       this.syncProductionObservation(liveObs);
@@ -161,15 +178,41 @@ export class PrimarySubjectCoordinator {
     this.draftEpoch += 1;
     const base = cloneIntent(this.committed, true);
     const now = Date.now();
-    if (base.anchorGeometry && this.committedProductionStatus !== "lost") {
-      base.anchorGeometry = {
-        cx: base.anchorGeometry.cx,
-        cy: base.anchorGeometry.cy,
-        width: base.anchorGeometry.width,
-        height: base.anchorGeometry.height,
-        observedAtMs: base.anchorGeometry.observedAtMs ?? now,
-        expiresAtMs: now + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
-      };
+    base.issuedAtMs = now;
+    if (base.anchorGeometry) {
+      const obsMs = base.anchorGeometry.observedAtMs;
+      const isObservationFresh =
+        typeof obsMs === "number" &&
+        Number.isFinite(obsMs) &&
+        now - obsMs <= DEFAULT_HANDOFF_ANCHOR_TTL_MS;
+      const isHealthyLive =
+        this.committedProductionStatus === "tracking" && isObservationFresh;
+      base.mode = "handoff_target";
+      base.rawPoint = null;
+      base.handoffNonce = this.nextApplyRequestId++;
+      if (isHealthyLive) {
+        base.anchorGeometry = {
+          cx: base.anchorGeometry.cx,
+          cy: base.anchorGeometry.cy,
+          width: base.anchorGeometry.width,
+          height: base.anchorGeometry.height,
+          observedAtMs: obsMs,
+          expiresAtMs: now + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
+        };
+      } else {
+        const expiredAt =
+          typeof obsMs === "number" && Number.isFinite(obsMs)
+            ? Math.min(obsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS, now - 1)
+            : now - 1;
+        base.anchorGeometry = {
+          cx: base.anchorGeometry.cx,
+          cy: base.anchorGeometry.cy,
+          width: base.anchorGeometry.width,
+          height: base.anchorGeometry.height,
+          observedAtMs: obsMs,
+          expiresAtMs: expiredAt,
+        };
+      }
     }
     this.draft = base;
     this.draftExplicitOrigin = this.committedExplicitOrigin;

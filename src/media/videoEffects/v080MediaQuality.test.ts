@@ -4093,7 +4093,12 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(coord.commitApplySnapshot(snap)).toBe(true);
 
       nowMs += 29_000;
-      const nextDraftIntent = coord.beginPreviewDraft();
+      const nextDraftIntent = coord.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "tracking",
+        anchorGeometry: { cx: 0.20, cy: 0.55, width: 0.20, height: 0.80, observedAtMs: nowMs },
+        observedAtMs: nowMs,
+      });
       const nextPreviewTracker = new PrimarySubjectTracker();
       nextPreviewTracker.applySelectionIntent(nextDraftIntent);
       const rNext = nextPreviewTracker.processFrame({ semanticMask: mask, maskWidth: w, maskHeight: h, rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA, faceB], nowMs });
@@ -4325,5 +4330,292 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(html).not.toMatch(/data-testid="effects-cancel-btn"[^>]*disabled/);
     expect(html).not.toMatch(/data-testid="effects-close-btn"[^>]*disabled/);
     expect(html).not.toMatch(/data-testid="effects-reset-btn"[^>]*disabled/);
+  });
+  it("v0.9.16 [M915-01 / R01, R02]: continuous 40-frame near-same-color overlap AND gradual constant-width bystander approach keep 0 bystander pixels across EVERY frame without shrinking bystander fullWidth", () => {
+    const w = 160;
+    const h = 90;
+    const buildScene = (people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const pixels = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        pixels[i * 4] = 180; pixels[i * 4 + 1] = 180; pixels[i * 4 + 2] = 180; pixels[i * 4 + 3] = 255;
+      }
+      for (const p of people) {
+        for (let y = Math.round(p.y0 * h); y < Math.round(p.y1 * h); y += 1) {
+          for (let x = Math.round(p.x0 * w); x < Math.round(p.x1 * w); x += 1) {
+            const i = y * w + x;
+            mask[i] = 255;
+            pixels[i * 4] = p.rgb[0]; pixels[i * 4 + 1] = p.rgb[1]; pixels[i * 4 + 2] = p.rgb[2]; pixels[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba: pixels };
+    };
+    const countInBox = (mask: Uint8ClampedArray, p: { x0: number; x1: number; y0: number; y1: number }) => {
+      let nonzero = 0;
+      for (let y = Math.round(p.y0 * h); y < Math.round(p.y1 * h); y += 1) {
+        for (let x = Math.round(p.x0 * w); x < Math.round(p.x1 * w); x += 1) {
+          if (mask[y * w + x] > 0) nonzero += 1;
+        }
+      }
+      return nonzero;
+    };
+    const A = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const b0 = { x0: 0.76, x1: 0.94, y0: 0.25, y1: 0.975, rgb: [35, 75, 215] as [number, number, number] };
+    const b1 = { ...b0, x0: 0.45, x1: 0.58 };
+
+    const tr = new PrimarySubjectTracker();
+    const s0 = buildScene([A, b0]);
+    const r0 = tr.processFrame({ semanticMask: s0.mask, maskWidth: w, maskHeight: h, rgba: s0.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 });
+    expect(r0.status).toBe("tracking");
+    expect(countInBox(r0.primaryMask, b0)).toBe(0);
+
+    const scOverlap = buildScene([A, b1]);
+    for (let i = 0; i < 40; i += 1) {
+      const r = tr.processFrame({
+        semanticMask: scOverlap.mask, maskWidth: w, maskHeight: h,
+        rgba: scOverlap.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 + i * 100,
+      });
+      expect(r.status).toBe("tracking");
+      expect(countInBox(r.primaryMask, b1)).toBe(0);
+    }
+
+    const trGrad = new PrimarySubjectTracker();
+    trGrad.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 2, rawPoint: { x: 0.40, y: 0.55 }, issuedAtMs: 1_000 });
+    const steps = [0.76, 0.70, 0.65, 0.60, 0.56, 0.54, 0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.42, 0.42];
+    for (let i = 0; i < steps.length; i += 1) {
+      const x0 = steps[i];
+      const bStep = { ...b0, x0, x1: x0 + 0.18 };
+      const sc = buildScene([A, bStep]);
+      const r = trGrad.processFrame({
+        semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+        rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 + i * 100,
+      });
+      expect(r.status).toBe("tracking");
+      expect(countInBox(r.primaryMask, bStep)).toBe(0);
+    }
+  });
+
+  it("v0.9.16 [M915-02 / R05, R06]: body -> face-only (A moves x=0.20->0.60, B enters x=0.20) -> body keeps A at x=0.60 with same selectionRevision and NEVER reverts to B at stale x=0.20", () => {
+    const w = 160;
+    const h = 90;
+    const buildScene = (people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const pixels = new Uint8ClampedArray(w * h * 4).fill(180);
+      for (const p of people) {
+        for (let y = Math.round(p.y0 * h); y < Math.round(p.y1 * h); y += 1) {
+          for (let x = Math.round(p.x0 * w); x < Math.round(p.x1 * w); x += 1) {
+            const i = y * w + x;
+            mask[i] = 255;
+            pixels[i * 4] = p.rgb[0]; pixels[i * 4 + 1] = p.rgb[1]; pixels[i * 4 + 2] = p.rgb[2]; pixels[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba: pixels };
+    };
+    const mkFace = (cx: number, cy = 0.30) => ({
+      center: { x: cx, y: cy },
+      bbox: { x: cx - 0.05, y: cy - 0.075, width: 0.10, height: 0.15 },
+      confidence: 0.92,
+    });
+    const rgbA: [number, number, number] = [30, 70, 210];
+    const tr = new PrimarySubjectTracker();
+    tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+
+    const s1 = buildScene([
+      { x0: 0.10, x1: 0.30, y0: 0.15, y1: 0.975, rgb: rgbA },
+      { x0: 0.70, x1: 0.90, y0: 0.25, y1: 0.975, rgb: rgbA },
+    ]);
+    const r1 = tr.processFrame({ semanticMask: s1.mask, maskWidth: w, maskHeight: h, rgba: s1.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.20), mkFace(0.80)], nowMs: 1_000 });
+    expect(r1.status).toBe("tracking");
+    expect(r1.anchorGeometry?.cx).toBeCloseTo(0.20, 1);
+
+    let t = 1_100;
+    for (const [ax, bx] of [[0.20, 0.80], [0.30, 0.80], [0.40, 0.80], [0.50, 0.20], [0.60, 0.20]]) {
+      const rf = tr.processFaceOnlyFrame({ faces: [mkFace(ax), mkFace(bx)], nowMs: t });
+      expect(rf.status).toBe("tracking");
+      expect(rf.anchorGeometry?.cx).toBeCloseTo(ax, 2);
+      t += 100;
+    }
+
+    const sFinal = buildScene([
+      { x0: 0.50, x1: 0.70, y0: 0.15, y1: 0.975, rgb: rgbA },
+      { x0: 0.10, x1: 0.30, y0: 0.25, y1: 0.975, rgb: rgbA },
+    ]);
+    const rFinal = tr.processFrame({ semanticMask: sFinal.mask, maskWidth: w, maskHeight: h, rgba: sFinal.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.60), mkFace(0.20)], nowMs: t });
+    expect(rFinal.status).toBe("tracking");
+    expect(rFinal.anchorGeometry?.cx).toBeCloseTo(0.60, 1);
+    expect(rFinal.primaryMask[Math.floor(0.55 * h) * w + Math.floor(0.60 * w)]).toBe(255);
+    expect(rFinal.primaryMask[Math.floor(0.55 * h) * w + Math.floor(0.20 * w)]).toBe(0);
+  });
+
+  it("v0.9.16 [M915-03 / R09, R10, R11]: single person silhouette with two-tone shirt, colored sleeve, or face hint is NEVER split into 2 subjects (retains 100% of body/head/arms)", () => {
+    const w = 160;
+    const h = 90;
+    const buildSinglePerson = (pattern: "plain" | "half" | "one_sleeve") => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      let truthCount = 0;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const ny = (y + 0.5) / h;
+          const head = ((nx - 0.5) / 0.052) ** 2 + ((ny - 0.23) / 0.105) ** 2 <= 1;
+          const neck = nx >= 0.475 && nx <= 0.525 && ny > 0.28 && ny < 0.38;
+          const shoulder = ny >= 0.35 && ny <= 0.47 && Math.abs(nx - 0.5) < (0.085 + (ny - 0.35) * 0.40);
+          const torso = ny >= 0.45 && ny < 0.94 && Math.abs(nx - 0.5) < (0.125 - (ny - 0.45) * 0.025);
+          const arm = ny >= 0.44 && ny < 0.85 && Math.abs(nx - 0.5) >= 0.10 && Math.abs(nx - 0.5) < 0.14;
+          const on = head || neck || shoulder || torso || arm;
+          const i = y * w + x;
+          const color = head || neck
+            ? [190, 150, 115]
+            : pattern === "half" && nx < 0.5
+              ? [40, 50, 60]
+              : pattern === "one_sleeve" && nx < 0.43
+                ? [40, 50, 60]
+                : [200, 210, 220];
+          rgba[i * 4] = on ? color[0] : 180;
+          rgba[i * 4 + 1] = on ? color[1] : 180;
+          rgba[i * 4 + 2] = on ? color[2] : 180;
+          rgba[i * 4 + 3] = 255;
+          if (on) {
+            mask[i] = 255;
+            truthCount += 1;
+          }
+        }
+      }
+      return { mask, rgba, truthCount };
+    };
+
+    const faceHint = [{ center: { x: 0.50, y: 0.23 }, bbox: { x: 0.45, y: 0.13, width: 0.10, height: 0.20 }, confidence: 0.95 }];
+    for (const variant of ["plain", "half", "one_sleeve", "half_face_hint"] as const) {
+      const sc = buildSinglePerson(variant === "half_face_hint" ? "half" : variant);
+      const tr = new PrimarySubjectTracker();
+      for (let f = 0; f < 3; f += 1) {
+        const res = tr.processFrame({
+          semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+          rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h,
+          faces: variant === "half_face_hint" ? faceHint : [],
+          nowMs: 1_000 + f * 100,
+        });
+        let retained = 0;
+        for (let i = 0; i < res.primaryMask.length; i += 1) {
+          if (res.primaryMask[i] > 0) retained += 1;
+        }
+        expect(res.status).toBe("tracking");
+        expect(res.observedSubjectCount).toBe(1);
+        expect(retained).toBe(sc.truthCount);
+      }
+    }
+  });
+
+  it("v0.9.16 [M915-04 / R13, R14, R15]: lost production after 60s produces an expired preview ticket (blocks similar replacement B), while healthy production after 30s issues a fresh issuedAtMs ticket that survives a 1-frame empty preview mask", () => {
+    const w = 160;
+    const h = 90;
+    const emptyMask = new Uint8ClampedArray(w * h);
+    const maskA = new Uint8ClampedArray(w * h);
+    const rgbaA = new Uint8ClampedArray(w * h * 4).fill(180);
+    const rgbaSimilarB = new Uint8ClampedArray(w * h * 4).fill(180);
+    for (let y = 14; y < 86; y += 1) {
+      for (let x = 48; x < 88; x += 1) {
+        const i = y * w + x;
+        maskA[i] = 255;
+        rgbaA[i * 4] = 30; rgbaA[i * 4 + 1] = 70; rgbaA[i * 4 + 2] = 210; rgbaA[i * 4 + 3] = 255;
+        rgbaSimilarB[i * 4] = 35; rgbaSimilarB[i * 4 + 1] = 75; rgbaSimilarB[i * 4 + 2] = 215; rgbaSimilarB[i * 4 + 3] = 255;
+      }
+    }
+
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coordLost = new PrimarySubjectCoordinator();
+      coordLost.syncCameraSource("cam-m915-04-a");
+      coordLost.beginPreviewDraft();
+      coordLost.updateDraftObservedAnchor({ cx: 0.425, cy: 0.55, width: 0.25, height: 0.80, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000 });
+      const snapA = coordLost.createApplySnapshot();
+      expect(coordLost.commitApplySnapshot(snapA)).toBe(true);
+
+      nowMs += 60_200;
+      const lostDraft = coordLost.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+      });
+      expect(lostDraft.anchorGeometry?.expiresAtMs).toBeDefined();
+      expect(lostDraft.anchorGeometry!.expiresAtMs!).toBeLessThan(nowMs);
+      const previewLost = new PrimarySubjectTracker();
+      previewLost.applySelectionIntent(lostDraft);
+      const rLost = previewLost.processFrame({
+        semanticMask: maskA, maskWidth: w, maskHeight: h,
+        rgba: rgbaSimilarB, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs,
+      });
+      expect(rLost.status).toBe("lost");
+      expect(rLost.reselectionRequired).toBe(true);
+      expect(rLost.retainedSubjectCount).toBe(0);
+
+      const coordOk = new PrimarySubjectCoordinator();
+      coordOk.syncCameraSource("cam-m915-04-b");
+      coordOk.beginPreviewDraft();
+      coordOk.updateDraftObservedAnchor({ cx: 0.425, cy: 0.55, width: 0.25, height: 0.80, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000 });
+      const snapB = coordOk.createApplySnapshot();
+      expect(coordOk.commitApplySnapshot(snapB)).toBe(true);
+
+      nowMs += 30_000;
+      const healthyDraft = coordOk.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "tracking",
+        anchorGeometry: { cx: 0.425, cy: 0.55, width: 0.25, height: 0.80, observedAtMs: nowMs },
+        observedAtMs: nowMs,
+      });
+      expect(healthyDraft.issuedAtMs).toBe(nowMs);
+      expect(healthyDraft.anchorGeometry?.expiresAtMs).toBe(nowMs + 25_000);
+
+      const previewOk = new PrimarySubjectTracker();
+      previewOk.applySelectionIntent(healthyDraft);
+      const rEmpty = previewOk.processFrame({
+        semanticMask: emptyMask, maskWidth: w, maskHeight: h,
+        rgba: rgbaA, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs,
+      });
+      expect(rEmpty.status).toBe("acquiring");
+      expect(rEmpty.reselectionRequired).toBe(false);
+
+      nowMs += 100;
+      const rRecover = previewOk.processFrame({
+        semanticMask: maskA, maskWidth: w, maskHeight: h,
+        rgba: rgbaA, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs,
+      });
+      expect(rRecover.status).toBe("tracking");
+      expect(rRecover.reselectionRequired).toBe(false);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  it("v0.9.16 [M915-05 / R20, R21]: VideoEffectsModal wraps all editable video & audio controls inside effects-controls-fieldset (locked consistently while applying, while preview & diagnostics stay outside)", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VideoEffectsModal, {
+        open: true,
+        inCall: false,
+        cameraOff: true,
+        rawCameraStream: null,
+        appliedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz_bright_office" },
+        customBackgrounds: [],
+        customBackgroundsStatus: "ready",
+        t: (k) => String(k),
+        onClose: () => {},
+        onApply: async () => {},
+        onAddBackgroundFiles: async () => ({ added: [], errors: [] }),
+        onRenameBackground: async () => {},
+        onDeleteBackgrounds: async () => {},
+      })
+    );
+    const fsStart = html.indexOf('data-testid="effects-controls-fieldset"');
+    const bgCardIdx = html.indexOf('data-testid="effect-card-builtin_biz_bright_office"');
+    const diagIdx = html.indexOf('data-testid="effects-diagnostics-summary"');
+    expect(fsStart).toBeGreaterThan(-1);
+    expect(bgCardIdx).toBeGreaterThan(fsStart);
+    expect(diagIdx).toBeGreaterThan(-1);
+    expect(diagIdx).toBeLessThan(fsStart);
   });
 });

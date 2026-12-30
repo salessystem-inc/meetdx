@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.16 (2026-12-30)
+**v0.9.16 Continuous Overlap Protection, Background Roundtrip Identity, Single-Subject Preservation, Reopen Ticket Lifecycle & Apply Edit Lock (M915-01..M915-05)** — Separated unoccluded bystander `fullWidth`/`fullHeight` from occluded slivers and preserved primary geometry during overlap (`M915-01`); added `lastActiveTrackingMode` so background ON->OFF (moved)->ON transfers from the latest face target instead of stale body coordinates (`M915-02`); added face-straddle, single-head crown continuity/apex, and arm/sleeve appendage vetoes to prevent splitting single subjects with two-tone clothing or colored sleeves (`M915-03`); issued fresh `issuedAtMs`/`handoffNonce`/`expiresAtMs` preview tickets only from fresh `tracking` observations and explicitly expired tickets when `lost`/stale (`M915-04`); and locked all editable modal controls inside `<fieldset disabled={applying}>` with `applyingRef`/`draftEditRevRef`/`updateDraftGuarded` guards across click, keyboard, drag-and-drop, and async upload paths while keeping preview and diagnostics accessible (`M915-05`) (417 Vitest tests, +5 suites; 568 representative-OS / 675 all-3-OS total).
+
 ## v0.9.15 (2026-12-30)
 - **Fix 2 `tsc --noEmit` type errors from v0.9.14 (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Widened `engine.currentPhase` after `await engine.waitForRequestConfirmation(...)` to resolve `TS2367`, and replaced `onUploadBackground` with required `onAddBackgroundFiles` and `onRenameBackground` props in the v0.9.14 `VideoEffectsModal` render test (`TS2769`).
 

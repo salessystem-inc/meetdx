@@ -171,7 +171,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.9.15",
+  appVersion = "0.9.16",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -257,6 +257,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
   const modalSessionGenRef = useRef(0);
+  const applyingRef = useRef(false);
+  applyingRef.current = applying;
+  const draftEditRevRef = useRef(0);
   const previewSeqRef = useRef(0);
   const failedRequestSeqRef = useRef<number | null>(null);
   const activePreviewKeyRef = useRef("");
@@ -300,6 +303,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setSelectedBgIds([]);
       setExplicitVideoReset(false);
       setExplicitAudioReset(false);
+      applyingRef.current = false;
       setApplying(false);
       setLocalError("");
       setPlaybackError("");
@@ -991,13 +995,25 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     onClose();
   };
 
+  const updateDraftGuarded = (
+    updater: VideoEffectsSettings | ((prev: VideoEffectsSettings) => VideoEffectsSettings)
+  ) => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
+    setDraft(updater);
+  };
+
   const handleSelectNone = () => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setLocalError("");
     setEyedropperActive(false);
     setDraft((prev) => normalizeVideoEffectsSettings({ ...prev, effect: "none" }));
   };
 
   const handleSelectBlurMode = () => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setLocalError("");
     setEyedropperActive(false);
     setDraft((prev) =>
@@ -1009,6 +1025,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleSelectBlur = (preset: BlurPreset) => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setLocalError("");
     setEyedropperActive(false);
     setDraft((prev) =>
@@ -1022,6 +1040,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleBlurSliderChange = (intensity: number) => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setDraft((prev) =>
       normalizeVideoEffectsSettings({
         ...prev,
@@ -1041,6 +1061,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleSelectVirtualBgMode = () => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setLocalError("");
     setDraft((prev) => {
       const rawCandidate = prev.backgroundId ?? lastKnownVirtualBgIdRef.current;
@@ -1055,6 +1077,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleSelectBackground = (bgId: string) => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setLocalError("");
     lastKnownVirtualBgIdRef.current = bgId;
     setDraft((prev) =>
@@ -1067,6 +1091,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleToggleSolidBackdrop = (enabled: boolean) => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setLocalError("");
     if (!enabled) setEyedropperActive(false);
     setDraft((prev) => {
@@ -1079,6 +1105,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleChromaPreset = (preset: ChromaKeyColorPreset) => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setDraft((prev) => ({
       ...prev,
       chromaKey: {
@@ -1090,7 +1118,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handlePrimarySubjectPickEvent = (ev: React.MouseEvent<HTMLElement>) => {
-    if (!selectingPrimarySubject || !hasLiveCamera) return;
+    if (applyingRef.current || !selectingPrimarySubject || !hasLiveCamera) return;
     const engine = previewEngineRef.current;
     if (!engine || !engine.hasRawSampleFrame) {
       setLocalError(t("effectsEyedropperWaitFrame"));
@@ -1128,6 +1156,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const sampleColorFromRectEvent = (ev: React.MouseEvent<HTMLElement>) => {
+    if (applyingRef.current) return;
     if (selectingPrimarySubject) {
       handlePrimarySubjectPickEvent(ev);
       return;
@@ -1177,13 +1206,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleFilesSelected = async (fileList: FileList | File[]) => {
+    if (applyingRef.current) return;
     const files = Array.from(fileList);
     if (files.length === 0) return;
+    const myEditGen = modalSessionGenRef.current;
     setLocalError("");
     setBusyUpload(true);
     try {
       const { added, errors } = await onAddBackgroundFiles(files);
+      if (applyingRef.current || modalSessionGenRef.current !== myEditGen) return;
       if (added.length > 0) {
+        draftEditRevRef.current += 1;
         lastKnownVirtualBgIdRef.current = added[0].id;
         setDraft((prev) =>
           normalizeVideoEffectsSettings({
@@ -1203,6 +1236,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
   const handleRenameClick = async (bg: CustomBackgroundItem, ev: React.MouseEvent) => {
     ev.stopPropagation();
+    if (applyingRef.current) return;
     const next = window.prompt(t("effectsRenamePrompt"), bg.name);
     if (!next || !next.trim()) return;
     try {
@@ -1214,6 +1248,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
 
   const handleDeleteOne = async (bgId: string, ev: React.MouseEvent) => {
     ev.stopPropagation();
+    if (applyingRef.current) return;
     if (activeBackgroundId && bgId === activeBackgroundId) {
       setLocalError(t("effectsDeleteBlockedInUse"));
       return;
@@ -1235,6 +1270,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   };
 
   const handleDeleteSelectedBatch = async () => {
+    if (applyingRef.current) return;
     const deletable = selectedBgIds.filter((id) => id !== activeBackgroundId);
     if (deletable.length === 0) {
       if (selectedBgIds.length > 0) {
@@ -1306,8 +1342,13 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     if (videoApplyBlockedByPreview || customBgSelectionInvalid) {
       return;
     }
+    if (applyingRef.current) return;
     const mySessionGen = modalSessionGenRef.current;
+    const myDraftRev = draftEditRevRef.current;
     setLocalError("");
+    setEyedropperActive(false);
+    setSelectingPrimarySubject(false);
+    applyingRef.current = true;
     setApplying(true);
     try {
       if (hasUnsavedVideo) {
@@ -1329,9 +1370,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       }
       micTestCtrlRef.current?.discard();
       if (modalSessionGenRef.current === mySessionGen) {
+        applyingRef.current = false;
         setApplying(false);
-        modalSessionGenRef.current += 1;
-        onClose();
+        if (draftEditRevRef.current === myDraftRev) {
+          modalSessionGenRef.current += 1;
+          onClose();
+        }
       }
     } catch (err) {
       if (modalSessionGenRef.current === mySessionGen) {
@@ -1339,12 +1383,15 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       }
     } finally {
       if (modalSessionGenRef.current === mySessionGen) {
+        applyingRef.current = false;
         setApplying(false);
       }
     }
   };
 
   const handleResetActiveTab = () => {
+    if (applyingRef.current) return;
+    draftEditRevRef.current += 1;
     setLocalError("");
     setEyedropperActive(false);
     if (activeTab === "audio") {
@@ -1810,6 +1857,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
           </div>
 
           <div className="effects-controls-col" data-testid="effects-controls-col">
+            <fieldset className="effects-controls-fieldset" disabled={applying} data-testid="effects-controls-fieldset">
             {activeTab === "video" ? (
               <>
                 {/* 1. Background Mode Selection + Blur Presets & Inline Intensity Slider */}
@@ -1917,11 +1965,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                 <div
                   className={`effects-section${dragOver ? " is-drag-over" : ""}`}
                   data-testid="effects-virtual-bg-section"
-                  onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+                  onDragOver={(e) => { e.preventDefault(); if (!applyingRef.current) setDragOver(true); }}
                   onDragLeave={() => setDragOver(false)}
                   onDrop={(e) => {
                     e.preventDefault();
                     setDragOver(false);
+                    if (applyingRef.current) return;
                     if (e.dataTransfer.files?.length) void handleFilesSelected(e.dataTransfer.files);
                   }}
                 >
@@ -2155,6 +2204,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                           className={`effect-card${selected ? " is-selected" : ""}`}
                           data-testid={`effect-card-${bg.id}`}
                           title={cardTitle}
+                          disabled={applying}
                           onClick={() => handleSelectBackground(bg.id)}
                         >
                           <img src={bg.thumbnailUrl ?? bg.url} alt={label} className="effect-card-img" loading="lazy" />
@@ -2221,7 +2271,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                               className="chroma-color-input"
                               value={activeChromaHex}
                               onChange={(e) =>
-                                setDraft((prev) => ({
+                                updateDraftGuarded((prev) => ({
                                   ...prev,
                                   chromaKey: {
                                     ...prev.chromaKey,
@@ -2237,7 +2287,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                               title={!hasLiveCamera ? t("effectsEyedropperUnavailable") : undefined}
                               className={`small-btn${eyedropperActive ? " is-active-pill" : ""}`}
                               data-testid="chroma-eyedropper-btn"
-                              onClick={() => setEyedropperActive((v) => !v)}
+                              onClick={() => { if (applyingRef.current) return; setEyedropperActive((v) => !v); }}
                             >
                               <PipetteIcon size={13} />
                               {t("effectsChromaEyedropper")}
@@ -2257,7 +2307,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                                 data-testid="chroma-tolerance-slider"
                                 value={normalizedDraft.chromaKey.tolerance}
                                 onChange={(e) =>
-                                  setDraft((prev) => ({
+                                  updateDraftGuarded((prev) => ({
                                     ...prev,
                                     chromaKey: { ...prev.chromaKey, tolerance: Number(e.target.value) },
                                   }))
@@ -2276,7 +2326,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                                 data-testid="chroma-softness-slider"
                                 value={normalizedDraft.chromaKey.edgeSoftness}
                                 onChange={(e) =>
-                                  setDraft((prev) => ({
+                                  updateDraftGuarded((prev) => ({
                                     ...prev,
                                     chromaKey: { ...prev.chromaKey, edgeSoftness: Number(e.target.value) },
                                   }))
@@ -2295,7 +2345,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                                 data-testid="chroma-spill-slider"
                                 value={normalizedDraft.chromaKey.spillRemoval}
                                 onChange={(e) =>
-                                  setDraft((prev) => ({
+                                  updateDraftGuarded((prev) => ({
                                     ...prev,
                                     chromaKey: { ...prev.chromaKey, spillRemoval: Number(e.target.value) },
                                   }))
@@ -2307,7 +2357,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                               className="small-btn"
                               data-testid="chroma-reset-btn"
                               onClick={() =>
-                                setDraft((prev) => ({
+                                updateDraftGuarded((prev) => ({
                                   ...prev,
                                   chromaKey: createDefaultChromaKeySettings(),
                                 }))
@@ -2346,7 +2396,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         data-testid="effects-appearance-toggle"
                         checked={normalizedDraft.appearance.enabled}
                         onChange={(e) =>
-                          setDraft((prev) => ({
+                          updateDraftGuarded((prev) => ({
                             ...prev,
                             appearance: { ...prev.appearance, enabled: e.target.checked },
                           }))
@@ -2368,7 +2418,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         disabled={!normalizedDraft.appearance.enabled}
                         value={normalizedDraft.appearance.strength}
                         onChange={(e) =>
-                          setDraft((prev) => ({
+                          updateDraftGuarded((prev) => ({
                             ...prev,
                             appearance: { ...prev.appearance, strength: Number(e.target.value) },
                           }))
@@ -2389,7 +2439,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                           className={`small-btn${normalizedDraft.lowLight.mode === m ? " is-active-pill" : ""}`}
                           data-testid={`effects-lowlight-${m}`}
                           onClick={() =>
-                            setDraft((prev) => ({
+                            updateDraftGuarded((prev) => ({
                               ...prev,
                               lowLight: { ...prev.lowLight, mode: m },
                             }))
@@ -2416,7 +2466,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         disabled={normalizedDraft.lowLight.mode !== "manual"}
                         value={normalizedDraft.lowLight.strength}
                         onChange={(e) =>
-                          setDraft((prev) => ({
+                          updateDraftGuarded((prev) => ({
                             ...prev,
                             lowLight: { ...prev.lowLight, strength: Number(e.target.value) },
                           }))
@@ -2432,7 +2482,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         data-testid="effects-autoframing-toggle"
                         checked={normalizedDraft.autoFraming.enabled}
                         onChange={(e) =>
-                          setDraft((prev) => ({
+                          updateDraftGuarded((prev) => ({
                             ...prev,
                             autoFraming: { ...prev.autoFraming, enabled: e.target.checked },
                           }))
@@ -2455,7 +2505,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         disabled={!normalizedDraft.autoFraming.enabled}
                         value={normalizedDraft.autoFraming.maxZoom}
                         onChange={(e) =>
-                          setDraft((prev) => ({
+                          updateDraftGuarded((prev) => ({
                             ...prev,
                             autoFraming: { ...prev.autoFraming, maxZoom: Number(e.target.value) },
                           }))
@@ -2477,7 +2527,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                           type="button"
                           className={`small-btn${normalizedDraft.quality === q ? " is-active-pill" : ""}`}
                           data-testid={`effects-quality-${q}`}
-                          onClick={() => setDraft((prev) => ({ ...prev, quality: q }))}
+                          onClick={() => updateDraftGuarded((prev) => ({ ...prev, quality: q }))}
                         >
                           {q === "auto"
                             ? t("effectsQualityAuto")
@@ -2498,7 +2548,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         onChange={(e) => {
                           const checked = e.target.checked;
                           if (checked) setSelectingPrimarySubject(false);
-                          setDraft((prev) =>
+                          updateDraftGuarded((prev) =>
                             normalizeVideoEffectsSettings({
                               ...prev,
                               recognizeOtherPeople: checked,
@@ -2517,6 +2567,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                           data-testid="effects-reselect-primary-btn"
                           disabled={!hasLiveCamera}
                           onClick={() => {
+                            if (applyingRef.current) return;
                             setEyedropperActive(false);
                             setSelectingPrimarySubject((v) => !v);
                           }}
@@ -2535,7 +2586,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                       type="checkbox"
                       data-testid="effects-remember-checkbox"
                       checked={normalizedDraft.rememberSettings}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, rememberSettings: e.target.checked }))}
+                      onChange={(e) => updateDraftGuarded((prev) => ({ ...prev, rememberSettings: e.target.checked }))}
                     />
                     <span>{t("effectsRememberLabel")}</span>
                   </label>
@@ -2557,7 +2608,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                       aria-checked={draftAudio.noiseSuppressionMode === m}
                       className={`small-btn${draftAudio.noiseSuppressionMode === m ? " is-active-pill" : ""}`}
                       data-testid={`audio-ns-mode-${m}`}
-                      onClick={() => setDraftAudio({ schemaVersion: 1, noiseSuppressionMode: m })}
+                      onClick={() => { if (applyingRef.current) return; draftEditRevRef.current += 1; setDraftAudio({ schemaVersion: 1, noiseSuppressionMode: m }); }}
                     >
                       {modeLabel(m)}
                     </button>
@@ -2654,6 +2705,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                 )}
               </div>
             )}
+            </fieldset>
           </div>
         </div>
 

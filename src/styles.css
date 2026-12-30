@@ -2425,6 +2425,20 @@ button.net-mode-card.is-selected.is-closed {
   padding-right: 4px;
 }
 
+.effects-controls-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.effects-controls-fieldset:disabled {
+  opacity: 0.72;
+}
+
 .effects-section {
   display: flex;
   flex-direction: column;

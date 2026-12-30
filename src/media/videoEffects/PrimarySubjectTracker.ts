@@ -112,12 +112,21 @@ interface TrackedFaceOnlyState {
 interface RecentBystanderMemory {
   cx: number;
   cy: number;
+  vx: number;
   minX: number;
   maxX: number;
   minY: number;
   maxY: number;
+  /** Full unoccluded width/height observed when separated (never shrunk by occluded slivers!) */
+  fullWidth: number;
+  fullHeight: number;
+  /** Effective known width (kept at fullWidth during occlusion for continuous protection) */
   width: number;
   height: number;
+  /** Most recent raw visible fragment width (may be a thin sliver while occluded) */
+  visibleWidth: number;
+  occluded: boolean;
+  fullObservedAtMs: number;
   colorHist: Float32Array;
   lastSeenAtMs: number;
 }
@@ -126,6 +135,7 @@ export interface PrimarySubjectTrackerSnapshot {
   status: SubjectTrackingStatus;
   tracked: TrackedSubjectState | null;
   trackedFaceOnly: TrackedFaceOnlyState | null;
+  lastActiveTrackingMode: "body" | "face_only" | null;
   recentBystanders: RecentBystanderMemory[];
   lastAppliedSelectionRevision: number;
   lastAppliedHandoffNonce: number;
@@ -302,6 +312,8 @@ function partitionForegroundInstances(params: {
 }): {
   labelMap: Int16Array;
   instances: ObservedSubjectInstance[];
+  occludedFragmentLabels: Set<number>;
+  occludedPrimaryLabels: Set<number>;
 } {
   const {
     mask,
@@ -399,6 +411,8 @@ function partitionForegroundInstances(params: {
   }
 
   let nextLabelId = 0;
+  const occludedFragmentLabels = new Set<number>();
+  const occludedPrimaryLabels = new Set<number>();
 
   for (const comp of comps) {
     const seeds: InternalSeed[] = [];
@@ -409,10 +423,16 @@ function partitionForegroundInstances(params: {
 
     const colCounts = new Int32Array(compW);
     const colTopY = new Int32Array(compW).fill(height);
+    const colBotY = new Int32Array(compW).fill(-1);
     const colSumR = new Float32Array(compW);
     const colSumG = new Float32Array(compW);
     const colSumB = new Float32Array(compW);
     const colBins = new Int32Array(compW * COLOR_HIST_LEN);
+    const crownMaxY = comp.minY + Math.max(4, Math.round(compH * 0.24));
+    const colCrownCount = new Int32Array(compW);
+    const colCrownR = new Float32Array(compW);
+    const colCrownG = new Float32Array(compW);
+    const colCrownB = new Float32Array(compW);
 
     for (const idx of comp.pixels) {
       const x = idx % width;
@@ -420,10 +440,17 @@ function partitionForegroundInstances(params: {
       const lx = x - comp.minX;
       colCounts[lx] += 1;
       if (y < colTopY[lx]) colTopY[lx] = y;
+      if (y > colBotY[lx]) colBotY[lx] = y;
       const [r, g, b] = sampleRgbAt(x, y);
       colSumR[lx] += r;
       colSumG[lx] += g;
       colSumB[lx] += b;
+      if (y <= crownMaxY) {
+        colCrownCount[lx] += 1;
+        colCrownR[lx] += r;
+        colCrownG[lx] += g;
+        colCrownB[lx] += b;
+      }
       const bin = ((r >> 6) << 4) | ((g >> 6) << 2) | (b >> 6);
       colBins[lx * COLOR_HIST_LEN + bin] += 1;
     }
@@ -584,16 +611,23 @@ function partitionForegroundInstances(params: {
               ) {
                 const pId = ++nextLabelId;
                 const fId = ++nextLabelId;
-                // Distinguish flush touching (`protrudeWidthPx >= 65% of bystander width`) from
-                // partial overlap (`protrudeWidthPx < 65% of bystander width`) so touching preserves 100% of A
-                // while same-color overlap fail-closed excludes the uncertain occlusion band!
+                // M915-01: Use unoccluded `fullWidth` (never shrunken sliver width) + approaching velocity /
+                // active occlusion state so continuous overlap & gradual constant-width approach stay protected!
+                const fullBystanderNormW = sideBystander
+                  ? Math.min(0.35, Math.max(0.08, sideBystander.fullWidth))
+                  : 0;
+                const fullBystanderWidthPx = Math.ceil(fullBystanderNormW * width);
+                const approachingPrimary = Boolean(
+                  sideBystander &&
+                    (rightSide ? sideBystander.vx < -0.005 : sideBystander.vx > 0.005)
+                );
                 const hasOverlapUncertainty =
                   Boolean(sideBystander) &&
-                  protrudeWidthPx < Math.round((sideBystander?.width ?? 0.15) * width * 0.65);
+                  (protrudeWidthPx < Math.round(fullBystanderWidthPx * 0.72) ||
+                    ((approachingPrimary || Boolean(sideBystander?.occluded)) &&
+                      protrudeWidthPx < Math.round(fullBystanderWidthPx * 0.96)));
 
-                const overlapWidthPx = sideBystander
-                  ? Math.round(Math.min(0.22, Math.max(0.12, sideBystander.width)) * width)
-                  : 0;
+                const overlapWidthPx = hasOverlapUncertainty ? fullBystanderWidthPx : 0;
                 const overlapTopY = hasClearStep
                   ? bystanderTopY
                   : sideBystander
@@ -605,6 +639,11 @@ function partitionForegroundInstances(params: {
                 const uncertainMaxX = rightSide
                   ? comp.maxX
                   : Math.min(comp.maxX, comp.minX + overlapWidthPx - 1);
+
+                if (hasOverlapUncertainty) {
+                  occludedFragmentLabels.add(fId);
+                  occludedPrimaryLabels.add(pId);
+                }
 
                 for (const idx of comp.pixels) {
                   const x = idx % width;
@@ -722,6 +761,23 @@ function partitionForegroundInstances(params: {
         const rightNorm = new Float32Array(COLOR_HIST_LEN);
         let leftCount = 0;
 
+        // Precompute prefix/suffix vertical spans for arm/sleeve appendage veto (M915-03)
+        const prefixMinY = new Int32Array(compW);
+        const prefixMaxY = new Int32Array(compW);
+        const suffixMinY = new Int32Array(compW);
+        const suffixMaxY = new Int32Array(compW);
+        for (let lx = 0; lx < compW; lx += 1) {
+          prefixMinY[lx] = lx === 0 ? colTopY[lx] : Math.min(prefixMinY[lx - 1], colTopY[lx]);
+          prefixMaxY[lx] = lx === 0 ? colBotY[lx] : Math.max(prefixMaxY[lx - 1], colBotY[lx]);
+        }
+        for (let lx = compW - 1; lx >= 0; lx -= 1) {
+          suffixMinY[lx] = lx === compW - 1 ? colTopY[lx] : Math.min(suffixMinY[lx + 1], colTopY[lx]);
+          suffixMaxY[lx] = lx === compW - 1 ? colBotY[lx] : Math.max(suffixMaxY[lx + 1], colBotY[lx]);
+        }
+
+        const minBodySideW = Math.max(minSideW, Math.round(width * 0.085));
+        const crownApexTolerance = Math.max(3, Math.round(compH * 0.12));
+
         let bestSplitLx = -1;
         let bestSplitScore = 0;
         let bestHistSim = 1;
@@ -735,9 +791,45 @@ function partitionForegroundInstances(params: {
             leftAcc[b] += colBins[base + b];
           }
           const splitLx = lx + 1;
-          if (splitLx < minSideW || compW - splitLx < minSideW) continue;
+          if (splitLx < minBodySideW || compW - splitLx < minBodySideW) continue;
           const rightCount = totalCount - leftCount;
           if (leftCount < minCompPx || rightCount < minCompPx) continue;
+
+          // M915-03 Veto 1: Never cut through a detected face!
+          const splitNormX = (comp.minX + splitLx) / width;
+          const cutsSingleFace = faces.some(
+            (f) => splitNormX > f.bbox.x + 0.005 && splitNormX < f.bbox.x + f.bbox.width - 0.005
+          );
+          if (cutsSingleFace) continue;
+
+          // M915-03 Veto 2: Arm / sleeve appendage check — both halves must have full-body vertical height (>=62% compH)
+          const leftH = prefixMaxY[lx] - prefixMinY[lx] + 1;
+          const rightH = suffixMaxY[splitLx] - suffixMinY[splitLx] + 1;
+          if (Math.min(leftH, rightH) < compH * 0.62) continue;
+
+          const topStepPx = Math.abs(colTopY[splitLx] - colTopY[lx]);
+
+          // M915-03 Veto 3: Single-head crown continuity & smooth head-apex veto!
+          const bothInCrown =
+            colTopY[lx] <= comp.minY + crownApexTolerance &&
+            colTopY[splitLx] <= comp.minY + crownApexTolerance;
+          if (bothInCrown && topStepPx <= 2) {
+            let crownColorDiff = 1;
+            if (colCrownCount[lx] > 0 && colCrownCount[splitLx] > 0) {
+              const cdR = (colCrownR[lx] / colCrownCount[lx] - colCrownR[splitLx] / colCrownCount[splitLx]) / 255;
+              const cdG = (colCrownG[lx] / colCrownCount[lx] - colCrownG[splitLx] / colCrownCount[splitLx]) / 255;
+              const cdB = (colCrownB[lx] / colCrownCount[lx] - colCrownB[splitLx] / colCrownCount[splitLx]) / 255;
+              crownColorDiff = Math.sqrt(cdR * cdR + cdG * cdG + cdB * cdB);
+            }
+            const probeSpan = Math.min(4, splitLx - 1, compW - 1 - splitLx);
+            const leftSlopesDown =
+              probeSpan >= 2 && colTopY[Math.max(0, lx - probeSpan)] > colTopY[lx] + 1;
+            const rightSlopesDown =
+              probeSpan >= 2 && colTopY[Math.min(compW - 1, splitLx + probeSpan)] > colTopY[splitLx] + 1;
+            if (crownColorDiff < 0.22 || (leftSlopesDown && rightSlopesDown)) {
+              continue;
+            }
+          }
 
           for (let b = 0; b < COLOR_HIST_LEN; b += 1) {
             leftNorm[b] = leftAcc[b] / leftCount;
@@ -752,7 +844,6 @@ function partitionForegroundInstances(params: {
           const dB = (colSumB[lx] / cL - colSumB[splitLx] / cR) / 255;
           const localJump = Math.sqrt(dR * dR + dG * dG + dB * dB);
 
-          const topStepPx = Math.abs(colTopY[splitLx] - colTopY[lx]);
           const topStepNorm = topStepPx / Math.max(1, height);
 
           const score = (1 - histSim) * 1.6 + localJump * 1.2 + topStepNorm * 2.5;
@@ -924,13 +1015,14 @@ function partitionForegroundInstances(params: {
     });
   }
 
-  return { labelMap, instances };
+  return { labelMap, instances, occludedFragmentLabels, occludedPrimaryLabels };
 }
 
 export class PrimarySubjectTracker {
   private status: SubjectTrackingStatus = "acquiring";
   private tracked: TrackedSubjectState | null = null;
   private trackedFaceOnly: TrackedFaceOnlyState | null = null;
+  private lastActiveTrackingMode: "body" | "face_only" | null = null;
   private recentBystanders: RecentBystanderMemory[] = [];
   private lastAppliedSelectionRevision = -1;
   private lastAppliedHandoffNonce = -1;
@@ -971,6 +1063,7 @@ export class PrimarySubjectTracker {
           }
         : null,
       trackedFaceOnly: this.trackedFaceOnly ? { ...this.trackedFaceOnly } : null,
+      lastActiveTrackingMode: this.lastActiveTrackingMode,
       recentBystanders: this.recentBystanders.map((b) => ({
         ...b,
         colorHist: new Float32Array(b.colorHist),
@@ -1003,6 +1096,7 @@ export class PrimarySubjectTracker {
         }
       : null;
     this.trackedFaceOnly = snap.trackedFaceOnly ? { ...snap.trackedFaceOnly } : null;
+    this.lastActiveTrackingMode = snap.lastActiveTrackingMode;
     this.recentBystanders = snap.recentBystanders.map((b) => ({
       ...b,
       colorHist: new Float32Array(b.colorHist),
@@ -1023,6 +1117,7 @@ export class PrimarySubjectTracker {
     this.status = "acquiring";
     this.tracked = null;
     this.trackedFaceOnly = null;
+    this.lastActiveTrackingMode = null;
     this.recentBystanders = [];
     this.pendingExplicitPoint = null;
     this.pendingAnchorGeometry = null;
@@ -1072,6 +1167,7 @@ export class PrimarySubjectTracker {
     if (intent.mode === "handoff_target" && intent.anchorGeometry) {
       this.tracked = null;
       this.trackedFaceOnly = null;
+      this.lastActiveTrackingMode = null;
       this.reselectionRequired = false;
       this.status = "acquiring";
       this.pendingExplicitPoint = null;
@@ -1084,6 +1180,7 @@ export class PrimarySubjectTracker {
     if (intent.mode === "explicit_point") {
       this.tracked = null;
       this.trackedFaceOnly = null;
+      this.lastActiveTrackingMode = null;
       this.reselectionRequired = false;
       this.status = "acquiring";
       if (intent.anchorGeometry && !intent.rawPoint) {
@@ -1100,6 +1197,7 @@ export class PrimarySubjectTracker {
     } else if (intent.mode === "reselect") {
       this.tracked = null;
       this.trackedFaceOnly = null;
+      this.lastActiveTrackingMode = null;
       this.reselectionRequired = false;
       this.status = "acquiring";
       this.pendingExplicitPoint = null;
@@ -1109,6 +1207,7 @@ export class PrimarySubjectTracker {
     } else if (intent.anchorGeometry && (handoffChanged || !this.tracked || this.status === "lost")) {
       this.tracked = null;
       this.trackedFaceOnly = null;
+      this.lastActiveTrackingMode = null;
       this.reselectionRequired = false;
       this.status = "acquiring";
       this.pendingExplicitPoint = null;
@@ -1118,6 +1217,7 @@ export class PrimarySubjectTracker {
     } else if (intent.mode === "auto" && handoffChanged && !intent.anchorGeometry && this.status === "lost") {
       this.tracked = null;
       this.trackedFaceOnly = null;
+      this.lastActiveTrackingMode = null;
       this.reselectionRequired = false;
       this.status = "acquiring";
       this.pendingExplicitPoint = null;
@@ -1146,7 +1246,8 @@ export class PrimarySubjectTracker {
       (b) => nowMs - b.lastSeenAtMs <= RECENT_BYSTANDER_TTL_MS
     );
 
-    const { labelMap, instances } = partitionForegroundInstances({
+    const { labelMap, instances, occludedFragmentLabels, occludedPrimaryLabels } =
+      partitionForegroundInstances({
       mask: semanticMask,
       rgba,
       rgbaWidth,
@@ -1300,6 +1401,50 @@ export class PrimarySubjectTracker {
       }
     } else if (this.reselectionRequired) {
       this.status = "lost";
+    } else if (this.lastActiveTrackingMode === "face_only") {
+      // M915-02 (P1): Returning from Background-OFF face-only mode to Background-ON body mode!
+      // NEVER revert to stale pre-OFF `this.tracked` coordinates; match strictly against the latest face target!
+      const tf = this.trackedFaceOnly;
+      if (tf && tf.lostSinceMs === null) {
+        let bestInst: ObservedSubjectInstance | null = null;
+        let bestDist = Number.POSITIVE_INFINITY;
+        let secondDist = Number.POSITIVE_INFINITY;
+        for (const inst of instances) {
+          let faceMatchDist = Number.POSITIVE_INFINITY;
+          for (const fi of inst.matchedFaceIndices) {
+            const f = faces[fi];
+            if (!f) continue;
+            const d = Math.hypot(f.center.x - tf.cx, f.center.y - tf.cy);
+            if (d < faceMatchDist) faceMatchDist = d;
+          }
+          const insideUpperBody =
+            tf.cx >= inst.bbox.x - 0.04 &&
+            tf.cx <= inst.bbox.x + inst.bbox.width + 0.04 &&
+            tf.cy >= inst.bbox.y - 0.06 &&
+            tf.cy <= inst.bbox.y + inst.bbox.height * 0.68;
+          const bodyDist = insideUpperBody ? Math.abs(inst.cx - tf.cx) * 0.6 : Number.POSITIVE_INFINITY;
+          const d = Math.min(faceMatchDist, bodyDist);
+          if (d < bestDist) {
+            secondDist = bestDist;
+            bestDist = d;
+            bestInst = inst;
+          } else if (d < secondDist) {
+            secondDist = d;
+          }
+        }
+        const isAmbiguous =
+          bestInst !== null && secondDist < Number.POSITIVE_INFINITY && secondDist - bestDist < 0.04;
+        if (bestInst && bestDist <= 0.18 && !isAmbiguous) {
+          chosen = bestInst;
+          this.lockOn(bestInst, faces, nowMs);
+        } else {
+          this.tracked = null;
+          this.status = "lost";
+        }
+      } else {
+        this.tracked = null;
+        this.status = "lost";
+      }
     } else if (this.tracked) {
       const tr = this.tracked;
       const absenceMs = tr.lostSinceMs !== null ? nowMs - tr.lostSinceMs : 0;
@@ -1335,7 +1480,7 @@ export class PrimarySubjectTracker {
 
         if (bestInst && bestCost < 0.92) {
           chosen = bestInst;
-          this.updateTracked(bestInst, faces, nowMs);
+          this.updateTracked(bestInst, faces, nowMs, occludedPrimaryLabels.has(bestInst.labelId));
         } else {
           if (tr.lostSinceMs === null) {
             tr.lostSinceMs = nowMs;
@@ -1414,20 +1559,85 @@ export class PrimarySubjectTracker {
       };
     }
 
+    // M915-01: Merge non-primary bystander observations without shrinking fullWidth to an occluded sliver!
     const nonPrimary = instances.filter((inst) => inst.labelId !== chosen!.labelId);
     if (nonPrimary.length > 0) {
-      this.recentBystanders = nonPrimary.map((inst) => ({
-        cx: inst.cx,
-        cy: inst.cy,
-        minX: inst.bbox.x,
-        maxX: inst.bbox.x + inst.bbox.width,
-        minY: inst.bbox.y,
-        maxY: inst.bbox.y + inst.bbox.height,
-        width: inst.bbox.width,
-        height: inst.bbox.height,
-        colorHist: new Float32Array(inst.colorHist),
-        lastSeenAtMs: nowMs,
-      }));
+      const updatedBystanders: RecentBystanderMemory[] = [];
+      const usedPrev = new Set<number>();
+      for (const inst of nonPrimary) {
+        const isOccludedSliver = occludedFragmentLabels.has(inst.labelId);
+        const onRight = inst.cx >= chosen!.cx;
+        let matchIdx = -1;
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (let bi = 0; bi < this.recentBystanders.length; bi += 1) {
+          if (usedPrev.has(bi)) continue;
+          const prev = this.recentBystanders[bi];
+          const prevOnRight = prev.cx >= chosen!.cx;
+          if (isOccludedSliver && prevOnRight !== onRight) continue;
+          const edgeDist = isOccludedSliver
+            ? Math.abs(
+                onRight
+                  ? inst.bbox.x + inst.bbox.width - prev.maxX
+                  : inst.bbox.x - prev.minX
+              )
+            : Math.hypot(inst.cx - prev.cx, inst.cy - prev.cy);
+          const maxMatchDist = isOccludedSliver ? 0.35 : 0.22;
+          if (edgeDist < maxMatchDist && edgeDist < bestDist) {
+            bestDist = edgeDist;
+            matchIdx = bi;
+          }
+        }
+        const prev = matchIdx >= 0 ? this.recentBystanders[matchIdx] : null;
+        if (matchIdx >= 0) usedPrev.add(matchIdx);
+
+        if (isOccludedSliver && prev) {
+          const nextMaxX = onRight ? inst.bbox.x + inst.bbox.width : prev.maxX;
+          const nextMinX = onRight ? Math.max(0, nextMaxX - prev.fullWidth) : inst.bbox.x;
+          const edgeDelta = onRight ? nextMaxX - prev.maxX : nextMinX - prev.minX;
+          const nextVx = Math.max(-0.12, Math.min(0.12, prev.vx * 0.5 + edgeDelta * 0.5));
+          updatedBystanders.push({
+            cx: (nextMinX + nextMaxX) * 0.5,
+            cy: prev.cy,
+            vx: nextVx,
+            minX: nextMinX,
+            maxX: nextMaxX,
+            minY: Math.min(prev.minY, inst.bbox.y),
+            maxY: Math.max(prev.maxY, inst.bbox.y + inst.bbox.height),
+            fullWidth: prev.fullWidth,
+            fullHeight: prev.fullHeight,
+            width: prev.fullWidth,
+            height: prev.fullHeight,
+            visibleWidth: inst.bbox.width,
+            occluded: true,
+            fullObservedAtMs: prev.fullObservedAtMs,
+            colorHist: new Float32Array(prev.colorHist),
+            lastSeenAtMs: nowMs,
+          });
+        } else {
+          const nextVx = prev
+            ? Math.max(-0.12, Math.min(0.12, prev.vx * 0.4 + (inst.cx - prev.cx) * 0.6))
+            : 0;
+          updatedBystanders.push({
+            cx: inst.cx,
+            cy: inst.cy,
+            vx: nextVx,
+            minX: inst.bbox.x,
+            maxX: inst.bbox.x + inst.bbox.width,
+            minY: inst.bbox.y,
+            maxY: inst.bbox.y + inst.bbox.height,
+            fullWidth: inst.bbox.width,
+            fullHeight: inst.bbox.height,
+            width: inst.bbox.width,
+            height: inst.bbox.height,
+            visibleWidth: inst.bbox.width,
+            occluded: false,
+            fullObservedAtMs: nowMs,
+            colorHist: new Float32Array(inst.colorHist),
+            lastSeenAtMs: nowMs,
+          });
+        }
+      }
+      this.recentBystanders = updatedBystanders;
     }
 
     const primaryMask = new Uint8ClampedArray(totalPx);
@@ -1526,8 +1736,10 @@ export class PrimarySubjectTracker {
         if (this.trackedFaceOnly.lostSinceMs === null) {
           this.trackedFaceOnly.lostSinceMs = nowMs;
         }
+        this.lastActiveTrackingMode = "face_only";
         this.status = "lost";
       } else if (this.tracked) {
+        this.lastActiveTrackingMode = "face_only";
         this.status = "lost";
       } else {
         this.status = "acquiring";
@@ -1616,6 +1828,42 @@ export class PrimarySubjectTracker {
       }
     } else if (this.reselectionRequired) {
       this.status = "lost";
+    } else if (this.lastActiveTrackingMode === "body" && this.tracked) {
+      // M915-02: Transitioning from Body -> Face-Only uses the latest Body state (never stale old face coordinates!)
+      const tr = this.tracked;
+      let bestFace: TrackedFaceRegion | null = null;
+      let bestDist = Number.POSITIVE_INFINITY;
+      let secondDist = Number.POSITIVE_INFINITY;
+      for (const f of faces) {
+        const refX = tr.lastPrimaryFaceCenter ? tr.lastPrimaryFaceCenter.x : tr.cx;
+        const refY = tr.lastPrimaryFaceCenter
+          ? tr.lastPrimaryFaceCenter.y
+          : tr.minY + tr.height * 0.24;
+        const inBody =
+          f.center.x >= tr.minX - 0.05 &&
+          f.center.x <= tr.maxX + 0.05 &&
+          f.center.y >= tr.minY - 0.08 &&
+          f.center.y <= tr.minY + tr.height * 0.7;
+        const d = Math.hypot(f.center.x - refX, f.center.y - refY);
+        if (!inBody && d > 0.16) continue;
+        if (d < bestDist) {
+          secondDist = bestDist;
+          bestDist = d;
+          bestFace = f;
+        } else if (d < secondDist) {
+          secondDist = d;
+        }
+      }
+      const isAmbiguous =
+        bestFace !== null && secondDist < Number.POSITIVE_INFINITY && secondDist - bestDist < 0.04;
+      if (bestFace && bestDist <= 0.24 && !isAmbiguous) {
+        chosenFace = bestFace;
+        this.lockFaceOnly(bestFace, nowMs);
+      } else {
+        this.trackedFaceOnly = null;
+        this.lastActiveTrackingMode = "face_only";
+        this.status = "lost";
+      }
     } else if (this.trackedFaceOnly) {
       const tf = this.trackedFaceOnly;
       const absenceMs = tf.lostSinceMs !== null ? nowMs - tf.lostSinceMs : 0;
@@ -1726,6 +1974,7 @@ export class PrimarySubjectTracker {
       lastSeenAtMs: nowMs,
       lostSinceMs: null,
     };
+    this.lastActiveTrackingMode = "face_only";
     this.status = "tracking";
   }
 
@@ -1770,38 +2019,47 @@ export class PrimarySubjectTracker {
         lastSeenAtMs: nowMs,
         lostSinceMs: null,
       };
+    } else {
+      this.trackedFaceOnly = null;
     }
+    this.lastActiveTrackingMode = "body";
     this.status = "tracking";
   }
 
   private updateTracked(
     inst: ObservedSubjectInstance,
     faces: ReadonlyArray<TrackedFaceRegion>,
-    nowMs: number
+    nowMs: number,
+    isOccluded = false
   ): void {
     if (!this.tracked) {
       this.lockOn(inst, faces, nowMs);
       return;
     }
     const tr = this.tracked;
-    const rawVx = inst.cx - tr.cx;
-    const rawVy = inst.cy - tr.cy;
-    tr.vx = Math.max(-0.08, Math.min(0.08, tr.vx * 0.6 + rawVx * 0.4));
-    tr.vy = Math.max(-0.08, Math.min(0.08, tr.vy * 0.6 + rawVy * 0.4));
-    tr.cx = inst.cx;
-    tr.cy = inst.cy;
-    tr.minX = tr.minX * 0.65 + inst.bbox.x * 0.35;
-    tr.maxX = tr.maxX * 0.65 + (inst.bbox.x + inst.bbox.width) * 0.35;
-    tr.minY = tr.minY * 0.65 + inst.bbox.y * 0.35;
-    tr.maxY = tr.maxY * 0.65 + (inst.bbox.y + inst.bbox.height) * 0.35;
-    tr.width = tr.width * 0.7 + inst.bbox.width * 0.3;
-    tr.height = tr.height * 0.7 + inst.bbox.height * 0.3;
-    tr.areaRatio = tr.areaRatio * 0.75 + inst.areaRatio * 0.25;
-    blendHistogram(tr.colorHist, inst.colorHist, 0.14);
-    const [dr, dg, db] = dominantRgbFromHistogram(tr.colorHist);
-    tr.dominantR = dr;
-    tr.dominantG = dg;
-    tr.dominantB = db;
+    if (!isOccluded) {
+      const rawVx = inst.cx - tr.cx;
+      const rawVy = inst.cy - tr.cy;
+      tr.vx = Math.max(-0.08, Math.min(0.08, tr.vx * 0.6 + rawVx * 0.4));
+      tr.vy = Math.max(-0.08, Math.min(0.08, tr.vy * 0.6 + rawVy * 0.4));
+      tr.cx = inst.cx;
+      tr.cy = inst.cy;
+      tr.minX = tr.minX * 0.65 + inst.bbox.x * 0.35;
+      tr.maxX = tr.maxX * 0.65 + (inst.bbox.x + inst.bbox.width) * 0.35;
+      tr.minY = tr.minY * 0.65 + inst.bbox.y * 0.35;
+      tr.maxY = tr.maxY * 0.65 + (inst.bbox.y + inst.bbox.height) * 0.35;
+      tr.width = tr.width * 0.7 + inst.bbox.width * 0.3;
+      tr.height = tr.height * 0.7 + inst.bbox.height * 0.3;
+      tr.areaRatio = tr.areaRatio * 0.75 + inst.areaRatio * 0.25;
+      blendHistogram(tr.colorHist, inst.colorHist, 0.14);
+      const [dr, dg, db] = dominantRgbFromHistogram(tr.colorHist);
+      tr.dominantR = dr;
+      tr.dominantG = dg;
+      tr.dominantB = db;
+    } else {
+      tr.vx *= 0.5;
+      tr.vy *= 0.5;
+    }
     const primaryFace =
       inst.matchedFaceIndices.length > 0 && faces[inst.matchedFaceIndices[0]]
         ? faces[inst.matchedFaceIndices[0]]
@@ -1817,10 +2075,13 @@ export class PrimarySubjectTracker {
         lastSeenAtMs: nowMs,
         lostSinceMs: null,
       };
+    } else if (!isOccluded) {
+      this.trackedFaceOnly = null;
     }
     tr.lastSeenAtMs = nowMs;
     tr.consecutiveHits += 1;
     tr.lostSinceMs = null;
+    this.lastActiveTrackingMode = "body";
     this.status = "tracking";
   }
 }

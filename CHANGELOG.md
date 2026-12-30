@@ -4,6 +4,19 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.16 (2026-12-30)
+**v0.9.16 連続遮蔽保護・背景往復追従・単独人物誤分割防止・設定再表示寿命整合・Apply 中編集ロック修正（M915-01〜M915-05 全 5 件対応）**
+
+### P1 修正（M915-01・M915-02）
+- **M915-01 連続遮蔽・段階接近時の他人物再表示を解消 (`PrimarySubjectTracker.ts`)**: `RecentBystanderMemory` で非遮蔽時の全体幅（`fullWidth`/`fullHeight`）と遮蔽中の可視細片（`visibleWidth`）を分離し、`occludedFragmentLabels` / `occludedPrimaryLabels` を導入。重なり 2 フレーム目以降も他人物の全体幅を細片で上書きせず、主対象の形状も縮めない構造へ改善。段階接近速度（`vx`）と `occluded` 継続状態も考慮し、40 フレーム連続重なり・幅固定段階接近ともに他人物漏れ 0 を実現。
+- **M915-02 背景 ON→OFF（移動）→ON 往復時の別人切替を解消 (`PrimarySubjectTracker.ts`)**: `lastActiveTrackingMode`（`"body" | "face_only" | null`）を導入し、背景 OFF 中の顔追跡で移動した最新対象を背景復帰時の身体照合に最優先で使用（古い身体位置にいる別人へ無断で戻らず、照合不可時はフェイルクローズド `lost`）。逆方向の身体→顔専用切替も最新身体状態を優先。
+
+### P2 修正（M915-03〜M915-05）
+- **M915-03 単独人物の二色衣服・片袖誤分割の回帰を修正 (`PrimarySubjectTracker.ts`)**: 1D 垂直シーム分割に 3 つの構造的単独人物拒否条件（顔領域の貫通拒否、単一頭部クラウン色連続／滑らか頂点拒否、腕・袖レベルの幅／高さ不足拒否）を追加し、無地・左右二色・片袖別色・顔ヒント付きの単独人物を 100% 保持しつつ、`first_touching`／`small_touching` の二人分離を維持。
+- **M915-04 設定再表示時の移譲チケット寿命整合 (`primarySubjectCoordinator.ts`)**: 本番が `tracking` かつ 25 秒以内の新鮮な観測を持つ場合のみ新 `issuedAtMs: now`・新 `handoffNonce`・新 `expiresAtMs` の移譲チケットを発行（正常再表示直後の 1 フレーム空マスク猶予を正常動作）。本番が `lost` または観測が古い場合は明示的に期限切れチケットを発行し、類似別人の誤再取得を遮断。
+- **M915-05 Apply 中の編集操作を全経路で一貫ロック (`VideoEffectsModal.tsx`, `src/styles.css`)**: 映像・音声の編集領域全体を `<fieldset className="effects-controls-fieldset" disabled={applying}>` で囲み、全編集ハンドラー・ドラッグ＆ドロップ・インライン入力・非同期ファイル追加に `applyingRef`・`draftEditRevRef`・`updateDraftGuarded` ガードを追加（プレビュー閲覧・比較・診断コピーは継続可能）。
+- **独立回帰テスト 5 スイート追加（Vitest 417 件 / 代表 1 OS 計 568 件 / 3 OS 延べ 675 件）**。
+
 ## v0.9.15 (2026-12-30)
 - **v0.9.14 の `tsc --noEmit` 型エラー 2 件を修正 (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
   - `App.tsx`: `await engine.waitForRequestConfirmation(...)` 後にゲッター `engine.currentPhase` が `await` 前の絞り込み型を引き継いで `TS2367` になる箇所を `(engine.currentPhase as string) === "failed_closed"` で明示比較するよう修正。
