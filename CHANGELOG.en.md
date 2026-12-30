@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.18 (2026-12-30)
+- **Fix M915-01 initial 2-column overlap boundary during gradual constant-width approach (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Tightened active-approach/occluded overlap detection to `protrudeWidthPx <= fullBystanderWidthPx` with a `+2px` subpixel quantization margin and 1px unoccluded rasterization smoothing.
+
 ## v0.9.17 (2026-12-30)
 - **Fix 2 M915-01 / M915-03 Vitest edge cases (`src/media/videoEffects/PrimarySubjectTracker.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Widened same-side occluded-sliver bystander match distance from `0.35` to `0.65` so rapid jumps into overlap (`0.356` edge delta) preserve `fullWidth` across all 40 frames; and restricted vertical seam RGB jump to the shared vertical overlap band `y >= max(colTopY[lx], colTopY[splitLx])` plus a central-head symmetric-shoulder veto so two-tone shirts, colored sleeves, cardigans, and one-sided lighting are never split at the head-shoulder step.
 

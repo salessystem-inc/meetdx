@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.18 (2026-12-30)
+- **M915-01 段階接近時の初回 2 列重なり境界条件を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: 接近中（`approachingPrimary`）または遮蔽継続中（`occluded`）の他人物が主対象へ接触・2px 重なり始めた際の判定を `protrudeWidthPx <= fullBystanderWidthPx` へ広げ、サブピクセル丸め誤差に対する `+2px` マージンおよび非遮蔽時の 1px 量子化ゆらぎ平滑化を追加。
+
 ## v0.9.17 (2026-12-30)
 - **M915-01・M915-03 の Vitest 境界条件 2 件を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
   - **M915-01**: 遮蔽細片（`isOccludedSliver`）と直前非主対象の同側照合距離 `maxMatchDist` を `0.35 -> 0.65` へ拡大し、離間状態から 1 フレームで大きく重なった際（例：`x1 = 0.94 -> 0.58`、移動量 `0.356`）にも確実に `fullWidth` を引き継いで 2 フレーム目以降の漏れを 0 画素に。

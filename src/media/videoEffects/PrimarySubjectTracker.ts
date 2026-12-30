@@ -624,9 +624,10 @@ function partitionForegroundInstances(params: {
                   Boolean(sideBystander) &&
                   (protrudeWidthPx < Math.round(fullBystanderWidthPx * 0.72) ||
                     ((approachingPrimary || Boolean(sideBystander?.occluded)) &&
-                      protrudeWidthPx < Math.round(fullBystanderWidthPx * 0.96)));
+                      protrudeWidthPx <= fullBystanderWidthPx));
 
-                const overlapWidthPx = hasOverlapUncertainty ? fullBystanderWidthPx : 0;
+                // Include +2px subpixel quantization margin so 1-2px initial overlap on gradual approach never leaks
+                const overlapWidthPx = hasOverlapUncertainty ? fullBystanderWidthPx + 2 : 0;
                 const overlapTopY = hasClearStep
                   ? bystanderTopY
                   : sideBystander
@@ -1645,6 +1646,11 @@ export class PrimarySubjectTracker {
           const nextVx = prev
             ? Math.max(-0.12, Math.min(0.12, prev.vx * 0.4 + (inst.cx - prev.cx) * 0.6))
             : 0;
+          // Smooth 1px rasterization jitter on unoccluded bystander width without locking stale widths
+          const stableFullW =
+            prev && !prev.occluded && Math.abs(inst.bbox.width - prev.fullWidth) <= 0.015
+              ? Math.max(inst.bbox.width, prev.fullWidth)
+              : inst.bbox.width;
           updatedBystanders.push({
             cx: inst.cx,
             cy: inst.cy,
@@ -1653,9 +1659,9 @@ export class PrimarySubjectTracker {
             maxX: inst.bbox.x + inst.bbox.width,
             minY: inst.bbox.y,
             maxY: inst.bbox.y + inst.bbox.height,
-            fullWidth: inst.bbox.width,
+            fullWidth: stableFullW,
             fullHeight: inst.bbox.height,
-            width: inst.bbox.width,
+            width: stableFullW,
             height: inst.bbox.height,
             visibleWidth: inst.bbox.width,
             occluded: false,
