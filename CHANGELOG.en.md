@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.23 (2026-12-31)
+- **Fix 1-to-1 separate-component bystander assignment & flush-touching vs smooth stationary-entry boundary (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Replaced greedy `comps.some` `stillSeparate` checks with 1-to-1 closest-distance assignment (`separateBystanderIndices`) and prioritized visible non-slivers ahead of occluded slivers during bystander updates so separate 3rd person C never masks emerging B (`x0=0.16`, 390px); and introduced `movedTowardPrimarySmoothly` (`0.005 < Δ <= 0.15`) alongside the `0.72` base ratio to preserve 2,960/2,960 primary pixels on flush `same_color` touching while keeping stationary-entry bystander leaks at 0.
+
 ## v0.9.22 (2026-12-31)
 **v0.9.22 Multi-Bystander Deep Crossing, Delete-Committed Catalog Invalidation & Face-Only Return Continuity (M921-01..M921-03)** — Unified visible bystander updates (`nonPrimary`) and unresolved deep-occluded bystander updates (`deepOccludedBystanders`) in the same frame so visible 3rd person C never wipes deeply crossing B's memory, separated spatially disconnected `pId` islands across foreign-colored bystanders, and enabled overlap protection for `protrudeWidthPx <= fullBystanderWidthPx - 2` (`M921-01`); added `deletedBackgroundIdsRef` and `customBgRefreshSeqRef` in `App.tsx` to immediately invalidate committed deletion IDs and prune in-memory catalog state independently of list refresh failure (`M921-02`); and omitted stale pre-OFF `this.tracked` from `partitionForegroundInstances()` on `face_only -> body` return frames so moved primary subjects never split into phantom bystanders (`M921-03`) (422 Vitest tests, +2 suites; 573 representative-OS / 680 all-3-OS total).
 

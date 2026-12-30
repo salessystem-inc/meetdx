@@ -5010,7 +5010,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.22"}
+          appVersion={runtime?.version ?? "0.9.23"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6305,7 +6305,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.22"}
+        appVersion={runtime?.version ?? "0.9.23"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

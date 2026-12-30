@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.23 (2026-12-31)
+- **M921-01 3 人交差時の独立成分 1 対 1 割当および M910-02 flush 接触保持の境界条件を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - 独立他成分（`c2`）と `recentBystanders` の `stillSeparate` 判定を距離順 1 対 1 割当（`separateBystanderIndices`）へ変更し、第三者 C が反対側へ出現した交差中 B を誤って分離済み扱いする現象（390 画素漏れ）を解消。あわせて記憶更新時に可視非細片を細片より先に照合するよう順序化。
+  - `hasOverlapUncertainty` に `movedTowardPrimarySmoothly`（外縁の内向き移動 `0.005 < Δ <= 0.15`）を導入し、静止 B からの初回重なりを 0 画素に抑えつつ、既存 M910-02 `same_color`（非重複 flush 接触）の本人 2,960/2,960 画素保持を回復。
+
 ## v0.9.22 (2026-12-31)
 **v0.9.22 3 人交差時の遮蔽記憶両立・削除確定背景の一覧失敗後無効化・背景 OFF→移動→ON 復帰後の継続追跡修正（M921-01〜M921-03 全 3 件＋補足 2 条件対応）**
 

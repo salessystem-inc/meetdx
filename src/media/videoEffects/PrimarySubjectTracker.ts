@@ -545,17 +545,37 @@ function partitionForegroundInstances(params: {
             leftProtrudeNorm > 0.02;
           const expandedArea = compAreaRatio > trackedPrimary.areaRatio * 1.08;
 
-          // M919-01 (P1): Evaluate active known bystanders INDEPENDENT of outer horizontal-protrusion gates!
+          // M919-01 & M921-01 (P1): Assign each separate component (`c2.id !== comp.id`) 1-to-1 to its
+          // closest matching `recentBystanders` entry so separate 3rd person C claims ONLY `rb_C` and
+          // NEVER falsely marks an emerging/crossing `rb_B` as `stillSeparate`!
+          const separateBystanderIndices = new Set<number>();
+          const sepPairs: Array<{ c2Id: number; bi: number; dist: number }> = [];
+          for (const c2 of comps) {
+            if (c2.id === comp.id) continue;
+            const c2Cx = ((c2.minX + c2.maxX) * 0.5) / width;
+            for (let bi = 0; bi < recentBystanders.length; bi += 1) {
+              const rb = recentBystanders[bi];
+              const predRbCx = rb.cx + rb.vx;
+              const dCur = Math.abs(c2Cx - rb.cx);
+              const dPred = Math.abs(c2Cx - predRbCx);
+              const dist = Math.min(dCur, dPred);
+              if (dCur < 0.16 || dPred < 0.22) {
+                sepPairs.push({ c2Id: c2.id, bi, dist });
+              }
+            }
+          }
+          sepPairs.sort((a, b) => a.dist - b.dist);
+          const claimedC2 = new Set<number>();
+          for (const pair of sepPairs) {
+            if (claimedC2.has(pair.c2Id) || separateBystanderIndices.has(pair.bi)) continue;
+            claimedC2.add(pair.c2Id);
+            separateBystanderIndices.add(pair.bi);
+          }
+
           const activeBystanderIndices: number[] = [];
           for (let bi = 0; bi < recentBystanders.length; bi += 1) {
+            if (separateBystanderIndices.has(bi)) continue;
             const rb = recentBystanders[bi];
-            const predRbCx = rb.cx + rb.vx;
-            const stillSeparate = comps.some((c2) => {
-              if (c2.id === comp.id) return false;
-              const c2Cx = ((c2.minX + c2.maxX) * 0.5) / width;
-              return Math.abs(c2Cx - rb.cx) < 0.16 || Math.abs(c2Cx - predRbCx) < 0.22;
-            });
-            if (stillSeparate) continue;
             const predRbMin = Math.max(0, Math.min(rb.minX, rb.minX + rb.vx)) - 0.04;
             const predRbMax = Math.min(1, Math.max(rb.maxX, rb.maxX + rb.vx)) + 0.04;
             if (rb.occluded || (predRbMax >= compMinNorm && predRbMin <= compMaxNorm)) {
@@ -714,16 +734,9 @@ function partitionForegroundInstances(params: {
 
               // Prefer same-side active bystander, fallback to any same-side non-separate recent bystander
               // (covers fast 1-frame jumps from separated -> overlapping), or an occluded crossing bystander!
-              const nonSeparateSameSideIdx = recentBystanders.findIndex((rb) => {
-                const onMatchingSide = rightSide ? rb.cx > trackedPrimary.cx : rb.cx < trackedPrimary.cx;
-                if (!onMatchingSide) return false;
-                const predRbCx = rb.cx + rb.vx;
-                const stillSeparate = comps.some((c2) => {
-                  if (c2.id === comp.id) return false;
-                  const c2Cx = ((c2.minX + c2.maxX) * 0.5) / width;
-                  return Math.abs(c2Cx - rb.cx) < 0.16 || Math.abs(c2Cx - predRbCx) < 0.22;
-                });
-                return !stillSeparate;
+              const nonSeparateSameSideIdx = recentBystanders.findIndex((rb, bi) => {
+                if (separateBystanderIndices.has(bi)) return false;
+                return rightSide ? rb.cx > trackedPrimary.cx : rb.cx < trackedPrimary.cx;
               });
               const matchedIdx =
                 activeBystanderIndices.find((bi) => {
@@ -756,10 +769,24 @@ function partitionForegroundInstances(params: {
                   sideBystander &&
                     (rightSide ? sideBystander.vx < -0.005 : sideBystander.vx > 0.005)
                 );
+                const outerEdgeNow = rightSide ? (comp.maxX + 1) / width : comp.minX / width;
+                const outerEdgePrev = sideBystander
+                  ? rightSide
+                    ? sideBystander.maxX
+                    : sideBystander.minX
+                  : outerEdgeNow;
+                const inwardEdgeDelta = rightSide
+                  ? outerEdgePrev - outerEdgeNow
+                  : outerEdgeNow - outerEdgePrev;
+                const movedTowardPrimarySmoothly = Boolean(
+                  sideBystander && inwardEdgeDelta > 0.005 && inwardEdgeDelta <= 0.15
+                );
                 const hasOverlapUncertainty =
                   Boolean(sideBystander) &&
-                  (protrudeWidthPx <= fullBystanderWidthPx - 2 ||
-                    ((approachingPrimary || Boolean(sideBystander?.occluded)) &&
+                  (protrudeWidthPx < Math.round(fullBystanderWidthPx * 0.72) ||
+                    ((approachingPrimary ||
+                      movedTowardPrimarySmoothly ||
+                      Boolean(sideBystander?.occluded)) &&
                       protrudeWidthPx <= fullBystanderWidthPx));
 
                 const overlapWidthPx = hasOverlapUncertainty ? fullBystanderWidthPx + 2 : 0;
@@ -1844,7 +1871,10 @@ export class PrimarySubjectTracker {
       const updatedBystanders: RecentBystanderMemory[] = [];
       const usedPrev = new Set<number>();
       const primaryRefCx = this.tracked ? this.tracked.cx : chosen!.cx;
-      for (const inst of nonPrimary) {
+      const orderedNonPrimary = [...nonPrimary].sort(
+        (a, b) => Number(occludedFragmentLabels.has(a.labelId)) - Number(occludedFragmentLabels.has(b.labelId))
+      );
+      for (const inst of orderedNonPrimary) {
         const isOccludedSliver = occludedFragmentLabels.has(inst.labelId);
         const onRight = inst.cx >= primaryRefCx;
         let matchIdx = -1;
