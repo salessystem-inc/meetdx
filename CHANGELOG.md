@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.8 (2026-12-30)
+- **`src/rtc/iceConfig.test.ts` の `PeerLinkCallbacks.onRecoveryStarted` 不足を修正 (`TS2741`)**: v0.9.7 で追加した経路テレメトリ追試テストの `callbacks` モックへ必須項目 `onRecoveryStarted: vi.fn()` を追加し、厳格型チェック（`tsc --noEmit`）へ整合。
+
 ## v0.9.7 (2026-12-30)
 - **ICE 再構築・TURN 復旧直後の `routeClass` (`turn-relay`) 検出レースと `flaky` を解消 (`src/rtc/iceConfig.ts`, `src/rtc/peerLink.ts`, `src/rtc/iceConfig.test.ts`)**:
   - `inspectCandidateRoute()` が W3C 標準の `transport.selectedCandidatePairId` を最優先で参照し、従来の `selected` / `nominated && succeeded` / 通信量あり `succeeded` へフォールバックするよう改善。

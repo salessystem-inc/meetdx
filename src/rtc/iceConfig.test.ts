@@ -2652,8 +2652,8 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
       // 2. PeerLink retries telemetry probe when initial getStats() at dc.onopen returns empty, then settles on turn-relay!
       let statsCall = 0;
       const telemetryEvents: Array<{ routeClass: string; rttMs: number | null }> = [];
-      let createdDc: { readyState: string; onopen: (() => void) | null } | null = null;
-      let createdPc: { connectionState: string; iceConnectionState: string; onconnectionstatechange: (() => void) | null } | null = null;
+      const createdDcs: Array<{ readyState: string; onopen: (() => void) | null }> = [];
+      const createdPcs: Array<{ connectionState: string; iceConnectionState: string; onconnectionstatechange: (() => void) | null }> = [];
 
       const link = new PeerLink({
         remotePeerId: "peer-route-retry",
@@ -2684,7 +2684,7 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
             ondatachannel: null,
             createDataChannel: vi.fn((label: string) => {
               if (label === "meetdx-control") {
-                createdDc = dc;
+                createdDcs.push(dc);
                 return dc;
               }
               return { label, readyState: "connecting", onopen: null, onclose: null, onmessage: null, send: vi.fn(), close: vi.fn() };
@@ -2697,7 +2697,7 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
             }),
             close: vi.fn(),
           };
-          createdPc = pc;
+          createdPcs.push(pc);
           return pc as unknown as RTCPeerConnection;
         },
         callbacks: {
@@ -2706,6 +2706,7 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
           onRemoteTrackEnded: vi.fn(),
           onDataChannelState: vi.fn(),
           onDataChannelMessage: vi.fn(),
+          onRecoveryStarted: vi.fn(),
           onTelemetryChange: (tm) => {
             telemetryEvents.push({ routeClass: tm.routeClass, rttMs: tm.currentRoundTripTimeMs });
           },
@@ -2713,12 +2714,12 @@ describe("v0.4.0 3-mode Network Routing & Forced TURN Relay (iceTransportPolicy)
         },
       });
 
-      expect(createdPc).not.toBeNull();
-      expect(createdDc).not.toBeNull();
-      createdPc!.connectionState = "connected";
-      createdPc!.iceConnectionState = "connected";
-      createdDc!.readyState = "open";
-      createdDc!.onopen?.();
+      expect(createdPcs.length).toBe(1);
+      expect(createdDcs.length).toBe(1);
+      createdPcs[0].connectionState = "connected";
+      createdPcs[0].iceConnectionState = "connected";
+      createdDcs[0].readyState = "open";
+      createdDcs[0].onopen?.();
 
       // Flush initial promise -> unknown, then advance 300ms for the bounded follow-up probe -> turn-relay!
       await vi.advanceTimersByTimeAsync(300);

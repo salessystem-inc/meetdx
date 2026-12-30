@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.8 (2026-12-30)
+- **Fix missing `onRecoveryStarted` callback in `src/rtc/iceConfig.test.ts` (`TS2741`)**: Added required `onRecoveryStarted: vi.fn()` to the v0.9.7 route-telemetry retry test mock and replaced closure-mutated nullable locals with typed arrays.
+
 ## v0.9.7 (2026-12-30)
 - **Eliminate post-recovery `routeClass` (`turn-relay`) telemetry race & E2E flake (`src/rtc/iceConfig.ts`, `src/rtc/peerLink.ts`, `src/rtc/iceConfig.test.ts`)**: Updated `inspectCandidateRoute()` to check W3C `transport.selectedCandidatePairId` first before falling back to `selected`/`nominated`/`succeeded` candidate pairs, guarded `PeerLink.emitTelemetry()` with a monotonic `telemetrySeq` against stale `getStats()` overwrites, and added a bounded follow-up probe (max 6 attempts, cleared on teardown) when `routeClass` is initially `unknown` on a connected peer (406 Vitest tests, +1 suite).
 
