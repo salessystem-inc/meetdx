@@ -4700,4 +4700,187 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
     }
   });
+  it("v0.9.20 [M919-01 / R919-01..R919-05]: deep bystander crossing inside primary A (left/right, explicit/auto, rectangle/anatomical, near/different color, hold at 0.39/0.38) leaks 0 bystander pixels (including head), restores 100% A on separation, and expires bounded deep occlusion cleanly", () => {
+    const w = 160;
+    const h = 90;
+    const A = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const Bbase = { x0: 0.76, x1: 0.94, y0: 0.25, y1: 0.975 };
+    const mirrorBox = <T extends { x0: number; x1: number }>(p: T): T => ({ ...p, x0: 1 - p.x1, x1: 1 - p.x0 });
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): string | null => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return "head";
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return "neck";
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return "shoulder";
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return "torso";
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return "arm";
+      return null;
+    };
+    const render = (
+      people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>,
+      profile: "rectangle" | "anatomical"
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          for (let j = 0; j < people.length; j += 1) {
+            const p = people[j];
+            const part = profile === "anatomical"
+              ? anatomicalPart(p, nx, ny)
+              : (x >= Math.round(p.x0 * w) && x < Math.round(p.x1 * w) && y >= Math.round(p.y0 * h) && y < Math.round(p.y1 * h) ? "torso" : null);
+            if (!part) continue;
+            mask[i] = 255;
+            owners[i] = j + 1;
+            const c = profile === "anatomical" && (part === "head" || part === "neck") ? [190, 150, 115] : p.rgb;
+            rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba, owners };
+    };
+
+    const baseXs = [0.76, 0.70, 0.65, 0.60, 0.56, 0.54, 0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.40, 0.39, 0.39, 0.39, 0.38, 0.38, 0.38, 0.37, 0.36, 0.34, 0.32, 0.30, 0.28, 0.24, 0.20, 0.16, 0.14, 0.12, 0.10];
+    const combos: Array<{ profile: "rectangle" | "anatomical"; rgb: [number, number, number]; mirrored: boolean; mode: "explicit_point" | "auto" }> = [
+      { profile: "rectangle", rgb: [35, 75, 215], mirrored: false, mode: "explicit_point" },
+      { profile: "rectangle", rgb: [35, 75, 215], mirrored: true, mode: "explicit_point" },
+      { profile: "rectangle", rgb: [35, 75, 215], mirrored: false, mode: "auto" },
+      { profile: "anatomical", rgb: [35, 75, 215], mirrored: false, mode: "explicit_point" },
+      { profile: "anatomical", rgb: [35, 75, 215], mirrored: true, mode: "explicit_point" },
+      { profile: "anatomical", rgb: [215, 40, 40], mirrored: false, mode: "explicit_point" },
+    ];
+
+    for (const cfg of combos) {
+      const main = cfg.mirrored ? mirrorBox(A) : A;
+      const tr = new PrimarySubjectTracker();
+      if (cfg.mode === "explicit_point") {
+        tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: (main.x0 + main.x1) / 2, y: 0.55 }, issuedAtMs: 1_000 });
+      }
+      let finalATotal = 0;
+      let finalAKept = 0;
+      for (let step = 0; step < baseXs.length; step += 1) {
+        const x0 = baseXs[step];
+        const bp = { ...Bbase, x0, x1: x0 + 0.18, rgb: cfg.rgb };
+        const bCur = cfg.mirrored ? mirrorBox(bp) : bp;
+        const sc = render([main, bCur], cfg.profile);
+        const res = tr.processFrame({
+          semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+          rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 + step * 45,
+        });
+        let bLeak = 0;
+        let aTot = 0;
+        let aKept = 0;
+        for (let i = 0; i < w * h; i += 1) {
+          if (sc.owners[i] === 2 && res.primaryMask[i] > 0) bLeak += 1;
+          if (sc.owners[i] === 1) {
+            aTot += 1;
+            if (res.primaryMask[i] > 0) aKept += 1;
+          }
+        }
+        expect(bLeak).toBe(0);
+        if (step === baseXs.length - 1) {
+          finalATotal = aTot;
+          finalAKept = aKept;
+          expect(res.status).toBe("tracking");
+        }
+      }
+      // On re-separation at x0=0.10, 100% of primary A MUST be restored!
+      expect(finalAKept).toBe(finalATotal);
+    }
+
+    // Bounded deep occlusion expiry: if B stays deeply merged inside A for > 2s with no separation,
+    // tracker MUST fail-closed to `lost` + `reselectionRequired=true` (NEVER silently expose A+B!).
+    const trExp = new PrimarySubjectTracker();
+    const sInit = render([A, { ...Bbase, x0: 0.76, x1: 0.94, rgb: [35, 75, 215] }], "rectangle");
+    trExp.processFrame({ semanticMask: sInit.mask, maskWidth: w, maskHeight: h, rgba: sInit.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 });
+    const sPart = render([A, { ...Bbase, x0: 0.44, x1: 0.62, rgb: [35, 75, 215] }], "rectangle");
+    trExp.processFrame({ semanticMask: sPart.mask, maskWidth: w, maskHeight: h, rgba: sPart.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_050 });
+    const sDeep = render([A, { ...Bbase, x0: 0.34, x1: 0.52, rgb: [35, 75, 215] }], "rectangle");
+    trExp.processFrame({ semanticMask: sDeep.mask, maskWidth: w, maskHeight: h, rgba: sDeep.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 });
+    const rExpired = trExp.processFrame({ semanticMask: sDeep.mask, maskWidth: w, maskHeight: h, rgba: sDeep.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 3_500 });
+    expect(rExpired.status).toBe("lost");
+    expect(rExpired.reselectionRequired).toBe(true);
+    expect(rExpired.retainedSubjectCount).toBe(0);
+  });
+
+  it("v0.9.20 [P3 4.1 Compare-during-Apply suspend persistence]: VideoEffectsEngine.setLoopSuspended(true) persists across a subsequent configure() until explicitly resumed", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const w = 64;
+    const h = 36;
+    const frameRgba = new Uint8ClampedArray(w * h * 4).fill(140);
+    class SimpleMS {
+      constructor(public tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      removeTrack(tr: MediaStreamTrack) { this.tracks = this.tracks.filter((t) => t !== tr); }
+      addTrack(tr: MediaStreamTrack) { this.tracks.push(tr); }
+    }
+    class SimpleImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true, writable: true,
+        value: {
+          body: { appendChild: vi.fn() },
+          createElement: (tag: string) =>
+            tag === "canvas"
+              ? {
+                  width: w, height: h,
+                  getContext: () => ({
+                    save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), arc: vi.fn(),
+                    fill: vi.fn(), fillText: vi.fn(), drawImage: vi.fn(), putImageData: vi.fn(),
+                    getImageData: () => ({ data: new Uint8ClampedArray(frameRgba) }),
+                  }),
+                  captureStream: () =>
+                    new SimpleMS([{ kind: "video", id: "v0920-out", readyState: "live", enabled: true, stop: vi.fn(), requestFrame: vi.fn(), getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]),
+                }
+              : { muted: true, playsInline: true, autoplay: true, style: { cssText: "" }, isConnected: true, readyState: 4, videoWidth: w, videoHeight: h, setAttribute: vi.fn(), play: async () => {}, pause: vi.fn(), remove: vi.fn() },
+        },
+      });
+      Object.defineProperty(globalThis, "MediaStream", { configurable: true, writable: true, value: SimpleMS });
+      Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: SimpleImageData });
+
+      let segCalls = 0;
+      const eng = new VideoEffectsEngine({
+        isPreview: true,
+        segmenterBackend: {
+          name: "sync-counter-v0920",
+          init: async () => {},
+          segment: (_r, sw, sh) => {
+            segCalls += 1;
+            return new Uint8ClampedArray(sw * sh);
+          },
+          dispose: () => {},
+        },
+      });
+      const raw = new SimpleMS([{ kind: "video", id: "cam-v0920", readyState: "live", enabled: true, getSettings: () => ({ width: w, height: h }) } as unknown as MediaStreamTrack]) as unknown as MediaStream;
+      const opts = { ...createDefaultVideoEffectsSettings(), effect: "blur" as const, quality: "high_quality" as const };
+      await eng.configure(raw, opts, [], { requestId: 1 });
+      eng.setLoopSuspended(true);
+      await eng.configure(raw, opts, [], { requestId: 2, forceReconfigure: true });
+      expect(eng.isLoopSuspended).toBe(true);
+      const countAfterReconfig = segCalls;
+      await new Promise((r) => setTimeout(r, 90));
+      expect(segCalls).toBe(countAfterReconfig);
+      eng.setLoopSuspended(false);
+      await new Promise((r) => setTimeout(r, 90));
+      expect(segCalls).toBeGreaterThan(countAfterReconfig);
+      eng.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
 });

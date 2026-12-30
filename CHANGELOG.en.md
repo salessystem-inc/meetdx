@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.20 (2026-12-30)
+**v0.9.20 Deep Bystander Crossing Protection, Custom-Background Delete/Apply Mutual Exclusion & Compare-During-Apply Suspend Persistence (M919-01, M919-02, P3 4.1)** — Decoupled known-bystander occlusion protection from outer horizontal protrusion gates with bounded `DEEP_OCCLUSION_MAX_MS = 2,000ms` fail-closed expiry, preserved bystander head `minY` in `overlapTopY`, excluded bystander heads above foreign-colored torsos, and matched cross-side emerging slivers with 100% primary restoration on separation (`M919-01`); serialized custom background deletion and Apply bidirectionally across `App.tsx` (`pendingDeleteBackgroundIdsRef` + `pendingApplySettingsRef` protection) and `VideoEffectsModal.tsx` (`busyDeleteCountRef`/`busyUploadRef` + `modalSessionGenRef` post-await guards) (`M919-02`); and preserved `VideoEffectsEngine.loopSuspended` across `configure()` during Apply (`P3 4.1`) (420 Vitest tests, +2 suites; 571 representative-OS / 678 all-3-OS total).
+
 ## v0.9.19 (2026-12-30)
 - **Eliminate Apply-time MediaPipe CPU contention, redundant 8s GPU fallback retry, and custom-background upload/Apply race (`BackgroundSegmenter.ts`, `VideoEffectsEngine.ts`, `VideoEffectsModal.tsx`, `v080MediaQuality.test.ts`)**: Memoized real-runtime GPU delegate unavailability so production Apply skips redundant 8s GPU creation attempts after preview already fell back to CPU (isolated from custom test `visionLoader`s); added `VideoEffectsEngine.setLoopSuspended(true/false)` so preview yields main-thread WASM CPU during production `onApply` and resumes immediately if Apply fails; and disabled the Apply button while `busyUpload` is active (418 Vitest tests, +1 suite).
 

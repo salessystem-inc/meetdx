@@ -126,6 +126,8 @@ interface RecentBystanderMemory {
   /** Most recent raw visible fragment width (may be a thin sliver while occluded) */
   visibleWidth: number;
   occluded: boolean;
+  /** M919-01: Timestamp when bystander became deeply occluded (zero protrusion on either side), or null */
+  deepOccludedSinceMs: number | null;
   fullObservedAtMs: number;
   colorHist: Float32Array;
   lastSeenAtMs: number;
@@ -156,6 +158,7 @@ const SHORT_OCCLUSION_RECOVERY_MS = 1_600;
 const LONG_ABSENCE_LOCKOUT_MS = 4_000;
 const HANDOFF_EMPTY_GRACE_MS = 2_500;
 const RECENT_BYSTANDER_TTL_MS = 2_000;
+const DEEP_OCCLUSION_MAX_MS = 2_000;
 export const DEFAULT_HANDOFF_ANCHOR_TTL_MS = 25_000;
 
 function computeHistogramSimilarity(a: Float32Array, b: Float32Array): number {
@@ -314,6 +317,11 @@ function partitionForegroundInstances(params: {
   instances: ObservedSubjectInstance[];
   occludedFragmentLabels: Set<number>;
   occludedPrimaryLabels: Set<number>;
+  deepOccludedBystanders: Array<{
+    bystanderIndex: number;
+    compMinNorm: number;
+    compMaxNorm: number;
+  }>;
 } {
   const {
     mask,
@@ -413,6 +421,11 @@ function partitionForegroundInstances(params: {
   let nextLabelId = 0;
   const occludedFragmentLabels = new Set<number>();
   const occludedPrimaryLabels = new Set<number>();
+  const deepOccludedBystanders: Array<{
+    bystanderIndex: number;
+    compMinNorm: number;
+    compMaxNorm: number;
+  }> = [];
 
   for (const comp of comps) {
     const seeds: InternalSeed[] = [];
@@ -522,13 +535,33 @@ function partitionForegroundInstances(params: {
         if (seeds.length <= 1) {
           const envMinPx = Math.round(predMinX * width);
           const envMaxPx = Math.round(predMaxX * width);
-          const rightProtrudeNorm = comp.maxX / width - predMaxX;
-          const leftProtrudeNorm = predMinX - comp.minX / width;
+          const compMinNorm = comp.minX / width;
+          const compMaxNorm = (comp.maxX + 1) / width;
+          const rightProtrudeNorm = compMaxNorm - predMaxX;
+          const leftProtrudeNorm = predMinX - compMinNorm;
           const expandedHorizontally =
             compNormW > trackedPrimary.width * 1.09 ||
             rightProtrudeNorm > 0.02 ||
             leftProtrudeNorm > 0.02;
           const expandedArea = compAreaRatio > trackedPrimary.areaRatio * 1.08;
+
+          // M919-01 (P1): Evaluate active known bystanders INDEPENDENT of outer horizontal-protrusion gates!
+          const activeBystanderIndices: number[] = [];
+          for (let bi = 0; bi < recentBystanders.length; bi += 1) {
+            const rb = recentBystanders[bi];
+            const predRbCx = rb.cx + rb.vx;
+            const stillSeparate = comps.some((c2) => {
+              if (c2.id === comp.id) return false;
+              const c2Cx = ((c2.minX + c2.maxX) * 0.5) / width;
+              return Math.abs(c2Cx - rb.cx) < 0.16 || Math.abs(c2Cx - predRbCx) < 0.22;
+            });
+            if (stillSeparate) continue;
+            const predRbMin = Math.max(0, Math.min(rb.minX, rb.minX + rb.vx)) - 0.04;
+            const predRbMax = Math.min(1, Math.max(rb.maxX, rb.maxX + rb.vx)) + 0.04;
+            if (rb.occluded || (predRbMax >= compMinNorm && predRbMin <= compMaxNorm)) {
+              activeBystanderIndices.push(bi);
+            }
+          }
 
           let colorForeignCount = 0;
           let primaryMatchCount = 0;
@@ -551,17 +584,46 @@ function partitionForegroundInstances(params: {
           if (colorForeignCount >= minForeignPx && primaryMatchCount >= minCompPx) {
             const pId = ++nextLabelId;
             const fId = ++nextLabelId;
+            let fMinX = width;
+            let fMaxX = -1;
+            let fMinY = height;
             for (const idx of comp.pixels) {
               const x = idx % width;
               const y = (idx - x) / width;
               const [r, g, b] = sampleRgbAt(x, y);
-              labelMap[idx] =
-                pixelColorAffinity(trackedPrimary.colorHist, r, g, b) < 0.04 ? fId : pId;
+              if (pixelColorAffinity(trackedPrimary.colorHist, r, g, b) < 0.04) {
+                labelMap[idx] = fId;
+                if (x < fMinX) fMinX = x;
+                if (x > fMaxX) fMaxX = x;
+                if (y < fMinY) fMinY = y;
+              } else {
+                labelMap[idx] = pId;
+              }
+            }
+            // M919-01: Exclude bystander's skin-colored head/neck sitting directly above foreign-colored torso!
+            if (fMaxX >= fMinX) {
+              const fCx = (fMinX + fMaxX) * 0.5;
+              const fW = fMaxX - fMinX + 1;
+              const headHalfW = Math.max(4, fW * 0.36);
+              const headTopY = Math.max(comp.minY, fMinY - Math.max(10, Math.round(fW * 0.85)));
+              const aHeadMinX = Math.round((predNormX - trackedPrimary.width * 0.25) * width);
+              const aHeadMaxX = Math.round((predNormX + trackedPrimary.width * 0.25) * width);
+              for (const idx of comp.pixels) {
+                if (labelMap[idx] !== pId) continue;
+                const x = idx % width;
+                const y = (idx - x) / width;
+                if (Math.abs(x - fCx) <= headHalfW && y >= headTopY && y <= fMinY + 3) {
+                  labelMap[idx] = x >= aHeadMinX && x <= aHeadMaxX ? -1 : fId;
+                }
+              }
             }
             directPartitioned = true;
-          } else if (expandedHorizontally || expandedArea) {
-            const rightSide = rightProtrudeNorm >= leftProtrudeNorm && rightProtrudeNorm > 0.015;
-            const leftSide = !rightSide && leftProtrudeNorm > 0.015;
+          } else if (expandedHorizontally || expandedArea || activeBystanderIndices.length > 0) {
+            const hasActiveBystander = activeBystanderIndices.length > 0;
+            const protrudeThresh = hasActiveBystander ? 0.004 : 0.015;
+            const rightSide =
+              rightProtrudeNorm >= leftProtrudeNorm && rightProtrudeNorm > protrudeThresh;
+            const leftSide = !rightSide && leftProtrudeNorm > protrudeThresh;
 
             if (rightSide || leftSide) {
               const boundaryTargetPx = rightSide ? envMaxPx : envMinPx;
@@ -587,16 +649,16 @@ function partitionForegroundInstances(params: {
                 }
               }
 
-              const sideBystander = recentBystanders.find((rb) => {
-                const onMatchingSide = rightSide ? rb.cx > trackedPrimary.cx : rb.cx < trackedPrimary.cx;
-                if (!onMatchingSide) return false;
-                const stillSeparate = comps.some(
-                  (c2) =>
-                    c2.id !== comp.id &&
-                    Math.abs(((c2.minX + c2.maxX) * 0.5) / width - rb.cx) < 0.14
-                );
-                return !stillSeparate;
-              });
+              // Prefer same-side active bystander, or an already-occluded bystander crossing to the opposite side!
+              const matchedIdx =
+                activeBystanderIndices.find((bi) => {
+                  const rb = recentBystanders[bi];
+                  return rightSide ? rb.cx > trackedPrimary.cx : rb.cx < trackedPrimary.cx;
+                }) ??
+                activeBystanderIndices.find((bi) => recentBystanders[bi].occluded) ??
+                activeBystanderIndices[0];
+              const sideBystander =
+                matchedIdx !== undefined ? recentBystanders[matchedIdx] : undefined;
 
               const hasClearStep = bestStepScore >= Math.max(3, Math.round(height * 0.05));
               const protrudeWidthPx = rightSide
@@ -610,8 +672,6 @@ function partitionForegroundInstances(params: {
               ) {
                 const pId = ++nextLabelId;
                 const fId = ++nextLabelId;
-                // M915-01: Use unoccluded `fullWidth` (never shrunken sliver width) + approaching velocity /
-                // active occlusion state so continuous overlap & gradual constant-width approach stay protected!
                 const fullBystanderNormW = sideBystander
                   ? Math.min(0.35, Math.max(0.08, sideBystander.fullWidth))
                   : 0;
@@ -626,12 +686,14 @@ function partitionForegroundInstances(params: {
                     ((approachingPrimary || Boolean(sideBystander?.occluded)) &&
                       protrudeWidthPx <= fullBystanderWidthPx));
 
-                // Include +2px subpixel quantization margin so 1-2px initial overlap on gradual approach never leaks
                 const overlapWidthPx = hasOverlapUncertainty ? fullBystanderWidthPx + 2 : 0;
-                const overlapTopY = hasClearStep
-                  ? bystanderTopY
-                  : sideBystander
-                    ? Math.round(sideBystander.minY * height)
+                // M919-01: Always include remembered bystander head top (`sideBystander.minY`), never drop head above shoulder step!
+                const overlapTopY = sideBystander
+                  ? hasClearStep
+                    ? Math.min(bystanderTopY, Math.round(sideBystander.minY * height))
+                    : Math.round(sideBystander.minY * height)
+                  : hasClearStep
+                    ? bystanderTopY
                     : comp.minY;
                 const uncertainMinX = rightSide
                   ? Math.max(comp.minX, comp.maxX - overlapWidthPx + 1)
@@ -664,6 +726,28 @@ function partitionForegroundInstances(params: {
                 }
                 directPartitioned = true;
               }
+            } else if (hasActiveBystander) {
+              // M919-01 (P1): DEEP OCCLUSION — known bystander is completely inside primary's horizontal span
+              // (zero protrusion on either side). Fail-closed mask the ambiguous overlap band & preserve primary history!
+              const primaryBIdx = activeBystanderIndices[0];
+              const rb = recentBystanders[primaryBIdx];
+              const pId = ++nextLabelId;
+              occludedPrimaryLabels.add(pId);
+              let minBystanderY = Math.round(rb.minY * height);
+              for (const bi of activeBystanderIndices) {
+                minBystanderY = Math.min(minBystanderY, Math.round(recentBystanders[bi].minY * height));
+                deepOccludedBystanders.push({
+                  bystanderIndex: bi,
+                  compMinNorm,
+                  compMaxNorm,
+                });
+              }
+              const overlapTopY = Math.max(comp.minY, minBystanderY - 1);
+              for (const idx of comp.pixels) {
+                const y = (idx - (idx % width)) / width;
+                labelMap[idx] = y >= overlapTopY ? -1 : pId;
+              }
+              directPartitioned = true;
             }
           }
         }
@@ -1044,7 +1128,7 @@ function partitionForegroundInstances(params: {
     });
   }
 
-  return { labelMap, instances, occludedFragmentLabels, occludedPrimaryLabels };
+  return { labelMap, instances, occludedFragmentLabels, occludedPrimaryLabels, deepOccludedBystanders };
 }
 
 export class PrimarySubjectTracker {
@@ -1271,12 +1355,27 @@ export class PrimarySubjectTracker {
     const totalPx = maskWidth * maskHeight;
     const emptyMask = new Uint8ClampedArray(totalPx);
 
-    this.recentBystanders = this.recentBystanders.filter(
-      (b) => nowMs - b.lastSeenAtMs <= RECENT_BYSTANDER_TTL_MS
-    );
+    let deepOcclusionExpired = false;
+    this.recentBystanders = this.recentBystanders.filter((b) => {
+      if (b.deepOccludedSinceMs !== null && nowMs - b.deepOccludedSinceMs > DEEP_OCCLUSION_MAX_MS) {
+        deepOcclusionExpired = true;
+        return false;
+      }
+      return nowMs - b.lastSeenAtMs <= RECENT_BYSTANDER_TTL_MS;
+    });
+    if (deepOcclusionExpired && this.tracked) {
+      this.tracked = null;
+      this.reselectionRequired = true;
+      this.status = "lost";
+    }
 
-    const { labelMap, instances, occludedFragmentLabels, occludedPrimaryLabels } =
-      partitionForegroundInstances({
+    const {
+      labelMap,
+      instances,
+      occludedFragmentLabels,
+      occludedPrimaryLabels,
+      deepOccludedBystanders,
+    } = partitionForegroundInstances({
       mask: semanticMask,
       rgba,
       rgbaWidth,
@@ -1290,7 +1389,51 @@ export class PrimarySubjectTracker {
 
     const observedSubjectCount = instances.length;
 
+    const advanceDeepOccludedBystanders = (): void => {
+      if (deepOccludedBystanders.length === 0) return;
+      const updatedDeep: RecentBystanderMemory[] = [];
+      for (const entry of deepOccludedBystanders) {
+        const prev = this.recentBystanders[entry.bystanderIndex];
+        if (!prev) continue;
+        const nextMinX = Math.max(
+          entry.compMinNorm,
+          Math.min(entry.compMaxNorm - prev.fullWidth, prev.minX + prev.vx)
+        );
+        const nextMaxX = Math.min(entry.compMaxNorm, nextMinX + prev.fullWidth);
+        updatedDeep.push({
+          ...prev,
+          cx: (nextMinX + nextMaxX) * 0.5,
+          minX: nextMinX,
+          maxX: nextMaxX,
+          occluded: true,
+          deepOccludedSinceMs: prev.deepOccludedSinceMs ?? nowMs,
+          colorHist: new Float32Array(prev.colorHist),
+          lastSeenAtMs: nowMs,
+        });
+      }
+      if (updatedDeep.length > 0) {
+        this.recentBystanders = updatedDeep;
+      }
+    };
+
     if (observedSubjectCount === 0) {
+      if (deepOccludedBystanders.length > 0 && this.tracked) {
+        advanceDeepOccludedBystanders();
+        this.status = "lost";
+        return {
+          status: this.status,
+          primaryMask: emptyMask,
+          primaryMaskCoverage: 0,
+          observedSubjectCount: 0,
+          retainedSubjectCount: 0,
+          primaryBbox: null,
+          primaryFaceIndices: [],
+          anchorGeometry: null,
+          colorHist: null,
+          reselectionRequired: this.reselectionRequired,
+          processingMs: Math.round((performance.now() - t0) * 10) / 10,
+        };
+      }
       if (this.pendingAnchorGeometry && !this.pendingExplicitPoint) {
         const anc = this.pendingAnchorGeometry;
         const expiredAnchor =
@@ -1491,6 +1634,19 @@ export class PrimarySubjectTracker {
         let bestCost = Number.POSITIVE_INFINITY;
         let bestInst: ObservedSubjectInstance | null = null;
         for (const inst of instances) {
+          if (occludedPrimaryLabels.has(inst.labelId)) {
+            // M919-01: During partial/deep occlusion, primary's visible remnant (e.g. head above overlapTopY)
+            // has smaller area and shifted cy/color (skin vs shirt); match strictly by horizontal proximity!
+            const dx = Math.abs(inst.cx - predX);
+            if (dx <= 0.20) {
+              const cost = dx * 1.5;
+              if (cost < bestCost) {
+                bestCost = cost;
+                bestInst = inst;
+              }
+            }
+            continue;
+          }
           const dist = Math.hypot(inst.cx - predX, inst.cy - predY);
           const colorSim = computeHistogramSimilarity(tr.colorHist, inst.colorHist);
           const areaRatioDiff =
@@ -1588,21 +1744,23 @@ export class PrimarySubjectTracker {
       };
     }
 
-    // M915-01: Merge non-primary bystander observations without shrinking fullWidth to an occluded sliver!
+    // M915-01 & M919-01: Merge non-primary bystander observations (including cross-side emergence & deep occlusion)!
     const nonPrimary = instances.filter((inst) => inst.labelId !== chosen!.labelId);
     if (nonPrimary.length > 0) {
       const updatedBystanders: RecentBystanderMemory[] = [];
       const usedPrev = new Set<number>();
+      const primaryRefCx = this.tracked ? this.tracked.cx : chosen!.cx;
       for (const inst of nonPrimary) {
         const isOccludedSliver = occludedFragmentLabels.has(inst.labelId);
-        const onRight = inst.cx >= chosen!.cx;
+        const onRight = inst.cx >= primaryRefCx;
         let matchIdx = -1;
         let bestDist = Number.POSITIVE_INFINITY;
         for (let bi = 0; bi < this.recentBystanders.length; bi += 1) {
           if (usedPrev.has(bi)) continue;
           const prev = this.recentBystanders[bi];
-          const prevOnRight = prev.cx >= chosen!.cx;
-          if (isOccludedSliver && prevOnRight !== onRight) continue;
+          const prevOnRight = prev.cx >= primaryRefCx;
+          // Allow an already-occluded bystander to match an emerging sliver on the opposite side after crossing!
+          if (isOccludedSliver && !prev.occluded && prevOnRight !== onRight) continue;
           const edgeDist = isOccludedSliver
             ? Math.abs(
                 onRight
@@ -1610,7 +1768,7 @@ export class PrimarySubjectTracker {
                   : inst.bbox.x - prev.minX
               )
             : Math.hypot(inst.cx - prev.cx, inst.cy - prev.cy);
-          const maxMatchDist = isOccludedSliver ? 0.65 : 0.22;
+          const maxMatchDist = isOccludedSliver ? 0.65 : 0.25;
           if (edgeDist < maxMatchDist && edgeDist < bestDist) {
             bestDist = edgeDist;
             matchIdx = bi;
@@ -1620,7 +1778,9 @@ export class PrimarySubjectTracker {
         if (matchIdx >= 0) usedPrev.add(matchIdx);
 
         if (isOccludedSliver && prev) {
-          const nextMaxX = onRight ? inst.bbox.x + inst.bbox.width : prev.maxX;
+          const nextMaxX = onRight
+            ? inst.bbox.x + inst.bbox.width
+            : Math.min(1, inst.bbox.x + prev.fullWidth);
           const nextMinX = onRight ? Math.max(0, nextMaxX - prev.fullWidth) : inst.bbox.x;
           const edgeDelta = onRight ? nextMaxX - prev.maxX : nextMinX - prev.minX;
           const nextVx = Math.max(-0.12, Math.min(0.12, prev.vx * 0.5 + edgeDelta * 0.5));
@@ -1638,6 +1798,7 @@ export class PrimarySubjectTracker {
             height: prev.fullHeight,
             visibleWidth: inst.bbox.width,
             occluded: true,
+            deepOccludedSinceMs: null,
             fullObservedAtMs: prev.fullObservedAtMs,
             colorHist: new Float32Array(prev.colorHist),
             lastSeenAtMs: nowMs,
@@ -1646,7 +1807,6 @@ export class PrimarySubjectTracker {
           const nextVx = prev
             ? Math.max(-0.12, Math.min(0.12, prev.vx * 0.4 + (inst.cx - prev.cx) * 0.6))
             : 0;
-          // Smooth 1px rasterization jitter on unoccluded bystander width without locking stale widths
           const stableFullW =
             prev && !prev.occluded && Math.abs(inst.bbox.width - prev.fullWidth) <= 0.015
               ? Math.max(inst.bbox.width, prev.fullWidth)
@@ -1665,6 +1825,7 @@ export class PrimarySubjectTracker {
             height: inst.bbox.height,
             visibleWidth: inst.bbox.width,
             occluded: false,
+            deepOccludedSinceMs: null,
             fullObservedAtMs: nowMs,
             colorHist: new Float32Array(inst.colorHist),
             lastSeenAtMs: nowMs,
@@ -1672,6 +1833,8 @@ export class PrimarySubjectTracker {
         }
       }
       this.recentBystanders = updatedBystanders;
+    } else if (deepOccludedBystanders.length > 0) {
+      advanceDeepOccludedBystanders();
     }
 
     const primaryMask = new Uint8ClampedArray(totalPx);

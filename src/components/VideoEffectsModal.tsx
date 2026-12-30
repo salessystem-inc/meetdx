@@ -171,7 +171,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.9.19",
+  appVersion = "0.9.20",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -207,6 +207,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const [selectedBgIds, setSelectedBgIds] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [busyUpload, setBusyUpload] = useState(false);
+  const [busyDeleteCount, setBusyDeleteCount] = useState(0);
   const [applying, setApplying] = useState(false);
   const [localError, setLocalError] = useState("");
   const [playbackError, setPlaybackError] = useState("");
@@ -259,6 +260,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   const modalSessionGenRef = useRef(0);
   const applyingRef = useRef(false);
   applyingRef.current = applying;
+  const busyUploadRef = useRef(false);
+  busyUploadRef.current = busyUpload;
+  const busyDeleteCountRef = useRef(0);
   const draftEditRevRef = useRef(0);
   const previewSeqRef = useRef(0);
   const failedRequestSeqRef = useRef<number | null>(null);
@@ -1211,6 +1215,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     if (files.length === 0) return;
     const myEditGen = modalSessionGenRef.current;
     setLocalError("");
+    busyUploadRef.current = true;
     setBusyUpload(true);
     try {
       const { added, errors } = await onAddBackgroundFiles(files);
@@ -1230,6 +1235,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyUploadRef.current = false;
       setBusyUpload(false);
     }
   };
@@ -1253,10 +1259,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setLocalError(t("effectsDeleteBlockedInUse"));
       return;
     }
+    const mySessionGen = modalSessionGenRef.current;
+    busyDeleteCountRef.current += 1;
+    setBusyDeleteCount(busyDeleteCountRef.current);
+    setLocalError("");
     try {
       await onDeleteBackgrounds([bgId]);
       if (lastKnownVirtualBgIdRef.current === bgId) {
         lastKnownVirtualBgIdRef.current = null;
+      }
+      if (modalSessionGenRef.current !== mySessionGen || applyingRef.current) {
+        return;
       }
       setSelectedBgIds((prev) => prev.filter((x) => x !== bgId));
       setDraft((prev) =>
@@ -1265,7 +1278,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
           : prev
       );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      if (modalSessionGenRef.current === mySessionGen) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      busyDeleteCountRef.current = Math.max(0, busyDeleteCountRef.current - 1);
+      setBusyDeleteCount(busyDeleteCountRef.current);
     }
   };
 
@@ -1278,10 +1296,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       }
       return;
     }
+    const mySessionGen = modalSessionGenRef.current;
+    busyDeleteCountRef.current += 1;
+    setBusyDeleteCount(busyDeleteCountRef.current);
+    setLocalError("");
     try {
       await onDeleteBackgrounds(deletable);
       if (lastKnownVirtualBgIdRef.current && deletable.includes(lastKnownVirtualBgIdRef.current)) {
         lastKnownVirtualBgIdRef.current = null;
+      }
+      if (modalSessionGenRef.current !== mySessionGen || applyingRef.current) {
+        return;
       }
       setSelectedBgIds([]);
       setSelectMode(false);
@@ -1291,7 +1316,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
           : prev
       );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      if (modalSessionGenRef.current === mySessionGen) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      busyDeleteCountRef.current = Math.max(0, busyDeleteCountRef.current - 1);
+      setBusyDeleteCount(busyDeleteCountRef.current);
     }
   };
 
@@ -1330,6 +1360,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
         (isSelectedCustomBgId && !selectedCustomBgExists && customBackgroundsStatus !== "loading"))
   );
 
+  const busyAssetMutation = busyUpload || busyDeleteCount > 0;
+
   const handleApplyClick = async () => {
     if (videoRecordingToggleBlocked) {
       setLocalError(t("effectsRecordingToggleLocked"));
@@ -1339,7 +1371,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
       setLocalError(t("audioRecordingToggleLocked"));
       return;
     }
-    if (videoApplyBlockedByPreview || customBgSelectionInvalid || busyUpload) {
+    if (
+      videoApplyBlockedByPreview ||
+      customBgSelectionInvalid ||
+      busyUploadRef.current ||
+      busyDeleteCountRef.current > 0
+    ) {
       return;
     }
     if (applyingRef.current) return;
@@ -2718,6 +2755,11 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
             {activeTab === "audio" ? t("audioRecordingToggleLocked") : t("effectsRecordingToggleLocked")}
           </div>
         )}
+        {busyDeleteCount > 0 && (
+          <div className="banner info" data-testid="effects-asset-mutation-banner">
+            {t("effectsCustomBgLoading")}
+          </div>
+        )}
         {localError && <div className="banner error" data-testid="effects-local-error-banner">{localError}</div>}
 
         <div className="modal-footer modal-footer--split">
@@ -2737,7 +2779,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               className="primary"
               data-testid="effects-apply-btn"
               onClick={() => void handleApplyClick()}
-              disabled={applying || busyUpload || recordingToggleBlocked || videoApplyBlockedByPreview || customBgSelectionInvalid}
+              disabled={applying || busyAssetMutation || recordingToggleBlocked || videoApplyBlockedByPreview || customBgSelectionInvalid}
             >
               <CheckIcon size={15} />
               {t("effectsApply")}

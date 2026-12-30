@@ -640,6 +640,7 @@ export const App: React.FC = () => {
   const applyTransactionInFlightRef = useRef(false);
   const applyOwnerTokenRef = useRef(0);
   const pendingApplySettingsRef = useRef<VideoEffectsSettings | null>(null);
+  const pendingDeleteBackgroundIdsRef = useRef<Map<string, number>>(new Map());
   const lastDirectAppliedSigRef = useRef("");
   const [lastApplyOutcome, setLastApplyOutcome] = useState<ApplyOutcomeDiagnostic>({
     status: "idle",
@@ -2128,6 +2129,30 @@ export const App: React.FC = () => {
     const requiresLiveConfigure = Boolean(willBeActive && !camOff && raw);
     const reqId = applySubject?.applyRequestId ?? Date.now();
 
+    // M919-02 (P2): Reject Apply if target custom background is currently pending deletion or missing!
+    const targetCustomBgId =
+      normalized.effect === "virtual_background" &&
+      normalized.backgroundId &&
+      !findBuiltinBackground(normalized.backgroundId)
+        ? normalized.backgroundId
+        : null;
+    if (targetCustomBgId) {
+      const deletingTarget = (pendingDeleteBackgroundIdsRef.current.get(targetCustomBgId) ?? 0) > 0;
+      const missingTarget =
+        customBackgroundsStatus !== "loading" &&
+        !customBackgroundsRef.current.some((b) => b.id === targetCustomBgId);
+      if (deletingTarget || missingTarget) {
+        setLastApplyOutcome({
+          status: "rejected",
+          reason: deletingTarget ? "background_delete_in_progress" : "background_asset_missing",
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        throw new Error(t("effectsCustomBgMissingNotice"));
+      }
+    }
+
     // M092-01-D (v0.9.3): Validate Apply snapshot BEFORE mutating settings or committing coordinator!
     if (applySubject && subjectCoordinatorRef.current) {
       const isExplicitSubject =
@@ -2490,6 +2515,22 @@ export const App: React.FC = () => {
         throw new Error(t("effectsApplySubjectUnresolved"));
       }
 
+      if (
+        targetCustomBgId &&
+        ((pendingDeleteBackgroundIdsRef.current.get(targetCustomBgId) ?? 0) > 0 ||
+          !customBackgroundsRef.current.some((b) => b.id === targetCustomBgId))
+      ) {
+        await restoreProductionOnFailure(engine);
+        setLastApplyOutcome({
+          status: "rejected",
+          reason: "background_deleted_during_apply",
+          applyRequestId: reqId,
+          cameraSourceEpoch: currentEpoch,
+          occurredAtMs: Date.now(),
+        });
+        throw new Error(t("effectsCustomBgMissingNotice"));
+      }
+
       const committedOk = commitSettingsState(applySubject ?? null);
       if (!committedOk) {
         await restoreProductionOnFailure(engine);
@@ -2733,17 +2774,42 @@ export const App: React.FC = () => {
     await refreshCustomBackgrounds();
   };
 
-  // P1-02 (v0.5.4): Strictly refuse deleting an in-use background image and NEVER reset effects to "none"!
+  // P1-02 (v0.5.4) & M919-02 (v0.9.20): Strictly refuse deleting an active OR applying-candidate background,
+  // and track pending deletion IDs synchronously across delete + catalog refresh so Apply can never race ahead!
   const handleDeleteBackgrounds = async (ids: string[]) => {
     const cur = videoEffectsSettingsRef.current;
     const inUseId =
       isEffectActive(cur) && cur.effect === "virtual_background" ? cur.backgroundId : null;
-    const deletable = ids.filter((id) => id !== inUseId);
+    const pendingCand =
+      applyTransactionInFlightRef.current &&
+      pendingApplySettingsRef.current &&
+      isEffectActive(pendingApplySettingsRef.current) &&
+      pendingApplySettingsRef.current.effect === "virtual_background"
+        ? pendingApplySettingsRef.current.backgroundId
+        : null;
+    const deletable = ids.filter((id) => id !== inUseId && id !== pendingCand);
     if (deletable.length === 0) {
       throw new Error(t("effectsDeleteBlockedInUse"));
     }
-    await deleteCustomBackgrounds(deletable);
-    await refreshCustomBackgrounds();
+    for (const id of deletable) {
+      pendingDeleteBackgroundIdsRef.current.set(
+        id,
+        (pendingDeleteBackgroundIdsRef.current.get(id) ?? 0) + 1
+      );
+    }
+    try {
+      await deleteCustomBackgrounds(deletable);
+      await refreshCustomBackgrounds();
+    } finally {
+      for (const id of deletable) {
+        const nextCount = (pendingDeleteBackgroundIdsRef.current.get(id) ?? 1) - 1;
+        if (nextCount <= 0) {
+          pendingDeleteBackgroundIdsRef.current.delete(id);
+        } else {
+          pendingDeleteBackgroundIdsRef.current.set(id, nextCount);
+        }
+      }
+    }
     if (deletable.length < ids.length) {
       throw new Error(t("effectsDeleteBlockedInUse"));
     }
@@ -4903,7 +4969,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.19"}
+          appVersion={runtime?.version ?? "0.9.20"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6198,7 +6264,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.19"}
+        appVersion={runtime?.version ?? "0.9.20"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

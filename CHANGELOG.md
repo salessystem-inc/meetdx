@@ -4,6 +4,22 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.20 (2026-12-30)
+**v0.9.20 深い人物交差の遮蔽継続・カスタム背景削除と適用の双方向排他・Apply 中比較時の停止維持（M919-01・M919-02・P3 4.1 対応）**
+
+### P1 修正（M919-01）
+- **M919-01 既知の別人物が本人の内側まで横切る深い交差での除外解除を解消 (`PrimarySubjectTracker.ts`)**:
+  - 既知の非主対象（`recentBystanders`）に対する遮蔽判定を横突出・面積増加の外側ゲートから独立させ、本人領域の内側へ完全に入った場合（`deep_occluded`）も不確実領域をフェイルクローズドで保護し、`tracked` の正常履歴を汚染せず保持。
+  - `overlapTopY` に記憶済みの他人物頭部上端（`minY`）を必ず含め、さらに異色胴体の上にある同肌色の他人物頭部・首領域も除外対象へ統合。
+  - 反対側へ抜けて現れた細片にも遮蔽中の既知人物を継続対応させ、再分離後に本人 A を 100% 復元。無期限化を防ぐため `DEEP_OCCLUSION_MAX_MS = 2,000ms` の上限で未解決遮蔽を `lost`＋再選択要求へ安全移行。
+
+### P2 / P3 修正（M919-02・P3 4.1）
+- **M919-02 カスタム背景削除と Apply の競合を App・Modal 両層で順序化 (`App.tsx`, `VideoEffectsModal.tsx`)**:
+  - `App.tsx` に参照カウント付きの `pendingDeleteBackgroundIdsRef` を導入し、削除＋カタログ再読込の完了まで対象カスタム背景の Apply を入口および確定直前で拒否。あわせて `handleDeleteBackgrounds()` で現在適用中だけでなく Apply 進行中の候補背景も削除不可として保護。
+  - `VideoEffectsModal.tsx` に同期参照 `busyDeleteCountRef` / `busyUploadRef` と状態 `busyDeleteCount` を追加し、単件・一括削除の進行中は適用ボタンおよびハンドラー入口を抑止。`await` 後の `setDraft` 等にも `modalSessionGenRef` チェックを適用し、閉じて開き直した別セッションの編集を巻き戻さないよう保護。
+- **P3 4.1 Apply 中の比較表示切替でもプレビュー推論停止を維持 (`VideoEffectsEngine.ts`)**: `configure()` 内で `loopSuspended` を無条件解除しないよう整理し、Apply 完了または失敗時の明示再開までプレビュー CPU 競合を防止。
+- **独立回帰テスト 2 スイート追加（Vitest 420 件 / 代表 1 OS 計 571 件 / 3 OS 延べ 678 件）**。
+
 ## v0.9.19 (2026-12-30)
 - **Apply 中の MediaPipe 初期化競合・重複 GPU タイムアウトおよびアップロード直後 Apply 競合を解消（Playwright E2E #9 初回安定化） (`BackgroundSegmenter.ts`, `VideoEffectsEngine.ts`, `VideoEffectsModal.tsx`, `v080MediaQuality.test.ts`)**:
   - `BackgroundSegmenter.ts`: 実ブラウザ実行時に GPU デリゲート作成が一度失敗／タイムアウトした場合、同一セッション内の後続インスタンス（プレビュー後の本番 Apply 等）で 8 秒の重複 GPU 試行を省略して即 CPU 初期化へ移行するよう改善（テスト用カスタム `visionLoader` には影響せず）。

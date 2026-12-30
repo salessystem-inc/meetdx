@@ -1,6 +1,6 @@
-# MeetDX v0.9.19 Collaboration（共同作業・ローカル合成録画）仕様書
+# MeetDX v0.9.20 Collaboration（共同作業・ローカル合成録画）仕様書
 
-**対象バージョン:** MeetDX v0.9.19
+**対象バージョン:** MeetDX v0.9.20
 **アーキテクチャ方針:** 既存の自社 PHP / SQLite シグナリング＋WebRTC P2P 構成を維持し、外部クラウド・外部同期サーバー・常駐 Node.js を一切追加せずに全 26 項目を統合しています。
 
 ---
@@ -55,7 +55,7 @@
 
 ---
 
-## 5. v0.9.19 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
+## 5. v0.9.20 Collaboration Stability ハードニング（P1 全 2 件・P2 全 8 件修正）
 
 * **P1-01（ボード同期・置換の厳格な権限分離）:** `board_replace`（`importJsonString`）を状態同期（`snapshot_state` / `snapshot_chunk`）から分離し、ボード置換・JSON 読込には管理権限（`canPeerClearAll`）を必須化。描画禁止ピアからのスナップショットや未要求スナップショットは受信側で完全に拒否します。
 * **P1-02（サーバー先行録画認可＆権限取り消し時自動停止）:** `toggleRecording()` はローカル録画開始前にサーバーの `setRecordingStatus(true)` で認可と告知を取得し、403 拒否や通信失敗時は録画を開始しません。録画中に権限が取り消された場合・認可リースが失効した場合は安全に自動停止して録画済みデータを保存し、告知バナーを更新します。
@@ -71,7 +71,7 @@
 
 ---
 
-## 6. v0.9.19 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
+## 6. v0.9.20 Collaboration Reliability モジュール分割＆信頼性完成（P1 全 2 件・P2 全 6 件）
 
 * **4 モジュール分離アーキテクチャ:** `src/collab/authz.ts`（権限制御）・`src/collab/state.ts`（トランザクション状態検証＆収束）・`src/collab/transfer.ts`（コンパクト符号化・チャンク・参加者別 ACK・複数応答管理）・`src/collab/collabBoardEngine.ts`（統合オーケストレータ）へ責務分離しました。
 * **P1-01（他者図形の権限外削除を全経路で遮断）:** `shape_add` の事前削除／上書き禁止に加え、`snapshot_state` / `snapshot_chunk` マージ時でも作成者本人または管理権限者（`canPeerClearAll`）以外の他者図形 `deleted: true` 変更を完全に拒否します。
@@ -85,7 +85,7 @@
 
 ---
 
-## 7. v0.9.19 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
+## 7. v0.9.20 Collaboration Integrity（P1 全 2 件・P2 全 6 件根本修正＆多シード決定論的収束）
 
 * **P1-01（図形所有者の不変性＆全フィールド権限検証）:** 既存図形の `authorPeerId` を不変化し、スナップショットで所有者が偽装された場合はスナップショット全体を原子拒否。さらに `deleted` だけでなく `rev`・`deletedByPeerId`・`lastModifiedByPeerId` のすべての変更に `isAuthorizedShapeMutationInSnapshot()` と自己なりすまし防止（`localIssuedShapeRevs`）を適用しました。
 * **P1-02（確定済み既存ページ・描画の保護）:** `reconcilePagesProtected()` により確定済み・描画ありの既存ページを保護し、非管理者による `createdAtMs` 偽装・上限超過時の既存ページ強制除外を完全に遮断しました。
@@ -99,7 +99,7 @@
 
 ---
 
-## 8. v0.9.19 Collaboration Trust（暗号学的操作出所証明・ハイブリッド信頼モデル・100 シード検証）
+## 8. v0.9.20 Collaboration Trust（暗号学的操作出所証明・ハイブリッド信頼モデル・100 シード検証）
 
 * **P1-01（サーバー認定 Schnorr 暗号証明によるリレー操作の厳格検証）:** 自社 PHP/SQLite 管理サーバーに `room_collab_keys` テーブルと `register_collab_key` コマンドを追加し、各参加者のエフェメラル Schnorr 公開鍵（IETF RFC 5114 2048-bit MODP / 256-bit 素数位数部分群・外部依存ゼロ）と `can_manage` 権限を会議単位で認定・永続配信します。第三者リレーの管理者操作・作成者操作は `(roomId, targetId, actor, roleAtOp, epoch, action, detail)` を束縛した暗号署名が一致しない限り Fail-Closed で拒否します。
 * **P1-02（2,000 図形上限での確定済み描画保護）:** ライブ `shape_add` で 2,000 図形到達時の押し出しを全面禁止し、スナップショット統合の `reconcileShapesProtected()` でも確定済み図形を保護しつつ未確定競合から偽装可能な `createdAtMs` 依存を排除しました。
@@ -112,7 +112,7 @@
 
 ---
 
-## 9. v0.9.19 Collaboration Authorization（本人認証と管理者認可の完全分離・200 シード検証）
+## 9. v0.9.20 Collaboration Authorization（本人認証と管理者認可の完全分離・200 シード検証）
 
 * **P1-01（本人認証と時間・対象スコープ付き管理者認可の分離）:** `room_collab_keys` を純粋な本人公開鍵（secp256k1 圧縮公開鍵 66 hex・署名 134 文字）のみへ簡素化し、永続 `canManage` フラグを撤廃しました。自社 PHP/SQLite サーバーに単調増加する `rooms.collab_authz_epoch`（共同管理者付与・剥奪・ホスト移譲で自動インクリメント）、`room_collab_receipts` テーブル、および `authorize_collab_op` コマンドを追加。権限取り消し前の正当な操作のみレシートにより再同期可能とし、取り消し後の新規署名は全経路で拒否します。
 * **P1-02（初回同期時の署名・レシート検証必須化＆保留リプレイ）:** `state.ts` の `isFreshEmptyReceiver` 認可バイパスを全面削除。署名やレシートのない `clearEpoch: 50` 等の不正スナップショットは初回同期でも即座に拒否し、公開鍵・レシート到着前の正当なスナップショットは `deferredSnapshots` へ一時保留して到着後に自動反映します。
@@ -124,7 +124,7 @@
 
 ---
 
-## 10. v0.9.19 Collaboration Authorization Stability（サーバー先行認可＆所有者照合・証跡ページネーション・退避 UI）
+## 10. v0.9.20 Collaboration Authorization Stability（サーバー先行認可＆所有者照合・証跡ページネーション・退避 UI）
 
 * **P1-01（サーバー側画面共有セッション所有者照合）:** `room_screen_shares` テーブルと `register_screen_share` / `end_screen_share` コマンドを導入し、クライアント申告フラグ `is_screen_presenter` を完全撤廃。`authorize_collab_op` はサーバー上の有効な所有者レコードと一致する場合のみ `presenter` レシートを発行します。
 * **P1-02（サーバー先行認可＆受信側厳格レシート検証）:** `clearBoardAuthorized` / `deletePageAuthorized` / `eraseShapeByIdAuthorized` / `importJsonStringAuthorized` によりサーバー認可取得後にのみ破壊的状態変更・配信を実行。受信側も `requireReceiptForDirectOps: true` で直接・リレーを問わずレシートを検証します。
@@ -137,7 +137,7 @@
 
 ---
 
-## 11. v0.9.19 Collaboration Stability（保留ライブ操作保護・同時認可整合・300 件超履歴補完・一括復元＆無損失退避）
+## 11. v0.9.20 Collaboration Stability（保留ライブ操作保護・同時認可整合・300 件超履歴補完・一括復元＆無損失退避）
 
 * **M20-01（P1: 保留ライブ操作の部分更新耐性）:** `deferLiveManagerOp` / `replayDeferredSnapshots` が鍵一覧のみの部分更新（`syncCertifiedPeerKeys`）で証跡待ち中のライブ操作を破棄しないよう修正し、鍵→証跡・証跡→鍵のどちらの順で到着しても全消去・削除が確実に反映されるようにしました。
 * **M20-02（P2: 同時管理者操作の事前認可整合チェック）:** `clearBoardAuthorized`・`eraseShapeByIdAuthorized`・`deletePageAuthorized`・`importJsonStringAuthorized` で待機中のボード世代／ページ世代／リビジョン変動を検出し、認可済み内容と異なる操作を古いレシートで確定しないよう防止しました。
@@ -150,7 +150,7 @@
 
 ---
 
-## 12. v0.9.19 Collaboration Vault & Mixed-Version Compatibility（退避整合性・参加者別 ACK・混在互換）
+## 12. v0.9.20 Collaboration Vault & Mixed-Version Compatibility（退避整合性・参加者別 ACK・混在互換）
 
 * **M22-01（保存失敗伝播＆読戻し検証・不完全 JSON の保存成功扱い防止）:** `OverflowStorageAdapter.writeSegment()` が `boolean` を返す仕様とし、`sessionStorage.setItem()` の失敗・読戻し不一致時は `inlineCompact` を保持。`exportOverflowPackage()` で全セグメントの可読性を検証し、欠損がある場合は `markOverflowExported()` を呼ばずエラー通知します。
 * **M22-02（受信側上限到達時の全件退避＆正直な ACK）:** `shape_add_batch` 受信時に 2,000 件で早期打ち切りせず全件を `reconcileShapesConvergent()` へ通し、溢れた図形および押し出された既存図形をすべて退避アーカイブへ保全。上限超過が発生した場合は `complete: false, rejected: true, reason: "receiver_shape_limit_overflow"` を返して再同期を促します。
@@ -163,7 +163,7 @@
 
 ---
 
-## 13. v0.9.19 Collaboration Recovery UI & Fallback Contract Alignment（回収 UI・通知整合・旧版転送契約統一）
+## 13. v0.9.20 Collaboration Recovery UI & Fallback Contract Alignment（回収 UI・通知整合・旧版転送契約統一）
 
 * **M24-01（未 ACK／失敗復元バッチ単独時の回収保存 UI 表示）:** `CollabBoardEngine.getOverflowRecoveryStatus()` を追加し、`CollaborationOverlay` の回収バー表示を未復元退避件数だけでなく未 ACK・失敗復元バッチ（`hasPendingOrFailed` / `hasUnsavedOverflow`）にも連動させました。未復元退避が 0 件でも「退避データ保存」ボタンを表示し、「退避を復元」ボタンのみを無効化します。
 * **M24-02（ローカル復元と共有失敗の分離通知＆更新案内の刷新）:** `restoreOverflowShapesToNewPage()` が `syncStatus`（`"synced" | "pending" | "partial_failed" | "failed"`）・`failedPeers`・`legacyUpgradeRequired` を明示返却し、`CollaborationOverlay` が失敗時に通常の復元成功通知で上書きせず「ローカル復元済み・一部参加者へ未同期／最新版更新必要」を明示表示します。旧版更新案内の固定文字列 `v0.7.12` も現行バージョン基準へ刷新しました。
@@ -174,7 +174,7 @@
 
 ---
 
-## 14. v0.9.19 Collaboration Legacy Dispatch & Transfer Lifecycle（旧版単発送信保護・17〜32人有界キュー・遅延ACK完結）
+## 14. v0.9.20 Collaboration Legacy Dispatch & Transfer Lifecycle（旧版単発送信保護・17〜32人有界キュー・遅延ACK完結）
 
 * **M26-01（非管理者の旧版向け少量復元における送信失敗保護＆未確認ステータス分離）:** 100 件以下の単発 `shape_add` 送信で `emitWire()` の戻り値を全件集約し、`false` が 1 件でもあれば `failedPeers`・`failed` バッチ・回収 JSON 保護・`onSyncError` 通知を維持します。全件送信受付された場合も自動 ACK 不在のため `syncStatus: "dispatched_unconfirmed"` として適用完了済みの `"synced"` と区別します。
 * **M26-02（17〜32 人旧版向け復元の保護キャッシュ＆最大 12 並行有界キュー）:** `OutboundChunkTransfer.protectedForRestore` により進行中の復元フォールバック転送を通常の 16 件 LRU キャッシュ整理から保護しつつ、`OutboundRestoreBatch.queuedLegacyPeers` で同時送信数を最大 12 宛先へ制限。ACK・失敗・切断のたびに次宛先を自動送出し、17 人以上（上限 32 人）でも ACK 前に転送記録が消失しません。
@@ -184,7 +184,7 @@
 
 ---
 
-## 15. v0.9.19 Collaboration Failure Recovery & Retry Lifecycle（送信枠解放・不完全引き継ぎ再回収・旧版再送上限制御）
+## 15. v0.9.20 Collaboration Failure Recovery & Retry Lifecycle（送信枠解放・不完全引き継ぎ再回収・旧版再送上限制御）
 
 * **M27-01（期限切れ復元バッチからの送信枠解放と回収データ保持の分離）:** `OutboundRestoreBatch` に実転送 ID マップ `legacyFallbackTransferIdByPeer` と収束判定 `settleOutboundRestoreBatch()` を導入し、`countActiveLegacyFallbackTransfers()` が `pending` バッチかつキャッシュ上に生存中の実転送のみを計数するよう修正しました。30 秒の転送期限切れ・60 秒のバッチ期限切れで送信枠と不要転送を確実に解放し、待機中の旧版宛先および後続復元が詰まらず進行しつつ、回収用図形データはそのまま保持されます。
 * **M27-02（不完全引き継ぎ後の読込み復旧に対する保存 UI 再回収）:** `OverflowExportPackage.unreadableSpillSegments` と `DetachedOverflowArchiveEntry.pendingSpillSegments` に未読込の `meetdx_ovf_*` セグメント記述を保持し、保存ボタン再実行時に `rehydrateDetachedOverflowEntry()` が元のストレージ領域を再読込して完全な回収 JSON を再構築します。完全保存または明示破棄が成立した時点で元の `meetdx_ovf_*` キーも清掃します。
@@ -193,7 +193,7 @@
 
 ---
 
-## 16. v0.9.19 Collaboration Ownership Isolation & Mixed-Batch Convergence（所有権分離・項目別救出・混在収束統一）
+## 16. v0.9.20 Collaboration Ownership Isolation & Mixed-Batch Convergence（所有権分離・項目別救出・混在収束統一）
 
 * **M28-01（エンジン世代別スピルキー分離＆所有権・図形 ID ダイジェスト検証）:** 各 `CollabBoardEngine` にモジュール連番付きの一意な `engineInstanceId` を付与し、`meetdx_ovf_<room>_<target>_<engineInstanceId>_<seq>` で同一会議再参加時のキー衝突を防止しました。さらに外部スピルデータを `meetdx-spill-segment-v1` エンベロープ（`ownerId`・`segmentId`・`roomId`・`targetId`・`shapeIdsDigest`）で保護し、再読込および削除の両方で所有権とダイジェスト一致を厳密検証するため、他世代データの混入や稼働中エンジンの退避削除が起こりません。
 * **M28-02（回収一覧の項目別独立救出）:** `partitionDetachedOverflowForSave()` を新設し、回収一覧に不完全な項目が含まれていても、完全な別項目を即座にダウンロード・個別清掃し、不完全な項目のみを保護継続して `collabExportedOverflowPartial` で件数を明示通知します。

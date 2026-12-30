@@ -1390,7 +1390,6 @@ export class VideoEffectsEngine {
     }
     if (this.runEpoch !== myEpoch || this.disposed) return null;
 
-    this.loopSuspended = false;
     this.activeBgRgba = nextBgRgba;
     this.rawStream = rawStream;
     this.frameCounter = 0;
