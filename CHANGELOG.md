@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.10 (2026-12-30)
+- **比較プレビュー初回描画時のレイアウトシフト（CLS）と E2E 矩形測定レースを解消 (`src/styles.css`, `e2e/meeting.spec.ts`)**:
+  - `.effects-compare-pane > .effects-preview-canvas` / `.effects-preview-video` を `position: absolute; inset: 0;` へ配置し、初回フレーム描画で Canvas の固有解像度が `300×150` から `640×360` へ変化しても比較ペイン・ステージ高さが一切揺れない構造へ改善。あわせて狭小画面 `@media` 内の `.effects-preview-stage.is-compare` を `flex-direction: column`、`.effects-compare-grid` を `flex: 1 1 0` へ統一。
+  - `Video Effects E2E` の 3 ビューポート比較レイアウト検査を、2 回目の `requestAnimationFrame` 後に全 7 要素の `getBoundingClientRect()` を 1 回の `evaluate` で同一フレームから一括取得する方式へ変更し、フレーム跨ぎの計測ずれによる `flaky` を根絶。
+
 ## v0.9.9 (2026-12-30)
 - **`src/rtc/iceConfig.test.ts` の経路テレメトリ追試テストのデータチャネル名不整合を修正**: `PeerLink` 実装の制御チャネル名（`"control"`）に合わせてモックの `createDataChannel` 判定を修正し、`role: "polite"` および `createOffer` / `setLocalDescription` スタブを追加。
 

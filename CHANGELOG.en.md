@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.10 (2026-12-30)
+- **Eliminate compare-preview first-frame layout shift (CLS) and cross-frame E2E rect measurement flake (`src/styles.css`, `e2e/meeting.spec.ts`)**: Positioned `.effects-compare-pane > .effects-preview-canvas` and `.effects-preview-video` with `position: absolute; inset: 0;` so intrinsic canvas resizing (`300×150 -> 640×360`) never shifts compare panes or stage height, unified responsive compare flex sizing (`flex-direction: column` + `flex: 1 1 0`), and updated the 3-viewport compare layout E2E check to measure all 7 bounding rects atomically in one `evaluate()` frame after reflow.
+
 ## v0.9.9 (2026-12-30)
 - **Fix DataChannel label mismatch in `src/rtc/iceConfig.test.ts` route-telemetry retry test**: Matched the mock `createDataChannel` check to `PeerLink`'s actual `"control"` channel label and used `role: "polite"` with `createOffer`/`setLocalDescription` stubs.
 
