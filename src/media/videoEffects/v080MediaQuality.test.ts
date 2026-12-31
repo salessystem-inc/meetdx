@@ -5527,4 +5527,355 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       dateSpy.mockRestore();
     }
   });
+  it("v0.9.31 [M930-01 solo sway, A close-third tail & B face-return recovery]: solo person swaying at 2fps keeps 100% face/body with 0 phantom bystanders, close-third 60-hold+30-solo recovers 100% A, and face-return B-separation keeps 100% A across 40 only-A + 67 reselect frames", () => {
+    const w = 192;
+    const h = 108;
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): string | null => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return "head";
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return "neck";
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return "shoulder";
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return "torso";
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return "arm";
+      return null;
+    };
+    const render = (
+      people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>,
+      profile: "rectangle" | "anatomical"
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          for (let j = 0; j < people.length; j += 1) {
+            const p = people[j];
+            const part = profile === "anatomical"
+              ? anatomicalPart(p, nx, ny)
+              : (x >= Math.round(p.x0 * w) && x < Math.round(p.x1 * w) && y >= Math.round(p.y0 * h) && y < Math.round(p.y1 * h) ? "torso" : null);
+            if (!part) continue;
+            mask[i] = 255;
+            owners[i] = j + 1;
+            const c = profile === "anatomical" && (part === "head" || part === "neck") ? [190, 150, 115] : p.rgb;
+            rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba, owners };
+    };
+    const mkFace = (cx: number, cy: number) => ({
+      center: { x: cx, y: cy },
+      bbox: { x: cx - 0.06, y: cy - 0.10, width: 0.12, height: 0.20 },
+      confidence: 0.92,
+    });
+
+    const trSolo = new PrimarySubjectTracker();
+    trSolo.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    let t = 1_000;
+    for (const ax of [0.30, 0.37, 0.44, 0.38, 0.31, 0.24, 0.30]) {
+      const sc = render([{ x0: ax, x1: ax + 0.25, y0: 0.15, y1: 0.975, rgb: [40, 80, 190] }], "anatomical");
+      const res = trSolo.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(ax + 0.125, 0.25)], nowMs: t });
+      let aTot = 0, aKept = 0;
+      for (let i = 0; i < w * h; i += 1) {
+        if (sc.owners[i] === 1) { aTot += 1; if (res.primaryMask[i] > 0) aKept += 1; }
+      }
+      expect(res.status).toBe("tracking");
+      expect(aKept).toBe(aTot);
+      expect(trSolo.captureStateSnapshot().recentBystanders.length).toBe(0);
+      t += 500;
+    }
+
+    const A = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const Bnear = { x0: 0.76, x1: 0.94, y0: 0.25, y1: 0.975, rgb: [35, 75, 215] as [number, number, number] };
+    const closeC = { x0: 0.17, x1: 0.24, y0: 0.22, y1: 0.975, rgb: [225, 180, 30] as [number, number, number] };
+    const baseXs = [0.76, 0.70, 0.65, 0.60, 0.56, 0.54, 0.52, 0.50, 0.48, 0.46, 0.44, 0.42, 0.40, 0.39, 0.38, 0.37, 0.36, 0.34, 0.32, 0.30, 0.28, 0.26, 0.24, 0.22, 0.20, 0.18, 0.16, 0.14, 0.12, 0.10];
+    const trCT = new PrimarySubjectTracker();
+    trCT.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 1, rawPoint: { x: 0.425, y: 0.55 }, issuedAtMs: 1_000 });
+    t = 1_000;
+    const ctXs = [...baseXs, ...Array(60).fill(0.10)];
+    for (let step = 0; step < ctXs.length; step += 1) {
+      const x0 = ctXs[step];
+      const sc = render([A, { ...Bnear, x0, x1: x0 + 0.18 }, closeC], "rectangle");
+      const res = trCT.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: t });
+      let bLeak = 0, cLeak = 0, aTot = 0, aKept = 0;
+      for (let i = 0; i < w * h; i += 1) {
+        if (sc.owners[i] === 2 && res.primaryMask[i] > 0) bLeak += 1;
+        if (sc.owners[i] === 3 && res.primaryMask[i] > 0) cLeak += 1;
+        if (sc.owners[i] === 1) { aTot += 1; if (res.primaryMask[i] > 0) aKept += 1; }
+      }
+      expect(bLeak).toBe(0);
+      expect(cLeak).toBe(0);
+      if (step >= baseXs.length + 10) {
+        expect(res.status).toBe("tracking");
+        expect(aKept).toBe(aTot);
+      }
+      t += 45;
+    }
+    for (let s = 0; s < 30; s += 1) {
+      const sc = render([A], "rectangle");
+      const res = trCT.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: t });
+      let aTot = 0, aKept = 0;
+      for (let i = 0; i < w * h; i += 1) {
+        if (sc.owners[i] === 1) { aTot += 1; if (res.primaryMask[i] > 0) aKept += 1; }
+      }
+      expect(res.status).toBe("tracking");
+      expect(aKept).toBe(aTot);
+      t += 45;
+    }
+
+    const a0 = { x0: 0.10, x1: 0.30, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const bDiff = { x0: 0.70, x1: 0.88, y0: 0.25, y1: 0.975, rgb: [215, 40, 40] as [number, number, number] };
+    const trFU = new PrimarySubjectTracker();
+    trFU.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+    const sInit = render([a0, bDiff], "anatomical");
+    trFU.processFrame({ semanticMask: sInit.mask, maskWidth: w, maskHeight: h, rgba: sInit.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.20, 0.25)], nowMs: 1_000 });
+    t = 1_050;
+    for (let i = 1; i <= 20; i += 1) {
+      trFU.processFaceOnlyFrame({ faces: [mkFace(0.10 + 0.10 * (i / 20) + 0.10, 0.25)], nowMs: t });
+      t += 50;
+    }
+    const aRet = { ...a0, x0: 0.20, x1: 0.40 };
+    const sRet = render([aRet, { ...bDiff, x0: 0.32, x1: 0.50 }], "anatomical");
+    for (let f = 0; f < 67; f += 1) {
+      const r = trFU.processFrame({ semanticMask: sRet.mask, maskWidth: w, maskHeight: h, rgba: sRet.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.30, 0.25)], nowMs: t });
+      let bLeak = 0;
+      for (let i = 0; i < w * h; i += 1) if (sRet.owners[i] === 2 && r.primaryMask[i] > 0) bLeak += 1;
+      expect(bLeak).toBe(0);
+      t += 45;
+    }
+    for (let i = 1; i <= 10; i += 1) {
+      const bx = 0.32 + (0.70 - 0.32) * (i / 10);
+      const sSep = render([aRet, { ...bDiff, x0: bx, x1: bx + 0.18 }], "anatomical");
+      trFU.processFrame({ semanticMask: sSep.mask, maskWidth: w, maskHeight: h, rgba: sSep.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.30, 0.25)], nowMs: t });
+      t += 50;
+    }
+    const sOnlyA = render([aRet], "anatomical");
+    for (let f = 0; f < 40; f += 1) {
+      const r = trFU.processFrame({ semanticMask: sOnlyA.mask, maskWidth: w, maskHeight: h, rgba: sOnlyA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.30, 0.25)], nowMs: t });
+      let aTot = 0, aKept = 0;
+      for (let i = 0; i < w * h; i += 1) if (sOnlyA.owners[i] === 1) { aTot += 1; if (r.primaryMask[i] > 0) aKept += 1; }
+      expect(r.status).toBe("tracking");
+      expect(aKept).toBe(aTot);
+      t += 45;
+    }
+    trFU.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 5, rawPoint: { x: 0.30, y: 0.55 }, issuedAtMs: t });
+    for (let f = 0; f < 67; f += 1) {
+      const r = trFU.processFrame({ semanticMask: sOnlyA.mask, maskWidth: w, maskHeight: h, rgba: sOnlyA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.30, 0.25)], nowMs: t });
+      let aTot = 0, aKept = 0;
+      for (let i = 0; i < w * h; i += 1) if (sOnlyA.owners[i] === 1) { aTot += 1; if (r.primaryMask[i] > 0) aKept += 1; }
+      expect(r.status).toBe("tracking");
+      expect(aKept).toBe(aTot);
+      t += 45;
+    }
+  });
+
+  it("v0.9.31 [M930-02 stale explicit rawPoint]: once an explicit click resolves A in draft (uncommitted OR committed), losing A and having stranger B enter the old click point refuses to acquire B on Apply", () => {
+    const w = 160;
+    const h = 90;
+    const buildBox = (x0: number, x1: number, rgb: [number, number, number]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      for (let y = Math.round(0.15 * h); y < Math.round(0.975 * h); y += 1) {
+        for (let x = Math.round(x0 * w); x < Math.round(x1 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255;
+          rgba[i * 4] = rgb[0]; rgba[i * 4 + 1] = rgb[1]; rgba[i * 4 + 2] = rgb[2]; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba };
+    };
+    const sceneA = buildBox(0.30, 0.55, [30, 70, 210]);
+    const sceneBAtOldPoint = buildBox(0.30, 0.55, [215, 40, 40]);
+
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      for (const preCommit of [false, true]) {
+        const coord = new PrimarySubjectCoordinator();
+        coord.syncCameraSource(`cam-m930-02-${preCommit}`);
+        const trPrev = new PrimarySubjectTracker();
+        const trProd = new PrimarySubjectTracker();
+
+        if (preCommit) {
+          const initDraft = coord.beginPreviewDraft();
+          trPrev.applySelectionIntent(initDraft);
+          const rInit = trPrev.processFrame({ semanticMask: sceneA.mask, maskWidth: w, maskHeight: h, rgba: sceneA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs });
+          coord.updateDraftObservedAnchor(rInit.anchorGeometry, rInit.colorHist);
+          const sInit = coord.createApplySnapshot();
+          trProd.applySelectionIntent(sInit.selectionIntent);
+          trProd.processFrame({ semanticMask: sceneA.mask, maskWidth: w, maskHeight: h, rgba: sceneA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs });
+          expect(coord.commitApplySnapshot(sInit)).toBe(true);
+          nowMs += 200;
+        }
+
+        coord.beginPreviewDraft();
+        const clickedIntent = coord.selectDraftExplicitPoint({ x: 0.425, y: 0.55 });
+        trPrev.applySelectionIntent(clickedIntent);
+        const rA = trPrev.processFrame({ semanticMask: sceneA.mask, maskWidth: w, maskHeight: h, rgba: sceneA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs });
+        expect(rA.status).toBe("tracking");
+        coord.updateDraftObservedAnchor(rA.anchorGeometry, rA.colorHist);
+
+        nowMs += 5_000;
+        const rLost = trPrev.processFrame({ semanticMask: sceneBAtOldPoint.mask, maskWidth: w, maskHeight: h, rgba: sceneBAtOldPoint.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs });
+        expect(rLost.status).toBe("lost");
+        coord.updateDraftObservedAnchor(rLost.anchorGeometry, rLost.colorHist);
+
+        const snap = coord.createApplySnapshot();
+        expect(snap.targetLost).toBe(true);
+        expect(snap.selectionIntent.rawPoint).toBeNull();
+        expect(snap.selectionIntent.preserveLostLock).toBe(true);
+
+        trProd.applySelectionIntent(snap.selectionIntent);
+        const rProd = trProd.processFrame({ semanticMask: sceneBAtOldPoint.mask, maskWidth: w, maskHeight: h, rgba: sceneBAtOldPoint.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: nowMs + 50 });
+        expect(rProd.status).toBe("lost");
+        expect(rProd.retainedSubjectCount).toBe(0);
+      }
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  it("v0.9.31 [M925-02 deep overlap & both-faces near-color + M930-03 auto outputScale + P3 diagnostics]: deep overlap x=.24 & both-faces x=.32 keep 0 B pixels across 67 frames, auto tier reduces outputScale, and diagnostics keeps preview & subjectSelection frame-consistent", () => {
+    const w = 192;
+    const h = 108;
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): string | null => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return "head";
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return "neck";
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return "shoulder";
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return "torso";
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return "arm";
+      return null;
+    };
+    const render = (
+      people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>,
+      profile: "rectangle" | "anatomical"
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          for (let j = 0; j < people.length; j += 1) {
+            const p = people[j];
+            const part = profile === "anatomical"
+              ? anatomicalPart(p, nx, ny)
+              : (x >= Math.round(p.x0 * w) && x < Math.round(p.x1 * w) && y >= Math.round(p.y0 * h) && y < Math.round(p.y1 * h) ? "torso" : null);
+            if (!part) continue;
+            mask[i] = 255;
+            owners[i] = j + 1;
+            const c = profile === "anatomical" && (part === "head" || part === "neck") ? [190, 150, 115] : p.rgb;
+            rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba, owners };
+    };
+    const mkFace = (cx: number, cy: number) => ({
+      center: { x: cx, y: cy },
+      bbox: { x: cx - 0.06, y: cy - 0.10, width: 0.12, height: 0.20 },
+      confidence: 0.9,
+    });
+
+    const a0 = { x0: 0.10, x1: 0.30, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const aRet = { ...a0, x0: 0.20, x1: 0.40 };
+
+    const bDiff = { x0: 0.70, x1: 0.88, y0: 0.25, y1: 0.975, rgb: [215, 40, 40] as [number, number, number] };
+    const trDeep = new PrimarySubjectTracker();
+    trDeep.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+    const sD0 = render([a0, bDiff], "anatomical");
+    trDeep.processFrame({ semanticMask: sD0.mask, maskWidth: w, maskHeight: h, rgba: sD0.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.20, 0.25)], nowMs: 1_000 });
+    let t = 1_050;
+    for (let i = 1; i <= 20; i += 1) {
+      trDeep.processFaceOnlyFrame({ faces: [mkFace(0.10 + 0.10 * (i / 20) + 0.10, 0.25)], nowMs: t });
+      t += 50;
+    }
+    const sDeep = render([aRet, { ...bDiff, x0: 0.24, x1: 0.42 }], "anatomical");
+    for (let f = 0; f < 67; f += 1) {
+      const r = trDeep.processFrame({ semanticMask: sDeep.mask, maskWidth: w, maskHeight: h, rgba: sDeep.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.30, 0.25)], nowMs: t });
+      let bLeak = 0;
+      for (let i = 0; i < w * h; i += 1) if (sDeep.owners[i] === 2 && r.primaryMask[i] > 0) bLeak += 1;
+      expect(bLeak).toBe(0);
+      t += 45;
+    }
+
+    const bNear = { x0: 0.70, x1: 0.88, y0: 0.25, y1: 0.975, rgb: [35, 75, 215] as [number, number, number] };
+    for (const prof of ["rectangle", "anatomical"] as const) {
+      const fy = prof === "anatomical" ? 0.25 : 0.30;
+      const trBF = new PrimarySubjectTracker();
+      trBF.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+      const s0 = render([a0, bNear], prof);
+      trBF.processFrame({ semanticMask: s0.mask, maskWidth: w, maskHeight: h, rgba: s0.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.20, fy), mkFace(0.79, 0.35)], nowMs: 1_000 });
+      t = 1_050;
+      for (let i = 1; i <= 20; i += 1) {
+        const ax = 0.10 + 0.10 * (i / 20);
+        const bx = 0.70 + (0.32 - 0.70) * (i / 20);
+        trBF.processFaceOnlyFrame({ faces: [mkFace(ax + 0.10, fy), mkFace(bx + 0.09, 0.35)], nowMs: t });
+        t += 50;
+      }
+      const sBF = render([aRet, { ...bNear, x0: 0.32, x1: 0.50 }], prof);
+      for (let f = 0; f < 67; f += 1) {
+        const r = trBF.processFrame({ semanticMask: sBF.mask, maskWidth: w, maskHeight: h, rgba: sBF.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.30, fy), mkFace(0.41, 0.35)], nowMs: t });
+        let bLeak = 0;
+        for (let i = 0; i < w * h; i += 1) if (sBF.owners[i] === 2 && r.primaryMask[i] > 0) bLeak += 1;
+        expect(r.status).toBe("tracking");
+        expect(bLeak).toBe(0);
+        t += 45;
+      }
+    }
+
+    const perf = new EffectsPerformanceManager("auto");
+    expect(perf.profile.outputScale).toBe(1.0);
+    for (let i = 0; i < 10; i += 1) perf.recordFrameTiming(15, 200, 1_000 + i * 250, 20);
+    expect(perf.profile.outputScale).toBeLessThan(1.0);
+    for (let i = 0; i < 10; i += 1) perf.recordFrameTiming(15, 200, 4_000 + i * 250, 20);
+    expect(perf.profile.outputScale).toBe(0.5);
+
+    const diag = buildEffectsDiagnosticsSnapshot({
+      environment: { appVersion: "0.9.31", runtime: "desktop", os: "windows" },
+      selectedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office" },
+      previewRenderStatus: "applied",
+      compareMode: false,
+      activeRequestSeq: 1,
+      appliedMatchesSelection: true,
+      customBackgroundsStatus: "ready",
+      previewTelemetry: {
+        phase: "active", detectionMode: "ai", effect: "virtual_background",
+        effectiveFps: 1, avgInferenceMs: 31, avgCompositeMs: 300, maskWidth: 112, maskHeight: 63,
+        frameSkip: 3, droppedFrames: 0, frameId: 15, primarySubjectStatus: "tracking",
+        observedSubjectCount: 2, retainedSubjectCount: 1, primaryMaskCoverage: 0.182,
+        processingWidth: 640, processingHeight: 360, tierIndex: 3, beautyInterval: 3,
+        appearanceExecutedThisFrame: true, telemetryCapturedAtMs: 1_700_000_000_000, backend: "canvas2d",
+      },
+      appliedTelemetry: null,
+      renderedFrame: {
+        requestId: 1, settingsKey: "k", frameId: 28, effect: "virtual_background", detectionMode: "ai",
+        backgroundId: "builtin_biz20_02_global_glass_office", sourceTrackId: "cam-1",
+        captureTimestampMs: 1_700_000_005_000, renderedAtMs: 1_700_000_005_100, width: 640, height: 360,
+        selectionRevision: 1, primarySubjectStatus: "lost",
+      },
+      selectionRevision: 1,
+    }) as Record<string, any>;
+    expect(diag.preview.subjectStatus).toBe("lost");
+    expect(diag.subjectSelection.status).toBe("lost");
+    expect(diag.preview.retainedSubjectCount).toBe(0);
+    expect(diag.subjectSelection.retainedSubjectCount).toBe(0);
+    expect(diag.preview.primaryMaskCoverage).toBe(0);
+    expect(diag.preview.telemetryFrameId).toBe(15);
+    expect(diag.preview.processingWidth).toBe(640);
+  });
 });

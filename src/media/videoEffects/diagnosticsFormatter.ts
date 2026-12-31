@@ -112,6 +112,47 @@ function buildEnginePipelineSection(
     tm?.effect ?? renderedFrame?.effect ?? "none",
     renderedFrame?.backgroundId ?? tm?.renderedBackgroundId ?? null
   );
+  const effectiveSubjectStatus = renderedFrame?.primarySubjectStatus ?? tm?.primarySubjectStatus ?? null;
+  const telemetryMatchesRenderedFrame =
+    !renderedFrame ||
+    tm?.frameId === undefined ||
+    (tm.frameId === renderedFrame.frameId &&
+      (tm.primarySubjectStatus === undefined || tm.primarySubjectStatus === renderedFrame.primarySubjectStatus));
+  const resolvedObservedCount =
+    renderedFrame?.observedSubjectCount !== undefined
+      ? renderedFrame.observedSubjectCount
+      : telemetryMatchesRenderedFrame && tm?.observedSubjectCount !== undefined
+        ? tm.observedSubjectCount
+        : null;
+  const resolvedRetainedCount =
+    renderedFrame?.retainedSubjectCount !== undefined
+      ? renderedFrame.retainedSubjectCount
+      : telemetryMatchesRenderedFrame && tm?.retainedSubjectCount !== undefined
+        ? tm.retainedSubjectCount
+        : effectiveSubjectStatus === "lost"
+          ? 0
+          : null;
+  const resolvedMaskCoverage =
+    renderedFrame?.primaryMaskCoverage !== undefined
+      ? renderedFrame.primaryMaskCoverage
+      : telemetryMatchesRenderedFrame && tm?.primaryMaskCoverage !== undefined
+        ? tm.primaryMaskCoverage
+        : effectiveSubjectStatus === "lost"
+          ? 0
+          : null;
+  const resolvedReselectionReq =
+    renderedFrame?.reselectionRequired !== undefined
+      ? renderedFrame.reselectionRequired
+      : telemetryMatchesRenderedFrame && tm?.reselectionRequired !== undefined
+        ? tm.reselectionRequired
+        : null;
+  const resolvedHasTarget =
+    renderedFrame?.hasResolvedTarget !== undefined
+      ? renderedFrame.hasResolvedTarget
+      : telemetryMatchesRenderedFrame && tm?.hasResolvedTarget !== undefined
+        ? tm.hasResolvedTarget
+        : null;
+
   return {
     present: true,
     phase: tm?.phase ?? null,
@@ -120,6 +161,8 @@ function buildEnginePipelineSection(
     renderedBackground: renderedBg,
     requestId: renderedFrame?.requestId ?? tm?.requestId ?? null,
     frameId: renderedFrame?.frameId ?? tm?.frameId ?? null,
+    telemetryFrameId: tm?.frameId ?? null,
+    telemetryCapturedAtMs: tm?.telemetryCapturedAtMs ?? null,
     targetAcceptedFrameId: tm?.targetAcceptedFrameId ?? null,
     cameraSourceEpoch: tm?.cameraSourceEpoch ?? fallbackEpoch,
     selectionRevision: renderedFrame?.selectionRevision ?? tm?.selectionRevision ?? null,
@@ -128,14 +171,21 @@ function buildEnginePipelineSection(
       tm?.recognizeOtherPeople !== undefined
         ? (tm.recognizeOtherPeople ? "all" : "primary")
         : fallbackSubjectMode,
-    hasResolvedTarget: tm?.hasResolvedTarget ?? null,
-    subjectStatus: renderedFrame?.primarySubjectStatus ?? tm?.primarySubjectStatus ?? null,
-    observedSubjectCount: tm?.observedSubjectCount !== undefined ? tm.observedSubjectCount : null,
-    retainedSubjectCount: tm?.retainedSubjectCount !== undefined ? tm.retainedSubjectCount : null,
-    primaryMaskCoverage: tm?.primaryMaskCoverage !== undefined ? tm.primaryMaskCoverage : null,
-    reselectionRequired: tm?.reselectionRequired !== undefined ? tm.reselectionRequired : null,
+    hasResolvedTarget: resolvedHasTarget,
+    subjectStatus: effectiveSubjectStatus,
+    observedSubjectCount: resolvedObservedCount,
+    retainedSubjectCount: resolvedRetainedCount,
+    primaryMaskCoverage: resolvedMaskCoverage,
+    reselectionRequired: resolvedReselectionReq,
     outputWidth: renderedFrame?.width ?? tm?.outputWidth ?? null,
     outputHeight: renderedFrame?.height ?? tm?.outputHeight ?? null,
+    processingWidth: tm?.processingWidth ?? null,
+    processingHeight: tm?.processingHeight ?? null,
+    tierIndex: tm?.tierIndex ?? null,
+    maskWidth: tm?.maskWidth ?? null,
+    maskHeight: tm?.maskHeight ?? null,
+    frameSkip: tm?.frameSkip ?? null,
+    beautyInterval: tm?.beautyInterval ?? null,
     effectiveFps: tm?.effectiveFps ?? null,
     avgInferenceMs: tm?.avgInferenceMs ?? null,
     avgCompositeMs: tm?.avgCompositeMs ?? null,
@@ -145,8 +195,10 @@ function buildEnginePipelineSection(
     faceSourceAgeMs: tm?.faceSourceAgeMs ?? null,
     faceDetectedCount: tm?.faceDetectedCount ?? null,
     appearanceStatus: tm?.appearanceStatus ?? null,
+    appearanceExecutedThisFrame: tm?.appearanceExecutedThisFrame ?? null,
     primarySubjectBackend: tm?.primarySubjectBackend ?? null,
     primarySubjectMs: tm?.primarySubjectMs ?? null,
+    stageTimings: tm?.stageTimings ?? null,
     backend: tm?.backend ?? null,
     degradedReason: sanitizeDiagnosticMessage(tm?.degradedReason),
     errorCode: sanitizeDiagnosticMessage(tm?.primarySubjectErrorCode ?? tm?.lastFaceError),
@@ -176,25 +228,42 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
       : visualRevision;
 
   const subjectMode: "primary" | "all" = norm.recognizeOtherPeople ? "all" : "primary";
+  const fallbackEpoch = input.cameraSourceEpoch ?? null;
+  const previewSection = buildEnginePipelineSection(
+    input.previewTelemetry,
+    input.renderedFrame,
+    subjectMode,
+    fallbackEpoch
+  );
+  const productionSection = buildEnginePipelineSection(
+    input.appliedTelemetry,
+    null,
+    null,
+    fallbackEpoch
+  );
+  const activeSection = telemetrySource === "preview" ? previewSection : productionSection;
+
   const tmSubjectStatus: SubjectTrackingStatus =
     input.subjectSummary?.status ??
-    activeTm?.primarySubjectStatus ??
+    (activeSection.subjectStatus as SubjectTrackingStatus | null) ??
     (norm.recognizeOtherPeople ? "off" : "acquiring");
 
   const observedCount =
     input.subjectSummary?.observedSubjectCount !== undefined
       ? input.subjectSummary.observedSubjectCount
-      : activeTm?.observedSubjectCount !== undefined
-        ? activeTm.observedSubjectCount
+      : activeSection.observedSubjectCount !== undefined
+        ? (activeSection.observedSubjectCount as number | null)
         : null;
   const retainedCount =
     input.subjectSummary?.retainedSubjectCount !== undefined
       ? input.subjectSummary.retainedSubjectCount
-      : activeTm?.retainedSubjectCount !== undefined
-        ? activeTm.retainedSubjectCount
+      : activeSection.retainedSubjectCount !== undefined
+        ? (activeSection.retainedSubjectCount as number | null)
         : null;
-
-  const fallbackEpoch = input.cameraSourceEpoch ?? null;
+  const primaryCoverage =
+    activeSection.primaryMaskCoverage !== undefined
+      ? (activeSection.primaryMaskCoverage as number | null)
+      : null;
 
   return {
     schemaVersion: 2,
@@ -222,9 +291,8 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
       autoFramingMaxZoom: norm.autoFraming.maxZoom,
       rememberSettings: norm.rememberSettings,
     },
-    // Section 8 & R910-02 (v0.9.11): Include BOTH preview & production pipelines simultaneously with independent subjectMode!
-    preview: buildEnginePipelineSection(input.previewTelemetry, input.renderedFrame, subjectMode, fallbackEpoch),
-    production: buildEnginePipelineSection(input.appliedTelemetry, null, null, fallbackEpoch),
+    preview: previewSection,
+    production: productionSection,
     applyOutcome: input.applyOutcome
       ? {
           status: input.applyOutcome.status,
@@ -286,7 +354,7 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
       status: tmSubjectStatus,
       observedSubjectCount: observedCount,
       retainedSubjectCount: retainedCount,
-      primaryMaskCoverage: activeTm?.primaryMaskCoverage ?? null,
+      primaryMaskCoverage: primaryCoverage,
       selectionRevision: input.subjectSummary?.selectionRevision ?? input.selectionRevision,
       backend: input.subjectSummary?.backend ?? activeTm?.primarySubjectBackend ?? null,
       processingMs: input.subjectSummary?.processingMs ?? activeTm?.primarySubjectMs ?? null,

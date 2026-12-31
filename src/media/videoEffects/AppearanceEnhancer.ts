@@ -1,5 +1,29 @@
 import type { NormalizedFacePoint, TrackedFaceRegion } from "./FaceTracker";
 
+interface PolyWithBounds {
+  poly: ReadonlyArray<NormalizedFacePoint>;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function wrapPolyBounds(poly: ReadonlyArray<NormalizedFacePoint> | undefined): PolyWithBounds | null {
+  if (!poly || poly.length < 3) return null;
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < poly.length; i += 1) {
+    const p = poly[i];
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { poly, minX, maxX, minY, maxY };
+}
+
 function pointInPolygon(px: number, py: number, poly: ReadonlyArray<NormalizedFacePoint>): boolean {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -11,6 +35,12 @@ function pointInPolygon(px: number, py: number, poly: ReadonlyArray<NormalizedFa
     if (intersect) inside = !inside;
   }
   return inside;
+}
+
+function pointInBoundedPoly(px: number, py: number, b: PolyWithBounds | null): boolean {
+  if (!b) return false;
+  if (px < b.minX || px > b.maxX || py < b.minY || py > b.maxY) return false;
+  return pointInPolygon(px, py, b.poly);
 }
 
 /**
@@ -51,6 +81,17 @@ export function applyAppearanceEnhancementRgba(params: {
     // Scale radius to face pixel size so 720p/1080p gets the same visual smoothing scale as 360p!
     const radius = Math.max(2, Math.min(8, Math.round((facePx / 75) * (0.8 + s * 1.1))));
     const invTwoSigmaSpatialSq = 1 / (2 * Math.max(1, (radius * 0.65) * (radius * 0.65)));
+    const spatialLut = new Float32Array(radius + 1);
+    for (let k = 0; k <= radius; k += 1) {
+      spatialLut[k] = Math.exp(-(k * k) * invTwoSigmaSpatialSq);
+    }
+    const COLOR_LUT_SIZE = 256;
+    const COLOR_LUT_MAX_DIST_SQ = 255 * 255;
+    const colorLutScale = (COLOR_LUT_SIZE - 1) / COLOR_LUT_MAX_DIST_SQ;
+    const colorLut = new Float32Array(COLOR_LUT_SIZE);
+    for (let i = 0; i < COLOR_LUT_SIZE; i += 1) {
+      colorLut[i] = Math.exp(-(i / colorLutScale) * invTwoSigmaColorSq);
+    }
 
     const xStart = Math.max(0, Math.floor(face.bbox.x * width));
     const yStart = Math.max(0, Math.floor(face.bbox.y * height));
@@ -65,49 +106,54 @@ export function applyAppearanceEnhancementRgba(params: {
     const rx = Math.max(0.01, face.bbox.width * 0.5);
     const ry = Math.max(0.01, face.bbox.height * 0.5);
 
-    // Precompute ROI skin protection weight (0 = outside oval or inside protected eye/brow/lip)
+    const ovalPoly = face.faceOvalPolygon && face.faceOvalPolygon.length >= 6 ? wrapPolyBounds(face.faceOvalPolygon) : null;
+    const leftEye = wrapPolyBounds(face.leftEyePolygon);
+    const rightEye = wrapPolyBounds(face.rightEyePolygon);
+    const leftBrow = wrapPolyBounds(face.leftEyebrowPolygon);
+    const rightBrow = wrapPolyBounds(face.rightEyebrowPolygon);
+    const lips = wrapPolyBounds(face.lipsPolygon);
+
     const skinWeight = new Float32Array(roiW * roiH);
     for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
       const y = yStart + ryIdx;
       const ny = (y + 0.5) / height;
       const dyNorm = (ny - cy) / ry;
+      const dySq = dyNorm * dyNorm;
       for (let rxIdx = 0; rxIdx < roiW; rxIdx += 1) {
         const x = xStart + rxIdx;
         const nx = (x + 0.5) / width;
         const dxNorm = (nx - cx) / rx;
+        const ell = dxNorm * dxNorm + dySq;
 
         let w = 0;
-        if (face.faceOvalPolygon && face.faceOvalPolygon.length >= 6) {
-          if (!pointInPolygon(nx, ny, face.faceOvalPolygon)) continue;
-          const ell = dxNorm * dxNorm + dyNorm * dyNorm;
+        if (ovalPoly) {
+          if (!pointInBoundedPoly(nx, ny, ovalPoly)) continue;
           w = ell >= 1.0 ? 0.25 : Math.max(0.25, Math.min(1, 1.18 - ell * 0.45));
         } else {
-          const ell = dxNorm * dxNorm + dyNorm * dyNorm;
           if (ell > 0.94) continue;
           w = Math.max(0, Math.min(1, (0.94 - ell) / 0.30));
         }
 
-        // Strictly protect eyes, eyebrows, and lips!
-        if (face.leftEyePolygon && pointInPolygon(nx, ny, face.leftEyePolygon)) continue;
-        if (face.rightEyePolygon && pointInPolygon(nx, ny, face.rightEyePolygon)) continue;
-        if (face.leftEyebrowPolygon && pointInPolygon(nx, ny, face.leftEyebrowPolygon)) continue;
-        if (face.rightEyebrowPolygon && pointInPolygon(nx, ny, face.rightEyebrowPolygon)) continue;
-        if (face.lipsPolygon && pointInPolygon(nx, ny, face.lipsPolygon)) continue;
+        if (pointInBoundedPoly(nx, ny, leftEye)) continue;
+        if (pointInBoundedPoly(nx, ny, rightEye)) continue;
+        if (pointInBoundedPoly(nx, ny, leftBrow)) continue;
+        if (pointInBoundedPoly(nx, ny, rightBrow)) continue;
+        if (pointInBoundedPoly(nx, ny, lips)) continue;
 
         skinWeight[ryIdx * roiW + rxIdx] = w;
       }
     }
 
-    // Fast separable edge-preserving bilateral pass 1 (Horizontal) inside ROI: O(roiW * roiH * R)
     const tmpR = new Float32Array(roiW * roiH);
     const tmpG = new Float32Array(roiW * roiH);
     const tmpB = new Float32Array(roiW * roiH);
     for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
       const y = yStart + ryIdx;
       const rowOff = ryIdx * roiW;
+      const rowPxBase = y * width;
       for (let rxIdx = 0; rxIdx < roiW; rxIdx += 1) {
         const x = xStart + rxIdx;
-        const cp = (y * width + x) * 4;
+        const cp = (rowPxBase + x) * 4;
         const cR = rgba[cp];
         const cG = rgba[cp + 1];
         const cB = rgba[cp + 2];
@@ -127,13 +173,14 @@ export function applyAppearanceEnhancementRgba(params: {
         for (let kx = kxMin; kx <= kxMax; kx += 1) {
           if (kx === 0) continue;
           const nIdx = rowOff + rxIdx + kx;
-          if (skinWeight[nIdx] <= 0) continue; // Never bleed protected eye/brow/lip/bg colors into skin!
-          const np = (y * width + (x + kx)) * 4;
+          if (skinWeight[nIdx] <= 0) continue;
+          const np = (rowPxBase + x + kx) * 4;
           const dR = rgba[np] - cR;
           const dG = rgba[np + 1] - cG;
           const dB = rgba[np + 2] - cB;
           const colorDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
-          const w = Math.exp(-(kx * kx) * invTwoSigmaSpatialSq - colorDistSq * invTwoSigmaColorSq);
+          const cLutIdx = Math.min(COLOR_LUT_SIZE - 1, (colorDistSq * colorLutScale) | 0);
+          const w = spatialLut[kx < 0 ? -kx : kx] * colorLut[cLutIdx];
           sR += rgba[np] * w;
           sG += rgba[np + 1] * w;
           sB += rgba[np + 2] * w;
@@ -145,7 +192,6 @@ export function applyAppearanceEnhancementRgba(params: {
       }
     }
 
-    // Separable edge-preserving bilateral pass 2 (Vertical) + blend into output
     for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
       const y = yStart + ryIdx;
       const rowOff = ryIdx * roiW;
@@ -176,7 +222,8 @@ export function applyAppearanceEnhancementRgba(params: {
           const dG = nG - cG;
           const dB = nB - cB;
           const colorDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
-          const w = Math.exp(-(ky * ky) * invTwoSigmaSpatialSq - colorDistSq * invTwoSigmaColorSq);
+          const cLutIdx = Math.min(COLOR_LUT_SIZE - 1, (colorDistSq * colorLutScale) | 0);
+          const w = spatialLut[ky < 0 ? -ky : ky] * colorLut[cLutIdx];
           sR += nR * w;
           sG += nG * w;
           sB += nB * w;

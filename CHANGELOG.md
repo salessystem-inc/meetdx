@@ -4,6 +4,25 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.31 (2026-12-31)
+**v0.9.31 単独本人縦欠損＆A/B 回復修正（M930-01）・古いクリック再利用防止（M930-02）・深い重なり＆両顔分離（M925-02）・動的処理解像度縮小＆美肌高速化（M930-03）・同一フレーム診断整合（P3）**
+
+### P1 修正（M930-01・M930-02・M925-02）
+- **M930-01 単独利用での顔・身体の直線状背景化および 3 人分離／復帰後回復不全を解消 (`PrimarySubjectTracker.ts`)**:
+  - 既知他人物ゼロの状態で剛体平行移動（1〜2 fps での揺れ等）が横方向はみ出し分割を発火しないよう、実際の幅・面積増加を必須化し、検出顔 bbox を横断する無根拠縦切断を禁止。
+  - 同色の狭い自己断片（幅 `< 0.095`・`colorSim >= 0.80`）の新規他人物登録を禁止し、明示再選択 `lockOn` 時に新本人 bbox 内へ完全に収まる自己断片のみ除去（外部の B/C は保持）。さらに再分離した他人物が同幅の `occluded` スロットを消費し、重複幽霊 `deep` 記憶を排除。
+- **M930-02 明示クリック後に本人を見失った際の古い `rawPoint` 再利用を解消 (`primarySubjectCoordinator.ts`)**:
+  - ドラフトで明示クリック後にアンカーを解決した時点で `rawPoint` を消費済み（`draftRawPointConsumed = true`, `rawPoint = null`）へ遷移させ、初回未 Apply・既取得再クリック双方で A 喪失後の Apply が旧クリック座標の別人 B を再取得しないよう修正。
+- **M925-02 深い重なり（`x=.24`）および両顔近色接触（`x=.32`）での別人露出を解消 (`PrimarySubjectTracker.ts`)**:
+  - `face_only -> body` 復帰 1 フレーム目が `lost` でも `this.tracked` を破棄せず保持して 2〜67 フレームの異色 B 分離を継続。さらに 2 顔以上かつ近色の連結成分では非主対象顔 seed の推定身体重複帯を不確定（`-1`）として除外。
+
+### P2・P3 修正（M930-03・診断整合・テスト件数）
+- **M930-03 720p 合成負荷および二重処理負荷を改善 (`EffectsPerformanceManager.ts`, `VideoEffectsEngine.ts`, `AppearanceEnhancer.ts`, `VideoCompositor.ts`)**:
+  - プレビュー Engine を最大 640×360 に抑え、`auto` の tier 低下で処理解像度も動的縮小（`outputScale`: `1.0 / 1.0 / 0.75 / 0.50`、WebRTC 出力キャンバス寸法は維持）。`AppearanceEnhancer` の AABB 事前判定＋ガウス LUT 化、`MAX_STALE_FACE_SOURCE_AGE_MS = 600ms` 顔鮮度上限、全 stage 実測時間記録を実装。
+- **P3 診断の同一フレーム整合 (`types.ts`, `VideoEffectsEngine.ts`, `diagnosticsFormatter.ts`)**:
+  - `RenderedFrameInfo` へ同一フレームの人物状態を同梱し、`subjectStatus` / `retainedSubjectCount` / `tierIndex` 変化時に `onTelemetry` を即時通知。`diagnosticsFormatter` で `preview` と上位 `subjectSelection` の時点混在を解消し、`telemetryFrameId` / `processingWidth`・`Height` / `tierIndex` / `appearanceExecutedThisFrame` / `stageTimings` を追加。
+- **独立回帰テスト +3 件追加（Vitest 430 件 / 22 ファイル、代表非 Windows 計 582 件 / 代表 Windows 計 583 件 / 3 OS 延べ 691 件）**。
+
 ## v0.9.30 (2026-12-31)
 - **M925-04 の lost ロック保護を維持しつつ、ロビー `chroma_key -> ai` 切替および無人シーンでの設定 Apply（E2E #9 L1358 / L1454）を両立 (`primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**:
   - `primarySubjectCoordinator.ts` / `VideoEffectsEngine.ts`: 未確定ドラフトでのプレビュー一時検出（ロビーで単色背景チェック ON→OFF 切替時のカラーバー検出等）で `preserveLostLock` を誤発動しないよう、`committedHadResolvedSubject` または明示選択由来（`draftExplicitOrigin`）に限定し、プレビューの `detectionMode` 切替時に `primarySubjectTracker` をリセット。

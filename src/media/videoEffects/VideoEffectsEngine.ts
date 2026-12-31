@@ -57,6 +57,7 @@ const DEFAULT_OUTPUT_HEIGHT = 360;
 const FRAME_TIMEOUT_MS = 4000;
 const MOTION_REINFER_THRESHOLD = 0.012;
 const MAX_STALE_MASK_SOURCE_AGE_MS = 80;
+const MAX_STALE_FACE_SOURCE_AGE_MS = 600;
 
 /**
  * V87-02 (v0.8.9): Foreground- and contour-band-aware motion detector between current raw RGBA
@@ -374,6 +375,8 @@ export class VideoEffectsEngine {
   private sourceVideoEl: HTMLVideoElement | null = null;
   private readCanvas: HTMLCanvasElement | null = null;
   private readCtx: CanvasRenderingContext2D | null = null;
+  private procCanvas: HTMLCanvasElement | null = null;
+  private procCtx: CanvasRenderingContext2D | null = null;
   private outCanvas: HTMLCanvasElement | null = null;
   private outCtx: CanvasRenderingContext2D | null = null;
 
@@ -381,6 +384,11 @@ export class VideoEffectsEngine {
   private faceTracker: FaceTracker | null = null;
   private faceTrackerUnavailableReason: string | null = null;
   private activeBgRgba: DecodedBackgroundRgba | null = null;
+  private scaledBgCache: { srcRef: Uint8ClampedArray; width: number; height: number; rgba: Uint8ClampedArray } | null = null;
+  private lastProcessingW = 0;
+  private lastProcessingH = 0;
+  private lastCaptureMs = 0;
+  private lastAppearanceExecutedThisFrame = false;
   private cachedAiMask: Uint8ClampedArray | null = null;
   private cachedAiMaskW = 0;
   private cachedAiMaskH = 0;
@@ -394,6 +402,9 @@ export class VideoEffectsEngine {
   private appearanceAppliedFrames = 0;
   private lastReportedAppearanceStatus: AppearanceRuntimeStatus = "off";
   private lastReportedFaceCount = -1;
+  private lastReportedSubjectStatus: SubjectTrackingStatus = "off";
+  private lastReportedRetainedCount: number | null = null;
+  private lastReportedTierIndex = -1;
   private faceCpuFallbackAttempted = false;
   private facePreferCpu = false;
   private inferenceWindowStartMs = 0;
@@ -1278,11 +1289,15 @@ export class VideoEffectsEngine {
 
     const trackSettings =
       typeof liveVideoTrack.getSettings === "function" ? liveVideoTrack.getSettings() : {};
+    // M930-03 (P2): Cap modal preview engine at 640x360 so opening settings never runs two
+    // simultaneous 1280x720 software pipelines on the main thread!
+    const maxOutW = this.isPreview ? 640 : 1280;
+    const maxOutH = this.isPreview ? 360 : 720;
     const { width: outW, height: outH } = computeAspectPreservingDimensions(
       trackSettings.width,
       trackSettings.height,
-      1280,
-      720
+      maxOutW,
+      maxOutH
     );
 
     if (!this.ensureCanvasesAndOutputStream(outW, outH, rawStream)) {
@@ -1547,8 +1562,9 @@ export class VideoEffectsEngine {
         this.frameCounter % profile.frameSkip === 0;
       // V87-02 (v0.8.10): Evaluate calibrated motion even on cadence frames so a 2-frame
       // motion cooldown protects deceleration/turning-point frames from stale-mask leaks!
-      const frameMotionScore = this.lastSegmentedRgba
-        ? computeFrameMotionScore(
+      const frameMotionScore =
+        this.lastSegmentedRgba && this.lastSegmentedRgba.length === rgba.length
+          ? computeFrameMotionScore(
             rgba,
             this.lastSegmentedRgba,
             width,
@@ -1616,7 +1632,15 @@ export class VideoEffectsEngine {
     if (needsFaceTracker(snapSettings) && this.faceTracker?.isInitialized) {
       const tFace0 = performance.now();
       try {
-        if (this.frameCounter % profile.beautyInterval === 0 || this.cachedFacesAtMs === 0) {
+        const faceAgeBeforeMs =
+          this.cachedFacesSourceCaptureMs > 0
+            ? Math.max(0, frameCaptureMs - this.cachedFacesSourceCaptureMs)
+            : Number.POSITIVE_INFINITY;
+        if (
+          this.frameCounter % profile.beautyInterval === 0 ||
+          this.cachedFacesAtMs === 0 ||
+          faceAgeBeforeMs > MAX_STALE_FACE_SOURCE_AGE_MS
+        ) {
           this.cachedFaces = this.faceTracker.detectFaces(rgba, width, height);
           this.cachedFacesSourceCaptureMs = frameCaptureMs;
           this.cachedFacesAtMs = performance.now();
@@ -1768,7 +1792,14 @@ export class VideoEffectsEngine {
 
     // 4. Composite frame using ordered V-01/V-02/V-03/V-04 pipeline
     const tc0 = performance.now();
-    const compositeMetrics: { chromaKeyMatchedRatio?: number } = {};
+    const compositeMetrics: {
+      chromaKeyMatchedRatio?: number;
+      edgeRefineMs?: number;
+      appearanceMs?: number;
+      lowLightMs?: number;
+      cropMs?: number;
+      appearanceExecuted?: boolean;
+    } = {};
     const out = compositeVideoFrameRgba({
       foregroundRgba: rgba,
       width,
@@ -1793,7 +1824,10 @@ export class VideoEffectsEngine {
     const compMs = performance.now() - tc0;
     if (!this.disposed && this.runEpoch === activeEpoch) {
       this.frameCounter += 1;
-      if (needsAppearanceEnhancement(snapSettings) && this.cachedFaces.length > 0 && !this.faceTrackerUnavailableReason) {
+      this.lastProcessingW = width;
+      this.lastProcessingH = height;
+      this.lastAppearanceExecutedThisFrame = Boolean(compositeMetrics.appearanceExecuted);
+      if (compositeMetrics.appearanceExecuted && !this.faceTrackerUnavailableReason) {
         this.appearanceAppliedFrames += 1;
       }
       this.lastChromaKeyMatchedRatio =
@@ -1804,9 +1838,19 @@ export class VideoEffectsEngine {
       this.perf.recordStageTimings({
         personInferMs: Math.round(personInferMs * 10) / 10,
         faceInferMs: Math.round(faceInferMs * 10) / 10,
+        primarySubjectMs: Math.round((this.lastPrimarySubjectMs ?? 0) * 10) / 10,
+        edgeRefineMs: compositeMetrics.edgeRefineMs ?? 0,
+        appearanceMs: compositeMetrics.appearanceMs ?? 0,
+        lowLightMs: compositeMetrics.lowLightMs ?? 0,
+        cropMs: compositeMetrics.cropMs ?? 0,
         compositeMs: Math.round(compMs * 10) / 10,
       });
-      this.perf.recordFrameTiming(personInferMs + faceInferMs, compMs);
+      this.perf.recordFrameTiming(
+        personInferMs + faceInferMs,
+        compMs,
+        Date.now(),
+        this.lastCaptureMs + (this.lastPrimarySubjectMs ?? 0)
+      );
     }
     return out;
   }
@@ -2144,16 +2188,55 @@ export class VideoEffectsEngine {
     try {
       const w = outCanvas.width;
       const h = outCanvas.height;
+      const outScale = w > 320 ? this.perf.profile.outputScale : 1;
+      const procW = outScale < 1 ? Math.max(160, Math.round((w * outScale) / 2) * 2) : w;
+      const procH = outScale < 1 ? Math.max(90, Math.round((h * outScale) / 2) * 2) : h;
+      if (this.readCanvas && (this.readCanvas.width !== procW || this.readCanvas.height !== procH)) {
+        this.readCanvas.width = procW;
+        this.readCanvas.height = procH;
+      }
+      let scaledBgOverride: Uint8ClampedArray | undefined = undefined;
+      if (
+        capturedSettings.effect === "virtual_background" &&
+        this.activeBgRgba &&
+        (procW !== this.activeBgRgba.width || procH !== this.activeBgRgba.height)
+      ) {
+        if (
+          this.scaledBgCache &&
+          this.scaledBgCache.srcRef === this.activeBgRgba.rgba &&
+          this.scaledBgCache.width === procW &&
+          this.scaledBgCache.height === procH
+        ) {
+          scaledBgOverride = this.scaledBgCache.rgba;
+        } else {
+          const resizedBg = downsampleRgbaAreaAverage(
+            this.activeBgRgba.rgba,
+            this.activeBgRgba.width,
+            this.activeBgRgba.height,
+            procW,
+            procH
+          );
+          this.scaledBgCache = {
+            srcRef: this.activeBgRgba.rgba,
+            width: procW,
+            height: procH,
+            rgba: resizedBg,
+          };
+          scaledBgOverride = resizedBg;
+        }
+      }
+
       const tCap0 = performance.now();
-      readCtx.drawImage(videoEl, 0, 0, w, h);
-      const frame = readCtx.getImageData(0, 0, w, h);
+      readCtx.drawImage(videoEl, 0, 0, procW, procH);
+      const frame = readCtx.getImageData(0, 0, procW, procH);
       const rawSnapshot = new Uint8ClampedArray(frame.data);
-      this.perf.recordStageTimings({ captureMs: Math.round((performance.now() - tCap0) * 10) / 10 });
+      this.lastCaptureMs = Math.round((performance.now() - tCap0) * 10) / 10;
+      this.perf.recordStageTimings({ captureMs: this.lastCaptureMs });
       const composited = await this.processSingleRgbaFrame(
         frame.data,
-        w,
-        h,
-        undefined,
+        procW,
+        procH,
+        scaledBgOverride,
         epoch,
         capturedSettings,
         {
@@ -2164,7 +2247,6 @@ export class VideoEffectsEngine {
           sourceTrackId: capturedSourceTrackId,
         }
       );
-      // T24, M823-02 & M910-01: Reject stale output if superseded by newer epoch, requestId, settingsKey, selection, handoff, or camera track!
       if (
         this.disposed ||
         this.runEpoch !== epoch ||
@@ -2181,16 +2263,39 @@ export class VideoEffectsEngine {
         return;
       }
       const compositedSnapshot = new Uint8ClampedArray(composited);
-      const compositedImageData = new ImageData(compositedSnapshot, w, h);
-      outCtx.putImageData(compositedImageData, 0, 0);
+      const compositedImageData = new ImageData(compositedSnapshot, procW, procH);
+      if (procW === w && procH === h) {
+        outCtx.putImageData(compositedImageData, 0, 0);
+      } else {
+        if (!this.procCanvas && typeof document !== "undefined") {
+          this.procCanvas = document.createElement("canvas");
+        }
+        if (this.procCanvas) {
+          if (this.procCanvas.width !== procW || this.procCanvas.height !== procH) {
+            this.procCanvas.width = procW;
+            this.procCanvas.height = procH;
+          }
+          if (!this.procCtx) {
+            this.procCtx = this.procCanvas.getContext("2d");
+          }
+          if (this.procCtx) {
+            this.procCtx.putImageData(compositedImageData, 0, 0);
+            outCtx.drawImage(this.procCanvas, 0, 0, w, h);
+          } else {
+            outCtx.putImageData(compositedImageData, 0, 0);
+          }
+        } else {
+          outCtx.putImageData(compositedImageData, 0, 0);
+        }
+      }
       this.requestCapturedFrame();
 
       // T24 (v0.8.24): Publish atomic completed raw+processed pair ONLY after processing succeeds for current revision!
       this.completedComparePair = {
         rawRgba: rawSnapshot,
         compositedRgba: compositedSnapshot,
-        width: w,
-        height: h,
+        width: procW,
+        height: procH,
         requestId: capturedRequestId,
         settingsKey: capturedSettingsKey,
         frameId: this.frameCounter,
@@ -2237,6 +2342,13 @@ export class VideoEffectsEngine {
         compareDrawError: paintRes.compareError,
         selectionRevision: capturedSelectionRevision,
         primarySubjectStatus: this.lastPrimarySubjectStatus,
+        observedSubjectCount: this.lastObservedSubjectCount,
+        retainedSubjectCount: this.lastRetainedSubjectCount,
+        primaryMaskCoverage: this.lastPrimaryMaskCoverage,
+        reselectionRequired: this.primarySubjectTracker.isReselectionRequired,
+        hasResolvedTarget: Boolean(
+          this.lastPrimarySubjectAnchor || this.subjectSelectionIntent?.anchorGeometry
+        ),
       });
       if (paintRes.compareAttached && paintRes.compareError) {
         this.callbacks.onCompareDisplayFailure?.({
@@ -2250,12 +2362,19 @@ export class VideoEffectsEngine {
       }
 
       const curAppStatus = this.currentAppearanceStatus;
+      const curTierIdx = this.perf.currentTierIndex;
       const statusChanged =
         curAppStatus !== this.lastReportedAppearanceStatus ||
-        this.cachedFaces.length !== this.lastReportedFaceCount;
+        this.cachedFaces.length !== this.lastReportedFaceCount ||
+        this.lastPrimarySubjectStatus !== this.lastReportedSubjectStatus ||
+        this.lastRetainedSubjectCount !== this.lastReportedRetainedCount ||
+        curTierIdx !== this.lastReportedTierIndex;
       if (this.frameCounter === 1 || this.frameCounter % 15 === 0 || statusChanged) {
         this.lastReportedAppearanceStatus = curAppStatus;
         this.lastReportedFaceCount = this.cachedFaces.length;
+        this.lastReportedSubjectStatus = this.lastPrimarySubjectStatus;
+        this.lastReportedRetainedCount = this.lastRetainedSubjectCount;
+        this.lastReportedTierIndex = curTierIdx;
         const m = this.perf.getMetrics();
         const p = this.perf.profile;
         const nowPerf = performance.now();
@@ -2321,6 +2440,11 @@ export class VideoEffectsEngine {
           ),
           backend: "canvas2d",
           stageTimings: m.stageTimings,
+          telemetryCapturedAtMs: renderedAtMs,
+          processingWidth: this.lastProcessingW || procW,
+          processingHeight: this.lastProcessingH || procH,
+          beautyInterval: p.beautyInterval,
+          appearanceExecutedThisFrame: this.lastAppearanceExecutedThisFrame,
         });
       }
     } catch (err) {
@@ -2480,6 +2604,9 @@ export class VideoEffectsEngine {
     this.outputStream = null;
     this.readCtx = null;
     this.readCanvas = null;
+    this.procCanvas = null;
+    this.procCtx = null;
+    this.scaledBgCache = null;
     this.outCtx = null;
     this.outCanvas = null;
     this.perf.reset();

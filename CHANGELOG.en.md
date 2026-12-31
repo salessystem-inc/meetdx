@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.31 (2026-12-31)
+**v0.9.31 Solo Face-Cut & Recovery Fix (M930-01), Stale Click Consumption (M930-02), Deep/Both-Face Overlap Isolation (M925-02), Dynamic Composite Scaling & LUT Appearance (M930-03) & Same-Frame Diagnostics (P3)** — Guarded `PrimarySubjectTracker` against rigid solo sway vertical cuts, unbacked face cuts, narrow same-color self-fragments, stale occluded ghosts (`M930-01`), frame-1 `face_only -> body` deep-overlap tracking loss, and multi-face near-color Voronoi bleed (`M925-02`); consumed explicit draft `rawPoint` upon first anchor resolution (`M930-02`); added `outputScale` (`1.0/1.0/0.75/0.50`), 640x360 preview cap, 600ms face staleness cap, AABB + Gaussian LUT `AppearanceEnhancer`, and full stage timings (`M930-03`); and synchronized same-frame subject diagnostics with immediate telemetry on status/retained/tier transitions (`P3`) (430 Vitest test cases across 22 files, +3 cases; 582 rep non-Win / 583 rep Win / 691 all-3-OS total).
+
 ## v0.9.30 (2026-12-31)
 - **Reconcile M925-04 lost-lock protection with lobby `chroma_key -> ai` toggle & empty-scene settings Apply (E2E #9 L1358 / L1454) (`primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**: Scoped `preserveLostLock` to committed or explicitly selected subjects (preventing uncommitted lobby `chroma_key` toggles from locking out first Apply), reset preview `primarySubjectTracker` on `detectionMode` switches, and allowed settings-only Apply while lost ONLY when zero subjects are observed (`prodObservedSubjects === 0`) while preserving `committedProductionStatus = "lost"` and `preserveLostLock = true` so any stranger entering afterward remains hidden (and stranger-present M925-04 cases still reject with `production_subject_lost`) (427 Vitest tests, +1 suite).
 

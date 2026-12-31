@@ -8,13 +8,15 @@ export interface PerformanceProfile {
   temporalAlpha: number;
   edgeRefineRadius: number;
   beautyInterval: number;
+  /** M930-03 (v0.9.31): Dynamic processing canvas scale factor (reduces 720p composite pixel load under CPU pressure) */
+  outputScale: number;
 }
 
 const PROFILES: ReadonlyArray<PerformanceProfile> = [
-  { maskWidth: 256, maskHeight: 144, frameSkip: 1, targetFps: 30, temporalAlpha: 0.52, edgeRefineRadius: 3, beautyInterval: 1 },
-  { maskWidth: 192, maskHeight: 108, frameSkip: 1, targetFps: 24, temporalAlpha: 0.46, edgeRefineRadius: 2, beautyInterval: 1 },
-  { maskWidth: 144, maskHeight: 81, frameSkip: 2, targetFps: 20, temporalAlpha: 0.38, edgeRefineRadius: 2, beautyInterval: 2 },
-  { maskWidth: 112, maskHeight: 63, frameSkip: 3, targetFps: 15, temporalAlpha: 0.32, edgeRefineRadius: 1, beautyInterval: 3 },
+  { maskWidth: 256, maskHeight: 144, frameSkip: 1, targetFps: 30, temporalAlpha: 0.52, edgeRefineRadius: 3, beautyInterval: 1, outputScale: 1.0 },
+  { maskWidth: 192, maskHeight: 108, frameSkip: 1, targetFps: 24, temporalAlpha: 0.46, edgeRefineRadius: 2, beautyInterval: 1, outputScale: 1.0 },
+  { maskWidth: 144, maskHeight: 81, frameSkip: 2, targetFps: 20, temporalAlpha: 0.38, edgeRefineRadius: 2, beautyInterval: 2, outputScale: 0.75 },
+  { maskWidth: 112, maskHeight: 63, frameSkip: 3, targetFps: 15, temporalAlpha: 0.32, edgeRefineRadius: 1, beautyInterval: 3, outputScale: 0.5 },
 ];
 
 const MAX_TIMING_SAMPLES = 120;
@@ -37,6 +39,7 @@ export class EffectsPerformanceManager {
     captureMs: 0,
     personInferMs: 0,
     faceInferMs: 0,
+    primarySubjectMs: 0,
     edgeRefineMs: 0,
     appearanceMs: 0,
     lowLightMs: 0,
@@ -82,7 +85,12 @@ export class EffectsPerformanceManager {
     };
   }
 
-  public recordFrameTiming(inferenceMs: number, compositeMs: number, nowMs = Date.now()): void {
+  public recordFrameTiming(
+    inferenceMs: number,
+    compositeMs: number,
+    nowMs = Date.now(),
+    extraStageMs = 0
+  ): void {
     const alpha = 0.2;
     this.avgInferenceMs =
       this.processedFrames === 0 ? inferenceMs : this.avgInferenceMs * (1 - alpha) + inferenceMs * alpha;
@@ -90,7 +98,7 @@ export class EffectsPerformanceManager {
       this.processedFrames === 0 ? compositeMs : this.avgCompositeMs * (1 - alpha) + compositeMs * alpha;
     this.processedFrames += 1;
 
-    const totalMs = inferenceMs + compositeMs;
+    const totalMs = inferenceMs + compositeMs + Math.max(0, extraStageMs);
     this.frameSamplesMs.push(totalMs);
     if (this.frameSamplesMs.length > MAX_TIMING_SAMPLES) {
       this.frameSamplesMs.shift();
@@ -193,6 +201,7 @@ export class EffectsPerformanceManager {
       captureMs: 0,
       personInferMs: 0,
       faceInferMs: 0,
+      primarySubjectMs: 0,
       edgeRefineMs: 0,
       appearanceMs: 0,
       lowLightMs: 0,

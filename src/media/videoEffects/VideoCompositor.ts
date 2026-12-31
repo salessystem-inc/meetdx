@@ -339,7 +339,14 @@ export function compositeVideoFrameRgba(params: {
   edgeRefineRadius?: number;
   applyAppearanceThisFrame?: boolean;
   postProcessors?: ReadonlyArray<VideoEffectPostProcessor>;
-  metricsOut?: { chromaKeyMatchedRatio?: number };
+  metricsOut?: {
+    chromaKeyMatchedRatio?: number;
+    edgeRefineMs?: number;
+    appearanceMs?: number;
+    lowLightMs?: number;
+    cropMs?: number;
+    appearanceExecuted?: boolean;
+  };
 }): Uint8ClampedArray {
   const { foregroundRgba, width, height, settings } = params;
   const pixelCount = width * height;
@@ -350,6 +357,7 @@ export function compositeVideoFrameRgba(params: {
   let maskFloat: Float32Array | null = null;
   let maskUint8ForAux: Uint8ClampedArray | null = null;
 
+  const tEdge0 = performance.now();
   if (hasBgPrivacy) {
     if (settings.detectionMode === "chroma_key") {
       const chromaMask = computeChromaKeyMask(foregroundRgba, width, height, settings.chromaKey, undefined, fgWorking);
@@ -407,14 +415,20 @@ export function compositeVideoFrameRgba(params: {
     }
   }
 
+  if (params.metricsOut) {
+    params.metricsOut.edgeRefineMs = Math.round((performance.now() - tEdge0) * 10) / 10;
+  }
+
   // 2. V-02: Apply natural landmark-protected appearance smoothing ONLY to foreground face skin
   let fgEnhanced: Uint8ClampedArray = fgWorking;
-  if (
+  const tApp0 = performance.now();
+  const runAppearance = Boolean(
     needsAppearanceEnhancement(settings) &&
-    params.applyAppearanceThisFrame !== false &&
-    params.faces &&
-    params.faces.length > 0
-  ) {
+      params.applyAppearanceThisFrame !== false &&
+      params.faces &&
+      params.faces.length > 0
+  );
+  if (runAppearance && params.faces) {
     fgEnhanced = applyAppearanceEnhancementRgba({
       rgba: fgEnhanced,
       width,
@@ -423,8 +437,13 @@ export function compositeVideoFrameRgba(params: {
       faces: params.faces,
     });
   }
+  if (params.metricsOut) {
+    params.metricsOut.appearanceExecuted = runAppearance;
+    params.metricsOut.appearanceMs = Math.round((performance.now() - tApp0) * 10) / 10;
+  }
 
   // 3. V-03: Apply temporally stabilized low-light enhancement to foreground only (never virtual bg!)
+  const tLow0 = performance.now();
   if (needsLowLightEnhancement(settings) && params.lowLightEnhancer) {
     fgEnhanced = params.lowLightEnhancer.enhanceFrameRgba({
       rgba: fgEnhanced,
@@ -434,13 +453,20 @@ export function compositeVideoFrameRgba(params: {
       foregroundMask: maskUint8ForAux,
     });
   }
+  if (params.metricsOut) {
+    params.metricsOut.lowLightMs = Math.round((performance.now() - tLow0) * 10) / 10;
+  }
 
   // 4. V-04: Apply EXACT SAME uniform crop/zoom transform to foreground, raw blur source, and masks!
+  const tCrop0 = performance.now();
   const crop = params.crop ?? FULL_FRAME_CROP;
   const doCrop = !isFullFrameCrop(crop);
   const finalFg = doCrop ? cropRgbaBilinear(fgEnhanced, width, height, crop) : fgEnhanced;
   const finalBlurSrc = doCrop ? cropRgbaBilinear(foregroundRgba, width, height, crop) : foregroundRgba;
   const finalMaskFloat = maskFloat ? (doCrop ? cropMaskFloatBilinear(maskFloat, width, height, crop) : maskFloat) : null;
+  if (params.metricsOut) {
+    params.metricsOut.cropMs = Math.round((performance.now() - tCrop0) * 10) / 10;
+  }
 
   // No background effect (appearance / lowLight / autoFraming only)
   if (!hasBgPrivacy || !finalMaskFloat) {

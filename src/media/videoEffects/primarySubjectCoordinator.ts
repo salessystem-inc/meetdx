@@ -76,6 +76,8 @@ export class PrimarySubjectCoordinator {
   private draft: PrimarySubjectSelectionIntent | null = null;
   private draftExplicitOrigin = false;
   private draftHadResolvedSubject = false;
+  /** M930-02 (P1): True once an explicit click request in the current draft resolved an anchor */
+  private draftRawPointConsumed = false;
 
   constructor() {
     this.committed = {
@@ -143,6 +145,7 @@ export class PrimarySubjectCoordinator {
     this.draft = null;
     this.draftExplicitOrigin = false;
     this.draftHadResolvedSubject = false;
+    this.draftRawPointConsumed = false;
     return this.cameraSourceEpoch;
   }
 
@@ -233,6 +236,7 @@ export class PrimarySubjectCoordinator {
     this.draftExplicitOrigin = this.committedExplicitOrigin;
     this.draftHadResolvedSubject =
       this.committedHadResolvedSubject || Boolean(base.anchorGeometry);
+    this.draftRawPointConsumed = Boolean(this.draftHadResolvedSubject && !base.rawPoint);
     return this.draftIntent;
   }
 
@@ -252,6 +256,7 @@ export class PrimarySubjectCoordinator {
     this.draft = next;
     this.draftExplicitOrigin = true;
     this.draftHadResolvedSubject = Boolean(anchorGeometry);
+    this.draftRawPointConsumed = Boolean(anchorGeometry);
     return this.draftIntent;
   }
 
@@ -268,6 +273,7 @@ export class PrimarySubjectCoordinator {
     this.draft = next;
     this.draftExplicitOrigin = false;
     this.draftHadResolvedSubject = false;
+    this.draftRawPointConsumed = false;
     return this.draftIntent;
   }
 
@@ -284,6 +290,12 @@ export class PrimarySubjectCoordinator {
     if (anchor) {
       this.draftHadResolvedSubject = true;
       delete this.draft.preserveLostLock;
+      // M930-02 (P1): Once an explicit click request resolves an actual subject anchor,
+      // consume `rawPoint` so losing that subject later NEVER re-executes the stale click on a stranger!
+      if (this.draft.rawPoint) {
+        this.draft.rawPoint = null;
+        this.draftRawPointConsumed = true;
+      }
       const obsMs = anchor.observedAtMs ?? Date.now();
       this.draft.anchorGeometry = {
         cx: anchor.cx,
@@ -297,13 +309,10 @@ export class PrimarySubjectCoordinator {
     } else {
       this.draft.anchorGeometry = null;
       this.draft.colorHist = null;
-      // v0.9.30: Only lock as lost when a subject was ACTUALLY committed to production OR
-      // explicitly picked by the user — never lock out first-time Apply due to a transient
-      // uncommitted preview auto-detection (e.g. toggling chroma_key ON -> OFF in lobby)!
       const wasPreviouslyResolved =
         this.committedHadResolvedSubject ||
         Boolean(this.draft.preserveLostLock) ||
-        (this.draftExplicitOrigin && !this.draft.rawPoint);
+        (this.draftExplicitOrigin && (this.draftRawPointConsumed || !this.draft.rawPoint));
       if (wasPreviouslyResolved) {
         this.draft.preserveLostLock = true;
         if (this.draft.mode === "handoff_target") {
@@ -325,6 +334,7 @@ export class PrimarySubjectCoordinator {
     this.draft = null;
     this.draftExplicitOrigin = false;
     this.draftHadResolvedSubject = false;
+    this.draftRawPointConsumed = false;
     this.draftEpoch += 1;
     this.minValidDraftEpoch = this.draftEpoch;
   }
@@ -341,14 +351,15 @@ export class PrimarySubjectCoordinator {
         Number.isFinite(base.anchorGeometry.expiresAtMs) &&
         now > base.anchorGeometry.expiresAtMs
     );
+    const effectiveRawPoint = this.draftRawPointConsumed ? null : base.rawPoint;
     const hadSubjectBeforeLoss = Boolean(
       base.preserveLostLock ||
-        (this.committedHadResolvedSubject && base.mode !== "reselect" && !base.rawPoint) ||
-        (this.draftExplicitOrigin && this.draftHadResolvedSubject && !base.rawPoint)
+        (this.committedHadResolvedSubject && base.mode !== "reselect" && !effectiveRawPoint) ||
+        (this.draftExplicitOrigin && (this.draftHadResolvedSubject || this.draftRawPointConsumed) && !effectiveRawPoint)
     );
     const targetLost = Boolean(
       base.mode !== "reselect" &&
-        !base.rawPoint &&
+        !effectiveRawPoint &&
         ((!base.anchorGeometry && (hadSubjectBeforeLoss || explicitlySelectedByUser)) || anchorExpired)
     );
     const hasResolvedTarget = Boolean(
@@ -387,6 +398,7 @@ export class PrimarySubjectCoordinator {
       intent = {
         ...base,
         mode: normalizedMode,
+        rawPoint: effectiveRawPoint ?? null,
         handoffNonce: applyRequestId,
         issuedAtMs: now,
         ...(targetLost ? { preserveLostLock: true } : {}),
@@ -454,6 +466,7 @@ export class PrimarySubjectCoordinator {
     this.draft = null;
     this.draftExplicitOrigin = false;
     this.draftHadResolvedSubject = false;
+    this.draftRawPointConsumed = false;
     return true;
   }
 }

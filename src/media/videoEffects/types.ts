@@ -126,6 +126,7 @@ export interface StageTimingBreakdown {
   captureMs: number;
   personInferMs: number;
   faceInferMs: number;
+  primarySubjectMs?: number;
   edgeRefineMs: number;
   appearanceMs: number;
   lowLightMs: number;
@@ -191,6 +192,14 @@ export interface VideoEffectsTelemetry {
   hasResolvedTarget?: boolean;
   backend: "canvas2d" | "webgl2" | "software";
   stageTimings?: StageTimingBreakdown;
+  /** M930-03 / P3: Wall-clock timestamp when this telemetry snapshot was emitted */
+  telemetryCapturedAtMs?: number;
+  /** M930-03: Actual dynamic processing canvas dimensions (may scale down under auto CPU load) */
+  processingWidth?: number;
+  processingHeight?: number;
+  /** M930-03: Effective face detection cadence & whether appearance filter actually executed this frame */
+  beautyInterval?: number;
+  appearanceExecutedThisFrame?: boolean;
 }
 
 export interface RenderedFrameInfo {
@@ -211,6 +220,12 @@ export interface RenderedFrameInfo {
   compareDrawError?: string | null;
   selectionRevision?: number;
   primarySubjectStatus?: SubjectTrackingStatus;
+  /** P3 (v0.9.31): Same-frame subject snapshot fields so preview diagnostics never mix frames */
+  observedSubjectCount?: number | null;
+  retainedSubjectCount?: number | null;
+  primaryMaskCoverage?: number | null;
+  reselectionRequired?: boolean;
+  hasResolvedTarget?: boolean;
 }
 
 export interface CompareDisplayFailureInfo {
