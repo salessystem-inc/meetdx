@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.36 (2026-12-31)
+- **Scope expired-anchor normalization in `createApplySnapshot()` strictly to lost-lock tickets (`src/media/videoEffects/primarySubjectCoordinator.ts`)**: Limited `anchorGeometry: null` normalization to `anchorExpired && base.preserveLostLock` so active handoff drafts preserve `mode: "handoff_target"` and `validateApplySnapshot` expiration checks (resolving `v080MediaQuality.test.ts:3744` across all 433 Vitest test cases).
+
 ## v0.9.35 (2026-12-31)
 - **Eliminate mid-call effect-switch Apply race/flake (E2E #9 L1454) (`App.tsx`, `VideoEffectsEngine.ts`, `VideoEffectsModal.tsx`, `primarySubjectCoordinator.ts`, `v080MediaQuality.test.ts`)**: Raised resolved-target confirmation wait headroom to `5,000ms`, reduced `processingInFlight` reschedule delay to `8ms`, guarded pre-Apply `updateDraftObservedAnchor` on active preview engines with rendered frames, and normalized already-expired lost-ticket anchors in `createApplySnapshot()` to `anchorGeometry: null` + `preserveLostLock: true` while preserving M925-04 stranger rejection (433 Vitest test cases across 22 files, +1 case; 585 rep non-Win / 586 rep Win / 694 all-3-OS total).
 

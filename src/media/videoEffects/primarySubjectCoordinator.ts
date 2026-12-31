@@ -370,7 +370,8 @@ export class PrimarySubjectCoordinator {
     );
 
     let intent: PrimarySubjectSelectionIntent;
-    if (base.anchorGeometry && !anchorExpired) {
+    const isExpiredLostTicket = Boolean(anchorExpired && base.preserveLostLock);
+    if (base.anchorGeometry && !isExpiredLostTicket) {
       const obsMs = base.anchorGeometry.observedAtMs ?? now;
       intent = {
         ...base,

@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.36 (2026-12-31)
+- **`createApplySnapshot()` の期限切れアンカー正規化を lost-lock チケット限定へ適正化 (`src/media/videoEffects/primarySubjectCoordinator.ts`)**:
+  - `anchorExpired && base.preserveLostLock` の場合のみ `anchorGeometry: null`・`preserveLostLock: true` へ正規化するよう限定し、通常のアクティブ引き継ぎ（`v0.9.6 [M092-01]` `v080MediaQuality.test.ts:3744`）で `mode: "handoff_target"` と事前検証 `validateApplySnapshot` を維持（Vitest 全 433 件整合）。
+
 ## v0.9.35 (2026-12-31)
 - **通話中エフェクト切替 Apply（E2E #9 L1454 `flaky=1`）の競合・待機タイムアウトを解消 (`App.tsx`, `VideoEffectsEngine.ts`, `VideoEffectsModal.tsx`, `primarySubjectCoordinator.ts`, `v080MediaQuality.test.ts`)**:
   - `App.tsx` の対象確認待機上限を `2,600ms -> 5,000ms` へ拡張し、`VideoEffectsEngine.ts` の `processingInFlight` 再スケジュール遅延を `8ms` へ短縮して、低コア環境での通話中 `virtual_background -> blur-strong` 切替時の `production_frame_unconfirmed` 発生を解消。
