@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.4 (2027-01-01)
+- **Eliminate auto-origin transient-blob empty-scene settings Apply race (E2E #9 L1454 `flaky=1`) (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Extended `allowEmptySceneLostLockSettingsApply` to non-explicit (`!explicitlySelectedByUser && !rawPoint && mode !== "reselect"`) empty-scene (`prodObservedSubjects === 0 && prodSubjectStatus === "lost" && hasMatchedRenderedFrame`) settings switches and normalized the committed coordinator snapshot to `preserveLostLock: true, anchorGeometry: null`, preserving M925-04 stranger rejection, M930-02 stale explicit-click protection, and frame-confirmation guards (440 Vitest test cases across 22 files, +1 case; 592 rep non-Win / 593 rep Win / 701 all-3-OS total).
+
 ## v0.10.3 (2027-01-01)
 - **Skip software-emulated WebGL2 (SwiftShader), enable in-place AI virtual_background -> blur switching & guard GPU compare cache (`WebGL2VideoCompositor.ts`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**: Added `isSoftwareWebGLRenderer()` detection so CPU-emulated WebGL2 drivers fall back to the LUT-accelerated Canvas2D compositor while real GPUs keep WebGL2; extended `samePipelineTopology` to switch `virtual_background -> blur` in-place without re-running `attachSourceVideo()` (eliminating E2E #9 L1454 `flaky=1`); and prevented GPU frames from storing raw `rgba` in `completedComparePair` (439 Vitest test cases across 22 files, +1 case; 591 rep non-Win / 592 rep Win / 700 all-3-OS total).
 

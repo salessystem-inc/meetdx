@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.4 (2027-01-01)
+- **自動取得（非明示選択）の一時的ブロブが無人シーンで消失した際の設定適用拒否レース（E2E #9 L1454 `flaky=1`）を解消 (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
+  - `allowEmptySceneLostLockSettingsApply` を「明示選択なし（`!explicitlySelectedByUser && !rawPoint && mode !== "reselect"`）・本番フレーム確認済み・人物ゼロ（`prodObservedSubjects === 0`）・`prodSubjectStatus === "lost"`」の設定変更 Apply にも適用し、コミット時に `preserveLostLock: true`・`anchorGeometry: null` へ正規化。
+  - 他人物が存在する M925-04 拒否（`prodObservedSubjects > 0`）、古いクリック再利用防止（M930-02）、`reselect`、`production_frame_unconfirmed` 保護をすべて維持したまま、非人物合成カメラでの通話中 Strong Blur 切替の誤拒否を解消（Vitest 440 件 / +1 テスト）。
+
 ## v0.10.3 (2027-01-01)
 - **ソフトウェア WebGL2（SwiftShader）自動回避・通話中背景→ぼかし即時切替・GPU 比較キャッシュ保護 (`WebGL2VideoCompositor.ts`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**:
   - `WebGL2VideoCompositor` に `isSoftwareWebGLRenderer()` 判定を追加し、ヘッドレス CI や GPU 非搭載環境の CPU エミュレーション WebGL2（SwiftShader / llvmpipe / Microsoft Basic Render Driver 等）を自動スキップして高速 LUT Canvas2D へフォールバック（NVIDIA / AMD / Intel / Apple ハードウェア GPU では WebGL2 を維持）。

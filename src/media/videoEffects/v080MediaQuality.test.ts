@@ -6800,4 +6800,69 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(isSoftwareWebGLRenderer("Apple M3 Max")).toBe(false);
     expect(isSoftwareWebGLRenderer("")).toBe(false);
   });
+  it("v0.10.4 [Auto-origin empty-scene lost settings Apply normalization]: committing a normalized lost-lock snapshot after a transient auto blob vanishes into an empty scene preserves lost-lock so a later stranger B is strictly rejected (0 B pixels)", () => {
+    const w = 160;
+    const h = 90;
+    const maskB = new Uint8ClampedArray(w * h);
+    const rgbaB = new Uint8ClampedArray(w * h * 4).fill(180);
+    for (let y = Math.round(0.15 * h); y < Math.round(0.975 * h); y += 1) {
+      for (let x = Math.round(0.76 * w); x < Math.round(0.94 * w); x += 1) {
+        const i = y * w + x;
+        maskB[i] = 255;
+        rgbaB[i * 4] = 215; rgbaB[i * 4 + 1] = 40; rgbaB[i * 4 + 2] = 40; rgbaB[i * 4 + 3] = 255;
+      }
+    }
+
+    let nowMs = 2_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-v0104-auto-empty");
+      coord.beginPreviewDraft();
+      // Transient auto-observed blob in preview (explicitlySelectedByUser = false)
+      coord.updateDraftObservedAnchor({
+        cx: 0.45, cy: 0.50, width: 0.22, height: 0.65, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000,
+      });
+      const autoSnap = coord.createApplySnapshot();
+      expect(autoSnap.explicitlySelectedByUser).toBe(false);
+      expect(autoSnap.selectionIntent.anchorGeometry).not.toBeNull();
+
+      // Normalize to lost-lock snapshot when production settled to `lost` with `observedSubjectCount === 0`
+      const normalizedLostCommit = {
+        ...autoSnap,
+        targetLost: true,
+        selectionIntent: {
+          ...autoSnap.selectionIntent,
+          mode: "auto" as const,
+          rawPoint: null,
+          anchorGeometry: null,
+          colorHist: null,
+          preserveLostLock: true,
+        },
+      };
+      expect(coord.commitApplySnapshot(normalizedLostCommit)).toBe(true);
+      expect(coord.committedIntent.preserveLostLock).toBe(true);
+      expect(coord.committedIntent.anchorGeometry).toBeNull();
+
+      // Reopen modal when stranger B later appears -> tracker MUST stay strictly lost with 0 B pixels!
+      nowMs += 500;
+      const nextDraft = coord.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+      });
+      expect(nextDraft.preserveLostLock).toBe(true);
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent(nextDraft);
+      const resB = tr.processFrame({
+        semanticMask: maskB, maskWidth: w, maskHeight: h,
+        rgba: rgbaB, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: nowMs + 50,
+      });
+      expect(resB.status).toBe("lost");
+      expect(resB.retainedSubjectCount).toBe(0);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });
