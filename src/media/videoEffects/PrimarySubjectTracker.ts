@@ -696,9 +696,12 @@ function partitionForegroundInstances(params: {
                   f.center.x >= fiMinNorm - 0.04 &&
                   f.center.x <= fiMaxNorm + 0.04
               );
+              const hasPrimaryFaceContext =
+                faces.length > 0 || trackedPrimary.lastPrimaryFaceCenter !== null;
               if (fPix.length < minCompPx) {
                 for (const pixIdx of fPix) labelMap[pixIdx] = -1;
               } else if (
+                hasPrimaryFaceContext &&
                 !matchesConfirmedBystander &&
                 !hasOtherFaceOnIsland &&
                 fiHeightNorm < trackedPrimary.height * 0.45
@@ -2240,7 +2243,12 @@ export class PrimarySubjectTracker {
         const predX = Math.max(0, Math.min(1, tr.cx + tr.vx));
         const predY = Math.max(0, Math.min(1, tr.cy + tr.vy));
         const hasConfirmedBystanders = this.recentBystanders.some((rb) => rb.evidence !== "tentative");
-        const soloContinuous = tr.lostSinceMs === null && instances.length === 1 && !hasConfirmedBystanders;
+        const soloContinuous =
+          tr.lostSinceMs === null &&
+          instances.length === 1 &&
+          !hasConfirmedBystanders &&
+          faces.length > 0 &&
+          tr.lastPrimaryFaceCenter !== null;
         const maxAllowedDist =
           tr.lostSinceMs !== null && absenceMs <= SHORT_OCCLUSION_RECOVERY_MS
             ? 0.24
@@ -2548,7 +2556,7 @@ export class PrimarySubjectTracker {
             width: stableFullW,
             height: inst.bbox.height,
             visibleWidth: inst.bbox.width,
-            occluded: isOccludedSliver,
+            occluded: false,
             deepOccludedSinceMs: null,
             fullObservedAtMs: nowMs,
             colorHist: new Float32Array(inst.colorHist),

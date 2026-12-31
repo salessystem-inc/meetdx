@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.38 (2027-01-01)
+- **Fix Playwright E2E #9 (`e2e/meeting.spec.ts:1454`) mid-call Strong Blur switch regression while preserving M936-01 & M936-02 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Scoped `soloContinuous` distance expansion (`0.28`) to `faces.length > 0 && tr.lastPrimaryFaceCenter !== null`, scoped Step 1 short foreign-color appendage retention (`< 45%` height) to `hasPrimaryFaceContext` (`faces.length > 0 || trackedPrimary.lastPrimaryFaceCenter !== null`), and restored `occluded: false` for brand-new bystander entries without a prior `prev` memory (preserving all 435 Vitest and 21 E2E assertions/timeouts unchanged; 587 rep non-Win / 588 rep Win / 696 all-3-OS total).
+
 ## v0.9.37 (2026-12-31)
 **v0.9.37 Fix Initial-Split & Foreign-Color Sleeve/Hand Misclassification (M936-01 P1) & Two-Face Near-Color Separation Bleed (M936-02 P2)** — Removed blanket first-frame (`!hadTrackedBeforeFrame`) and color-only (`colorSim < 0.72`) bystander confirmation in `PrimarySubjectTracker.ts`, excluded fragments sharing primary's single face (`sharesPrimaryFace && !hasDistinctFace`), kept short connected foreign-color appendages (`< 45%` primary height without confirmed bystander or second face) attached to primary in Step 1, added continuous solo face-anchor continuity & low-FPS sway resilience (`M936-01`), and restored full conservative body `halfWPx` in `nearColorOtherZones` while guarding primary skin-head preservation outside the bystander's face box (`!insideOtherFaceBox`) for 0 bystander raw/boundary leaks and 100% primary visible head retention (`M936-02`) (435 Vitest test cases across 22 files, +2 cases; 587 rep non-Win / 588 rep Win / 696 all-3-OS total).
 

@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.38 (2027-01-01)
+- **Playwright E2E #9（通話中 Strong Blur 切替 L1454）での非人物合成映像の過剰追跡回帰を解消しつつ M936-01・M936-02 を維持 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - `soloContinuous` の移動許容拡大（`0.28`）を `faces.length > 0 && tr.lastPrimaryFaceCenter !== null` に、Step 1 の短小異色付属物保持（高さ `< 45%`）を `hasPrimaryFaceContext`（`faces.length > 0 || trackedPrimary.lastPrimaryFaceCenter !== null`）にそれぞれ限定し、顔のない合成カメラ映像での偽前景追跡・引き継ぎ不一致を解消。
+  - `prev` がない新規他人物登録時の `occluded` を `false` に戻し（既存 `prev` ありの遮蔽スリバーのみ `occluded: true`）、未確定 `fullWidth` による誤遮蔽記憶の発生を防止（Vitest 435 件・E2E 21 件の期待値・タイムアウト変更なし）。
+
 ## v0.9.37 (2026-12-31)
 **v0.9.37 初回分断＆新規異色袖・手の別人誤確定解消（M936-01 P1）・近色 2 人分離時の胴体端＆境界混色解消＋本人頭部 100% 維持（M936-02 P2）**
 
