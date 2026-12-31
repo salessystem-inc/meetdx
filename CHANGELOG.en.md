@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.1 (2027-01-01)
+- **Restore Step 1 foreign-bystander head exclusion for `M925-02` deep overlap (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Removed the `soloLiveFaceBox` bypass inside the `realForeignIslands` head/neck exclusion loop (self hands/arms are already protected by `isSelfAppendageOrHand`), eliminating the 115-pixel bystander head leak in `v080MediaQuality.test.ts:5814` while preserving all v0.10.0 three-pillar improvements across all 438 Vitest test cases.
+
 ## v0.10.0 (2027-01-01)
 **v0.10.0 Three-Pillar Background Separation Upgrade (Video-Memory Primary Tracking & Hand-Raise Immunity, Hair/Hand Guided Matting & RGB-Adaptive Temporal Stabilization, WebGL2 GPU Compositor & Shared Raw Inference Cache)** — Fixed all 3 real-device hand-raising/half-face clip paths in `PrimarySubjectTracker.ts` (`!trackedOverlapsComp` & face-valley guard on `2c`, `<65%` height / narrow in-torso hand protection & live face bbox guard in Step 1, `>=70%` height & bottom-contact floating-arm veto in Step 2), added `lastPrimaryMask` video-memory overlap continuity & `PrimarySubjectTrackingAdapter`; upgraded `BackgroundSegmenter.ts` with illumination-immune RGB-motion-adaptive & uncertainty-weighted temporal stabilization; upgraded `VideoCompositor.ts` with LUT-accelerated `sigmaColor=16` joint bilateral refinement & `hardExclusionMask` bystander boundary guard; added `WebGL2VideoCompositor.ts` (GPU-cached static background, GPU bilateral edge refinement, GPU decontamination, 2-pass mask-weighted blur, fail-closed Canvas2D fallback) and `SharedSegmentationCache.ts` (isolated raw confidence sharing across Preview & Production); and exposed full 4-stage telemetry (438 Vitest test cases across 22 files, +3 cases; 590 rep non-Win / 591 rep Win / 699 all-3-OS total).
 

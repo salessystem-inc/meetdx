@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.1 (2027-01-01)
+- **Step 1 実異色他人物の頭部除外（`M925-02` 深い重なり `x=.24`）の漏れを解消 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - 本人の手・腕・袖は `isSelfAppendageOrHand` で既に本人側へ保持されているため、`realForeignIslands` へ到達した全身異色他人物の頭部除外ループから `soloLiveFaceBox` スキップを除去し、`v0.9.31 [M925-02]` 深い重なり（`bFace=false`）での他人物頭部 115 画素漏れを 0 画素へ解消（v0.10.0 の 3 本柱改善および Vitest 全 438 件を整合）。
+
 ## v0.10.0 (2027-01-01)
 **v0.10.0 人物・背景分離 3 本柱抜本強化（動画記憶ベースの本人追跡＋手上げ・顔半分欠損解消／髪・手の高精細エッジ＆RGB 動き適応安定化／WebGL2 GPU 合成＆共有推論キャッシュ）**
 

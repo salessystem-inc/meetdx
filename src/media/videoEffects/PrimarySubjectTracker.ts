@@ -759,14 +759,10 @@ function partitionForegroundInstances(params: {
                 labelMap[idx] = 0;
               }
             } else {
-            // M919-01 & v0.10.0: Exclude each real foreign bystander's skin-colored head/neck sitting above its torso,
-            // while protecting a solo tracked primary's LIVE detected face bbox when no second face overlaps it!
+            // M919-01 & M925-02: Exclude each real full-height foreign bystander's skin-colored head/neck
+            // sitting above its torso (self hands/arms are already kept on `pId` by `isSelfAppendageOrHand`).
             const aHeadMinX = Math.round((predNormX - trackedPrimary.width * 0.25) * width);
             const aHeadMaxX = Math.round((predNormX + trackedPrimary.width * 0.25) * width);
-            const soloLiveFaceBox =
-              faces.length === 1 && seeds.length === 1 && seeds[0].faceIdx !== null
-                ? faces[seeds[0].faceIdx].bbox
-                : null;
             for (const fIsl of realForeignIslands) {
               const fCx = (fIsl.minX + fIsl.maxX) * 0.5;
               const fW = fIsl.maxX - fIsl.minX + 1;
@@ -777,18 +773,6 @@ function partitionForegroundInstances(params: {
                 const x = idx % width;
                 const y = (idx - x) / width;
                 if (Math.abs(x - fCx) <= headHalfW && y >= headTopY && y <= fIsl.minY + 3) {
-                  if (soloLiveFaceBox) {
-                    const nx0 = (x + 0.5) / width;
-                    const ny0 = (y + 0.5) / height;
-                    if (
-                      nx0 >= soloLiveFaceBox.x &&
-                      nx0 <= soloLiveFaceBox.x + soloLiveFaceBox.width &&
-                      ny0 >= soloLiveFaceBox.y &&
-                      ny0 <= soloLiveFaceBox.y + soloLiveFaceBox.height
-                    ) {
-                      continue;
-                    }
-                  }
                   labelMap[idx] = x >= aHeadMinX && x <= aHeadMaxX ? -1 : fIsl.labelId;
                 }
               }
