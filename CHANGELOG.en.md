@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.3 (2027-01-01)
+- **Skip software-emulated WebGL2 (SwiftShader), enable in-place AI virtual_background -> blur switching & guard GPU compare cache (`WebGL2VideoCompositor.ts`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**: Added `isSoftwareWebGLRenderer()` detection so CPU-emulated WebGL2 drivers fall back to the LUT-accelerated Canvas2D compositor while real GPUs keep WebGL2; extended `samePipelineTopology` to switch `virtual_background -> blur` in-place without re-running `attachSourceVideo()` (eliminating E2E #9 L1454 `flaky=1`); and prevented GPU frames from storing raw `rgba` in `completedComparePair` (439 Vitest test cases across 22 files, +1 case; 591 rep non-Win / 592 rep Win / 700 all-3-OS total).
+
 ## v0.10.2 (2027-01-01)
 - **Refine Step 1 `isSelfAppendageOrHand` with bottom-elevation check (`floatsAboveBottom`) to eliminate `M925-02` deep-overlap bystander leak (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Grounded wide foreign-colored torsos reaching the bottom of the component (`!floatsAboveBottom && fiWidthNorm >= 0.11 && fiHeightNorm >= 0.45 * height`) are now cleanly separated as bystanders while floating raised hands/arms (`floatsAboveBottom && fiHeightNorm < 0.68 * height`), short sleeves (`< 45%`), and narrow in-torso hands (`< 11%`) remain protected on primary (resolving `v080MediaQuality.test.ts:5814` across all 438 Vitest test cases).
 

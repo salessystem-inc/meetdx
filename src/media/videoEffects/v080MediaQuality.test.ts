@@ -18,7 +18,7 @@ import {
 } from "./builtinBackgrounds";
 import { buildEffectsDiagnosticsSnapshot, serializeEffectsDiagnostics } from "./diagnosticsFormatter";
 import { computeRgbaFrameSignature, SharedSegmentationCache } from "./SharedSegmentationCache";
-import { WebGL2VideoCompositor } from "./WebGL2VideoCompositor";
+import { isSoftwareWebGLRenderer, WebGL2VideoCompositor } from "./WebGL2VideoCompositor";
 import { PrimarySubjectCoordinator } from "./primarySubjectCoordinator";
 import { mapPreviewClickToRawPoint, PrimarySubjectTracker, selectPrimaryFaces } from "./PrimarySubjectTracker";
 import { refineConfidenceMaskToUint8 } from "./BackgroundSegmenter";
@@ -6790,5 +6790,14 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(diag.preview.sharedInferenceHits).toBe(12);
     expect(diag.preview.maskOverlapRatio).toBe(0.94);
     expect(diag.preview.confirmedBystanderCount).toBe(0);
+  });
+  it("v0.10.3 [Software WebGL2 SwiftShader Guard]: isSoftwareWebGLRenderer rejects SwiftShader/llvmpipe/BasicRenderDriver while permitting hardware NVIDIA/AMD/Intel/Apple GPUs", () => {
+    expect(isSoftwareWebGLRenderer("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader Driver)")).toBe(true);
+    expect(isSoftwareWebGLRenderer("llvmpipe (LLVM 15.0.7, 256 bits)")).toBe(true);
+    expect(isSoftwareWebGLRenderer("Microsoft Basic Render Driver")).toBe(true);
+    expect(isSoftwareWebGLRenderer("ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0)")).toBe(false);
+    expect(isSoftwareWebGLRenderer("ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0)")).toBe(false);
+    expect(isSoftwareWebGLRenderer("Apple M3 Max")).toBe(false);
+    expect(isSoftwareWebGLRenderer("")).toBe(false);
   });
 });

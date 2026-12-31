@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.3 (2027-01-01)
+- **ソフトウェア WebGL2（SwiftShader）自動回避・通話中背景→ぼかし即時切替・GPU 比較キャッシュ保護 (`WebGL2VideoCompositor.ts`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**:
+  - `WebGL2VideoCompositor` に `isSoftwareWebGLRenderer()` 判定を追加し、ヘッドレス CI や GPU 非搭載環境の CPU エミュレーション WebGL2（SwiftShader / llvmpipe / Microsoft Basic Render Driver 等）を自動スキップして高速 LUT Canvas2D へフォールバック（NVIDIA / AMD / Intel / Apple ハードウェア GPU では WebGL2 を維持）。
+  - `VideoEffectsEngine.configure()` の `samePipelineTopology` で AI 仮想背景 → AI ぼかし切替をアクティブ状態のまま即時インプレース反映するよう改善し、再初期化・暗転フラッシュ・通話中 E2E #9 L1454 の 1 回目タイムアウト（`flaky=1`）を解消。
+  - GPU 描画フレームで生 `rgba` が `completedComparePair.compositedRgba` へ保存されないようガードを追加（Vitest 439 件 / +1 テスト）。
+
 ## v0.10.2 (2027-01-01)
 - **Step 1 の手・袖保護（`isSelfAppendageOrHand`）へ下端浮遊判定を追加し、下端接地の全身異色他人物（`M925-02` 深い重なり `x=.24`）の 2,003 画素漏れを解消 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - 下端まで接地した幅広の異色胴体（`!floatsAboveBottom && fiWidthNorm >= 0.11 && fiHeightNorm >= 0.45 * height`）は実他人物として分離し、下端から浮いている挙手・前腕・袖（`floatsAboveBottom && fiHeightNorm < 0.68 * height`）や短い袖（`< 45%`）・枠内細手（`< 11%`）のみを本人側へ保持するよう厳密化（`v080MediaQuality.test.ts:5814` 解消、Vitest 全 438 件整合）。

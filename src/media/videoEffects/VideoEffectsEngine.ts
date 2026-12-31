@@ -1216,9 +1216,12 @@ export class VideoEffectsEngine {
         return this.outputStream;
       }
 
+      const sameEffectOrInPlaceBlurSwitch =
+        (this.settings.effect === normalizedNext.effect &&
+          this.settings.backgroundId === normalizedNext.backgroundId) ||
+        normalizedNext.effect === "blur";
       const samePipelineTopology =
-        this.settings.effect === normalizedNext.effect &&
-        this.settings.backgroundId === normalizedNext.backgroundId &&
+        sameEffectOrInPlaceBlurSwitch &&
         this.settings.detectionMode === normalizedNext.detectionMode &&
         needsPersonSegmenter(this.settings) === needsPersonSegmenter(normalizedNext) &&
         needsFaceTracker(this.settings) === needsFaceTracker(normalizedNext) &&
@@ -1226,6 +1229,7 @@ export class VideoEffectsEngine {
         (!needsPersonSegmenter(normalizedNext) || this.segmenter !== null);
 
       if (samePipelineTopology) {
+        const effectChanged = this.settings.effect !== normalizedNext.effect;
         const subjectModeChanged =
           this.settings.recognizeOtherPeople !== normalizedNext.recognizeOtherPeople;
         this.currentRequestId = nextRequestId;
@@ -1233,6 +1237,14 @@ export class VideoEffectsEngine {
         this.lastCompletedFrameMeta = null;
         this.settings = normalizedNext;
         this.perf.setQualityMode(normalizedNext.quality);
+        if (effectChanged) {
+          if (normalizedNext.effect === "blur") {
+            this.activeBgRgba = null;
+            this.scaledBgCache = null;
+          }
+          this.completedComparePair = null;
+          this.lastPaintedComparePair = null;
+        }
         if (subjectModeChanged || selectionChanged) {
           this.cachedAiMask = null;
           this.completedComparePair = null;
@@ -2497,30 +2509,35 @@ export class VideoEffectsEngine {
       }
       this.requestCapturedFrame();
 
-      // T24 (v0.8.24) & P3 (v0.9.33): Publish atomic completed raw+processed pair with same-frame subject metadata!
+      // T24 (v0.8.24), P3 (v0.9.33) & v0.10.3: Publish atomic completed raw+processed pair ONLY
+      // when CPU composited RGBA is available (never publish raw `rgba` as `compositedRgba` on GPU frames!).
       const currentHasResolvedTarget = Boolean(
         this.lastPrimarySubjectAnchor || this.subjectSelectionIntent?.anchorGeometry
       );
-      this.completedComparePair = {
-        rawRgba: rawSnapshot,
-        compositedRgba: compositedSnapshot,
-        width: procW,
-        height: procH,
-        outputWidth: w,
-        outputHeight: h,
-        requestId: capturedRequestId,
-        settingsKey: capturedSettingsKey,
-        frameId: this.frameCounter,
-        sourceTrackId: capturedSourceTrackId,
-        captureTimestampMs: tickStartMs,
-        selectionRevision: capturedSelectionRevision,
-        primarySubjectStatus: this.lastPrimarySubjectStatus,
-        observedSubjectCount: this.lastObservedSubjectCount,
-        retainedSubjectCount: this.lastRetainedSubjectCount,
-        primaryMaskCoverage: this.lastPrimaryMaskCoverage,
-        reselectionRequired: this.primarySubjectTracker.isReselectionRequired,
-        hasResolvedTarget: currentHasResolvedTarget,
-      };
+      if (this.lastGpuRenderedFrame) {
+        this.completedComparePair = null;
+      } else {
+        this.completedComparePair = {
+          rawRgba: rawSnapshot,
+          compositedRgba: compositedSnapshot,
+          width: procW,
+          height: procH,
+          outputWidth: w,
+          outputHeight: h,
+          requestId: capturedRequestId,
+          settingsKey: capturedSettingsKey,
+          frameId: this.frameCounter,
+          sourceTrackId: capturedSourceTrackId,
+          captureTimestampMs: tickStartMs,
+          selectionRevision: capturedSelectionRevision,
+          primarySubjectStatus: this.lastPrimarySubjectStatus,
+          observedSubjectCount: this.lastObservedSubjectCount,
+          retainedSubjectCount: this.lastRetainedSubjectCount,
+          primaryMaskCoverage: this.lastPrimaryMaskCoverage,
+          reselectionRequired: this.primarySubjectTracker.isReselectionRequired,
+          hasResolvedTarget: currentHasResolvedTarget,
+        };
+      }
       const paintRes = this.paintLatestCompareAndEyedropperCanvases();
 
       const renderedAtMs = Date.now();

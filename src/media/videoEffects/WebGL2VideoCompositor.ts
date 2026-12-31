@@ -17,6 +17,14 @@
 
 import type { CropRectNormalized } from "./types";
 
+const SOFTWARE_WEBGL_RENDERER_PATTERN =
+  /swiftshader|llvmpipe|softpipe|software\s+adapter|microsoft\s+basic\s+render|mesa\s+offscreen/i;
+
+export function isSoftwareWebGLRenderer(rendererString: string | null | undefined): boolean {
+  if (!rendererString) return false;
+  return SOFTWARE_WEBGL_RENDERER_PATTERN.test(rendererString);
+}
+
 const FULLSCREEN_VERT_SRC = `#version 300 es
 precision highp float;
 const vec2 POS[4] = vec2[4](
@@ -271,6 +279,27 @@ export class WebGL2VideoCompositor {
       }) as WebGL2RenderingContext | null;
       if (!gl || typeof gl.createShader !== "function") {
         this.unavailableReason = "webgl2_unsupported";
+        return false;
+      }
+
+      // v0.10.3: Skip CPU-emulated software WebGL2 renderers (e.g. headless Chromium SwiftShader
+      // or llvmpipe) where per-pixel bilateral/blur shaders run slower than our LUT Canvas2D path!
+      let rendererName = "";
+      try {
+        const debugExt = gl.getExtension("WEBGL_debug_renderer_info") as {
+          UNMASKED_RENDERER_WEBGL?: number;
+        } | null;
+        if (debugExt && typeof debugExt.UNMASKED_RENDERER_WEBGL === "number") {
+          rendererName = String(gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) ?? "");
+        }
+        if (!rendererName) {
+          rendererName = String(gl.getParameter(gl.RENDERER) ?? "");
+        }
+      } catch {
+        rendererName = "";
+      }
+      if (isSoftwareWebGLRenderer(rendererName)) {
+        this.unavailableReason = "webgl2_software_renderer_skipped";
         return false;
       }
 
