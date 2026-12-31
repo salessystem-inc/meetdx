@@ -58,6 +58,59 @@ const FRAME_TIMEOUT_MS = 4000;
 const MOTION_REINFER_THRESHOLD = 0.012;
 const MAX_STALE_MASK_SOURCE_AGE_MS = 80;
 const MAX_STALE_FACE_SOURCE_AGE_MS = 600;
+/**
+ * M932-02 (P2): Pure typed-array bilinear RGBA upscaler used when `procCanvas` / 2D context
+ * is unavailable during dynamically scaled processing, guaranteeing 100% of the `dstW x dstH`
+ * output canvas is freshly updated with zero stale pixels on the right/bottom margins.
+ */
+function upscaleRgbaBilinear(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number
+): Uint8ClampedArray {
+  if (srcW === dstW && srcH === dstH) {
+    return new Uint8ClampedArray(src);
+  }
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  const maxSx = srcW - 1;
+  const maxSy = srcH - 1;
+  for (let y = 0; y < dstH; y += 1) {
+    const sy = Math.max(0, Math.min(maxSy, (y + 0.5) * scaleY - 0.5));
+    const y0 = sy | 0;
+    const y1 = y0 < maxSy ? y0 + 1 : maxSy;
+    const fy = sy - y0;
+    const fyInv = 1 - fy;
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
+    const dstRow = y * dstW;
+    for (let x = 0; x < dstW; x += 1) {
+      const sx = Math.max(0, Math.min(maxSx, (x + 0.5) * scaleX - 0.5));
+      const x0 = sx | 0;
+      const x1 = x0 < maxSx ? x0 + 1 : maxSx;
+      const fx = sx - x0;
+      const fxInv = 1 - fx;
+      const w00 = fxInv * fyInv;
+      const w10 = fx * fyInv;
+      const w01 = fxInv * fy;
+      const w11 = fx * fy;
+      const p00 = (row0 + x0) * 4;
+      const p10 = (row0 + x1) * 4;
+      const p01 = (row1 + x0) * 4;
+      const p11 = (row1 + x1) * 4;
+      const dp = (dstRow + x) * 4;
+      out[dp] = Math.round(src[p00] * w00 + src[p10] * w10 + src[p01] * w01 + src[p11] * w11);
+      out[dp + 1] = Math.round(src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11);
+      out[dp + 2] = Math.round(src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11);
+      out[dp + 3] = 255;
+    }
+  }
+  return out;
+}
+
 
 /**
  * V87-02 (v0.8.9): Foreground- and contour-band-aware motion detector between current raw RGBA
@@ -442,11 +495,20 @@ export class VideoEffectsEngine {
     compositedRgba: Uint8ClampedArray;
     width: number;
     height: number;
+    outputWidth: number;
+    outputHeight: number;
     requestId: number;
     settingsKey: string;
     frameId: number;
     sourceTrackId: string;
     captureTimestampMs: number;
+    selectionRevision: number;
+    primarySubjectStatus: SubjectTrackingStatus;
+    observedSubjectCount: number | null;
+    retainedSubjectCount: number | null;
+    primaryMaskCoverage: number | null;
+    reselectionRequired: boolean;
+    hasResolvedTarget: boolean;
   } | null = null;
   /** M826-03 (v0.8.27): Last pair successfully written to BOTH compare canvases for atomic rollback */
   private lastPaintedComparePair: {
@@ -743,12 +805,21 @@ export class VideoEffectsEngine {
           sourceTrackId: pair.sourceTrackId,
           captureTimestampMs: pair.captureTimestampMs,
           renderedAtMs: Date.now(),
-          width: pair.width,
-          height: pair.height,
+          width: pair.outputWidth,
+          height: pair.outputHeight,
+          processingWidth: pair.width,
+          processingHeight: pair.height,
           chromaKeyMatchedRatio: this.lastChromaKeyMatchedRatio,
           paintedToCompareCanvases: true,
           compareCanvasesAttached: true,
           compareDrawError: null,
+          selectionRevision: pair.selectionRevision,
+          primarySubjectStatus: pair.primarySubjectStatus,
+          observedSubjectCount: pair.observedSubjectCount,
+          retainedSubjectCount: pair.retainedSubjectCount,
+          primaryMaskCoverage: pair.primaryMaskCoverage,
+          reselectionRequired: pair.reselectionRequired,
+          hasResolvedTarget: pair.hasResolvedTarget,
         });
       } else if (paintRes.compareError && matchesCurrent) {
         this.callbacks.onCompareDisplayFailure?.({
@@ -2263,10 +2334,11 @@ export class VideoEffectsEngine {
         return;
       }
       const compositedSnapshot = new Uint8ClampedArray(composited);
-      const compositedImageData = new ImageData(compositedSnapshot, procW, procH);
       if (procW === w && procH === h) {
+        const compositedImageData = new ImageData(compositedSnapshot, w, h);
         outCtx.putImageData(compositedImageData, 0, 0);
       } else {
+        let drewFullOutput = false;
         if (!this.procCanvas && typeof document !== "undefined") {
           this.procCanvas = document.createElement("canvas");
         }
@@ -2279,28 +2351,45 @@ export class VideoEffectsEngine {
             this.procCtx = this.procCanvas.getContext("2d");
           }
           if (this.procCtx) {
+            const compositedImageData = new ImageData(compositedSnapshot, procW, procH);
             this.procCtx.putImageData(compositedImageData, 0, 0);
             outCtx.drawImage(this.procCanvas, 0, 0, w, h);
-          } else {
-            outCtx.putImageData(compositedImageData, 0, 0);
+            drewFullOutput = true;
           }
-        } else {
-          outCtx.putImageData(compositedImageData, 0, 0);
+        }
+        // M932-02 (P2): NEVER write an unscaled `procW x procH` ImageData onto a larger `w x h`
+        // output canvas (which would leave 43.75%+ stale pixels on the right/bottom!). Upscale in
+        // software so 100% of `w x h` output pixels are freshly updated even if `procCtx` is null.
+        if (!drewFullOutput) {
+          const upscaledOut = upscaleRgbaBilinear(compositedSnapshot, procW, procH, w, h);
+          outCtx.putImageData(new ImageData(upscaledOut, w, h), 0, 0);
         }
       }
       this.requestCapturedFrame();
 
-      // T24 (v0.8.24): Publish atomic completed raw+processed pair ONLY after processing succeeds for current revision!
+      // T24 (v0.8.24) & P3 (v0.9.33): Publish atomic completed raw+processed pair with same-frame subject metadata!
+      const currentHasResolvedTarget = Boolean(
+        this.lastPrimarySubjectAnchor || this.subjectSelectionIntent?.anchorGeometry
+      );
       this.completedComparePair = {
         rawRgba: rawSnapshot,
         compositedRgba: compositedSnapshot,
         width: procW,
         height: procH,
+        outputWidth: w,
+        outputHeight: h,
         requestId: capturedRequestId,
         settingsKey: capturedSettingsKey,
         frameId: this.frameCounter,
         sourceTrackId: capturedSourceTrackId,
         captureTimestampMs: tickStartMs,
+        selectionRevision: capturedSelectionRevision,
+        primarySubjectStatus: this.lastPrimarySubjectStatus,
+        observedSubjectCount: this.lastObservedSubjectCount,
+        retainedSubjectCount: this.lastRetainedSubjectCount,
+        primaryMaskCoverage: this.lastPrimaryMaskCoverage,
+        reselectionRequired: this.primarySubjectTracker.isReselectionRequired,
+        hasResolvedTarget: currentHasResolvedTarget,
       };
       const paintRes = this.paintLatestCompareAndEyedropperCanvases();
 
@@ -2336,6 +2425,8 @@ export class VideoEffectsEngine {
         renderedAtMs,
         width: w,
         height: h,
+        processingWidth: procW,
+        processingHeight: procH,
         chromaKeyMatchedRatio: this.lastChromaKeyMatchedRatio,
         paintedToCompareCanvases: paintRes.paintedBothCompare,
         compareCanvasesAttached: paintRes.compareAttached,

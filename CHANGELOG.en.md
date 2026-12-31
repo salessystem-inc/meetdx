@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.33 (2026-12-31)
+**v0.9.33 Solo Arm/Slit/Exited-Slot Protection (M932-01 P1), Scaled Context-Null Full-Frame Upscale Fallback (M932-02 P2), Two-Face Head Retention & Cached Compare Diagnostics** — Added `confirmed`/`tentative` bystander provenance (`450ms` tentative TTL, no self-renewal), appendage vertical-span veto (`>= 55%` primary height), solo direction-reversal seed guard, `cx`-anchored envelope tracking, and clean exit pruning (`M932-01`); added `upscaleRgbaBilinear` full-frame fallback when `procCanvas` 2D context is `null` so 100% of `w x h` output pixels update cleanly (`M932-02`); refined `nearColorOtherZones` to B's true half-width while protecting A's visible skin head above B's shoulder (`0` B leaks, `0/176` A head erased); and preserved same-frame subject metadata plus distinct `outputWidth`/`Height` vs `processingWidth`/`Height` on `completedComparePair` (`P3`) (432 Vitest test cases across 22 files, +2 cases; 584 rep non-Win / 585 rep Win / 693 all-3-OS total).
+
 ## v0.9.32 (2026-12-31)
 - **Reconcile 1-frame fast bystander jump detection (`M910-02` / `M915-01`) with solo sway protection (`M930-01`) (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Added `hasUnmatchedRecentBystander` so a known bystander jumping from separated into overlap in 1 frame triggers Step 2 on genuine `>1.09x` width or `>1.08x` area growth while keeping rigid constant-width solo sway completely protected (resolves both 1,365px failures in `v080MediaQuality.test.ts` across all 430 Vitest test cases).
 

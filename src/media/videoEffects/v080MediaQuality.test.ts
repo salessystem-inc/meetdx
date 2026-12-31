@@ -5878,4 +5878,350 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(diag.preview.telemetryFrameId).toBe(15);
     expect(diag.preview.processingWidth).toBe(640);
   });
+  it("v0.9.33 [M932-01 solo arm-extension, semantic-slit, width-change & old-bystander-slot + Section 5 two-face head protection]: solo user keeps 100% head & full hold recovery across auto/explicit and 192x108/144x81/112x63, and two-face near-color contact keeps 0 B pixels AND 100% A visible head", () => {
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): number => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return 1;
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return 2;
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return 3;
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return 3;
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return 3;
+      return 0;
+    };
+    const render = (
+      people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>,
+      w: number,
+      h: number,
+      opts?: { armRight?: boolean; slit?: number; profile?: "anatomical" | "rectangle" }
+    ) => {
+      const profile = opts?.profile ?? "anatomical";
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const parts = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          for (let j = 0; j < people.length; j += 1) {
+            const p = people[j];
+            let reg = profile === "anatomical"
+              ? anatomicalPart(p, nx, ny)
+              : (x >= Math.round(p.x0 * w) && x < Math.round(p.x1 * w) && y >= Math.round(p.y0 * h) && y < Math.round(p.y1 * h) ? 3 : 0);
+            if (j === 0 && opts?.armRight && nx >= p.x1 - 0.04 && nx <= p.x1 + 0.20 && ny >= 0.48 && ny <= 0.64) reg = 3;
+            if (!reg) continue;
+            mask[i] = 255;
+            owners[i] = j + 1;
+            parts[i] = reg;
+            const c = profile === "anatomical" && reg <= 2 ? [190, 150, 115] : p.rgb;
+            rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          }
+          if (opts?.slit !== undefined && Math.abs(nx - opts.slit) <= 0.004) mask[i] = 0;
+        }
+      }
+      return { mask, rgba, owners, parts };
+    };
+    const mkFace = (cx: number, cy: number) => ({
+      center: { x: cx, y: cy },
+      bbox: { x: cx - 0.06, y: cy - 0.10, width: 0.12, height: 0.20 },
+      confidence: 0.95,
+    });
+
+    const base = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const mv = (x: number) => ({ ...base, x0: x, x1: x + 0.25 });
+    const buildSeq = (kind: "one-arm-extension" | "semantic-slit" | "old-bystander-slot") => {
+      const rows: Array<{ phase: string; people: Array<typeof base>; armRight?: boolean; slit?: number }> = [
+        { phase: "initial", people: [base] },
+      ];
+      if (kind === "one-arm-extension") {
+        for (let i = 0; i < 3; i += 1) rows.push({ phase: "arm-extended", people: [base], armRight: true });
+        rows.push({ phase: "arm-retracted", people: [base] });
+        for (const x of [0.37, 0.44, 0.51, 0.44, 0.37, 0.30]) rows.push({ phase: "movement", people: [mv(x)] });
+      } else if (kind === "semantic-slit") {
+        for (let i = 0; i < 3; i += 1) rows.push({ phase: "mask-fragmented", people: [base], slit: 0.43 });
+        for (let i = 0; i < 5; i += 1) rows.push({ phase: "mask-restored", people: [base] });
+        for (const x of [0.37, 0.44, 0.38, 0.31, 0.30]) rows.push({ phase: "movement", people: [mv(x)] });
+      } else {
+        rows[0] = { phase: "initial-with-B", people: [base, { ...base, x0: 0.67, x1: 0.85, rgb: [215, 40, 40] }] };
+        rows.push({ phase: "B-exited", people: [base] });
+        for (const x of [0.37, 0.44, 0.51, 0.58, 0.51, 0.44, 0.37, 0.30]) rows.push({ phase: "movement", people: [mv(x)] });
+      }
+      for (let i = 0; i < 14; i += 1) rows.push({ phase: "only-A-hold", people: [base] });
+      return rows;
+    };
+
+    for (const kind of ["one-arm-extension", "semantic-slit", "old-bystander-slot"] as const) {
+      for (const [mw, mh] of [[192, 108], [144, 81], [112, 63]] as const) {
+        for (const mode of ["auto", "explicit"] as const) {
+          const tr = new PrimarySubjectTracker();
+          tr.applySelectionIntent(
+            mode === "explicit"
+              ? { mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 1, rawPoint: { x: 0.425, y: 0.55 }, issuedAtMs: 1_000 }
+              : { mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 }
+          );
+          let t = 1_000;
+          for (const row of buildSeq(kind)) {
+            const sc = render(row.people, mw, mh, { armRight: row.armRight, slit: row.slit });
+            const p0 = row.people[0];
+            const res = tr.processFrame({
+              semanticMask: sc.mask, maskWidth: mw, maskHeight: mh,
+              rgba: sc.rgba, rgbaWidth: mw, rgbaHeight: mh,
+              faces: [mkFace((p0.x0 + p0.x1) / 2, 0.25)], nowMs: t,
+            });
+            if (row.phase !== "mask-fragmented") {
+              let hTot = 0, hKept = 0, aTot = 0, aKept = 0;
+              for (let i = 0; i < mw * mh; i += 1) {
+                if (sc.owners[i] === 1 && sc.mask[i] >= 110) {
+                  aTot += 1;
+                  if (res.primaryMask[i] > 0) aKept += 1;
+                  if (sc.parts[i] === 1) { hTot += 1; if (res.primaryMask[i] > 0) hKept += 1; }
+                }
+              }
+              expect(res.status).toBe("tracking");
+              expect(hKept).toBe(hTot);
+              if (row.phase === "only-A-hold") {
+                expect(aKept).toBe(aTot);
+              }
+            }
+            t += 500;
+          }
+        }
+      }
+    }
+
+    // Section 5: Two-face near-color contact (160x90 anatomical) keeps 0 B pixels AND 100% A visible head!
+    const w2 = 160, h2 = 90;
+    const a0 = { x0: 0.10, x1: 0.30, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const bNear = { x0: 0.70, x1: 0.88, y0: 0.25, y1: 0.975, rgb: [35, 75, 215] as [number, number, number] };
+    const tr2 = new PrimarySubjectTracker();
+    tr2.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+    const s0 = render([a0, bNear], w2, h2);
+    tr2.processFrame({ semanticMask: s0.mask, maskWidth: w2, maskHeight: h2, rgba: s0.rgba, rgbaWidth: w2, rgbaHeight: h2, faces: [mkFace(0.20, 0.25), mkFace(0.79, 0.35)], nowMs: 1_000 });
+    let t2 = 1_050;
+    for (let i = 1; i <= 20; i += 1) {
+      const ax = 0.10 + 0.10 * (i / 20);
+      const bx = 0.70 + (0.32 - 0.70) * (i / 20);
+      tr2.processFaceOnlyFrame({ faces: [mkFace(ax + 0.10, 0.25), mkFace(bx + 0.09, 0.35)], nowMs: t2 });
+      t2 += 50;
+    }
+    const sRet = render([{ ...a0, x0: 0.20, x1: 0.40 }, { ...bNear, x0: 0.32, x1: 0.50 }], w2, h2);
+    for (let f = 0; f < 67; f += 1) {
+      const r = tr2.processFrame({ semanticMask: sRet.mask, maskWidth: w2, maskHeight: h2, rgba: sRet.rgba, rgbaWidth: w2, rgbaHeight: h2, faces: [mkFace(0.30, 0.25), mkFace(0.41, 0.35)], nowMs: t2 });
+      let bLeak = 0, aHeadTot = 0, aHeadKept = 0;
+      for (let i = 0; i < w2 * h2; i += 1) {
+        if (sRet.owners[i] === 2 && r.primaryMask[i] > 0) bLeak += 1;
+        if (sRet.owners[i] === 1 && sRet.parts[i] === 1) { aHeadTot += 1; if (r.primaryMask[i] > 0) aHeadKept += 1; }
+      }
+      expect(r.status).toBe("tracking");
+      expect(bLeak).toBe(0);
+      expect(aHeadKept).toBe(aHeadTot);
+      t2 += 45;
+    }
+  });
+
+  it("v0.9.33 [M932-02 procCanvas context=null full-output fallback & P3 cached compare metadata]: when procCanvas.getContext('2d') returns null at dynamic outputScale=0.75, bilinear fallback updates 100% of w x h output pixels (zero stale right/bottom margin) and setCompareCanvases preserves same-frame subject metadata & distinct output/processing dims", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const origPerfNow = performance.now.bind(performance);
+    let fakeNow = 100;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+
+    let activePersonRgb: [number, number, number] = [190, 140, 110];
+    let failProcContextOnce = false;
+    let createdCanvasCount = 0;
+    let outCanvasBuffer: Uint8ClampedArray = new Uint8ClampedArray(0);
+    let outCanvasW = 0;
+    let outCanvasH = 0;
+
+    const renderCam = (w: number, h: number) => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const ny = (y + 0.5) / h;
+          const isPerson = nx >= 0.32 && nx <= 0.68 && ny >= 0.15 && ny <= 0.95;
+          const c = isPerson ? activePersonRgb : [170, 170, 170];
+          const p = (y * w + x) * 4;
+          data[p] = c[0]; data[p + 1] = c[1]; data[p + 2] = c[2]; data[p + 3] = 255;
+        }
+      }
+      return data;
+    };
+
+    const makeCanvas = () => {
+      createdCanvasCount += 1;
+      const myIdx = createdCanvasCount;
+      let cw = 300, ch = 150;
+      let buf = new Uint8ClampedArray(cw * ch * 4);
+      const canvas: Record<string, any> = {
+        get width() { return cw; },
+        set width(v: number) { cw = v; buf = new Uint8ClampedArray(cw * ch * 4); if (myIdx === 2) { outCanvasW = cw; outCanvasBuffer = buf; } },
+        get height() { return ch; },
+        set height(v: number) { ch = v; buf = new Uint8ClampedArray(cw * ch * 4); if (myIdx === 2) { outCanvasH = ch; outCanvasBuffer = buf; } },
+        captureStream() {
+          const vTrack = { kind: "video", id: "out-v", readyState: "live", enabled: true, requestFrame() {}, stop() { this.readyState = "ended"; } };
+          return new (globalThis as any).MediaStream([vTrack]);
+        },
+        getContext() {
+          // Canvas 1 = readCanvas, Canvas 2 = outCanvas, Canvas 3 = procCanvas!
+          if (myIdx === 3 && failProcContextOnce) {
+            failProcContextOnce = false;
+            return null;
+          }
+          return {
+            drawImage(src: any, dx: number, dy: number, dw?: number, dh?: number) {
+              if (src && src.__isVideo) {
+                fakeNow += 70; // Trigger natural auto tier 1 -> 2 downgrade!
+                buf.set(renderCam(dw ?? cw, dh ?? ch));
+              } else if (src && typeof src.__getBuf === "function") {
+                const sb: Uint8ClampedArray = src.__getBuf();
+                const sw = src.width, sh = src.height;
+                const tw = dw ?? cw, th = dh ?? ch;
+                for (let y = 0; y < th; y += 1) {
+                  const sy = Math.min(sh - 1, Math.floor((y * sh) / th));
+                  for (let x = 0; x < tw; x += 1) {
+                    const sx = Math.min(sw - 1, Math.floor((x * sw) / tw));
+                    const sp = (sy * sw + sx) * 4;
+                    const dp = ((dy + y) * cw + (dx + x)) * 4;
+                    buf[dp] = sb[sp]; buf[dp + 1] = sb[sp + 1]; buf[dp + 2] = sb[sp + 2]; buf[dp + 3] = 255;
+                  }
+                }
+              }
+            },
+            getImageData(_x: number, _y: number, w: number, h: number) {
+              return new (globalThis as any).ImageData(new Uint8ClampedArray(buf.slice(0, w * h * 4)), w, h);
+            },
+            putImageData(img: any, dx: number, dy: number) {
+              const iw = img.width, ih = img.height, sd = img.data;
+              for (let y = 0; y < ih && dy + y < ch; y += 1) {
+                for (let x = 0; x < iw && dx + x < cw; x += 1) {
+                  const sp = (y * iw + x) * 4;
+                  const dp = ((dy + y) * cw + (dx + x)) * 4;
+                  buf[dp] = sd[sp]; buf[dp + 1] = sd[sp + 1]; buf[dp + 2] = sd[sp + 2]; buf[dp + 3] = sd[sp + 3];
+                }
+              }
+            },
+            save() {}, restore() {}, fillRect() {}, clearRect() {}, beginPath() {}, arc() {}, fill() {}, fillText() {},
+            createLinearGradient() { return { addColorStop() {} }; },
+          };
+        },
+        __getBuf() { return buf; },
+      };
+      return canvas;
+    };
+
+    class FakeMediaStream {
+      public readonly tracks: any[];
+      constructor(tracks: any[] = []) { this.tracks = [...tracks]; }
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      addTrack(t: any) { this.tracks.push(t); }
+      removeTrack(t: any) { const idx = this.tracks.indexOf(t); if (idx >= 0) this.tracks.splice(idx, 1); }
+    }
+    class FakeImageData {
+      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
+    }
+
+    Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: FakeMediaStream });
+    Object.defineProperty(globalThis, "ImageData", { configurable: true, value: FakeImageData });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        body: { appendChild() {} },
+        createElement(tag: string) {
+          if (tag === "canvas") return makeCanvas();
+          return {
+            __isVideo: true, readyState: 4, videoWidth: 640, videoHeight: 360, isConnected: true,
+            muted: true, playsInline: true, autoplay: true, style: {},
+            setAttribute() {}, play: async () => {}, pause() {}, remove() {},
+          };
+        },
+      },
+    });
+
+    try {
+      const renderedEvents: any[] = [];
+      const rawTrack = {
+        kind: "video", id: "cam-m932-02", readyState: "live", enabled: true,
+        getSettings: () => ({ width: 640, height: 360 }), stop() {},
+      };
+      const rawStream = new FakeMediaStream([rawTrack]) as unknown as MediaStream;
+      const eng = new VideoEffectsEngine({
+        isPreview: false,
+        segmenterBackend: {
+          name: "stub-seg",
+          async init() {},
+          segment(_rgba: Uint8ClampedArray, mw: number, mh: number) {
+            const m = new Uint8ClampedArray(mw * mh);
+            for (let y = Math.round(0.15 * mh); y < Math.round(0.95 * mh); y += 1) {
+              for (let x = Math.round(0.32 * mw); x < Math.round(0.68 * mw); x += 1) m[y * mw + x] = 255;
+            }
+            return m;
+          },
+          dispose() {},
+        },
+        bgCache: {
+          async loadRgba(_u: string, w: number, h: number) {
+            const a = new Uint8ClampedArray(w * h * 4);
+            for (let i = 0; i < w * h; i += 1) { a[i * 4] = 10; a[i * 4 + 1] = 40; a[i * 4 + 2] = 220; a[i * 4 + 3] = 255; }
+            return { rgba: a, width: w, height: h };
+          },
+          clear() {},
+        } as any,
+        callbacks: { onFrameRendered: (info) => renderedEvents.push(info) },
+      });
+
+      const cfg = {
+        ...createDefaultVideoEffectsSettings(),
+        effect: "virtual_background" as const,
+        backgroundId: "builtin_biz20_02_global_glass_office",
+        quality: "auto" as const,
+      };
+      await eng.configure(rawStream, cfg, [], { requestId: 1, awaitRenderedFrame: true });
+      // Advance 7 more frames (total 8 slow frames -> tier 1 -> tier 2 with outputScale = 0.75!)
+      for (let i = 0; i < 7; i += 1) {
+        await (eng as any).tickFrame((eng as any).runEpoch);
+      }
+
+      // Frame 9: outputScale is now 0.75 (480x270 -> 640x360), inject procCanvas context=null AND shift person RGB +1!
+      failProcContextOnce = true;
+      activePersonRgb = [191, 141, 111];
+      await (eng as any).tickFrame((eng as any).runEpoch);
+
+      expect(outCanvasW).toBe(640);
+      expect(outCanvasH).toBe(360);
+      // Sample bottom-center person pixel (0.5, 0.9) — strictly in the bottom margin (y=324 >= 270)!
+      // Must be freshly updated [191, 141, 111], NEVER stale [190, 140, 110]!
+      const py = Math.floor(0.9 * outCanvasH);
+      const px = Math.floor(0.5 * outCanvasW);
+      const pIdx = (py * outCanvasW + px) * 4;
+      expect(Array.from(outCanvasBuffer.slice(pIdx, pIdx + 3))).toEqual([191, 141, 111]);
+
+      // Verify P3: setCompareCanvases cached pair re-notification preserves subject metadata & distinct dims!
+      const beforeEvents = renderedEvents.length;
+      eng.setCompareCanvases(makeCanvas() as any, makeCanvas() as any);
+      expect(renderedEvents.length).toBe(beforeEvents + 1);
+      const cachedEvt = renderedEvents[renderedEvents.length - 1];
+      expect(cachedEvt.width).toBe(640);
+      expect(cachedEvt.height).toBe(360);
+      expect(cachedEvt.processingWidth).toBe(480);
+      expect(cachedEvt.processingHeight).toBe(270);
+      expect(cachedEvt.primarySubjectStatus).toBe("tracking");
+      expect(cachedEvt.retainedSubjectCount).toBe(1);
+      eng.dispose();
+    } finally {
+      perfSpy.mockRestore();
+      void origPerfNow;
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
 });

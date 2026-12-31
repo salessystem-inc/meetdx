@@ -4,6 +4,25 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.33 (2026-12-31)
+**v0.9.33 単独腕伸ばし／一時スリット／退出他人物跡の本人欠損解消（M932-01 P1）・縮小 context 失敗時の全画面双線形拡大補完（M932-02 P2）・両顔近色接触の本人頭部保護・比較キャッシュ診断整合**
+
+### P1 修正（M932-01）
+- **M932-01 自己断片の別人記憶化および単独利用での顔・身体消失を解消 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - `RecentBystanderMemory` に根拠区分（`evidence: "confirmed" | "tentative"`）を導入。独立した別顔・異色（`colorSim < 0.72`）・初回接触・本人顔と重ならない `>= 2.5%` の明確な分離ギャップを持つ候補のみを `confirmed` とし、無根拠な横切断や 1px スリット断片（`tentative`）は `activeBystanderIndices` / `sideBystander` へ入れず短期 TTL（`450ms`）・自己更新禁止とした。
+  - `allowUnbackedSideCut` に本人水平枠外の垂直高さ判定（`outerSpanNorm >= trackedPrimary.height * 0.55`）を追加し、腕・肘の張り出しを別人として切断しないよう防止。
+  - 単一人規模の成分に対する方向反転時の偽第 2 seed 注入を `compCouldHoldTwo` で遮断し、`updateTracked()` の `minX`/`maxX` を現在 `cx` と平滑幅基準へ揃えて低 fps 往復移動時の枠遅延を解消。
+  - 本人単独へ戻った際（`nonPrimary = [] && deepOccludedBystanders = []`）、本人外にいた非遮蔽の退出済み他人物記憶を即時破棄し、後からその位置へ移動した本人を消さないよう修正（`old-bystander-slot` 解消）。
+
+### P2・品質・P3 修正（M932-02・両顔頭部保持・比較キャッシュ診断）
+- **M932-02 縮小用 Canvas の 2D context 取得失敗時の部分描画を解消 (`src/media/videoEffects/VideoEffectsEngine.ts`)**:
+  - `procW !== w || procH !== h` で `procCanvas.getContext("2d")` が `null` の場合でも縮小 `ImageData` を左上へ部分書込せず、純 JS 双線形拡大（`upscaleRgbaBilinear`）で `w × h` 全画面を更新して古い右・下フレーム残存を 0 画素化（次フレームで context が復旧すれば即座に高速 `drawImage` 経路へ復帰）。
+- **二人・近色・接触での本人頭部過剰除外を改善 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - `nearColorOtherZones` の幅を他人物の実半幅（`bestRb.fullWidth * 0.5 * width`、`occludedFragmentLabels` で `fullWidth` 縮小も防止）へ適正化し、他人物の肩より上で本人顔 bbox 内にある本人可視肌頭部を保護（他人物 0 画素を維持したまま本人可視頭部背景化を 28→0/176 へ改善）。
+- **P3 比較 Canvas 再通知時の診断情報・処理寸法を整合 (`types.ts`, `VideoEffectsEngine.ts`, `diagnosticsFormatter.ts`)**:
+  - `completedComparePair` に同一フレームの人物状態と `outputWidth`/`Height`・`processingWidth`/`Height` を保持し、`setCompareCanvases()` 再通知でも出力寸法と処理寸法を混同せず同一フレーム人物状態を通知。
+- **独立回帰テスト +2 件追加（Vitest 432 件 / 22 ファイル、代表非 Windows 計 584 件 / 代表 Windows 計 585 件 / 3 OS 延べ 693 件）**。
+
 ## v0.9.32 (2026-12-31)
 - **既知他人物の 1 フレーム高速重なり跳躍（M910-02・M915-01）と単独揺れ保護（M930-01）を両立 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - `hasUnmatchedRecentBystander`（分離スロットから直前に消えた既知他人物の存在）を判定に追加し、単独時（`> 1.14x`）の厳格な顔縦切断防止を維持しつつ、既知他人物の 1 フレーム高速跳躍（幅 `> 1.09x` または面積 `> 1.08x` の実際の拡大）を確実に Step 2 へ通すよう整合（`v0.9.11 [M910-02]`・`v0.9.16 [M915-01]` の 1,365 画素漏れを解消、Vitest 全 430 件）。

@@ -83,6 +83,9 @@ export interface CustomBackgroundItem {
   mimeType: string;
   width: number;
   height: number;
+  /** P3 (v0.9.33): Explicit processing grid dimensions distinct from output canvas `width`/`height` */
+  processingWidth?: number;
+  processingHeight?: number;
   sizeBytes: number;
   createdAtMs: number;
   dataUrl: string;

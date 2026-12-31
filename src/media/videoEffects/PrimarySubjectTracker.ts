@@ -133,6 +133,8 @@ interface RecentBystanderMemory {
   fullObservedAtMs: number;
   colorHist: Float32Array;
   lastSeenAtMs: number;
+  /** M932-01 (P1): Distinguish independently confirmed bystanders from tentative self-derived fragments */
+  evidence?: "confirmed" | "tentative";
 }
 
 export interface PrimarySubjectTrackerSnapshot {
@@ -160,6 +162,7 @@ const SHORT_OCCLUSION_RECOVERY_MS = 1_600;
 const LONG_ABSENCE_LOCKOUT_MS = 4_000;
 const HANDOFF_EMPTY_GRACE_MS = 2_500;
 const RECENT_BYSTANDER_TTL_MS = 2_000;
+const TENTATIVE_BYSTANDER_TTL_MS = 450;
 const DEEP_OCCLUSION_MAX_MS = 2_000;
 export const DEFAULT_HANDOFF_ANCHOR_TTL_MS = 25_000;
 
@@ -324,6 +327,8 @@ function partitionForegroundInstances(params: {
     compMinNorm: number;
     compMaxNorm: number;
   }>;
+  unbackedCutLabels: Set<number>;
+  labelCompIds: Map<number, number>;
 } {
   const {
     mask,
@@ -423,6 +428,8 @@ function partitionForegroundInstances(params: {
   let nextLabelId = 0;
   const occludedFragmentLabels = new Set<number>();
   const occludedPrimaryLabels = new Set<number>();
+  const unbackedCutLabels = new Set<number>();
+  const labelCompIds = new Map<number, number>();
   const deepOccludedBystanders: Array<{
     bystanderIndex: number;
     compMinNorm: number;
@@ -517,7 +524,14 @@ function partitionForegroundInstances(params: {
         const hasCloseSeed = seeds.some(
           (s) => Math.abs(s.x - px) < Math.max(8, trackedPrimary.width * width * 0.45)
         );
-        if (!hasCloseSeed && seeds.length >= 1) {
+        const compAreaRatio = comp.pixels.length / totalPx;
+        // M932-01 (P1): NEVER inject a phantom second seed onto a single-person-sized component
+        // when the user reverses direction at low FPS and `predNormX` overshoots their single face!
+        const compCouldHoldTwo =
+          compNormW > trackedPrimary.width * 1.14 ||
+          compAreaRatio > trackedPrimary.areaRatio * 1.14 ||
+          recentBystanders.some((rb) => rb.evidence !== "tentative");
+        if (!hasCloseSeed && seeds.length >= 1 && compCouldHoldTwo) {
           seeds.push({
             seedId: 0,
             x: px,
@@ -833,6 +847,8 @@ function partitionForegroundInstances(params: {
           for (let bi = 0; bi < recentBystanders.length; bi += 1) {
             if (separateBystanderIndices.has(bi)) continue;
             const rb = recentBystanders[bi];
+            // M932-01 (P1): Only independently confirmed bystanders may drive Step 2 exclusion/cuts!
+            if (rb.evidence === "tentative") continue;
             const predRbMin = Math.max(0, Math.min(rb.minX, rb.minX + rb.vx)) - 0.04;
             const predRbMax = Math.min(1, Math.max(rb.maxX, rb.maxX + rb.vx)) + 0.04;
             if (rb.occluded || (predRbMax >= workMinNorm && predRbMin <= workMaxNorm)) {
@@ -842,7 +858,7 @@ function partitionForegroundInstances(params: {
 
           const hasActiveBystander = activeBystanderIndices.length > 0;
           const hasUnmatchedRecentBystander = recentBystanders.some(
-            (_, bi) => !separateBystanderIndices.has(bi)
+            (rb, bi) => !separateBystanderIndices.has(bi) && rb.evidence !== "tentative"
           );
           // M930-01 & M910-02/M915-01:
           // - When a bystander is actively overlapping (`hasActiveBystander`), check width, area, or protrusion.
@@ -902,6 +918,7 @@ function partitionForegroundInstances(params: {
               for (let bi = 0; bi < recentBystanders.length; bi += 1) {
                 if (separateBystanderIndices.has(bi)) continue;
                 const rb = recentBystanders[bi];
+                if (rb.evidence === "tentative") continue;
                 if (rightSide ? rb.cx > trackedPrimary.cx : rb.cx < trackedPrimary.cx) {
                   nonSeparateSameSideIndices.push(bi);
                 }
@@ -936,8 +953,25 @@ function partitionForegroundInstances(params: {
               const cutsDetectedFace = faces.some(
                 (f) => seamNormX > f.bbox.x + 0.005 && seamNormX < f.bbox.x + f.bbox.width - 0.005
               );
+              // M932-01 (P1) Appendage Veto: Measure vertical span strictly OUTSIDE primary's
+              // horizontal envelope (`envMaxPx` / `envMinPx`). An extended arm/hand/elbow has
+              // vertical span < 55% of primary's height and MUST NOT trigger an unbacked person cut!
+              let outerMinY = height;
+              let outerMaxY = -1;
+              for (const idx of workPixels) {
+                const ox = idx % width;
+                const oy = (idx - ox) / width;
+                if ((rightSide && ox > envMaxPx) || (!rightSide && ox < envMinPx)) {
+                  if (oy < outerMinY) outerMinY = oy;
+                  if (oy > outerMaxY) outerMaxY = oy;
+                }
+              }
+              const outerSpanNorm = outerMaxY >= outerMinY ? (outerMaxY - outerMinY + 1) / height : 0;
+              const isFullHeightPersonProtrusion = outerSpanNorm >= trackedPrimary.height * 0.55;
+
               const allowUnbackedSideCut =
                 !cutsDetectedFace &&
+                isFullHeightPersonProtrusion &&
                 (workCompNormW > trackedPrimary.width * 1.18 ||
                   workAreaRatio > trackedPrimary.areaRatio * 1.18) &&
                 (hasClearStep || protrudeWidthPx >= Math.max(8, Math.round(width * 0.085))) &&
@@ -946,6 +980,9 @@ function partitionForegroundInstances(params: {
               if (sideBystander || allowUnbackedSideCut) {
                 const pId = ++nextLabelId;
                 const fId = ++nextLabelId;
+                if (!sideBystander) {
+                  unbackedCutLabels.add(fId);
+                }
                 let combinedFullNormW = 0;
                 let anyOccluded = false;
                 let anyApproaching = false;
@@ -1338,7 +1375,19 @@ function partitionForegroundInstances(params: {
             }
           }
         }
-        const nearColorOtherZones: Array<{ cxPx: number; halfWPx: number; topYPx: number }> = [];
+        const primaryFaceRegion =
+          primarySeed && primarySeed.faceIdx !== null && faces[primarySeed.faceIdx]
+            ? faces[primarySeed.faceIdx]
+            : null;
+        const nearColorOtherZones: Array<{
+          cxPx: number;
+          halfWPx: number;
+          topYPx: number;
+          bodyStartYPx: number;
+          r: number;
+          g: number;
+          b: number;
+        }> = [];
         if (primarySeed) {
           for (const s of seeds) {
             if (s.seedId === primarySeed.seedId) continue;
@@ -1351,21 +1400,35 @@ function partitionForegroundInstances(params: {
               let bestRb: RecentBystanderMemory | null = null;
               let bestRbD = 0.45;
               for (const rb of recentBystanders) {
+                if (rb.evidence === "tentative") continue;
                 const d = Math.abs(rb.cx - sNormX);
                 if (d < bestRbD) {
                   bestRbD = d;
                   bestRb = rb;
                 }
               }
-              const halfWPx = Math.max(
-                s.radiusX * 0.72,
-                bestRb ? bestRb.fullWidth * 0.5 * width : 0.09 * width
-              );
-              const topYPx =
-                s.faceIdx !== null && faces[s.faceIdx]
-                  ? Math.max(comp.minY, Math.round(faces[s.faceIdx].bbox.y * height))
-                  : comp.minY;
-              nearColorOtherZones.push({ cxPx: s.x, halfWPx: halfWPx + 1.5, topYPx });
+              // v0.9.33 (Section 5): Use true known half-width & preserve B's fullWidth via occludedFragmentLabels
+              // so B's overlap band never shrinks AND never pushes past B's edge into A's visible head!
+              const halfWPx = bestRb
+                ? bestRb.fullWidth * 0.5 * width
+                : Math.min(s.radiusX * 0.62, 0.095 * width);
+              const otherFace = s.faceIdx !== null && faces[s.faceIdx] ? faces[s.faceIdx] : null;
+              const topYPx = otherFace
+                ? Math.max(comp.minY, Math.round(otherFace.bbox.y * height))
+                : comp.minY;
+              const bodyStartYPx = otherFace
+                ? Math.round((otherFace.bbox.y + otherFace.bbox.height * 0.85) * height)
+                : topYPx;
+              occludedFragmentLabels.add(s.seedId);
+              nearColorOtherZones.push({
+                cxPx: s.x,
+                halfWPx: halfWPx + 1.0,
+                topYPx,
+                bodyStartYPx,
+                r: s.colorR,
+                g: s.colorG,
+                b: s.colorB,
+              });
             }
           }
         }
@@ -1403,13 +1466,38 @@ function partitionForegroundInstances(params: {
           const ambiguityMargin = secondCost - bestCost;
           if (secondCost < Number.POSITIVE_INFINITY && ambiguityMargin < 0.055 && bestCost > 0.22) {
             labelMap[idx] = -1;
-          } else if (
-            primarySeed &&
-            bestSeedId === primarySeed.seedId &&
-            nearColorOtherZones.some((z) => Math.abs(px - z.cxPx) <= z.halfWPx && py >= z.topYPx)
-          ) {
-            labelMap[idx] = -1;
-            occludedPrimaryLabels.add(primarySeed.seedId);
+          } else if (primarySeed && bestSeedId === primarySeed.seedId && nearColorOtherZones.length > 0) {
+            const nx0 = (px + 0.5) / width;
+            const ny0 = (py + 0.5) / height;
+            const insidePrimaryFaceBox = Boolean(
+              primaryFaceRegion &&
+                nx0 >= primaryFaceRegion.bbox.x &&
+                nx0 <= primaryFaceRegion.bbox.x + primaryFaceRegion.bbox.width &&
+                ny0 >= primaryFaceRegion.bbox.y &&
+                ny0 <= primaryFaceRegion.bbox.y + primaryFaceRegion.bbox.height
+            );
+            let inOtherZone = false;
+            for (const z of nearColorOtherZones) {
+              if (Math.abs(px - z.cxPx) <= z.halfWPx && py >= z.topYPx) {
+                if (py < z.bodyStartYPx && insidePrimaryFaceBox) {
+                  // Above bystander's shoulder & inside primary's head bbox: keep primary's visible skin head!
+                  const zDr = (r - z.r) / 255;
+                  const zDg = (g - z.g) / 255;
+                  const zDb = (b - z.b) / 255;
+                  if (Math.sqrt(zDr * zDr + zDg * zDg + zDb * zDb) >= 0.16) {
+                    continue;
+                  }
+                }
+                inOtherZone = true;
+                break;
+              }
+            }
+            if (inOtherZone) {
+              labelMap[idx] = -1;
+              occludedPrimaryLabels.add(primarySeed.seedId);
+            } else {
+              labelMap[idx] = bestSeedId;
+            }
           } else {
             labelMap[idx] = bestSeedId;
           }
@@ -1434,6 +1522,9 @@ function partitionForegroundInstances(params: {
   for (let i = 0; i < totalPx; i += 1) {
     const lid = labelMap[i];
     if (lid <= 0) continue;
+    if (!labelCompIds.has(lid) && compMap[i] > 0) {
+      labelCompIds.set(lid, compMap[i]);
+    }
     const x = i % width;
     const y = (i - x) / width;
     let acc = accMap.get(lid);
@@ -1510,7 +1601,15 @@ function partitionForegroundInstances(params: {
     });
   }
 
-  return { labelMap, instances, occludedFragmentLabels, occludedPrimaryLabels, deepOccludedBystanders };
+  return {
+    labelMap,
+    instances,
+    occludedFragmentLabels,
+    occludedPrimaryLabels,
+    deepOccludedBystanders,
+    unbackedCutLabels,
+    labelCompIds,
+  };
 }
 
 export class PrimarySubjectTracker {
@@ -1780,10 +1879,13 @@ export class PrimarySubjectTracker {
     let deepOcclusionExpired = false;
     this.recentBystanders = this.recentBystanders.filter((b) => {
       if (b.deepOccludedSinceMs !== null && nowMs - b.deepOccludedSinceMs > DEEP_OCCLUSION_MAX_MS) {
-        deepOcclusionExpired = true;
+        if (b.evidence !== "tentative") {
+          deepOcclusionExpired = true;
+        }
         return false;
       }
-      return nowMs - b.lastSeenAtMs <= RECENT_BYSTANDER_TTL_MS;
+      const ttlMs = b.evidence === "tentative" ? TENTATIVE_BYSTANDER_TTL_MS : RECENT_BYSTANDER_TTL_MS;
+      return nowMs - b.lastSeenAtMs <= ttlMs;
     });
     if (deepOcclusionExpired && this.tracked) {
       this.tracked = null;
@@ -1811,12 +1913,15 @@ export class PrimarySubjectTracker {
     const partitionTrackedPrimary =
       this.lastActiveTrackingMode === "face_only" ? recenteredFaceReturnPrimary : this.tracked;
 
+    const hadTrackedBeforeFrame = this.tracked !== null;
     const {
       labelMap,
       instances,
       occludedFragmentLabels,
       occludedPrimaryLabels,
       deepOccludedBystanders,
+      unbackedCutLabels,
+      labelCompIds,
     } = partitionForegroundInstances({
       mask: semanticMask,
       rgba,
@@ -2111,7 +2216,7 @@ export class PrimarySubjectTracker {
           }
           const dist = Math.hypot(inst.cx - predX, inst.cy - predY);
           const belongsToKnownBystander = this.recentBystanders.some((rb) => {
-            if (rb.occluded) return false;
+            if (rb.occluded || rb.evidence === "tentative") return false;
             const dToB = Math.hypot(inst.cx - rb.cx, inst.cy - rb.cy);
             return dToB < 0.08 && dist > dToB + 0.08;
           });
@@ -2222,6 +2327,14 @@ export class PrimarySubjectTracker {
       const updatedBystanders: RecentBystanderMemory[] = [];
       const usedPrev = new Set<number>();
       const primaryRefCx = this.tracked ? this.tracked.cx : chosen!.cx;
+      const chosenMinX = chosen!.bbox.x;
+      const chosenMaxX = chosen!.bbox.x + chosen!.bbox.width;
+      const chosenCompId = labelCompIds.get(chosen!.labelId) ?? 0;
+      const chosenFaceSet = new Set(chosen!.matchedFaceIndices);
+      const primaryFaceBox =
+        chosen!.matchedFaceIndices.length > 0 && faces[chosen!.matchedFaceIndices[0]]
+          ? faces[chosen!.matchedFaceIndices[0]].bbox
+          : null;
       const orderedNonPrimary = [...nonPrimary].sort(
         (a, b) => Number(occludedFragmentLabels.has(a.labelId)) - Number(occludedFragmentLabels.has(b.labelId))
       );
@@ -2284,18 +2397,57 @@ export class PrimarySubjectTracker {
             fullObservedAtMs: prev.fullObservedAtMs,
             colorHist: new Float32Array(prev.colorHist),
             lastSeenAtMs: nowMs,
+            evidence: prev.evidence ?? "confirmed",
           });
         } else {
+          const instMinX = inst.bbox.x;
+          const instMaxX = inst.bbox.x + inst.bbox.width;
+          const colorSimToPrimary = this.tracked
+            ? computeHistogramSimilarity(this.tracked.colorHist, inst.colorHist)
+            : 0;
+          const instCompId = labelCompIds.get(inst.labelId) ?? 0;
+          const sameCompAsChosen = chosenCompId > 0 && instCompId === chosenCompId;
+          const horizGap = Math.max(0, Math.max(instMinX - chosenMaxX, chosenMinX - instMaxX));
+          const hasDistinctFace = inst.matchedFaceIndices.some((fi) => !chosenFaceSet.has(fi));
+          const straddlesPrimaryFace = Boolean(
+            primaryFaceBox &&
+              instMinX <= primaryFaceBox.x + primaryFaceBox.width &&
+              instMaxX >= primaryFaceBox.x
+          );
+          const isUnbackedCut = unbackedCutLabels.has(inst.labelId);
+
+          // M932-01 (P1): Only mark as `confirmed` when backed by independent bystander evidence
+          // (prior confirmation, distinct face, foreign color, first-frame split, or genuine >=2.5% spatial gap not straddling primary's face).
+          let isConfirmed = false;
+          if (prev && prev.evidence !== "tentative") {
+            isConfirmed = true;
+          } else if (hasDistinctFace) {
+            isConfirmed = true;
+          } else if (colorSimToPrimary < 0.72) {
+            isConfirmed = true;
+          } else if (!hadTrackedBeforeFrame) {
+            isConfirmed = true;
+          } else if (!sameCompAsChosen && horizGap >= 0.025 && !straddlesPrimaryFace) {
+            isConfirmed = true;
+          }
+          if (isUnbackedCut && !hasDistinctFace && colorSimToPrimary >= 0.72) {
+            isConfirmed = false;
+          }
+
           if (
-            !prev &&
+            !isConfirmed &&
             this.tracked &&
             inst.bbox.width < 0.095 &&
-            computeHistogramSimilarity(this.tracked.colorHist, inst.colorHist) >= 0.8 &&
-            inst.bbox.x <= this.tracked.maxX + 0.02 &&
-            inst.bbox.x + inst.bbox.width >= this.tracked.minX - 0.02
+            colorSimToPrimary >= 0.8 &&
+            instMinX <= this.tracked.maxX + 0.02 &&
+            instMaxX >= this.tracked.minX - 0.02
           ) {
             continue;
           }
+
+          const evidence: "confirmed" | "tentative" = isConfirmed ? "confirmed" : "tentative";
+          // Tentative memories NEVER self-renew indefinitely from same-component re-cuts!
+          const seenAtMs = evidence === "tentative" && prev && sameCompAsChosen ? prev.lastSeenAtMs : nowMs;
           const nextVx = prev
             ? Math.max(-0.12, Math.min(0.12, prev.vx * 0.4 + (inst.cx - prev.cx) * 0.6))
             : 0;
@@ -2307,8 +2459,8 @@ export class PrimarySubjectTracker {
             cx: inst.cx,
             cy: inst.cy,
             vx: nextVx,
-            minX: inst.bbox.x,
-            maxX: inst.bbox.x + inst.bbox.width,
+            minX: instMinX,
+            maxX: instMaxX,
             minY: inst.bbox.y,
             maxY: inst.bbox.y + inst.bbox.height,
             fullWidth: stableFullW,
@@ -2320,7 +2472,8 @@ export class PrimarySubjectTracker {
             deepOccludedSinceMs: null,
             fullObservedAtMs: nowMs,
             colorHist: new Float32Array(inst.colorHist),
-            lastSeenAtMs: nowMs,
+            lastSeenAtMs: seenAtMs,
+            evidence,
           });
         }
       }
@@ -2337,6 +2490,15 @@ export class PrimarySubjectTracker {
         }
       }
       this.recentBystanders = updatedBystanders;
+    } else if (this.recentBystanders.length > 0) {
+      // M932-01 (P1 — old-bystander-slot): When ONLY unoccluded primary A is present (`nonPrimary=[]` &
+      // `deepOccludedBystanders=[]`), any previously separate (`!occluded`) bystander completely outside A
+      // has exited the scene — prune immediately so walking into their old spot NEVER slices A's face!
+      const cMin = chosen!.bbox.x;
+      const cMax = chosen!.bbox.x + chosen!.bbox.width;
+      this.recentBystanders = this.recentBystanders.filter(
+        (rb) => rb.occluded || (rb.maxX >= cMin - 0.02 && rb.minX <= cMax + 0.02)
+      );
     }
 
     const primaryMask = new Uint8ClampedArray(totalPx);
@@ -2751,12 +2913,14 @@ export class PrimarySubjectTracker {
       tr.vy = Math.max(-0.08, Math.min(0.08, tr.vy * 0.6 + rawVy * 0.4));
       tr.cx = inst.cx;
       tr.cy = inst.cy;
-      tr.minX = tr.minX * 0.65 + inst.bbox.x * 0.35;
-      tr.maxX = tr.maxX * 0.65 + (inst.bbox.x + inst.bbox.width) * 0.35;
-      tr.minY = tr.minY * 0.65 + inst.bbox.y * 0.35;
-      tr.maxY = tr.maxY * 0.65 + (inst.bbox.y + inst.bbox.height) * 0.35;
       tr.width = tr.width * 0.7 + inst.bbox.width * 0.3;
       tr.height = tr.height * 0.7 + inst.bbox.height * 0.3;
+      // M932-01 (P1): Anchor horizontal envelope to current `cx` & smoothed `width` so moving back
+      // and forth at low FPS never leaves `minX`/`maxX` lagging far behind the user's true body!
+      tr.minX = Math.max(0, tr.cx - tr.width * 0.5);
+      tr.maxX = Math.min(1, tr.cx + tr.width * 0.5);
+      tr.minY = tr.minY * 0.65 + inst.bbox.y * 0.35;
+      tr.maxY = tr.maxY * 0.65 + (inst.bbox.y + inst.bbox.height) * 0.35;
       tr.areaRatio = tr.areaRatio * 0.75 + inst.areaRatio * 0.25;
       blendHistogram(tr.colorHist, inst.colorHist, 0.14);
       const [dr, dg, db] = dominantRgbFromHistogram(tr.colorHist);
