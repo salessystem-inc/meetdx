@@ -6865,4 +6865,104 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       dateSpy.mockRestore();
     }
   });
+  it("v0.10.5 [In-place virtual_background -> blur switch during processingInFlight]: superseding an active in-flight frame in samePipelineTopology immediately re-kicks the new request and resolves waitForRequestConfirmation cleanly", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const w = 160;
+    const h = 90;
+
+    class SimpleMS {
+      public readonly id = "v0105-inplace-stream";
+      private tracks: any[];
+      constructor(tracks: any[] = []) { this.tracks = [...tracks]; }
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      addTrack(t: any) { this.tracks.push(t); }
+      removeTrack(t: any) { this.tracks = this.tracks.filter((x) => x !== t); }
+    }
+    class FakeImageData {
+      public readonly data: Uint8ClampedArray;
+      public readonly width: number;
+      public readonly height: number;
+      constructor(d: Uint8ClampedArray, width: number, height: number) {
+        this.data = d; this.width = width; this.height = height;
+      }
+    }
+    const fakeTrack = { id: "v0105-track-1", kind: "video", readyState: "live", enabled: true, getSettings: () => ({ width: w, height: h }), stop: () => {} };
+    const fakeOutTrack = { id: "v0105-out-1", kind: "video", readyState: "live", enabled: true, requestFrame: () => {}, stop: () => {} };
+    const rawRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    const makeCtx = () => ({
+      drawImage: () => {},
+      getImageData: () => new FakeImageData(new Uint8ClampedArray(rawRgba), w, h),
+      putImageData: () => {},
+      save: () => {}, restore: () => {}, fillRect: () => {}, beginPath: () => {}, arc: () => {}, fill: () => {}, fillText: () => {},
+      fillStyle: "", font: "", textAlign: "", textBaseline: "",
+    });
+    const fakeDoc = {
+      createElement: (tag: string) => {
+        if (tag === "video") {
+          return { muted: true, playsInline: true, autoplay: true, readyState: 4, videoWidth: w, videoHeight: h, srcObject: null, play: () => Promise.resolve(), pause: () => {}, remove: () => {} };
+        }
+        return { width: w, height: h, getContext: (k: string) => (k === "2d" ? makeCtx() : null), captureStream: () => new SimpleMS([fakeOutTrack]) };
+      },
+    };
+
+    Object.defineProperty(globalThis, "document", { value: fakeDoc, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "MediaStream", { value: SimpleMS, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "ImageData", { value: FakeImageData, configurable: true, writable: true });
+
+    try {
+      let releaseFrame2: (() => void) | null = null;
+      let segCalls = 0;
+      const segBackend = {
+        name: "v0105-async-seg",
+        init: async () => {},
+        segment: async (_rgba: Uint8ClampedArray, mw: number, mh: number) => {
+          segCalls += 1;
+          if (segCalls === 2) {
+            await new Promise<void>((res) => { releaseFrame2 = res; });
+          }
+          return new Uint8ClampedArray(mw * mh);
+        },
+        resetHistory: () => {},
+        dispose: () => {},
+      };
+
+      const eng = new VideoEffectsEngine({ isPreview: false, segmenterBackend: segBackend });
+      const rawStream = new SimpleMS([fakeTrack]) as unknown as MediaStream;
+      const blurLight = normalizeVideoEffectsSettings({ ...createDefaultVideoEffectsSettings(), effect: "blur", blurPreset: "light", blurIntensity: 35 });
+      const blurStrong = normalizeVideoEffectsSettings({ ...createDefaultVideoEffectsSettings(), effect: "blur", blurPreset: "strong", blurIntensity: 85 });
+
+      await eng.configure(rawStream, blurLight, [], { requestId: 10, awaitRenderedFrame: true });
+      // Wait for scheduled frame #2 to enter `processingInFlight`
+      const startWait = Date.now();
+      while (!releaseFrame2 && Date.now() - startWait < 1_000) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(releaseFrame2).not.toBeNull();
+
+      // Switch to Strong Blur while frame #2 is actively in-flight (samePipelineTopology path!)
+      await eng.configure(rawStream, blurStrong, [], { requestId: 11, awaitRenderedFrame: true });
+      // Release old in-flight frame #2 -> `finally` MUST immediately schedule & render requestId=11!
+      releaseFrame2!();
+
+      const confirmed = await eng.waitForRequestConfirmation({
+        requestId: 11,
+        settingsKey: computeVisualSettingsRevisionKey(blurStrong),
+        requireTracking: false,
+        timeoutMs: 1_500,
+      });
+      expect(confirmed).not.toBeNull();
+      expect(confirmed!.requestId).toBe(11);
+      expect(confirmed!.settingsKey).toBe(computeVisualSettingsRevisionKey(blurStrong));
+      expect(confirmed!.frameId).toBeGreaterThan(0);
+      eng.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc); else delete (globalThis as any).document;
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc); else delete (globalThis as any).MediaStream;
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc); else delete (globalThis as any).ImageData;
+    }
+  });
 });

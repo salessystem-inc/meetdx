@@ -57,7 +57,7 @@ import { VirtualBackgroundCache, type DecodedBackgroundRgba } from "./VirtualBac
 
 const DEFAULT_OUTPUT_WIDTH = 640;
 const DEFAULT_OUTPUT_HEIGHT = 360;
-const FRAME_TIMEOUT_MS = 4000;
+const FRAME_TIMEOUT_MS = 10_000;
 const MOTION_REINFER_THRESHOLD = 0.012;
 const MAX_STALE_MASK_SOURCE_AGE_MS = 80;
 const MAX_STALE_FACE_SOURCE_AGE_MS = 600;
@@ -1281,6 +1281,10 @@ export class VideoEffectsEngine {
           this.sourceVideoEl.videoWidth > 0 &&
           this.sourceVideoEl.videoHeight > 0
         ) {
+          if (this.loopTimer) {
+            clearTimeout(this.loopTimer);
+            this.loopTimer = null;
+          }
           await this.tickFrame(this.runEpoch);
         } else if (!this.processingInFlight) {
           this.scheduleNextFrame(this.runEpoch, 0);
@@ -2716,11 +2720,17 @@ export class VideoEffectsEngine {
       return;
     } finally {
       this.processingInFlight = false;
+      const supersededWhileInFlight =
+        this.runEpoch !== epoch ||
+        this.currentRequestId !== capturedRequestId ||
+        this.currentSettingsKey !== capturedSettingsKey ||
+        this.currentHandoffNonce !== capturedHandoffNonce;
       if (
-        this.runEpoch !== epoch &&
+        supersededWhileInFlight &&
         !this.disposed &&
         !this.loopSuspended &&
-        this.phase === "active"
+        this.phase === "active" &&
+        this.loopTimer === null
       ) {
         this.scheduleNextFrame(this.runEpoch, 0);
       }

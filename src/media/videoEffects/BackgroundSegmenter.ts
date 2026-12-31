@@ -1,4 +1,5 @@
 import { isLocalOnlyAssetUrl } from "./builtinBackgrounds";
+import { isSoftwareWebGLRenderer } from "./WebGL2VideoCompositor";
 import {
   computeRgbaFrameSignature,
   sharedSegmentationCache,
@@ -19,6 +20,43 @@ export const DEFAULT_CPU_CREATE_TIMEOUT_MS = 15_000;
  * subsequent engine instances (such as production Apply after preview) skip directly to CPU instead of burning another 8s!
  */
 let runtimeSegmenterGpuDelegateUnavailable = false;
+let runtimeWebGlProbeChecked = false;
+const runtimeVisionFilesetCache = new Map<string, Promise<unknown>>();
+
+function probeRuntimeSoftwareWebGlForSegmenter(): boolean {
+  if (runtimeWebGlProbeChecked) return runtimeSegmenterGpuDelegateUnavailable;
+  runtimeWebGlProbeChecked = true;
+  if (typeof document === "undefined") return false;
+  try {
+    const c = document.createElement("canvas");
+    const gl = (c.getContext("webgl2") ?? c.getContext("webgl")) as WebGLRenderingContext | null;
+    if (!gl) {
+      runtimeSegmenterGpuDelegateUnavailable = true;
+      return true;
+    }
+    let rendererName = "";
+    try {
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info") as {
+        UNMASKED_RENDERER_WEBGL?: number;
+      } | null;
+      if (dbg && typeof dbg.UNMASKED_RENDERER_WEBGL === "number") {
+        rendererName = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) ?? "");
+      }
+      if (!rendererName) {
+        rendererName = String(gl.getParameter(gl.RENDERER) ?? "");
+      }
+    } catch {
+      rendererName = "";
+    }
+    if (isSoftwareWebGLRenderer(rendererName)) {
+      runtimeSegmenterGpuDelegateUnavailable = true;
+      return true;
+    }
+  } catch {
+    // Ignore probe errors and fall back to normal delegate negotiation
+  }
+  return runtimeSegmenterGpuDelegateUnavailable;
+}
 
 export interface SegmentationBackend {
   readonly name: string;
@@ -418,8 +456,24 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     );
     if (isStale()) throw makeAbortError("post-module-load");
 
+    const getFilesetPromise = (): Promise<unknown> => {
+      if (this.hasCustomVisionLoader) {
+        return visionMod.FilesetResolver.forVisionTasks(resolvedWasm);
+      }
+      const cached = runtimeVisionFilesetCache.get(resolvedWasm);
+      if (cached) return cached;
+      const fresh = visionMod.FilesetResolver.forVisionTasks(resolvedWasm).catch((err) => {
+        if (runtimeVisionFilesetCache.get(resolvedWasm) === fresh) {
+          runtimeVisionFilesetCache.delete(resolvedWasm);
+        }
+        throw err;
+      });
+      runtimeVisionFilesetCache.set(resolvedWasm, fresh);
+      return fresh;
+    };
+
     const fileset = await runWithTimeoutAndAbort(
-      visionMod.FilesetResolver.forVisionTasks(resolvedWasm),
+      getFilesetPromise(),
       this.wasmTimeoutMs,
       "mediapipe-wasm-init",
       signal
@@ -427,7 +481,9 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     if (isStale()) throw makeAbortError("post-wasm-init");
 
     let created: MediaPipeImageSegmenterLike | null = null;
-    const skipGpuDelegate = !this.hasCustomVisionLoader && runtimeSegmenterGpuDelegateUnavailable;
+    const skipGpuDelegate =
+      !this.hasCustomVisionLoader &&
+      (runtimeSegmenterGpuDelegateUnavailable || probeRuntimeSoftwareWebGlForSegmenter());
     let chosenDelegate: "GPU" | "CPU" = skipGpuDelegate ? "CPU" : "GPU";
 
     if (!skipGpuDelegate) {

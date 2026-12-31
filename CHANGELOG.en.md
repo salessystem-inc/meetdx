@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.5 (2027-01-01)
+- **Eliminate cold-start MediaPipe SwiftShader GPU-delegate stalls, repeated WASM init, Apply cleanup races & in-flight fast-path starvation (E2E #9 L1454 `flaky=1`) (`BackgroundSegmenter.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**: Added software-WebGL probe + `FilesetResolver.forVisionTasks` caching for real browser sessions in `BackgroundSegmenter.ts`, guarded `App.tsx` effects `useEffect` cleanup with `!applyTransactionInFlightRef.current`, raised `FRAME_TIMEOUT_MS` to `10_000ms`, and ensured `tickFrame`'s `finally` immediately re-schedules superseded `(requestId, settingsKey, handoffNonce)` frames in `samePipelineTopology` (441 Vitest test cases across 22 files, +1 case; 593 rep non-Win / 594 rep Win / 702 all-3-OS total).
+
 ## v0.10.4 (2027-01-01)
 - **Eliminate auto-origin transient-blob empty-scene settings Apply race (E2E #9 L1454 `flaky=1`) (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**: Extended `allowEmptySceneLostLockSettingsApply` to non-explicit (`!explicitlySelectedByUser && !rawPoint && mode !== "reselect"`) empty-scene (`prodObservedSubjects === 0 && prodSubjectStatus === "lost" && hasMatchedRenderedFrame`) settings switches and normalized the committed coordinator snapshot to `preserveLostLock: true, anchorGeometry: null`, preserving M925-04 stranger rejection, M930-02 stale explicit-click protection, and frame-confirmation guards (440 Vitest test cases across 22 files, +1 case; 592 rep non-Win / 593 rep Win / 701 all-3-OS total).
 

@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.5 (2027-01-01)
+- **冷間起動時の MediaPipe SwiftShader 遅延・WASM 再初期化・Apply 競合（E2E #9 L1454 `flaky=1`）を根絶 (`BackgroundSegmenter.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**:
+  - `BackgroundSegmenter.ts` に実ブラウザ向け `probeRuntimeSoftwareWebGlForSegmenter()`（`isSoftwareWebGLRenderer` 利用）と `FilesetResolver.forVisionTasks` URL キャッシュを追加し、ヘッドレス CI / ソフトウェア WebGL 環境での 8 秒 GPU 試行・低速 SwiftShader 推論・通話中モーダル起動時の WASM 再初期化を解消（実ハードウェア GPU では引き続き GPU delegate を使用）。
+  - `App.tsx` のエフェクト `useEffect` クリーンアップへ `if (!applyTransactionInFlightRef.current)` ガードを追加し、Apply 実行中に無関係な状態更新が `effectsApplySeqRef` を進めて `superseded_during_configure` で中断する競合を解消。
+  - `VideoEffectsEngine.ts` の `FRAME_TIMEOUT_MS` を `4_000 -> 10_000ms` へ拡張し、`samePipelineTopology` での古い `loopTimer` クリアおよび `tickFrame` `finally` の `(requestId / settingsKey / handoffNonce)` 変化時即時再スケジュールを追加（Vitest 441 件 / +1 テスト）。
+
 ## v0.10.4 (2027-01-01)
 - **自動取得（非明示選択）の一時的ブロブが無人シーンで消失した際の設定適用拒否レース（E2E #9 L1454 `flaky=1`）を解消 (`src/App.tsx`, `src/media/videoEffects/v080MediaQuality.test.ts`)**:
   - `allowEmptySceneLostLockSettingsApply` を「明示選択なし（`!explicitlySelectedByUser && !rawPoint && mode !== "reselect"`）・本番フレーム確認済み・人物ゼロ（`prodObservedSubjects === 0`）・`prodSubjectStatus === "lost"`」の設定変更 Apply にも適用し、コミット時に `preserveLostLock: true`・`anchorGeometry: null` へ正規化。

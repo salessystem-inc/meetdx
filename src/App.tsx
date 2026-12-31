@@ -2032,7 +2032,9 @@ export const App: React.FC = () => {
       });
 
     return () => {
-      effectsApplySeqRef.current += 1;
+      if (!applyTransactionInFlightRef.current) {
+        effectsApplySeqRef.current += 1;
+      }
     };
   }, [
     inCall,
@@ -5071,7 +5073,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.10.4"}
+          appVersion={runtime?.version ?? "0.10.5"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6366,7 +6368,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.10.4"}
+        appVersion={runtime?.version ?? "0.10.5"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}
