@@ -14,6 +14,7 @@ import {
   type PrimarySubjectSelectionIntent,
   type PrimarySubjectTrackerSnapshot,
 } from "./PrimarySubjectTracker";
+import { applyAppearanceEnhancementRgba } from "./AppearanceEnhancer";
 import { LowLightEnhancer } from "./LowLightEnhancer";
 import { blurRadiusForIntensity } from "./BackgroundBlur";
 import { sharedSegmentationCache } from "./SharedSegmentationCache";
@@ -448,12 +449,16 @@ export class VideoEffectsEngine {
   private webglCompositor: WebGL2VideoCompositor | null = null;
   private activeCompositorBackend: "webgl2" | "canvas2d" = "canvas2d";
   private lastGpuFallbackReason: string | null = null;
+  private lastGpuSkipReason: string | null = null;
   private lastSharedInferenceHit = false;
   private sharedInferenceHits = 0;
+  private lastSharedCacheReason: string | null = null;
   private lastMaskOverlapRatio: number | null = null;
-  private lastConfirmedBystanderCount = 0;
-  private lastTentativeBystanderCount = 0;
   private lastGpuRenderedFrame = false;
+  private lastTargetAcceptedRunEpoch: number | null = null;
+  private lastTargetAcceptedResetGen: number | null = null;
+  private lastConfigurePath: "fast_noop" | "fast_topology" | "full_configure" | null = null;
+  private lastForegroundRgbScale = 1.0;
   private cachedAiMask: Uint8ClampedArray | null = null;
   private cachedAiMaskW = 0;
   private cachedAiMaskH = 0;
@@ -1106,6 +1111,8 @@ export class VideoEffectsEngine {
         this.lastPrimarySubjectAnchor = null;
         this.lastPrimarySubjectColorHist = null;
         this.lastTargetAcceptedFrameId = null;
+        this.lastTargetAcceptedRunEpoch = null;
+        this.lastTargetAcceptedResetGen = null;
         this.lastCompletedFrameMeta = null;
       }
     }
@@ -1195,6 +1202,7 @@ export class VideoEffectsEngine {
         areVideoEffectsSettingsEqual(this.settings, normalizedNext) &&
         (!needsFaceTracker(normalizedNext) || Boolean(this.faceTracker?.isInitialized))
       ) {
+        this.lastConfigurePath = "fast_noop";
         if (this.currentRequestId !== nextRequestId) {
           this.lastCompletedFrameMeta = null;
         }
@@ -1229,6 +1237,7 @@ export class VideoEffectsEngine {
         (!needsPersonSegmenter(normalizedNext) || this.segmenter !== null);
 
       if (samePipelineTopology) {
+        this.lastConfigurePath = "fast_topology";
         const effectChanged = this.settings.effect !== normalizedNext.effect;
         const subjectModeChanged =
           this.settings.recognizeOtherPeople !== normalizedNext.recognizeOtherPeople;
@@ -1259,7 +1268,10 @@ export class VideoEffectsEngine {
             this.lastPrimarySubjectAnchor = null;
             this.lastPrimarySubjectColorHist = null;
           } else if (subjectModeChanged) {
-            this.primarySubjectTracker.reset();
+            this.lastTargetAcceptedFrameId = null;
+            this.lastTargetAcceptedRunEpoch = null;
+            this.lastTargetAcceptedResetGen = null;
+            this.primarySubjectTracker.reset(undefined, "subject_mode_toggled_off");
             if (this.subjectSelectionIntent) {
               this.primarySubjectTracker.applySelectionIntent(this.subjectSelectionIntent);
             }
@@ -1299,6 +1311,7 @@ export class VideoEffectsEngine {
 
     this.pausedForCameraOff = false;
     this.clearPauseKeepalive();
+    this.lastConfigurePath = "full_configure";
     const myEpoch = ++this.runEpoch;
     this.currentRequestId = nextRequestId;
     this.currentSettingsKey = nextSettingsKey;
@@ -1332,10 +1345,12 @@ export class VideoEffectsEngine {
       this.cachedFacesSourceCaptureMs = 0;
       this.faceCpuFallbackAttempted = false;
       this.facePreferCpu = false;
-      this.primarySubjectTracker.reset();
+      this.primarySubjectTracker.reset(undefined, "camera_track_changed");
       this.lastPrimarySubjectAnchor = null;
       this.lastPrimarySubjectColorHist = null;
       this.lastTargetAcceptedFrameId = null;
+      this.lastTargetAcceptedRunEpoch = null;
+      this.lastTargetAcceptedResetGen = null;
       this.lowLightEnhancer.reset();
       this.autoFramer.reset();
       this.activeCrop = { ...FULL_FRAME_CROP };
@@ -1344,10 +1359,12 @@ export class VideoEffectsEngine {
     // v0.9.30: Switching detectionMode (chroma_key <-> ai) in preview resets stale chroma/AI
     // tracker blobs before re-applying any committed/explicit selectionIntent below.
     if (this.isPreview && prevDetectionMode !== normalizedNext.detectionMode) {
-      this.primarySubjectTracker.reset();
+      this.primarySubjectTracker.reset(undefined, "preview_detection_mode_changed");
       this.lastPrimarySubjectAnchor = null;
       this.lastPrimarySubjectColorHist = null;
       this.lastTargetAcceptedFrameId = null;
+      this.lastTargetAcceptedRunEpoch = null;
+      this.lastTargetAcceptedResetGen = null;
     }
 
     // M092-01-B (v0.9.3): Apply incoming selectionIntent strictly AFTER track-change reset
@@ -1703,19 +1720,22 @@ export class VideoEffectsEngine {
               }
             : null;
         let hitShared = false;
+        let cacheReason: string | null = null;
         const mask = await this.withTimeout(
           this.segmenter.segmentFrame(small, profile.maskWidth, profile.maskHeight, {
             temporalAlpha: profile.temporalAlpha,
             frameDeltaMs: maskSourceDeltaMs,
             sharedCacheContext,
-            onSharedCacheHit: (hit) => {
+            onSharedCacheHit: (hit, reason) => {
               hitShared = hit;
+              cacheReason = reason ?? null;
             },
           }),
           FRAME_TIMEOUT_MS
         );
         if (!this.disposed && this.runEpoch === activeEpoch) {
           this.lastSharedInferenceHit = hitShared;
+          this.lastSharedCacheReason = cacheReason;
           if (hitShared) {
             this.sharedInferenceHits += 1;
           }
@@ -1841,8 +1861,6 @@ export class VideoEffectsEngine {
           this.lastPrimarySubjectAnchor = subjRes.anchorGeometry;
           this.lastPrimarySubjectColorHist = subjRes.colorHist;
           this.lastMaskOverlapRatio = subjRes.maskOverlapRatio ?? null;
-          this.lastConfirmedBystanderCount = subjRes.confirmedBystanderCount ?? 0;
-          this.lastTentativeBystanderCount = subjRes.tentativeBystanderCount ?? 0;
         }
       } catch (err) {
         if (!this.disposed && this.runEpoch === activeEpoch) {
@@ -1943,19 +1961,18 @@ export class VideoEffectsEngine {
     } = {};
 
     const compareAttachedNow = Boolean(this.compareBeforeCanvas && this.compareAfterCanvas);
-    const canUseGpuFastPath = Boolean(
-      expectedRequest !== undefined &&
-        !compareAttachedNow &&
-        this.postProcessors.length === 0 &&
-        snapSettings.detectionMode === "ai" &&
-        (snapSettings.effect === "virtual_background" || snapSettings.effect === "blur") &&
-        !needsAppearanceEnhancement(snapSettings) &&
-        !needsLowLightEnhancement(snapSettings) &&
-        effectiveAiMask &&
-        aiMaskW > 0 &&
-        aiMaskH > 0 &&
-        (snapSettings.effect !== "virtual_background" || Boolean(snapBgRgba))
-    );
+    const gpuBlurScale = Math.max(0.25, Math.min(0.5, profile.outputScale * 0.5));
+    let gpuSkipReason: string | null = null;
+    if (expectedRequest === undefined) gpuSkipReason = "direct_process_frame_call";
+    else if (compareAttachedNow) gpuSkipReason = "compare_mode_active";
+    else if (this.postProcessors.length > 0) gpuSkipReason = "post_processors_attached";
+    else if (snapSettings.detectionMode !== "ai") gpuSkipReason = "non_ai_detection_mode";
+    else if (snapSettings.effect !== "virtual_background" && snapSettings.effect !== "blur") gpuSkipReason = "effect_not_bg_or_blur";
+    else if (!effectiveAiMask || aiMaskW <= 0 || aiMaskH <= 0) gpuSkipReason = "mask_unavailable";
+    else if (snapSettings.effect === "virtual_background" && !snapBgRgba) gpuSkipReason = "bg_rgba_unavailable";
+
+    const canUseGpuFastPath = gpuSkipReason === null;
+    this.lastGpuSkipReason = gpuSkipReason;
 
     let out: Uint8ClampedArray;
     this.lastGpuRenderedFrame = false;
@@ -1963,28 +1980,101 @@ export class VideoEffectsEngine {
       if (!this.webglCompositor) {
         this.webglCompositor = new WebGL2VideoCompositor();
       }
-      const gpuOk = this.webglCompositor.renderFrame({
-        fgRgba: rgba,
-        width,
-        height,
-        maskRgba: effectiveAiMask,
-        maskWidth: aiMaskW,
-        maskHeight: aiMaskH,
-        hardExclusionMask,
-        effect: snapSettings.effect === "virtual_background" ? "virtual_background" : "blur",
-        backgroundRgba: snapBgRgba,
-        backgroundWidth: width,
-        backgroundHeight: height,
-        blurRadius: blurRadiusForIntensity(snapSettings.blurIntensity, Math.max(16, Math.floor(width / 2))),
-        edgeRefineRadius: profile.edgeRefineRadius,
-        crop,
-        decontaminate: snapSettings.effect === "virtual_background",
-      });
-      if (gpuOk) {
-        this.lastGpuRenderedFrame = true;
-        this.activeCompositorBackend = "webgl2";
-        this.lastGpuFallbackReason = null;
-        out = rgba;
+      // M106-02 (v0.10.7): Enable WebGL2 GPU compositing EVEN WITH Appearance (美肌) or LowLight ON!
+      // Only run ROI-scoped CPU Appearance/LowLight BEFORE GPU upload when WebGL2 is actually available.
+      const gpuReady = this.webglCompositor.ensureInitialized();
+      if (gpuReady) {
+        let gpuFgRgba: Uint8ClampedArray = rgba;
+        const runAppearanceOnGpuFg = Boolean(
+          needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0
+        );
+        const tAppGpu0 = performance.now();
+        if (runAppearanceOnGpuFg) {
+          gpuFgRgba = applyAppearanceEnhancementRgba({
+            rgba: new Uint8ClampedArray(rgba),
+            width,
+            height,
+            strength: snapSettings.appearance.strength,
+            faces: effectiveFaces,
+          });
+        }
+        compositeMetrics.appearanceExecuted = runAppearanceOnGpuFg;
+        compositeMetrics.appearanceMs = Math.round((performance.now() - tAppGpu0) * 10) / 10;
+
+        const tLowGpu0 = performance.now();
+        if (needsLowLightEnhancement(snapSettings)) {
+          const upsampledAux = new Uint8ClampedArray(width * height);
+          const sx = aiMaskW / width;
+          const sy = aiMaskH / height;
+          for (let y = 0; y < height; y += 1) {
+            const my = Math.min(aiMaskH - 1, Math.floor((y + 0.5) * sy));
+            const mRow = my * aiMaskW;
+            const dRow = y * width;
+            for (let x = 0; x < width; x += 1) {
+              upsampledAux[dRow + x] = effectiveAiMask[mRow + Math.min(aiMaskW - 1, Math.floor((x + 0.5) * sx))];
+            }
+          }
+          gpuFgRgba = this.lowLightEnhancer.enhanceFrameRgba({
+            rgba: gpuFgRgba === rgba ? new Uint8ClampedArray(rgba) : gpuFgRgba,
+            width,
+            height,
+            settings: snapSettings.lowLight,
+            foregroundMask: upsampledAux,
+          });
+        }
+        compositeMetrics.lowLightMs = Math.round((performance.now() - tLowGpu0) * 10) / 10;
+
+        const gpuBlurW = Math.max(16, Math.floor(width * gpuBlurScale));
+        const gpuOk = this.webglCompositor.renderFrame({
+          fgRgba: gpuFgRgba,
+          width,
+          height,
+          maskRgba: effectiveAiMask,
+          maskWidth: aiMaskW,
+          maskHeight: aiMaskH,
+          hardExclusionMask,
+          effect: snapSettings.effect === "virtual_background" ? "virtual_background" : "blur",
+          backgroundRgba: snapBgRgba,
+          backgroundWidth: width,
+          backgroundHeight: height,
+          blurRadius: blurRadiusForIntensity(snapSettings.blurIntensity, gpuBlurW),
+          blurScale: gpuBlurScale,
+          edgeRefineRadius: profile.edgeRefineRadius,
+          crop,
+          decontaminate: snapSettings.effect === "virtual_background",
+        });
+        if (gpuOk) {
+          this.lastGpuRenderedFrame = true;
+          this.activeCompositorBackend = "webgl2";
+          this.lastGpuFallbackReason = null;
+          out = gpuFgRgba;
+        } else {
+          this.activeCompositorBackend = "canvas2d";
+          this.lastGpuFallbackReason = this.webglCompositor.lastUnavailableReason ?? "webgl2_render_failed";
+          out = compositeVideoFrameRgba({
+            foregroundRgba: rgba,
+            width,
+            height,
+            settings: snapSettings,
+            aiMask: effectiveAiMask,
+            aiMaskWidth: aiMaskW,
+            aiMaskHeight: aiMaskH,
+            primarySubjectMask,
+            primarySubjectMaskWidth: aiMaskW,
+            primarySubjectMaskHeight: aiMaskH,
+            hardExclusionMask,
+            backgroundRgba: snapBgRgba,
+            faces: effectiveFaces,
+            lowLightEnhancer: needsLowLightEnhancement(snapSettings) ? this.lowLightEnhancer : null,
+            crop,
+            edgeRefineRadius: profile.edgeRefineRadius,
+            blurScale: gpuBlurScale,
+            applyAppearanceThisFrame:
+              needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0,
+            postProcessors: this.postProcessors,
+            metricsOut: compositeMetrics,
+          });
+        }
       } else {
         this.activeCompositorBackend = "canvas2d";
         this.lastGpuFallbackReason = this.webglCompositor.lastUnavailableReason ?? "webgl2_unavailable";
@@ -2002,16 +2092,19 @@ export class VideoEffectsEngine {
           hardExclusionMask,
           backgroundRgba: snapBgRgba,
           faces: effectiveFaces,
-          lowLightEnhancer: null,
+          lowLightEnhancer: needsLowLightEnhancement(snapSettings) ? this.lowLightEnhancer : null,
           crop,
           edgeRefineRadius: profile.edgeRefineRadius,
-          applyAppearanceThisFrame: false,
+          blurScale: gpuBlurScale,
+          applyAppearanceThisFrame:
+            needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0,
           postProcessors: this.postProcessors,
           metricsOut: compositeMetrics,
         });
       }
     } else {
       this.activeCompositorBackend = "canvas2d";
+      this.lastGpuFallbackReason = null;
       out = compositeVideoFrameRgba({
         foregroundRgba: rgba,
         width,
@@ -2029,6 +2122,7 @@ export class VideoEffectsEngine {
         lowLightEnhancer: needsLowLightEnhancement(snapSettings) ? this.lowLightEnhancer : null,
         crop,
         edgeRefineRadius: profile.edgeRefineRadius,
+        blurScale: gpuBlurScale,
         applyAppearanceThisFrame:
           needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0,
         postProcessors: this.postProcessors,
@@ -2402,7 +2496,14 @@ export class VideoEffectsEngine {
     try {
       const w = outCanvas.width;
       const h = outCanvas.height;
-      const outScale = w > 320 ? this.perf.profile.outputScale : 1;
+      // M106-02 (v0.10.7): NEVER implicitly downscale foreground camera RGB in `auto` or `high_quality`!
+      // Full 1280x720 (production) and 640x360 (preview) person RGB detail is preserved at all auto tiers;
+      // explicit user-selected `quality === "performance"` may still use `profile.outputScale` (<1.0).
+      const outScale =
+        capturedSettings.quality === "performance" && w > 320
+          ? this.perf.profile.outputScale
+          : 1;
+      this.lastForegroundRgbScale = outScale;
       const procW = outScale < 1 ? Math.max(160, Math.round((w * outScale) / 2) * 2) : w;
       const procH = outScale < 1 ? Math.max(90, Math.round((h * outScale) / 2) * 2) : h;
       if (this.readCanvas && (this.readCanvas.width !== procW || this.readCanvas.height !== procH)) {
@@ -2563,6 +2664,8 @@ export class VideoEffectsEngine {
       this.notifyFrameCompletedWaiters();
       if (this.lastPrimarySubjectStatus === "tracking" && this.lastTargetAcceptedFrameId === null) {
         this.lastTargetAcceptedFrameId = this.frameCounter;
+        this.lastTargetAcceptedRunEpoch = epoch;
+        this.lastTargetAcceptedResetGen = this.primarySubjectTracker.getDiagnosticsSummary().trackerResetGeneration;
       }
       this.callbacks.onFrameRendered?.({
         requestId: capturedRequestId,
@@ -2681,12 +2784,30 @@ export class VideoEffectsEngine {
             this.lastPrimarySubjectAnchor || this.subjectSelectionIntent?.anchorGeometry
           ),
           backend: this.activeCompositorBackend,
+          gpuSkipReason: this.lastGpuSkipReason,
           gpuFallbackReason: this.lastGpuFallbackReason,
           sharedInferenceHit: this.lastSharedInferenceHit,
           sharedInferenceHits: this.sharedInferenceHits,
-          maskOverlapRatio: this.lastMaskOverlapRatio,
-          confirmedBystanderCount: this.lastConfirmedBystanderCount,
-          tentativeBystanderCount: this.lastTentativeBystanderCount,
+          sharedCacheLastReason: this.lastSharedCacheReason,
+          foregroundRgbScale: this.lastForegroundRgbScale,
+          engineRunEpoch: this.runEpoch,
+          targetAcceptedRunEpoch: this.lastTargetAcceptedRunEpoch,
+          targetAcceptedResetGeneration: this.lastTargetAcceptedResetGen,
+          lastConfigurePath: this.lastConfigurePath,
+          ...(() => {
+            const trDiag = this.primarySubjectTracker.getDiagnosticsSummary();
+            return {
+              trackerResetGeneration: trDiag.trackerResetGeneration,
+              lastResetReason: trDiag.lastResetReason,
+              lastTransitionReason: trDiag.lastTransitionReason,
+              firstLostLockEvent: trDiag.firstLostLockEvent as unknown as Record<string, unknown> | null,
+              recentSubjectTransitions: trDiag.recentSubjectTransitions as unknown as ReadonlyArray<Record<string, unknown>>,
+              pendingAnchorDiag: trDiag.pendingAnchorDiag as unknown as Record<string, unknown> | null,
+              maskOverlapRatio: this.lastMaskOverlapRatio,
+              confirmedBystanderCount: trDiag.confirmedBystanderCount,
+              tentativeBystanderCount: trDiag.tentativeBystanderCount,
+            };
+          })(),
           stageTimings: m.stageTimings,
           telemetryCapturedAtMs: renderedAtMs,
           processingWidth: this.lastProcessingW || procW,
@@ -2814,7 +2935,9 @@ export class VideoEffectsEngine {
     this.firstValidFrameDeadlineMs = 0;
     this.lastRawW = 0;
     this.lastRawH = 0;
-    this.primarySubjectTracker.reset();
+    this.primarySubjectTracker.reset(undefined, "stop_processing_resources");
+    this.lastTargetAcceptedRunEpoch = null;
+    this.lastTargetAcceptedResetGen = null;
     this.lastPrimarySubjectStatus = "off";
     this.lastObservedSubjectCount = null;
     this.lastRetainedSubjectCount = null;

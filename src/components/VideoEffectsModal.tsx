@@ -171,7 +171,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.10.6",
+  appVersion = "0.10.7",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -605,7 +605,9 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               return;
             }
             setRenderedFrame(info);
-            if (subjectCoordinator) {
+            // M106-03 (v0.10.7): While `recognizeOtherPeople` is ON (`primarySubjectStatus === "off"`),
+            // do NOT overwrite the draft's last tracked anchor with `null` (which would falsely engage lost-lock!).
+            if (subjectCoordinator && info.primarySubjectStatus !== "off") {
               subjectCoordinator.updateDraftObservedAnchor(
                 created.currentPrimarySubjectAnchor,
                 created.currentPrimarySubjectColorHist
@@ -2593,7 +2595,27 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
                         checked={normalizedDraft.recognizeOtherPeople}
                         onChange={(e) => {
                           const checked = e.target.checked;
-                          if (checked) setSelectingPrimarySubject(false);
+                          if (checked) {
+                            setSelectingPrimarySubject(false);
+                            // M106-03: Flush latest healthy preview anchor before entering All-People mode
+                            if (
+                              subjectCoordinator &&
+                              previewEngineRef.current?.currentPhase === "active" &&
+                              previewEngineRef.current.currentPrimarySubjectStatus === "tracking" &&
+                              previewEngineRef.current.currentPrimarySubjectAnchor
+                            ) {
+                              subjectCoordinator.updateDraftObservedAnchor(
+                                previewEngineRef.current.currentPrimarySubjectAnchor,
+                                previewEngineRef.current.currentPrimarySubjectColorHist
+                              );
+                            }
+                          } else if (subjectCoordinator) {
+                            // M106-03: Returning ON -> OFF mints a fresh handoff ticket from latest healthy observation
+                            const refreshed = subjectCoordinator.refreshDraftHandoffIntent(
+                              getLiveProductionSubject?.() ?? null
+                            );
+                            setDraftSelectionIntent(refreshed);
+                          }
                           updateDraftGuarded((prev) =>
                             normalizeVideoEffectsSettings({
                               ...prev,

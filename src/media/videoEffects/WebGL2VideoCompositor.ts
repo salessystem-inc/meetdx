@@ -62,7 +62,7 @@ uniform sampler2D u_maskTex;
 uniform sampler2D u_exclTex;
 uniform vec2 u_texelSize;
 uniform vec4 u_cropRect;       // (x, y, width, height) in normalized [0..1]
-uniform int u_mode;            // 0 = virtual_background, 1 = blur_composite (uses u_bgTex as pre-blurred bg)
+uniform int u_mode;            // 0 = virtual_background, 1 = blur_composite, 2 = blur_zero_passthrough (crop-aligned fgTex)
 uniform int u_refineRadius;    // 1..3
 uniform float u_decontamStrength;
 uniform int u_hasExclusion;
@@ -155,14 +155,20 @@ void main() {
     }
   }
 
-  vec3 bgRgb = texture(u_bgTex, v_uv).rgb;
+  vec3 bgRgb = u_mode == 2 ? texture(u_bgTex, fgUv).rgb : texture(u_bgTex, v_uv).rgb;
   vec3 blended = mix(bgRgb, finalFg, refinedA);
   outColor = vec4(blended, 1.0);
 }
 `;
 
 /**
- * Separable mask-weighted blur pass on GPU (prevents foreground hair bleeding into blurred background).
+ * M106-06 (v0.10.7): Crop-aligned, premultiplied separable mask-weighted GPU blur!
+ *  - Pass 0 (horizontal, `u_pass == 0`): Applies `u_cropRect` to BOTH RGB (`u_srcTex`) and `u_maskTex`,
+ *    weights every tap by background probability `w = clamp(1.0 - fgA, 0.0, 1.0)`, and outputs
+ *    `vec4(rgbAcc / taps, wAcc / taps)` so foreground colors NEVER leak into the intermediate FBO!
+ *  - Pass 1 (vertical, `u_pass == 1`): Accumulates premultiplied `s.rgb` and weight `s.a` from Pass 0
+ *    and normalizes ONCE (`rgbAcc / wAcc`) at the final output, falling back to cropped `u_fgTex`
+ *    only when an entire 2D neighborhood is 100% solid foreground (`wAcc <= 1e-4`).
  */
 const BLUR_FRAG_SRC = `#version 300 es
 precision highp float;
@@ -171,32 +177,51 @@ in vec2 v_uv;
 out vec4 outColor;
 
 uniform sampler2D u_srcTex;
+uniform sampler2D u_fgTex;
 uniform sampler2D u_maskTex;
-uniform vec2 u_dirTexel; // (1/w, 0) for horizontal or (0, 1/h) for vertical
+uniform vec2 u_dirTexel; // (1/bw, 0) for pass 0 or (0, 1/bh) for pass 1
 uniform vec4 u_cropRect;
 uniform int u_radius;
-uniform int u_useMaskWeight;
+uniform int u_pass; // 0 = horizontal premultiply (crop-aligned), 1 = vertical accumulate & normalize
 
 void main() {
-  int rad = clamp(u_radius, 1, 14);
+  int rad = clamp(u_radius, 0, 14);
+  float taps = float(rad * 2 + 1);
   vec3 acc = vec3(0.0);
   float wSum = 0.0;
-  for (int k = -14; k <= 14; k++) {
-    if (k < -rad || k > rad) continue;
-    vec2 sampleUv = clamp(v_uv + float(k) * u_dirTexel, vec2(0.001), vec2(0.999));
-    float w = 1.0;
-    if (u_useMaskWeight == 1) {
-      vec2 maskUv = vec2(
+
+  if (u_pass == 0) {
+    for (int k = -14; k <= 14; k++) {
+      if (k < -rad || k > rad) continue;
+      vec2 sampleUv = clamp(v_uv + float(k) * u_dirTexel, vec2(0.0), vec2(1.0));
+      vec2 srcUv = vec2(
         u_cropRect.x + sampleUv.x * u_cropRect.z,
         u_cropRect.y + sampleUv.y * u_cropRect.w
       );
-      float fgA = texture(u_maskTex, maskUv).r;
-      w = max(0.04, 1.0 - fgA);
+      float fgA = texture(u_maskTex, srcUv).r;
+      float w = clamp(1.0 - fgA, 0.0, 1.0);
+      acc += texture(u_srcTex, srcUv).rgb * w;
+      wSum += w;
     }
-    acc += texture(u_srcTex, sampleUv).rgb * w;
-    wSum += w;
+    outColor = vec4(acc / taps, wSum / taps);
+  } else {
+    for (int k = -14; k <= 14; k++) {
+      if (k < -rad || k > rad) continue;
+      vec2 sampleUv = clamp(v_uv + float(k) * u_dirTexel, vec2(0.0), vec2(1.0));
+      vec4 tap = texture(u_srcTex, sampleUv);
+      acc += tap.rgb;
+      wSum += tap.a;
+    }
+    if (wSum > 1e-4) {
+      outColor = vec4(clamp(acc / wSum, 0.0, 1.0), 1.0);
+    } else {
+      vec2 fgUv = vec2(
+        u_cropRect.x + v_uv.x * u_cropRect.z,
+        u_cropRect.y + v_uv.y * u_cropRect.w
+      );
+      outColor = vec4(texture(u_fgTex, fgUv).rgb, 1.0);
+    }
   }
-  outColor = vec4(wSum > 1e-5 ? acc / wSum : texture(u_srcTex, v_uv).rgb, 1.0);
 }
 `;
 
@@ -213,6 +238,8 @@ export interface WebGL2CompositeFrameParams {
   backgroundWidth?: number;
   backgroundHeight?: number;
   blurRadius: number;
+  /** M106-02: Independent blur FBO resolution scale (default 0.5) so auto tiers reduce blur work without shrinking foreground RGB */
+  blurScale?: number;
   edgeRefineRadius: number;
   crop: CropRectNormalized;
   decontaminate: boolean;
@@ -479,9 +506,11 @@ export class WebGL2VideoCompositor {
 
       gl.bindVertexArray(this.vao);
 
-      // 4. Prepare background texture (either GPU-cached static virtual bg OR 2-pass separable GPU blur!)
+      // 4. Prepare background texture (GPU-cached virtual bg, 0% blur passthrough, OR 2-pass premultiplied GPU blur!)
       let activeBgTex: WebGLTexture | null = this.bgTex;
+      let compositeMode = 0;
       if (params.effect === "virtual_background") {
+        compositeMode = 0;
         const bgBuf = params.backgroundRgba;
         const bgW = params.backgroundWidth ?? width;
         const bgH = params.backgroundHeight ?? height;
@@ -496,32 +525,38 @@ export class WebGL2VideoCompositor {
           this.cachedBgW = bgW;
           this.cachedBgH = bgH;
         }
+      } else if (params.blurRadius <= 0) {
+        // M106-06: Radius 0 -> zero additional blur, direct crop-aligned fgTex passthrough!
+        compositeMode = 2;
+        activeBgTex = this.fgTex;
       } else {
-        // 2-pass separable mask-weighted GPU blur at half resolution (fast & smooth!)
-        const bw = Math.max(16, Math.floor(width / 2));
-        const bh = Math.max(16, Math.floor(height / 2));
+        compositeMode = 1;
+        const bScale = Math.max(0.25, Math.min(0.5, params.blurScale ?? 0.5));
+        const bw = Math.max(16, Math.floor(width * bScale));
+        const bh = Math.max(16, Math.floor(height * bScale));
         this.ensureBlurTargets(gl, bw, bh);
 
         gl.useProgram(blurProg);
         gl.viewport(0, 0, bw, bh);
+        gl.uniform1i(gl.getUniformLocation(blurProg, "u_fgTex"), 0);
         gl.uniform1i(gl.getUniformLocation(blurProg, "u_maskTex"), 2);
         gl.uniform4f(gl.getUniformLocation(blurProg, "u_cropRect"), crop.x, crop.y, crop.width, crop.height);
         gl.uniform1i(gl.getUniformLocation(blurProg, "u_radius"), Math.max(1, Math.min(14, params.blurRadius)));
 
-        // Pass 1: Horizontal mask-weighted blur (fgTex -> blurFboA)
+        // Pass 0: Horizontal crop-aligned mask-weighted premultiplied blur (fgTex -> blurFboA)
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurFboA);
         gl.uniform1i(gl.getUniformLocation(blurProg, "u_srcTex"), 0);
         gl.uniform2f(gl.getUniformLocation(blurProg, "u_dirTexel"), 1 / bw, 0);
-        gl.uniform1i(gl.getUniformLocation(blurProg, "u_useMaskWeight"), 1);
+        gl.uniform1i(gl.getUniformLocation(blurProg, "u_pass"), 0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-        // Pass 2: Vertical blur (blurTexA -> blurFboB)
+        // Pass 1: Vertical premultiplied sum & single final normalization (blurTexA -> blurFboB)
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurFboB);
         gl.activeTexture(gl.TEXTURE4);
         gl.bindTexture(gl.TEXTURE_2D, this.blurTexA);
         gl.uniform1i(gl.getUniformLocation(blurProg, "u_srcTex"), 4);
         gl.uniform2f(gl.getUniformLocation(blurProg, "u_dirTexel"), 0, 1 / bh);
-        gl.uniform1i(gl.getUniformLocation(blurProg, "u_useMaskWeight"), 0);
+        gl.uniform1i(gl.getUniformLocation(blurProg, "u_pass"), 1);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -548,7 +583,7 @@ export class WebGL2VideoCompositor {
       gl.uniform1i(gl.getUniformLocation(compProg, "u_exclTex"), 3);
       gl.uniform2f(gl.getUniformLocation(compProg, "u_texelSize"), 1 / width, 1 / height);
       gl.uniform4f(gl.getUniformLocation(compProg, "u_cropRect"), crop.x, crop.y, crop.width, crop.height);
-      gl.uniform1i(gl.getUniformLocation(compProg, "u_mode"), params.effect === "virtual_background" ? 0 : 1);
+      gl.uniform1i(gl.getUniformLocation(compProg, "u_mode"), compositeMode);
       gl.uniform1i(gl.getUniformLocation(compProg, "u_refineRadius"), Math.max(1, Math.min(3, params.edgeRefineRadius)));
       gl.uniform1f(gl.getUniformLocation(compProg, "u_decontamStrength"), params.decontaminate ? 0.85 : 0.0);
       gl.uniform1i(gl.getUniformLocation(compProg, "u_hasExclusion"), hasExcl ? 1 : 0);

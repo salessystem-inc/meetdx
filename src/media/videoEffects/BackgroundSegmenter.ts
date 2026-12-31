@@ -68,8 +68,8 @@ export interface SegmentationBackend {
     options?: {
       temporalAlpha?: number;
       frameDeltaMs?: number;
-      sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
-      onSharedCacheHit?: (hit: boolean) => void;
+      sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number; sourceFrameId?: number } | null;
+      onSharedCacheHit?: (hit: boolean, reason?: string | null) => void;
     }
   ): Promise<Uint8ClampedArray | null> | Uint8ClampedArray | null;
   resetHistory?(): void;
@@ -553,8 +553,8 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     options?: {
       temporalAlpha?: number;
       frameDeltaMs?: number;
-      sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
-      onSharedCacheHit?: (hit: boolean) => void;
+      sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number; sourceFrameId?: number } | null;
+      onSharedCacheHit?: (hit: boolean, reason?: string | null) => void;
     }
   ): Uint8ClampedArray {
     if (this.disposed || !this.segmenter) throw new Error("MediaPipe ImageSegmenter is not initialized.");
@@ -579,13 +579,14 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
             height,
             modelKey: this.modelAssetPath,
             frameSignature: computeRgbaFrameSignature(rgba, width, height),
+            sourceFrameId: cacheCtx.sourceFrameId,
           }
         : null;
 
     if (cacheKey && this.sharedCache) {
-      const cached = this.sharedCache.lookup(cacheKey, rawNowPerf);
+      const cached = this.sharedCache.lookup(cacheKey, rawNowPerf, rgba);
       if (cached) {
-        options?.onSharedCacheHit?.(true);
+        options?.onSharedCacheHit?.(true, this.sharedCache.getStats().lastReason);
         const { mask, nextPrev } = refineConfidenceMaskToUint8({
           confidence: cached.confidence,
           srcW: cached.srcW,
@@ -603,7 +604,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
         return mask;
       }
     }
-    options?.onSharedCacheHit?.(false);
+    options?.onSharedCacheHit?.(false, this.sharedCache ? this.sharedCache.getStats().lastReason : "cache_disabled");
 
     const inputSource = this.prepareInputSource(rgba, width, height);
     const nowMs = Math.max(this.lastTimestampMs + 1, rawNow);
@@ -623,7 +624,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
       const srcW = targetMask.width || width;
       const srcH = targetMask.height || height;
       if (cacheKey && this.sharedCache) {
-        this.sharedCache.store(cacheKey, copiedFloats, srcW, srcH, rawNowPerf);
+        this.sharedCache.store(cacheKey, copiedFloats, srcW, srcH, rawNowPerf, rgba);
       }
       const { mask, nextPrev } = refineConfidenceMaskToUint8({
         confidence: copiedFloats,
@@ -856,8 +857,8 @@ export class BackgroundSegmenter {
           signal?: AbortSignal;
           temporalAlpha?: number;
           frameDeltaMs?: number;
-          sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
-          onSharedCacheHit?: (hit: boolean) => void;
+          sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number; sourceFrameId?: number } | null;
+          onSharedCacheHit?: (hit: boolean, reason?: string | null) => void;
         }
   ): Promise<Uint8ClampedArray> {
     let signal: AbortSignal | undefined;
@@ -865,8 +866,8 @@ export class BackgroundSegmenter {
       | {
           temporalAlpha?: number;
           frameDeltaMs?: number;
-          sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
-          onSharedCacheHit?: (hit: boolean) => void;
+          sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number; sourceFrameId?: number } | null;
+          onSharedCacheHit?: (hit: boolean, reason?: string | null) => void;
         }
       | undefined;
     if (signalOrOptions) {

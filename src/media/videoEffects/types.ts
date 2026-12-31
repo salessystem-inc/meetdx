@@ -209,6 +209,20 @@ export interface VideoEffectsTelemetry {
   maskOverlapRatio?: number | null;
   confirmedBystanderCount?: number;
   tentativeBystanderCount?: number;
+  /** v0.10.7 (DIAG-01 & M106-02..05): Root-cause transition history, GPU skip/fallback, shared cache reason & scale */
+  engineRunEpoch?: number;
+  targetAcceptedRunEpoch?: number | null;
+  targetAcceptedResetGeneration?: number | null;
+  trackerResetGeneration?: number;
+  lastResetReason?: string | null;
+  lastTransitionReason?: string | null;
+  firstLostLockEvent?: Record<string, unknown> | null;
+  recentSubjectTransitions?: ReadonlyArray<Record<string, unknown>>;
+  pendingAnchorDiag?: Record<string, unknown> | null;
+  lastConfigurePath?: "fast_noop" | "fast_topology" | "full_configure" | null;
+  gpuSkipReason?: string | null;
+  sharedCacheLastReason?: string | null;
+  foregroundRgbScale?: number;
 }
 
 export interface RenderedFrameInfo {

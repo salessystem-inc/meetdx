@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.7 (2027-01-01)
+**Resolve all v0.10.6 review findings (`M106-01`..`M106-06` + `DIAG-01`)** — Kept fresh handoff anchors across partial first masks (`head-only` / `upper-half`) within grace window (`M106-01`); preserved full 1.0x foreground camera RGB (1280×720 prod / 640×360 preview) across all `auto` tiers, enabled WebGL2 GPU compositing with Appearance & LowLight active, decoupled `blurScale`, and fixed `EffectsPerformanceManager` upgrade cooldown (`M106-02`); guarded `updateDraftObservedAnchor` while `primarySubjectStatus === "off"` and added `refreshDraftHandoffIntent()` for long-open ON→OFF toggles (`M106-03`); time-gated video-memory/face continuity bonuses to `<=1_500ms` with strict color re-verification after long pauses or clock reversal (`M106-04`); enforced full-buffer `Uint32Array` RGBA byte equality (`areRgbaBuffersEqual`) / `sourceFrameId` identity in `SharedSegmentationCache` (`M106-05`); fixed GPU blur `u_cropRect` alignment, premultiplied H→V mask-weight normalization (zero foreground halo bleed), and crisp 0% passthrough (`M106-06`); and exposed `firstLostLockEvent`, transition history, reset generation, pending anchor metadata, `gpuSkipReason`, and `sharedCacheLastReason` in diagnostics (`DIAG-01`) (446 Vitest test cases across 22 files, +5 cases; 598 rep non-Win / 599 rep Win / 707 all-3-OS total).
+
 ## v0.10.6 (2027-01-01)
 - **Fix DOM mock fields in `v0.10.5` Vitest regression test (`src/media/videoEffects/v080MediaQuality.test.ts`)**: Added `document.body.appendChild`, `video.style.cssText`, `video.setAttribute`, `video.isConnected`, and `quality: "high_quality"` to the test harness mock required by `attachSourceVideo()` (resolving `v080MediaQuality.test.ts:6944` across all 441 Vitest test cases; product code unchanged from v0.10.5).
 

@@ -380,6 +380,8 @@ export function compositeVideoFrameRgba(params: {
   lowLightEnhancer?: LowLightEnhancer | null;
   crop?: CropRectNormalized | null;
   edgeRefineRadius?: number;
+  /** M106-02: Independent background blur internal scale (0.25..0.5) so auto tiers scale blur cost without shrinking foreground RGB */
+  blurScale?: number;
   applyAppearanceThisFrame?: boolean;
   postProcessors?: ReadonlyArray<VideoEffectPostProcessor>;
   metricsOut?: {
@@ -527,25 +529,31 @@ export function compositeVideoFrameRgba(params: {
   // 5. Build background (mask-weighted normalized blur prevents halo; virtual bg stays un-cropped/un-brightened!)
   let bgRgba: Uint8ClampedArray;
   if (settings.effect === "blur") {
-    const bw = Math.max(16, Math.floor(width / 2));
-    const bh = Math.max(16, Math.floor(height / 2));
-    const down = downsampleRgbaAreaAverage(finalBlurSrc, width, height, bw, bh);
+    const bScale = Math.max(0.25, Math.min(0.5, params.blurScale ?? 0.5));
+    const bw = Math.max(16, Math.floor(width * bScale));
+    const bh = Math.max(16, Math.floor(height * bScale));
     const radius = blurRadiusForIntensity(settings.blurIntensity, bw);
-    const smallMask = new Float32Array(bw * bh);
-    const sx = width / bw;
-    const sy = height / bh;
-    for (let y = 0; y < bh; y += 1) {
-      const py = Math.min(height - 1, Math.floor((y + 0.5) * sy));
-      for (let x = 0; x < bw; x += 1) {
-        const px = Math.min(width - 1, Math.floor((x + 0.5) * sx));
-        smallMask[y * bw + x] = finalMaskFloat[py * width + px];
+    if (radius <= 0) {
+      // M106-06: Intensity 0 -> keep exact crisp unblurred background (matching GPU u_mode=2!)
+      bgRgba = finalBlurSrc;
+    } else {
+      const down = downsampleRgbaAreaAverage(finalBlurSrc, width, height, bw, bh);
+      const smallMask = new Float32Array(bw * bh);
+      const sx = width / bw;
+      const sy = height / bh;
+      for (let y = 0; y < bh; y += 1) {
+        const py = Math.min(height - 1, Math.floor((y + 0.5) * sy));
+        for (let x = 0; x < bw; x += 1) {
+          const px = Math.min(width - 1, Math.floor((x + 0.5) * sx));
+          smallMask[y * bw + x] = finalMaskFloat[py * width + px];
+        }
       }
+      const blurredSmall =
+        settings.detectionMode === "ai"
+          ? applyMaskWeightedBoxBlur(down, smallMask, bw, bh, radius, 2)
+          : applySeparableBoxBlur(down, bw, bh, radius, 2);
+      bgRgba = downsampleRgbaAreaAverage(blurredSmall, bw, bh, width, height);
     }
-    const blurredSmall =
-      settings.detectionMode === "ai"
-        ? applyMaskWeightedBoxBlur(down, smallMask, bw, bh, radius, 2)
-        : applySeparableBoxBlur(down, bw, bh, radius, 2);
-    bgRgba = downsampleRgbaAreaAverage(blurredSmall, bw, bh, width, height);
   } else if (settings.effect === "virtual_background") {
     if (!params.backgroundRgba || params.backgroundRgba.length !== pixelCount * 4) {
       throw new Error("Virtual background image buffer is unavailable (fail-closed).");

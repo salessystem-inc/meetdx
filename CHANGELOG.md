@@ -4,6 +4,19 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.7 (2027-01-01)
+**v0.10.6 レビュー全指摘（P1×2・P2×4・DIAG-01）一括修正：720p 本人画質維持＋美肌 ON での WebGL2 GPU 合成／初回部分マスク handoff 復帰／26 秒後モード切替リフレッシュ／長時間停止後の別人再検証／完全一致共有キャッシュ／GPU ぼかし crop・重み修正**
+- **M106-01（P1・初回部分マスクでの永続 `lost-lock` 解消） (`PrimarySubjectTracker.ts`)**: fresh な handoff 猶予期間内にアンカー枠と重なる部分マスク（頭のみ・上半身のみ等）が 1 枚来た際、照合失敗前にアンカーを破棄せず `acquiring`（背景表示）で待機して次フレームの正常マスクで確実にロックオン・消費するよう修正（期限切れ・曖昧候補・全身別人は即時拒否を維持）。
+- **M106-02（P1 画質維持・本人 RGB 等倍保持＆美肌 ON での GPU 合成有効化） (`VideoEffectsEngine.ts`, `EffectsPerformanceManager.ts`, `VideoCompositor.ts`)**:
+  - `quality === "auto"` では全 tier（0〜3）で本人 RGB の縮小（`outputScale`）を廃止し、本番 1280×720・プレビュー 640×360 の細部を常時維持。auto の負荷制御はマスク解像度・推論間隔・顔検出間隔・ぼかし内部スケール（`blurScale`）へ分離（明示的な `quality === "performance"` 選択時のみ `outputScale` を適用）。
+  - 美肌（顔 ROI のみ CPU）・低照度補正を適用後の等倍 RGB を `WebGL2VideoCompositor` へ渡すことで、美肌 ON（強度 100）のままフル 720p GPU 合成を実行可能に変更。
+  - `EffectsPerformanceManager` の復帰クールダウン（`>= 2000ms` の AND 強制）と復帰閾値（`0.58`）を修正。
+- **M106-03（P2・長時間モーダル後の全員認識 ON→OFF での古 ticket 再適用解消） (`VideoEffectsModal.tsx`, `primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`)**: 全員認識 ON（`primarySubjectStatus === "off"`）中の `null` 観測でドラフトアンカーを消去しないよう保護し、`refreshDraftHandoffIntent()` により ON→OFF 時に最新正常観測から新鮮な `handoffNonce` を再発行（真の `lost-lock` は維持）。Tracker reset 時に `lastTargetAcceptedFrameId` もクリア。
+- **M106-04（P2・長時間フレーム停止後の別人誤認定解消） (`PrimarySubjectTracker.ts`)**: 動画記憶マスク重なり・顔連続性ボーナスを前回観測から `<= 1,500ms`（時刻逆行なし）に限定し、4.5 秒停止後や時刻逆行時は古いマスク記憶を破棄して厳格な外観再検証（`colorSim >= 0.58`）を必須化。
+- **M106-05（P2・共有推論キャッシュの完全入力一致化） (`SharedSegmentationCache.ts`, `BackgroundSegmenter.ts`)**: 64 点署名は高速不一致フィルタに限定し、`sourceFrameId` 一致または `Uint32Array` による全画素バイト完全一致（`areRgbaBuffersEqual`）のみヒット許可（サンプル外画素変化での誤再利用ゼロ）。
+- **M106-06（P2・GPU ぼかしの crop・前景赤にじみ・0% 整合） (`WebGL2VideoCompositor.ts`, `VideoCompositor.ts`)**: GPU ぼかし Pass 0 で RGB・mask 双方に `u_cropRect` を適用し、乗算済み背景重み `vec4(rgbAcc/taps, wAcc/taps)` を Pass 1 へ引き継いで最終 1 回正規化することで前景色の背景にじみをゼロ化。強度 0%（`blurRadius <= 0`）は GPU・CPU とも追加ぼかしなしの等倍パススルーに統一。
+- **DIAG-01（初回 `lost-lock` 遷移履歴＆詳細診断） (`PrimarySubjectTracker.ts`, `VideoEffectsEngine.ts`, `types.ts`, `diagnosticsFormatter.ts`)**: 固定長遷移履歴・初回ラッチ `firstLostLockEvent`・`trackerResetGeneration`・`lastResetReason`・`pendingAnchorDiag`・`lost` 時実他人物数・`engineRunEpoch`・`targetAcceptedRunEpoch`・`gpuSkipReason`・`sharedCacheLastReason`・`foregroundRgbScale` を診断へ追加し、回帰テスト +5 件を追加（Vitest 446 件 / 22 ファイル、代表非 Windows 計 598 件 / 代表 Windows 計 599 件 / 3 OS 延べ 707 件）。
+
 ## v0.10.6 (2027-01-01)
 - **新規 `v0.10.5` Vitest 回帰テストのモック `document`/`video` 不足を修正 (`src/media/videoEffects/v080MediaQuality.test.ts`)**:
   - `attachSourceVideo()` が参照する `document.body.appendChild`・`video.style.cssText`・`video.setAttribute`・`video.isConnected` と `quality: "high_quality"` をモックへ補完し、`v080MediaQuality.test.ts:6944` のテスト起動失敗を解消（製品ロジックは v0.10.5 を維持、Vitest 全 441 件整合）。

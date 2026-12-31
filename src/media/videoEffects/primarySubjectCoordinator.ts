@@ -328,6 +328,92 @@ export class PrimarySubjectCoordinator {
   }
 
   /**
+   * M106-03 (v0.10.7): Refreshes the active preview draft handoff ticket across mode boundaries
+   * (e.g. toggling `recognizeOtherPeople` ON -> OFF after the modal has been open > 25s) using
+   * the freshest healthy tracked observation WITHOUT resurrecting a genuinely lost target or
+   * extending an already-expired observation!
+   */
+  public refreshDraftHandoffIntent(
+    liveObs?: LiveProductionSubjectObservation | null
+  ): PrimarySubjectSelectionIntent {
+    if (liveObs) {
+      this.syncProductionObservation(liveObs);
+    }
+    const now = Date.now();
+    const cur = this.draft ? cloneIntent(this.draft, false) : cloneIntent(this.committed, true);
+    if (cur.preserveLostLock) {
+      return this.draftIntent;
+    }
+    const draftAnc = cur.anchorGeometry;
+    const draftObsMs = draftAnc?.observedAtMs;
+    const isDraftAnchorFresh = Boolean(
+      draftAnc &&
+        typeof draftObsMs === "number" &&
+        Number.isFinite(draftObsMs) &&
+        now - draftObsMs <= DEFAULT_HANDOFF_ANCHOR_TTL_MS
+    );
+    const liveAnc =
+      liveObs && liveObs.status === "tracking" && liveObs.anchorGeometry
+        ? liveObs.anchorGeometry
+        : null;
+    const liveObsMs = liveObs?.observedAtMs ?? liveAnc?.observedAtMs;
+    const isLiveAnchorFresh = Boolean(
+      liveAnc &&
+        typeof liveObsMs === "number" &&
+        Number.isFinite(liveObsMs) &&
+        now - liveObsMs <= DEFAULT_HANDOFF_ANCHOR_TTL_MS
+    );
+
+    if (isDraftAnchorFresh && draftAnc && typeof draftObsMs === "number") {
+      const next: PrimarySubjectSelectionIntent = {
+        ...cur,
+        mode: "handoff_target",
+        rawPoint: null,
+        handoffNonce: this.nextApplyRequestId++,
+        issuedAtMs: now,
+        anchorGeometry: {
+          cx: draftAnc.cx,
+          cy: draftAnc.cy,
+          width: draftAnc.width,
+          height: draftAnc.height,
+          observedAtMs: draftObsMs,
+          expiresAtMs: draftObsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
+        },
+        colorHist: cur.colorHist ? new Float32Array(cur.colorHist) : null,
+      };
+      delete next.preserveLostLock;
+      this.draft = next;
+      return this.draftIntent;
+    }
+    if (isLiveAnchorFresh && liveAnc && typeof liveObsMs === "number") {
+      const next: PrimarySubjectSelectionIntent = {
+        ...cur,
+        mode: "handoff_target",
+        rawPoint: null,
+        handoffNonce: this.nextApplyRequestId++,
+        issuedAtMs: now,
+        anchorGeometry: {
+          cx: liveAnc.cx,
+          cy: liveAnc.cy,
+          width: liveAnc.width,
+          height: liveAnc.height,
+          observedAtMs: liveObsMs,
+          expiresAtMs: liveObsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
+        },
+        colorHist: liveObs?.colorHist
+          ? new Float32Array(liveObs.colorHist)
+          : cur.colorHist
+            ? new Float32Array(cur.colorHist)
+            : null,
+      };
+      delete next.preserveLostLock;
+      this.draft = next;
+      return this.draftIntent;
+    }
+    return this.draftIntent;
+  }
+
+  /**
    * M910-05: Discards the active draft AND invalidates any previously created in-flight Apply snapshots!
    */
   public cancelPreviewDraft(): void {

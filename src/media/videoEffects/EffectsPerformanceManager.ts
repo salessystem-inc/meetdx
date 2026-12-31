@@ -8,7 +8,11 @@ export interface PerformanceProfile {
   temporalAlpha: number;
   edgeRefineRadius: number;
   beautyInterval: number;
-  /** M930-03 (v0.9.31): Dynamic processing canvas scale factor (reduces 720p composite pixel load under CPU pressure) */
+  /**
+   * M930-03 / M106-02 (v0.10.7): Scale factor used for background blur resolution & explicit
+   * `quality === "performance"` downscaling. In `auto` and `high_quality` modes, foreground
+   * person RGB stays at 1.0 (full output resolution) across ALL tiers!
+   */
   outputScale: number;
 }
 
@@ -124,10 +128,11 @@ export class EffectsPerformanceManager {
         this.lastTierChangeMs = nowMs;
         this.degradedReason = "cpu_budget_exceeded";
       }
-    } else if (totalMs < budgetMs * 0.4) {
+    } else if (totalMs < budgetMs * 0.58) {
       this.consecutiveFastFrames += 1;
       this.consecutiveSlowFrames = 0;
-      const cooldownOk = this.lastTierChangeMs === 0 || nowMs - this.lastTierChangeMs >= 2000 || this.consecutiveFastFrames >= 45;
+      // M106-02 (v0.10.7): Enforce real >=2000ms upgrade cooldown (no short-circuit bypass)
+      const cooldownOk = this.lastTierChangeMs === 0 || nowMs - this.lastTierChangeMs >= 2000;
       if (this.consecutiveFastFrames >= 45 && cooldownOk && this.tierIndex > 0) {
         this.tierIndex -= 1;
         this.consecutiveFastFrames = 0;

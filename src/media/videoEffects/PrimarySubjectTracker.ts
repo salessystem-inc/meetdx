@@ -94,6 +94,31 @@ export interface PrimarySubjectFrameResult {
   maskOverlapRatio?: number | null;
   confirmedBystanderCount?: number;
   tentativeBystanderCount?: number;
+  /** v0.10.7 (DIAG-01): Transition cause for this frame */
+  transitionReason?: string | null;
+}
+
+export interface SubjectTransitionEvent {
+  seq: number;
+  atMs: number;
+  fromStatus: SubjectTrackingStatus;
+  toStatus: SubjectTrackingStatus;
+  fromReselectionRequired: boolean;
+  toReselectionRequired: boolean;
+  reason: string;
+  resetGeneration: number;
+  observedCount: number;
+  bestScore?: number | null;
+  ambiguous?: boolean;
+}
+
+export interface PendingAnchorDiagnostic {
+  issuedAtMs: number | null;
+  observedAtMs: number | null;
+  expiresAtMs: number | null;
+  graceDeadlineMs: number | null;
+  consumedAtMs: number | null;
+  state: "none" | "pending" | "consumed" | "expired" | "failed";
 }
 
 export interface PrimaryFaceOnlyResult {
@@ -191,6 +216,9 @@ const MIN_SUBJECT_AREA_RATIO = 0.008;
 const MIN_AUTO_ACQUIRE_AREA_RATIO = 0.025;
 const SHORT_OCCLUSION_RECOVERY_MS = 1_600;
 const LONG_ABSENCE_LOCKOUT_MS = 4_000;
+/** M106-04 (v0.10.7): Max source-frame interval where short video-memory / face-continuity bonuses apply */
+const MAX_CONTINUOUS_MEMORY_GAP_MS = 1_500;
+const MAX_TRANSITION_HISTORY = 12;
 const HANDOFF_EMPTY_GRACE_MS = 2_500;
 const RECENT_BYSTANDER_TTL_MS = 2_000;
 const TENTATIVE_BYSTANDER_TTL_MS = 450;
@@ -1755,8 +1783,16 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
   private pendingAnchorColorHist: Float32Array | null = null;
   /** M910-01: Short grace window for transient empty first frame during handoff_target */
   private pendingAnchorGraceDeadlineMs: number | null = null;
+  private pendingAnchorIssuedAtMs: number | null = null;
+  private pendingAnchorDiag: PendingAnchorDiagnostic | null = null;
   /** M092-03: True after an explicit point or handoff anchor fails to resolve — blocks silent auto-acquisition! */
   private reselectionRequired = false;
+  private trackerResetGeneration = 0;
+  private lastResetReason: string | null = null;
+  private transitionSeq = 0;
+  private lastTransitionReason: string | null = null;
+  private firstLostLockEvent: SubjectTransitionEvent | null = null;
+  private transitionHistory: SubjectTransitionEvent[] = [];
 
   public get currentStatus(): SubjectTrackingStatus {
     return this.status;
@@ -1764,6 +1800,84 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
 
   public get isReselectionRequired(): boolean {
     return this.reselectionRequired;
+  }
+
+  public getDiagnosticsSummary(): {
+    trackerResetGeneration: number;
+    lastResetReason: string | null;
+    lastTransitionReason: string | null;
+    firstLostLockEvent: SubjectTransitionEvent | null;
+    recentSubjectTransitions: SubjectTransitionEvent[];
+    pendingAnchorDiag: PendingAnchorDiagnostic | null;
+    confirmedBystanderCount: number;
+    tentativeBystanderCount: number;
+  } {
+    const counts = this.getBystanderCounts();
+    return {
+      trackerResetGeneration: this.trackerResetGeneration,
+      lastResetReason: this.lastResetReason,
+      lastTransitionReason: this.lastTransitionReason,
+      firstLostLockEvent: this.firstLostLockEvent ? { ...this.firstLostLockEvent } : null,
+      recentSubjectTransitions: this.transitionHistory.map((e) => ({ ...e })),
+      pendingAnchorDiag: this.pendingAnchorDiag ? { ...this.pendingAnchorDiag } : null,
+      confirmedBystanderCount: counts.confirmed,
+      tentativeBystanderCount: counts.tentative,
+    };
+  }
+
+  private getBystanderCounts(): { confirmed: number; tentative: number } {
+    let confirmed = 0;
+    let tentative = 0;
+    for (const rb of this.recentBystanders) {
+      if (rb.evidence === "tentative") tentative += 1;
+      else confirmed += 1;
+    }
+    return { confirmed, tentative };
+  }
+
+  private recordTransition(params: {
+    atMs: number;
+    fromStatus: SubjectTrackingStatus;
+    toStatus: SubjectTrackingStatus;
+    fromReselection: boolean;
+    toReselection: boolean;
+    reason: string;
+    observedCount: number;
+    bestScore?: number | null;
+    ambiguous?: boolean;
+  }): void {
+    this.lastTransitionReason = params.reason;
+    const statusOrLockChanged =
+      params.fromStatus !== params.toStatus || params.fromReselection !== params.toReselection;
+    const isImportantReason =
+      params.reason.startsWith("handoff_") ||
+      params.reason.startsWith("source_") ||
+      params.reason.startsWith("deep_occlusion");
+    if (!statusOrLockChanged && !isImportantReason) return;
+    const evt: SubjectTransitionEvent = {
+      seq: ++this.transitionSeq,
+      atMs: params.atMs,
+      fromStatus: params.fromStatus,
+      toStatus: params.toStatus,
+      fromReselectionRequired: params.fromReselection,
+      toReselectionRequired: params.toReselection,
+      reason: params.reason,
+      resetGeneration: this.trackerResetGeneration,
+      observedCount: params.observedCount,
+      bestScore: params.bestScore ?? null,
+      ambiguous: params.ambiguous,
+    };
+    this.transitionHistory.push(evt);
+    if (this.transitionHistory.length > MAX_TRANSITION_HISTORY) {
+      this.transitionHistory.shift();
+    }
+    if (
+      !this.firstLostLockEvent &&
+      ((!params.fromReselection && params.toReselection) ||
+        (params.fromStatus === "tracking" && params.toStatus === "lost"))
+    ) {
+      this.firstLostLockEvent = { ...evt };
+    }
   }
 
   public get currentColorHist(): Float32Array | null {
@@ -1842,7 +1956,11 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     this.reselectionRequired = snap.reselectionRequired;
   }
 
-  public reset(cameraSourceEpoch?: number): void {
+  public reset(cameraSourceEpoch?: number, reason = "explicit_reset"): void {
+    this.trackerResetGeneration += 1;
+    this.lastResetReason = reason;
+    this.firstLostLockEvent = null;
+    this.lastTransitionReason = `reset:${reason}`;
     this.status = "acquiring";
     this.tracked = null;
     this.trackedFaceOnly = null;
@@ -1852,6 +1970,8 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     this.pendingAnchorGeometry = null;
     this.pendingAnchorColorHist = null;
     this.pendingAnchorGraceDeadlineMs = null;
+    this.pendingAnchorIssuedAtMs = null;
+    this.pendingAnchorDiag = null;
     this.reselectionRequired = false;
     this.lastAppliedSelectionRevision = -1;
     this.lastAppliedHandoffNonce = -1;
@@ -1866,7 +1986,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       this.lastCameraSourceEpoch !== -1 &&
       intent.cameraSourceEpoch !== this.lastCameraSourceEpoch
     ) {
-      this.reset(intent.cameraSourceEpoch);
+      this.reset(intent.cameraSourceEpoch, "camera_source_epoch_changed");
     }
     this.lastCameraSourceEpoch = intent.cameraSourceEpoch;
 
@@ -1904,6 +2024,15 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         this.pendingAnchorGeometry = { ...intent.anchorGeometry };
         this.pendingAnchorColorHist = intent.colorHist ? new Float32Array(intent.colorHist) : null;
         this.pendingAnchorGraceDeadlineMs = computeGraceDeadline(intent.anchorGeometry);
+        this.pendingAnchorIssuedAtMs = intent.issuedAtMs ?? Date.now();
+        this.pendingAnchorDiag = {
+          issuedAtMs: this.pendingAnchorIssuedAtMs,
+          observedAtMs: intent.anchorGeometry.observedAtMs ?? null,
+          expiresAtMs: intent.anchorGeometry.expiresAtMs ?? null,
+          graceDeadlineMs: this.pendingAnchorGraceDeadlineMs,
+          consumedAtMs: null,
+          state: "pending",
+        };
       } else {
         this.tracked = null;
         this.trackedFaceOnly = null;
@@ -2023,9 +2152,20 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       return nowMs - b.lastSeenAtMs <= ttlMs;
     });
     if (deepOcclusionExpired && this.tracked) {
+      const fromSt = this.status;
+      const fromRs = this.reselectionRequired;
       this.tracked = null;
       this.reselectionRequired = true;
       this.status = "lost";
+      this.recordTransition({
+        atMs: nowMs,
+        fromStatus: fromSt,
+        toStatus: "lost",
+        fromReselection: fromRs,
+        toReselection: true,
+        reason: "deep_occlusion_expired",
+        observedCount: 0,
+      });
     }
 
     // M921-03 & M925-02 (P1): When returning from background-OFF `face_only` mode, recenter A's known
@@ -2159,6 +2299,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       } else {
         this.status = "acquiring";
       }
+      const emptyBystCounts = this.getBystanderCounts();
       return {
         status: this.status,
         primaryMask: emptyMask,
@@ -2171,11 +2312,19 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         colorHist: null,
         reselectionRequired: this.reselectionRequired,
         processingMs: Math.round((performance.now() - t0) * 10) / 10,
+        maskOverlapRatio: null,
+        confirmedBystanderCount: emptyBystCounts.confirmed,
+        tentativeBystanderCount: emptyBystCounts.tentative,
+        transitionReason: this.lastTransitionReason,
       };
     }
 
     let chosen: ObservedSubjectInstance | null = null;
     let matchedMaskOverlap: number | null = null;
+
+    const prevStatusBeforeFrame = this.status;
+    const prevReselBeforeFrame = this.reselectionRequired;
+    let frameTransitionReason: string | null = null;
 
     if (this.pendingAnchorGeometry && !this.pendingExplicitPoint) {
       const anc = this.pendingAnchorGeometry;
@@ -2184,14 +2333,30 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         typeof anc.expiresAtMs === "number" &&
         Number.isFinite(anc.expiresAtMs) &&
         nowMs > anc.expiresAtMs;
-      this.pendingAnchorGeometry = null;
-      this.pendingAnchorColorHist = null;
-      this.pendingAnchorGraceDeadlineMs = null;
+      const graceActive =
+        this.pendingAnchorGraceDeadlineMs !== null &&
+        nowMs <= this.pendingAnchorGraceDeadlineMs;
 
       if (expired) {
+        this.pendingAnchorGeometry = null;
+        this.pendingAnchorColorHist = null;
+        this.pendingAnchorGraceDeadlineMs = null;
+        if (this.pendingAnchorDiag) {
+          this.pendingAnchorDiag = { ...this.pendingAnchorDiag, consumedAtMs: nowMs, state: "expired" };
+        }
         this.tracked = null;
         this.reselectionRequired = true;
         this.status = "lost";
+        frameTransitionReason = "handoff_expired";
+        this.recordTransition({
+          atMs: nowMs,
+          fromStatus: prevStatusBeforeFrame,
+          toStatus: "lost",
+          fromReselection: prevReselBeforeFrame,
+          toReselection: true,
+          reason: "handoff_expired",
+          observedCount: observedSubjectCount,
+        });
       } else {
         let bestScore = Number.POSITIVE_INFINITY;
         let secondScore = Number.POSITIVE_INFINITY;
@@ -2217,13 +2382,87 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           secondScore < Number.POSITIVE_INFINITY &&
           secondScore - bestScore < 0.05;
         if (bestInst && bestScore < 0.42 && !isAmbiguous) {
+          this.pendingAnchorGeometry = null;
+          this.pendingAnchorColorHist = null;
+          this.pendingAnchorGraceDeadlineMs = null;
+          if (this.pendingAnchorDiag) {
+            this.pendingAnchorDiag = { ...this.pendingAnchorDiag, consumedAtMs: nowMs, state: "consumed" };
+          }
           chosen = bestInst;
           this.reselectionRequired = false;
           this.lockOn(bestInst, faces, nowMs);
+          frameTransitionReason = "handoff_accepted";
+          this.recordTransition({
+            atMs: nowMs,
+            fromStatus: prevStatusBeforeFrame,
+            toStatus: "tracking",
+            fromReselection: prevReselBeforeFrame,
+            toReselection: false,
+            reason: "handoff_accepted",
+            observedCount: observedSubjectCount,
+            bestScore: Math.round(bestScore * 1000) / 1000,
+          });
         } else {
-          this.tracked = null;
-          this.reselectionRequired = true;
-          this.status = "lost";
+          // M106-01 (P1): Do NOT prematurely discard a fresh handoff anchor when a single partial
+          // mask (e.g. head-only or upper-half inside the anchor envelope) arrives during the grace window!
+          // Keep output hidden (`acquiring` -> empty mask) and wait to re-match the next full mask.
+          const ancMinX = anc.cx - anc.width * 0.5;
+          const ancMaxX = anc.cx + anc.width * 0.5;
+          const ancMinY = anc.cy - anc.height * 0.5;
+          const ancMaxY = anc.cy + anc.height * 0.5;
+          const overlapsAnchorBox =
+            bestInst !== null &&
+            bestInst.bbox.x <= ancMaxX + 0.04 &&
+            bestInst.bbox.x + bestInst.bbox.width >= ancMinX - 0.04 &&
+            bestInst.bbox.y <= ancMaxY + 0.04 &&
+            bestInst.bbox.y + bestInst.bbox.height >= ancMinY - 0.04;
+          const isPartialMaskObservation =
+            bestInst !== null &&
+            overlapsAnchorBox &&
+            (bestInst.bbox.height < anc.height * 0.85 || bestInst.bbox.width < anc.width * 0.85);
+
+          if (graceActive && !isAmbiguous && isPartialMaskObservation) {
+            this.status = "acquiring";
+            this.reselectionRequired = false;
+            frameTransitionReason = "handoff_partial_mask_waiting";
+            this.recordTransition({
+              atMs: nowMs,
+              fromStatus: prevStatusBeforeFrame,
+              toStatus: "acquiring",
+              fromReselection: prevReselBeforeFrame,
+              toReselection: false,
+              reason: "handoff_partial_mask_waiting",
+              observedCount: observedSubjectCount,
+              bestScore: Number.isFinite(bestScore) ? Math.round(bestScore * 1000) / 1000 : null,
+            });
+          } else {
+            this.pendingAnchorGeometry = null;
+            this.pendingAnchorColorHist = null;
+            this.pendingAnchorGraceDeadlineMs = null;
+            if (this.pendingAnchorDiag) {
+              this.pendingAnchorDiag = { ...this.pendingAnchorDiag, consumedAtMs: nowMs, state: "failed" };
+            }
+            this.tracked = null;
+            this.reselectionRequired = true;
+            this.status = "lost";
+            const failReason = isAmbiguous
+              ? "handoff_ambiguous"
+              : !graceActive && isPartialMaskObservation
+                ? "handoff_grace_expired"
+                : "handoff_mismatch";
+            frameTransitionReason = failReason;
+            this.recordTransition({
+              atMs: nowMs,
+              fromStatus: prevStatusBeforeFrame,
+              toStatus: "lost",
+              fromReselection: prevReselBeforeFrame,
+              toReselection: true,
+              reason: failReason,
+              observedCount: observedSubjectCount,
+              bestScore: Number.isFinite(bestScore) ? Math.round(bestScore * 1000) / 1000 : null,
+              ambiguous: isAmbiguous,
+            });
+          }
         }
       }
     } else if (this.pendingExplicitPoint) {
@@ -2322,21 +2561,36 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     } else if (this.tracked) {
       const tr = this.tracked;
       const absenceMs = tr.lostSinceMs !== null ? nowMs - tr.lostSinceMs : 0;
+      // M106-04 (v0.10.7): Measure true elapsed wall time since last valid observation, catching
+      // silent frame-delivery pauses (where `lostSinceMs` stayed null!) AND timestamp reversals.
+      const sinceLastSeenMs = nowMs - tr.lastSeenAtMs;
+      const timestampReversed = sinceLastSeenMs < -250;
+      const isRecentContinuousFrame =
+        !timestampReversed && sinceLastSeenMs >= 0 && sinceLastSeenMs <= MAX_CONTINUOUS_MEMORY_GAP_MS;
+      const hasStaleDeliveryGap = timestampReversed || sinceLastSeenMs > MAX_CONTINUOUS_MEMORY_GAP_MS;
+      if (hasStaleDeliveryGap) {
+        tr.lastPrimaryMask = null;
+        tr.vx = 0;
+        tr.vy = 0;
+      }
 
       if (tr.lostSinceMs !== null && absenceMs > LONG_ABSENCE_LOCKOUT_MS) {
         this.status = "lost";
+        frameTransitionReason = "long_absence_lockout";
       } else {
-        const predX = Math.max(0, Math.min(1, tr.cx + tr.vx));
-        const predY = Math.max(0, Math.min(1, tr.cy + tr.vy));
+        const predX = hasStaleDeliveryGap ? tr.cx : Math.max(0, Math.min(1, tr.cx + tr.vx));
+        const predY = hasStaleDeliveryGap ? tr.cy : Math.max(0, Math.min(1, tr.cy + tr.vy));
         const hasConfirmedBystanders = this.recentBystanders.some((rb) => rb.evidence !== "tentative");
         const soloContinuousFace =
+          isRecentContinuousFrame &&
           tr.lostSinceMs === null &&
           instances.length === 1 &&
           !hasConfirmedBystanders &&
           faces.length > 0 &&
           tr.lastPrimaryFaceCenter !== null;
-        // v0.10.0 (Pillar 1): Video-memory mask overlap helper (for hand-over-face continuous tracking!)
+        // v0.10.0 & M106-04: Video-memory mask overlap helper (ONLY active within continuous frame gap <= 1.5s!)
         const prevMask =
+          isRecentContinuousFrame &&
           tr.lastPrimaryMask &&
           tr.lastPrimaryMaskW === maskWidth &&
           tr.lastPrimaryMaskH === maskHeight
@@ -2358,6 +2612,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         };
 
         const soloContinuousWithPriorFace =
+          isRecentContinuousFrame &&
           tr.lostSinceMs === null &&
           instances.length === 1 &&
           !hasConfirmedBystanders &&
@@ -2374,8 +2629,6 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         let bestOverlapScore = 0;
         for (const inst of instances) {
           if (occludedPrimaryLabels.has(inst.labelId)) {
-            // M919-01: During partial/deep occlusion, primary's visible remnant (e.g. head above overlapTopY)
-            // has smaller area and shifted cy/color (skin vs shirt); match strictly by horizontal proximity!
             const dx = Math.abs(inst.cx - predX);
             if (dx <= 0.20) {
               const cost = dx * 1.5;
@@ -2399,12 +2652,12 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const areaRatioDiff =
             Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio);
           const maskOverlap = computeMaskOverlap(inst.labelId);
-          // Continuous video-memory lock: raising hands over face/chest shifts colorHist & drops
-          // face detection momentarily, but >=48% of the previous frame's body mask still overlaps!
+          // Continuous video-memory lock ONLY when `isRecentContinuousFrame` (<= 1.5s since last observation)!
           const strongContinuousMaskMemory =
             soloContinuousWithPriorFace && maskOverlap >= 0.48 && dist <= 0.28;
 
           if (dist > maxAllowedDist) continue;
+          if (hasStaleDeliveryGap && colorSim < 0.58) continue;
           if (!strongContinuousMaskMemory) {
             if (dist > 0.22 && colorSim < 0.72) continue;
             if (colorSim < 0.52 && dist > 0.12) continue;
@@ -2412,7 +2665,12 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           }
 
           let faceContinuityBonus = 0;
-          if (tr.lostSinceMs === null && tr.lastPrimaryFaceCenter && inst.matchedFaceIndices.length > 0) {
+          if (
+            isRecentContinuousFrame &&
+            tr.lostSinceMs === null &&
+            tr.lastPrimaryFaceCenter &&
+            inst.matchedFaceIndices.length > 0
+          ) {
             const matchedFace = faces[inst.matchedFaceIndices[0]];
             if (
               matchedFace &&
@@ -2447,13 +2705,41 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           chosen = bestInst;
           matchedMaskOverlap = prevMask ? Math.round(bestOverlapScore * 1000) / 1000 : null;
           this.updateTracked(bestInst, faces, nowMs, occludedPrimaryLabels.has(bestInst.labelId));
+          if (prevStatusBeforeFrame !== "tracking") {
+            frameTransitionReason = hasStaleDeliveryGap ? "reverified_after_gap" : "tracking_recovered";
+            this.recordTransition({
+              atMs: nowMs,
+              fromStatus: prevStatusBeforeFrame,
+              toStatus: "tracking",
+              fromReselection: prevReselBeforeFrame,
+              toReselection: this.reselectionRequired,
+              reason: frameTransitionReason,
+              observedCount: observedSubjectCount,
+              bestScore: Math.round(bestCost * 1000) / 1000,
+            });
+          }
         } else {
           if (tr.lostSinceMs === null) {
-            tr.lostSinceMs = nowMs;
+            tr.lostSinceMs = hasStaleDeliveryGap ? tr.lastSeenAtMs : nowMs;
           }
           tr.vx *= 0.5;
           tr.vy *= 0.5;
           this.status = "lost";
+          frameTransitionReason = timestampReversed
+            ? "source_timestamp_reversed"
+            : hasStaleDeliveryGap
+              ? "source_frame_gap_reverify_failed"
+              : "tracking_match_failed";
+          this.recordTransition({
+            atMs: nowMs,
+            fromStatus: prevStatusBeforeFrame,
+            toStatus: "lost",
+            fromReselection: prevReselBeforeFrame,
+            toReselection: this.reselectionRequired,
+            reason: frameTransitionReason,
+            observedCount: observedSubjectCount,
+            bestScore: Number.isFinite(bestCost) ? Math.round(bestCost * 1000) / 1000 : null,
+          });
         }
       }
     } else if (this.trackedFaceOnly) {
@@ -2510,6 +2796,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     }
 
     if (!chosen || this.status !== "tracking") {
+      const lostBystCounts = this.getBystanderCounts();
       return {
         status: this.status,
         primaryMask: emptyMask,
@@ -2522,6 +2809,10 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         colorHist: null,
         reselectionRequired: this.reselectionRequired,
         processingMs: Math.round((performance.now() - t0) * 10) / 10,
+        maskOverlapRatio: null,
+        confirmedBystanderCount: lostBystCounts.confirmed,
+        tentativeBystanderCount: lostBystCounts.tentative,
+        transitionReason: frameTransitionReason ?? this.lastTransitionReason,
       };
     }
 
@@ -2788,6 +3079,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       maskOverlapRatio: matchedMaskOverlap,
       confirmedBystanderCount,
       tentativeBystanderCount,
+      transitionReason: frameTransitionReason ?? this.lastTransitionReason,
     };
   }
 

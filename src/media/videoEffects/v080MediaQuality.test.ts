@@ -17,7 +17,7 @@ import {
   parseBackgroundCollectionManifest,
 } from "./builtinBackgrounds";
 import { buildEffectsDiagnosticsSnapshot, serializeEffectsDiagnostics } from "./diagnosticsFormatter";
-import { computeRgbaFrameSignature, SharedSegmentationCache } from "./SharedSegmentationCache";
+import { areRgbaBuffersEqual, computeRgbaFrameSignature, SharedSegmentationCache } from "./SharedSegmentationCache";
 import { isSoftwareWebGLRenderer, WebGL2VideoCompositor } from "./WebGL2VideoCompositor";
 import { PrimarySubjectCoordinator } from "./primarySubjectCoordinator";
 import { mapPreviewClickToRawPoint, PrimarySubjectTracker, selectPrimaryFaces } from "./PrimarySubjectTracker";
@@ -6184,10 +6184,12 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         ...createDefaultVideoEffectsSettings(),
         effect: "virtual_background" as const,
         backgroundId: "builtin_biz20_02_global_glass_office",
-        quality: "auto" as const,
+        // M106-02 (v0.10.7): `auto` preserves full foreground RGB (1.0) across all tiers;
+        // explicit `performance` mode exercises the outputScale=0.75 procCanvas fallback path!
+        quality: "performance" as const,
       };
       await eng.configure(rawStream, cfg, [], { requestId: 1, awaitRenderedFrame: true });
-      // Advance 7 more frames (total 8 slow frames -> tier 1 -> tier 2 with outputScale = 0.75!)
+      // Advance 7 more frames at performance tier 2 (outputScale = 0.75 -> 480x270)
       for (let i = 0; i < 7; i += 1) {
         await (eng as any).tickFrame((eng as any).runEpoch);
       }
@@ -6984,5 +6986,343 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc); else delete (globalThis as any).MediaStream;
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc); else delete (globalThis as any).ImageData;
     }
+  });
+  it("v0.10.7 [M106-01 & DIAG-01 — Partial first handoff mask recovery & transition history]: fresh handoff with head-only or upper-half first mask stays acquiring (0 unconfirmed pixels), recovers to tracking on frame 2, rejects expired/stranger/ambiguous handoff with exact transition reason, and latches firstLostLockEvent", () => {
+    const w = 112;
+    const h = 63;
+    const renderPerson = (mode: "full" | "head_only" | "upper_half", rgb: [number, number, number] = [30, 70, 210]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const inHead = ((nx - 0.425) / 0.05) ** 2 + ((ny - 0.25) / 0.10) ** 2 <= 1;
+          const inBody = nx >= 0.30 && nx <= 0.55 && ny >= 0.34 && ny <= 0.96;
+          if (!inHead && !inBody) continue;
+          if (mode === "head_only" && ny > 0.36) continue;
+          if (mode === "upper_half" && ny > 0.55) continue;
+          const i = y * w + x;
+          mask[i] = 255;
+          const c = inHead ? [190, 150, 115] : rgb;
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba };
+    };
+    const faceA = { center: { x: 0.425, y: 0.25 }, bbox: { x: 0.365, y: 0.15, width: 0.12, height: 0.20 }, confidence: 0.92 };
+    const fullA = renderPerson("full");
+
+    const prodTr = new PrimarySubjectTracker();
+    prodTr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    const prodRes = prodTr.processFrame({
+      semanticMask: fullA.mask, maskWidth: w, maskHeight: h,
+      rgba: fullA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA], nowMs: 1_000,
+    });
+    expect(prodRes.status).toBe("tracking");
+    expect(prodRes.anchorGeometry).not.toBeNull();
+
+    for (const partialMode of ["head_only", "upper_half"] as const) {
+      const prevTr = new PrimarySubjectTracker();
+      prevTr.applySelectionIntent({
+        mode: "handoff_target",
+        cameraSourceEpoch: 1,
+        selectionRevision: 1,
+        handoffNonce: 2,
+        rawPoint: null,
+        anchorGeometry: { ...prodRes.anchorGeometry!, observedAtMs: 1_000, expiresAtMs: 26_000 },
+        colorHist: prodRes.colorHist,
+        issuedAtMs: 1_050,
+      });
+      const partial = renderPerson(partialMode);
+      const r1 = prevTr.processFrame({
+        semanticMask: partial.mask, maskWidth: w, maskHeight: h,
+        rgba: partial.rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA], nowMs: 1_100,
+      });
+      expect(r1.status).toBe("acquiring");
+      expect(r1.reselectionRequired).toBe(false);
+      expect(r1.retainedSubjectCount).toBe(0);
+      expect(r1.transitionReason).toBe("handoff_partial_mask_waiting");
+
+      const r2 = prevTr.processFrame({
+        semanticMask: fullA.mask, maskWidth: w, maskHeight: h,
+        rgba: fullA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA], nowMs: 1_250,
+      });
+      expect(r2.status).toBe("tracking");
+      expect(r2.reselectionRequired).toBe(false);
+      expect(r2.retainedSubjectCount).toBe(1);
+      expect(r2.transitionReason).toBe("handoff_accepted");
+    }
+
+    const strangerB = renderPerson("full", [215, 40, 40]);
+    const rejectTr = new PrimarySubjectTracker();
+    rejectTr.applySelectionIntent({
+      mode: "handoff_target",
+      cameraSourceEpoch: 1,
+      selectionRevision: 1,
+      handoffNonce: 3,
+      rawPoint: null,
+      anchorGeometry: { ...prodRes.anchorGeometry!, observedAtMs: 1_000, expiresAtMs: 26_000 },
+      colorHist: prodRes.colorHist,
+      issuedAtMs: 1_050,
+    });
+    const rStranger = rejectTr.processFrame({
+      semanticMask: strangerB.mask, maskWidth: w, maskHeight: h,
+      rgba: strangerB.rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA], nowMs: 1_100,
+    });
+    expect(rStranger.status).toBe("lost");
+    expect(rStranger.reselectionRequired).toBe(true);
+    expect(rStranger.retainedSubjectCount).toBe(0);
+    const diagSummary = rejectTr.getDiagnosticsSummary();
+    expect(diagSummary.firstLostLockEvent?.reason).toBe("handoff_mismatch");
+  });
+
+  it("v0.10.7 [M106-02 — Full Foreground RGB Preservation in Auto Mode + Cooldown Enforcement]: auto tier 3 keeps full 1280x720 (production) and 640x360 (preview) foreground RGB detail (chart contrast=255), and EffectsPerformanceManager enforces >=2000ms upgrade cooldown", async () => {
+    const perf = new EffectsPerformanceManager("auto");
+    let now = 1_000;
+    for (let i = 0; i < 16; i += 1) {
+      perf.recordFrameTiming(20, 60, (now += 100), 10);
+    }
+    expect(perf.currentTierIndex).toBe(3);
+    const downgradedAt = now;
+    for (let i = 0; i < 45; i += 1) {
+      perf.recordFrameTiming(1, 1, (now += 10), 0);
+    }
+    expect(now - downgradedAt).toBeLessThan(2000);
+    expect(perf.currentTierIndex).toBe(3);
+    perf.recordFrameTiming(1, 1, downgradedAt + 2_100, 0);
+    expect(perf.currentTierIndex).toBe(2);
+
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const camW = 1280;
+    const camH = 720;
+    let outBuf = new Uint8ClampedArray(0);
+    const renderedEvents: any[] = [];
+    const makeCanvas = (idxRef: { n: number }) => {
+      const myIdx = ++idxRef.n;
+      let cw = 300, ch = 150;
+      let buf = new Uint8ClampedArray(cw * ch * 4);
+      return {
+        get width() { return cw; },
+        set width(v: number) { cw = v; buf = new Uint8ClampedArray(cw * ch * 4); if (myIdx === 2) outBuf = buf; },
+        get height() { return ch; },
+        set height(v: number) { ch = v; buf = new Uint8ClampedArray(cw * ch * 4); if (myIdx === 2) outBuf = buf; },
+        captureStream() {
+          return new (globalThis as any).MediaStream([{ kind: "video", id: "out-m10602", readyState: "live", enabled: true, requestFrame() {}, stop() {} }]);
+        },
+        getContext(kind: string) {
+          if (kind !== "2d") return null;
+          return {
+            drawImage(src: any, _dx: number, _dy: number, dw?: number, dh?: number) {
+              if (src && src.__isVideo) {
+                const tw = dw ?? cw;
+                const th = dh ?? ch;
+                const span = Math.max(1, Math.round(camW / tw));
+                for (let y = 0; y < th; y += 1) {
+                  for (let x = 0; x < tw; x += 1) {
+                    let sum = 0;
+                    for (let sx = x * span; sx < (x + 1) * span; sx += 1) sum += (sx % 2) * 255;
+                    const v = Math.round(sum / span);
+                    const p = (y * tw + x) * 4;
+                    buf[p] = v; buf[p + 1] = v; buf[p + 2] = v; buf[p + 3] = 255;
+                  }
+                }
+              }
+            },
+            getImageData(_x: number, _y: number, w: number, h: number) {
+              return new (globalThis as any).ImageData(new Uint8ClampedArray(buf.slice(0, w * h * 4)), w, h);
+            },
+            putImageData(img: any) { buf.set(img.data.slice(0, buf.length)); },
+            save() {}, restore() {}, fillRect() {}, beginPath() {}, arc() {}, fill() {}, fillText() {},
+          };
+        },
+      };
+    };
+    class SimpleMS {
+      constructor(public tracks: any[] = []) {}
+      getTracks() { return [...this.tracks]; }
+      getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+      getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+      addTrack(t: any) { this.tracks.push(t); }
+      removeTrack(t: any) { this.tracks = this.tracks.filter((x) => x !== t); }
+    }
+    class SimpleImg { constructor(public data: Uint8ClampedArray, public width: number, public height: number) {} }
+    const idxRef = { n: 0 };
+    Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: SimpleMS });
+    Object.defineProperty(globalThis, "ImageData", { configurable: true, value: SimpleImg });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        body: { appendChild() {} },
+        createElement(tag: string) {
+          if (tag === "canvas") return makeCanvas(idxRef);
+          return { __isVideo: true, readyState: 4, videoWidth: camW, videoHeight: camH, isConnected: true, muted: true, playsInline: true, autoplay: true, style: {}, setAttribute() {}, play: async () => {}, pause() {}, remove() {} };
+        },
+      },
+    });
+    try {
+      const rawTrack = { kind: "video", id: "cam-m10602", readyState: "live", enabled: true, getSettings: () => ({ width: camW, height: camH }), stop() {} };
+      const rawStream = new SimpleMS([rawTrack]) as unknown as MediaStream;
+      const eng = new VideoEffectsEngine({
+        isPreview: false,
+        segmenterBackend: { name: "all-fg", async init() {}, segment(_r, mw, mh) { return new Uint8ClampedArray(mw * mh).fill(255); }, dispose() {} },
+        bgCache: { async loadRgba(_u: string, w: number, h: number) { return { rgba: new Uint8ClampedArray(w * h * 4).fill(20), width: w, height: h }; }, clear() {} } as any,
+        callbacks: { onFrameRendered: (info) => renderedEvents.push(info) },
+      });
+      await eng.configure(rawStream, { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", quality: "auto", recognizeOtherPeople: true }, [], { requestId: 1, awaitRenderedFrame: true });
+      for (let i = 0; i < 16; i += 1) (eng as any).perf.recordFrameTiming(20, 80, Date.now() + i * 100, 10);
+      expect((eng as any).perf.currentTierIndex).toBe(3);
+      await (eng as any).tickFrame((eng as any).runEpoch);
+      const lastEvt = renderedEvents[renderedEvents.length - 1];
+      expect(lastEvt.width).toBe(1280);
+      expect(lastEvt.height).toBe(720);
+      expect(lastEvt.processingWidth).toBe(1280);
+      expect(lastEvt.processingHeight).toBe(720);
+      let lo = 255, hi = 0;
+      for (let i = 0; i < outBuf.length; i += 4) { if (outBuf[i] < lo) lo = outBuf[i]; if (outBuf[i] > hi) hi = outBuf[i]; }
+      expect(hi - lo).toBe(255);
+      eng.dispose();
+    } finally {
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
+
+  it("v0.10.7 [M106-03 — Long-open modal recognizeOtherPeople ON->OFF ticket refresh]: refreshing handoff after 26s continuous tracking mints a fresh non-expired ticket while keeping genuine lost-lock strictly locked", () => {
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-m10603");
+      coord.syncProductionObservation({
+        cameraSourceEpoch: 1,
+        status: "tracking",
+        anchorGeometry: { cx: 0.425, cy: 0.55, width: 0.25, height: 0.78, observedAtMs: nowMs },
+        observedAtMs: nowMs,
+      });
+      const initialTicket = coord.beginPreviewDraft();
+      expect(initialTicket.anchorGeometry?.expiresAtMs).toBe(26_000);
+
+      for (let s = 1; s <= 26; s += 1) {
+        nowMs = 1_000 + s * 1_000;
+        coord.updateDraftObservedAnchor({ cx: 0.43, cy: 0.55, width: 0.25, height: 0.78, observedAtMs: nowMs });
+      }
+      const refreshed = coord.refreshDraftHandoffIntent();
+      expect(refreshed.mode).toBe("handoff_target");
+      expect(refreshed.handoffNonce).not.toBe(initialTicket.handoffNonce);
+      expect(refreshed.anchorGeometry).not.toBeNull();
+      expect(refreshed.anchorGeometry!.expiresAtMs!).toBeGreaterThan(nowMs);
+
+      coord.updateDraftObservedAnchor(null);
+      const stillLocked = coord.refreshDraftHandoffIntent();
+      expect(stillLocked.preserveLostLock).toBe(true);
+      expect(stillLocked.anchorGeometry).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  it("v0.10.7 [M106-04 — Long frame-delivery gap (4.5s) & timestamp reversal]: 4.5s pause with stranger B at same position/silhouette is strictly rejected (0 B pixels, lost), while same person A after 4.5s gap still recovers cleanly", () => {
+    const w = 160;
+    const h = 90;
+    const renderCol = (rgb: [number, number, number]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) { rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255; }
+      for (let y = Math.round(0.15 * h); y < Math.round(0.97 * h); y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = Math.round(0.30 * w); x < Math.round(0.55 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255;
+          const c = ny < 0.34 ? [190, 150, 115] : rgb;
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba };
+    };
+    const facePos = { center: { x: 0.425, y: 0.25 }, bbox: { x: 0.365, y: 0.15, width: 0.12, height: 0.20 }, confidence: 0.94 };
+    const personA = renderCol([30, 70, 210]);
+    const strangerB = renderCol([215, 40, 40]);
+
+    for (const withFace of [true, false]) {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 1, rawPoint: { x: 0.425, y: 0.55 }, issuedAtMs: 1_000 });
+      expect(tr.processFrame({ semanticMask: personA.mask, maskWidth: w, maskHeight: h, rgba: personA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [facePos], nowMs: 1_000 }).status).toBe("tracking");
+      expect(tr.processFrame({ semanticMask: personA.mask, maskWidth: w, maskHeight: h, rgba: personA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [facePos], nowMs: 1_100 }).status).toBe("tracking");
+
+      const rB = tr.processFrame({
+        semanticMask: strangerB.mask, maskWidth: w, maskHeight: h,
+        rgba: strangerB.rgba, rgbaWidth: w, rgbaHeight: h,
+        faces: withFace ? [facePos] : [], nowMs: 5_600,
+      });
+      expect(rB.status).toBe("lost");
+      expect(rB.retainedSubjectCount).toBe(0);
+      expect(rB.primaryMask.reduce((s, v) => s + v, 0)).toBe(0);
+      expect(rB.transitionReason).toBe("source_frame_gap_reverify_failed");
+    }
+
+    const trSame = new PrimarySubjectTracker();
+    trSame.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 1, rawPoint: { x: 0.425, y: 0.55 }, issuedAtMs: 1_000 });
+    expect(trSame.processFrame({ semanticMask: personA.mask, maskWidth: w, maskHeight: h, rgba: personA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [facePos], nowMs: 1_000 }).status).toBe("tracking");
+    const rSame = trSame.processFrame({ semanticMask: personA.mask, maskWidth: w, maskHeight: h, rgba: personA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [facePos], nowMs: 5_500 });
+    expect(rSame.status).toBe("tracking");
+    expect(rSame.retainedSubjectCount).toBe(1);
+  });
+
+  it("v0.10.7 [M106-05 & M106-06 — Exact-Byte Shared Cache & Blur 0% Crisp Parity]: SharedSegmentationCache rejects out-of-sample 90px RGBA change even with identical 64-pt signature, and blurIntensity=0 keeps crisp unblurred background", () => {
+    const w = 112;
+    const h = 63;
+    const totalPx = w * h;
+    const step = Math.max(1, Math.floor(totalPx / 64));
+    const sampled = new Set<number>();
+    for (let i = 0; i < totalPx; i += step) sampled.add(i);
+
+    const imgA = new Uint8ClampedArray(totalPx * 4).fill(120);
+    const imgB = new Uint8ClampedArray(imgA);
+    let changed = 0;
+    for (let i = 0; i < totalPx && changed < 90; i += 1) {
+      if (sampled.has(i)) continue;
+      imgB[i * 4] = 240; imgB[i * 4 + 1] = 20; imgB[i * 4 + 2] = 20;
+      changed += 1;
+    }
+    expect(computeRgbaFrameSignature(imgA, w, h)).toBe(computeRgbaFrameSignature(imgB, w, h));
+    expect(areRgbaBuffersEqual(imgA, imgB)).toBe(false);
+
+    const cache = new SharedSegmentationCache(45);
+    const keyA = { sourceTrackId: "cam-m10605", cameraSourceEpoch: 1, width: w, height: h, modelKey: "./m.tflite", frameSignature: computeRgbaFrameSignature(imgA, w, h) };
+    const confA = new Float32Array(totalPx).fill(0.0);
+    cache.store(keyA, confA, w, h, 1_000, imgA);
+
+    expect(cache.lookup(keyA, 1_020, imgA)).not.toBeNull();
+    expect(cache.getStats().lastReason).toBe("hit_exact_bytes");
+    expect(cache.lookup(keyA, 1_020, imgB)).toBeNull();
+    expect(cache.getStats().lastReason).toBe("miss_input_bytes");
+
+    const cw = 32, ch = 32;
+    const checker = new Uint8ClampedArray(cw * ch * 4);
+    for (let y = 0; y < ch; y += 1) {
+      for (let x = 0; x < cw; x += 1) {
+        const v = (x + y) % 2 === 0 ? 0 : 255;
+        const p = (y * cw + x) * 4;
+        checker[p] = v; checker[p + 1] = v; checker[p + 2] = v; checker[p + 3] = 255;
+      }
+    }
+    const zeroOut = compositeVideoFrameRgba({
+      foregroundRgba: checker,
+      width: cw,
+      height: ch,
+      settings: { ...createDefaultVideoEffectsSettings(), effect: "blur", blurIntensity: 0, recognizeOtherPeople: true },
+      aiMask: new Uint8ClampedArray(cw * ch),
+      aiMaskWidth: cw,
+      aiMaskHeight: ch,
+    });
+    expect(zeroOut[0]).toBe(0);
+    expect(zeroOut[4]).toBe(255);
   });
 });
