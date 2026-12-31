@@ -15,6 +15,9 @@ import {
   type PrimarySubjectTrackerSnapshot,
 } from "./PrimarySubjectTracker";
 import { LowLightEnhancer } from "./LowLightEnhancer";
+import { blurRadiusForIntensity } from "./BackgroundBlur";
+import { sharedSegmentationCache } from "./SharedSegmentationCache";
+import { WebGL2VideoCompositor } from "./WebGL2VideoCompositor";
 import {
   areVideoEffectsSettingsEqual,
   computeVisualSettingsRevisionKey,
@@ -442,6 +445,15 @@ export class VideoEffectsEngine {
   private lastProcessingH = 0;
   private lastCaptureMs = 0;
   private lastAppearanceExecutedThisFrame = false;
+  private webglCompositor: WebGL2VideoCompositor | null = null;
+  private activeCompositorBackend: "webgl2" | "canvas2d" = "canvas2d";
+  private lastGpuFallbackReason: string | null = null;
+  private lastSharedInferenceHit = false;
+  private sharedInferenceHits = 0;
+  private lastMaskOverlapRatio: number | null = null;
+  private lastConfirmedBystanderCount = 0;
+  private lastTentativeBystanderCount = 0;
+  private lastGpuRenderedFrame = false;
   private cachedAiMask: Uint8ClampedArray | null = null;
   private cachedAiMaskW = 0;
   private cachedAiMaskH = 0;
@@ -1291,6 +1303,9 @@ export class VideoEffectsEngine {
     // Reset temporal histories when switching camera track or resolution
     const nextTrackId = liveVideoTrack?.id ?? "";
     if (nextTrackId !== this.lastSourceTrackId) {
+      if (this.lastSourceTrackId) {
+        sharedSegmentationCache.invalidateTrack(this.lastSourceTrackId);
+      }
       this.lastSourceTrackId = nextTrackId;
       this.segmenter?.resetHistory();
       this.cachedAiMask = null;
@@ -1664,13 +1679,31 @@ export class VideoEffectsEngine {
             ? Math.max(1, frameCaptureMs - this.cachedAiMaskSourceCaptureMs)
             : Math.round(1000 / profile.targetFps);
         const small = downsampleRgbaAreaAverage(rgba, width, height, profile.maskWidth, profile.maskHeight);
+        const sharedCacheContext =
+          !this.segmenterBackend && this.lastSourceTrackId
+            ? {
+                sourceTrackId: this.lastSourceTrackId,
+                cameraSourceEpoch: this.subjectSelectionIntent?.cameraSourceEpoch ?? 0,
+              }
+            : null;
+        let hitShared = false;
         const mask = await this.withTimeout(
           this.segmenter.segmentFrame(small, profile.maskWidth, profile.maskHeight, {
             temporalAlpha: profile.temporalAlpha,
             frameDeltaMs: maskSourceDeltaMs,
+            sharedCacheContext,
+            onSharedCacheHit: (hit) => {
+              hitShared = hit;
+            },
           }),
           FRAME_TIMEOUT_MS
         );
+        if (!this.disposed && this.runEpoch === activeEpoch) {
+          this.lastSharedInferenceHit = hitShared;
+          if (hitShared) {
+            this.sharedInferenceHits += 1;
+          }
+        }
         if (isSuperseded()) {
           return rgba;
         }
@@ -1791,6 +1824,9 @@ export class VideoEffectsEngine {
           this.lastPrimarySubjectErrorCode = null;
           this.lastPrimarySubjectAnchor = subjRes.anchorGeometry;
           this.lastPrimarySubjectColorHist = subjRes.colorHist;
+          this.lastMaskOverlapRatio = subjRes.maskOverlapRatio ?? null;
+          this.lastConfirmedBystanderCount = subjRes.confirmedBystanderCount ?? 0;
+          this.lastTentativeBystanderCount = subjRes.tentativeBystanderCount ?? 0;
         }
       } catch (err) {
         if (!this.disposed && this.runEpoch === activeEpoch) {
@@ -1861,7 +1897,25 @@ export class VideoEffectsEngine {
     }
     this.activeCrop = { ...crop };
 
-    // 4. Composite frame using ordered V-01/V-02/V-03/V-04 pipeline
+    // 4. Build bystander hard-exclusion map (`semantic >= 110 && primary === 0`) so edge refinement
+    //    NEVER interpolates hair/hand alpha across an excluded bystander's boundary (v0.10.0 Pillar 2)!
+    let hardExclusionMask: Uint8ClampedArray | null = null;
+    if (wantsPrimaryMask && aiMask && primarySubjectMask && aiMask.length === primarySubjectMask.length) {
+      let hasExcluded = false;
+      const excl = new Uint8ClampedArray(aiMask.length);
+      for (let i = 0; i < aiMask.length; i += 1) {
+        if (aiMask[i] >= 110 && primarySubjectMask[i] === 0) {
+          excl[i] = 255;
+          hasExcluded = true;
+        }
+      }
+      if (hasExcluded) {
+        hardExclusionMask = excl;
+      }
+    }
+
+    // 4b. v0.10.0 (Pillar 3): Try WebGL2 GPU compositor for full-resolution AI blur/virtual_background
+    //     when compare canvases aren't attached and no CPU-only auxiliary filters/postProcessors need RGBA output.
     const tc0 = performance.now();
     const compositeMetrics: {
       chromaKeyMatchedRatio?: number;
@@ -1871,27 +1925,100 @@ export class VideoEffectsEngine {
       cropMs?: number;
       appearanceExecuted?: boolean;
     } = {};
-    const out = compositeVideoFrameRgba({
-      foregroundRgba: rgba,
-      width,
-      height,
-      settings: snapSettings,
-      aiMask: effectiveAiMask,
-      aiMaskWidth: aiMaskW,
-      aiMaskHeight: aiMaskH,
-      primarySubjectMask,
-      primarySubjectMaskWidth: aiMaskW,
-      primarySubjectMaskHeight: aiMaskH,
-      backgroundRgba: snapBgRgba,
-      faces: effectiveFaces,
-      lowLightEnhancer: needsLowLightEnhancement(snapSettings) ? this.lowLightEnhancer : null,
-      crop,
-      edgeRefineRadius: profile.edgeRefineRadius,
-      applyAppearanceThisFrame:
-        needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0,
-      postProcessors: this.postProcessors,
-      metricsOut: compositeMetrics,
-    });
+
+    const compareAttachedNow = Boolean(this.compareBeforeCanvas && this.compareAfterCanvas);
+    const canUseGpuFastPath = Boolean(
+      expectedRequest !== undefined &&
+        !compareAttachedNow &&
+        this.postProcessors.length === 0 &&
+        snapSettings.detectionMode === "ai" &&
+        (snapSettings.effect === "virtual_background" || snapSettings.effect === "blur") &&
+        !needsAppearanceEnhancement(snapSettings) &&
+        !needsLowLightEnhancement(snapSettings) &&
+        effectiveAiMask &&
+        aiMaskW > 0 &&
+        aiMaskH > 0 &&
+        (snapSettings.effect !== "virtual_background" || Boolean(snapBgRgba))
+    );
+
+    let out: Uint8ClampedArray;
+    this.lastGpuRenderedFrame = false;
+    if (canUseGpuFastPath && effectiveAiMask) {
+      if (!this.webglCompositor) {
+        this.webglCompositor = new WebGL2VideoCompositor();
+      }
+      const gpuOk = this.webglCompositor.renderFrame({
+        fgRgba: rgba,
+        width,
+        height,
+        maskRgba: effectiveAiMask,
+        maskWidth: aiMaskW,
+        maskHeight: aiMaskH,
+        hardExclusionMask,
+        effect: snapSettings.effect === "virtual_background" ? "virtual_background" : "blur",
+        backgroundRgba: snapBgRgba,
+        backgroundWidth: width,
+        backgroundHeight: height,
+        blurRadius: blurRadiusForIntensity(snapSettings.blurIntensity, Math.max(16, Math.floor(width / 2))),
+        edgeRefineRadius: profile.edgeRefineRadius,
+        crop,
+        decontaminate: snapSettings.effect === "virtual_background",
+      });
+      if (gpuOk) {
+        this.lastGpuRenderedFrame = true;
+        this.activeCompositorBackend = "webgl2";
+        this.lastGpuFallbackReason = null;
+        out = rgba;
+      } else {
+        this.activeCompositorBackend = "canvas2d";
+        this.lastGpuFallbackReason = this.webglCompositor.lastUnavailableReason ?? "webgl2_unavailable";
+        out = compositeVideoFrameRgba({
+          foregroundRgba: rgba,
+          width,
+          height,
+          settings: snapSettings,
+          aiMask: effectiveAiMask,
+          aiMaskWidth: aiMaskW,
+          aiMaskHeight: aiMaskH,
+          primarySubjectMask,
+          primarySubjectMaskWidth: aiMaskW,
+          primarySubjectMaskHeight: aiMaskH,
+          hardExclusionMask,
+          backgroundRgba: snapBgRgba,
+          faces: effectiveFaces,
+          lowLightEnhancer: null,
+          crop,
+          edgeRefineRadius: profile.edgeRefineRadius,
+          applyAppearanceThisFrame: false,
+          postProcessors: this.postProcessors,
+          metricsOut: compositeMetrics,
+        });
+      }
+    } else {
+      this.activeCompositorBackend = "canvas2d";
+      out = compositeVideoFrameRgba({
+        foregroundRgba: rgba,
+        width,
+        height,
+        settings: snapSettings,
+        aiMask: effectiveAiMask,
+        aiMaskWidth: aiMaskW,
+        aiMaskHeight: aiMaskH,
+        primarySubjectMask,
+        primarySubjectMaskWidth: aiMaskW,
+        primarySubjectMaskHeight: aiMaskH,
+        hardExclusionMask,
+        backgroundRgba: snapBgRgba,
+        faces: effectiveFaces,
+        lowLightEnhancer: needsLowLightEnhancement(snapSettings) ? this.lowLightEnhancer : null,
+        crop,
+        edgeRefineRadius: profile.edgeRefineRadius,
+        applyAppearanceThisFrame:
+          needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0,
+        postProcessors: this.postProcessors,
+        metricsOut: compositeMetrics,
+      });
+    }
     const compMs = performance.now() - tc0;
     if (!this.disposed && this.runEpoch === activeEpoch) {
       this.frameCounter += 1;
@@ -2334,7 +2461,10 @@ export class VideoEffectsEngine {
         return;
       }
       const compositedSnapshot = new Uint8ClampedArray(composited);
-      if (procW === w && procH === h) {
+      if (this.lastGpuRenderedFrame && this.webglCompositor?.outputCanvas) {
+        // v0.10.0 (Pillar 3): Zero-readback GPU canvas blit directly onto output canvas!
+        outCtx.drawImage(this.webglCompositor.outputCanvas, 0, 0, w, h);
+      } else if (procW === w && procH === h) {
         const compositedImageData = new ImageData(compositedSnapshot, w, h);
         outCtx.putImageData(compositedImageData, 0, 0);
       } else {
@@ -2529,7 +2659,13 @@ export class VideoEffectsEngine {
           hasResolvedTarget: Boolean(
             this.lastPrimarySubjectAnchor || this.subjectSelectionIntent?.anchorGeometry
           ),
-          backend: "canvas2d",
+          backend: this.activeCompositorBackend,
+          gpuFallbackReason: this.lastGpuFallbackReason,
+          sharedInferenceHit: this.lastSharedInferenceHit,
+          sharedInferenceHits: this.sharedInferenceHits,
+          maskOverlapRatio: this.lastMaskOverlapRatio,
+          confirmedBystanderCount: this.lastConfirmedBystanderCount,
+          tentativeBystanderCount: this.lastTentativeBystanderCount,
           stageTimings: m.stageTimings,
           telemetryCapturedAtMs: renderedAtMs,
           processingWidth: this.lastProcessingW || procW,
@@ -2698,6 +2834,11 @@ export class VideoEffectsEngine {
     this.procCanvas = null;
     this.procCtx = null;
     this.scaledBgCache = null;
+    if (this.webglCompositor) {
+      this.webglCompositor.dispose();
+      this.webglCompositor = null;
+    }
+    this.activeCompositorBackend = "canvas2d";
     this.outCtx = null;
     this.outCanvas = null;
     this.perf.reset();

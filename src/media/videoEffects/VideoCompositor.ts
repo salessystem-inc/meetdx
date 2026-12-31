@@ -150,18 +150,41 @@ export function refineMaskJointBilateralFloat(params: {
   dstH: number;
   radius?: number;
   sigmaColor?: number;
+  /** v0.10.0 (Pillar 2): Optional mask-resolution bystander exclusion map (`>0` = excluded non-primary person). Never interpolates alpha across excluded boundaries! */
+  hardExclusionMask?: Uint8ClampedArray | null;
 }): Float32Array {
-  const { srcMask, srcW, srcH, guideRgba, dstW, dstH } = params;
+  const { srcMask, srcW, srcH, guideRgba, dstW, dstH, hardExclusionMask } = params;
   const radius = Math.max(1, Math.min(3, params.radius ?? 2));
-  const sigmaColor = params.sigmaColor ?? 20;
+  const sigmaColor = params.sigmaColor ?? 16;
   const invTwoSigmaColorSq = 1 / (2 * sigmaColor * sigmaColor);
+
+  // v0.10.0 (Pillar 2): Precompute spatial & color Gaussian LUTs (~4-5x faster CPU edge refinement!)
+  const diam = radius * 2 + 1;
+  const spatialLut = new Float32Array(diam * diam);
+  const invTwoSpatialSq = 1 / (2 * radius * radius);
+  for (let ky = -radius; ky <= radius; ky += 1) {
+    for (let kx = -radius; kx <= radius; kx += 1) {
+      spatialLut[(ky + radius) * diam + (kx + radius)] = Math.exp(
+        -(kx * kx + ky * ky) * invTwoSpatialSq
+      );
+    }
+  }
+  const COLOR_LUT_SIZE = 256;
+  const COLOR_LUT_MAX_DIST_SQ = 255 * 255;
+  const colorLutScale = (COLOR_LUT_SIZE - 1) / COLOR_LUT_MAX_DIST_SQ;
+  const colorLut = new Float32Array(COLOR_LUT_SIZE);
+  for (let i = 0; i < COLOR_LUT_SIZE; i += 1) {
+    colorLut[i] = Math.exp(-(i / colorLutScale) * invTwoSigmaColorSq);
+  }
 
   const count = dstW * dstH;
   const coarse = new Float32Array(count);
+  const hasExcl = Boolean(hardExclusionMask && hardExclusionMask.length === srcW * srcH);
+  const exclDst = hasExcl ? new Uint8Array(count) : null;
   const scaleX = srcW / dstW;
   const scaleY = srcH / dstH;
 
-  // Step 1: Bilinear float upsample
+  // Step 1: Bilinear float upsample (strictly respecting hard bystander exclusion boundaries)
   for (let y = 0; y < dstH; y += 1) {
     const fy = (y + 0.5) * scaleY - 0.5;
     const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(fy)));
@@ -169,22 +192,38 @@ export function refineMaskJointBilateralFloat(params: {
     const wy = Math.max(0, Math.min(1, fy - y0));
     const r0 = y0 * srcW;
     const r1 = y1 * srcW;
+    const nyNearest = Math.max(0, Math.min(srcH - 1, Math.floor((y + 0.5) * scaleY)));
+    const dstRow = y * dstW;
     for (let x = 0; x < dstW; x += 1) {
+      const idx = dstRow + x;
+      if (exclDst && hardExclusionMask) {
+        const nxNearest = Math.max(0, Math.min(srcW - 1, Math.floor((x + 0.5) * scaleX)));
+        if (hardExclusionMask[nyNearest * srcW + nxNearest] > 0) {
+          exclDst[idx] = 1;
+          coarse[idx] = 0;
+          continue;
+        }
+      }
       const fx = (x + 0.5) * scaleX - 0.5;
       const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(fx)));
       const x1 = Math.min(srcW - 1, x0 + 1);
       const wx = Math.max(0, Math.min(1, fx - x0));
       const top = srcMask[r0 + x0] + (srcMask[r0 + x1] - srcMask[r0 + x0]) * wx;
       const bot = srcMask[r1 + x0] + (srcMask[r1 + x1] - srcMask[r1 + x0]) * wx;
-      coarse[y * dstW + x] = (top + (bot - top) * wy) / 255;
+      coarse[idx] = (top + (bot - top) * wy) / 255;
     }
   }
 
-  // Step 2: Joint bilateral snap ONLY along uncertain edge pixels
+  // Step 2: LUT-accelerated joint bilateral snap ONLY along uncertain hair/hand/shoulder edge pixels
   const refined = new Float32Array(coarse);
   for (let y = radius; y < dstH - radius; y += 1) {
+    const rowOff = y * dstW;
     for (let x = radius; x < dstW - radius; x += 1) {
-      const idx = y * dstW + x;
+      const idx = rowOff + x;
+      if (exclDst && exclDst[idx] > 0) {
+        refined[idx] = 0;
+        continue;
+      }
       const cA = coarse[idx];
       // Fast interior/exterior skip (preserves solid foreground/background, saves CPU!)
       if (cA <= 0.02 || cA >= 0.98) {
@@ -205,15 +244,17 @@ export function refineMaskJointBilateralFloat(params: {
 
       for (let ky = -radius; ky <= radius; ky += 1) {
         const row = (y + ky) * dstW;
+        const sRow = (ky + radius) * diam;
         for (let kx = -radius; kx <= radius; kx += 1) {
           const nIdx = row + (x + kx);
+          if (exclDst && exclDst[nIdx] > 0) continue;
           const np = nIdx * 4;
           const dR = guideRgba[np] - cR;
           const dG = guideRgba[np + 1] - cG;
           const dB = guideRgba[np + 2] - cB;
           const distSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
-          const spatialW = Math.exp(-(kx * kx + ky * ky) / (2 * radius * radius));
-          const w = spatialW * Math.exp(-distSq * invTwoSigmaColorSq);
+          const cIdx = Math.min(COLOR_LUT_SIZE - 1, (distSq * colorLutScale) | 0);
+          const w = spatialLut[sRow + (kx + radius)] * colorLut[cIdx];
           sumA += coarse[nIdx] * w;
           sumW += w;
         }
@@ -332,6 +373,8 @@ export function compositeVideoFrameRgba(params: {
   primarySubjectMask?: Uint8ClampedArray | null;
   primarySubjectMaskWidth?: number;
   primarySubjectMaskHeight?: number;
+  /** v0.10.0 (Pillar 2): Optional bystander exclusion mask (`>0` = excluded non-primary person) */
+  hardExclusionMask?: Uint8ClampedArray | null;
   backgroundRgba?: Uint8ClampedArray | null;
   faces?: ReadonlyArray<TrackedFaceRegion>;
   lowLightEnhancer?: LowLightEnhancer | null;
@@ -384,6 +427,7 @@ export function compositeVideoFrameRgba(params: {
             dstW: width,
             dstH: height,
             radius: params.edgeRefineRadius ?? 2,
+            hardExclusionMask: params.hardExclusionMask,
           });
           maskUint8ForAux = new Uint8ClampedArray(pixelCount);
           for (let i = 0; i < pixelCount; i += 1) {
@@ -409,6 +453,7 @@ export function compositeVideoFrameRgba(params: {
         dstW: width,
         dstH: height,
         radius: params.edgeRefineRadius ?? 2,
+        hardExclusionMask: params.hardExclusionMask,
       });
       maskUint8ForAux = new Uint8ClampedArray(pixelCount);
       for (let i = 0; i < pixelCount; i += 1) maskUint8ForAux[i] = Math.round(maskFloat[i] * 255);

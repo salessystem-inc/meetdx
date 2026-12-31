@@ -4,6 +4,31 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.0 (2027-01-01)
+**v0.10.0 人物・背景分離 3 本柱抜本強化（動画記憶ベースの本人追跡＋手上げ・顔半分欠損解消／髪・手の高精細エッジ＆RGB 動き適応安定化／WebGL2 GPU 合成＆共有推論キャッシュ）**
+
+### 1. 選んだ本人を追い続ける処理の強化 (`PrimarySubjectTracker.ts`)
+- **手上げ・腕上げによる顔半分欠損・追跡喪失の 3 経路を根本解消**:
+  - `2c` ピーク／谷分割へ `!trackedOverlapsComp` および初回顔谷ガードを追加し、追跡中の本人が顔の横に手を挙げた U 字シルエットで顔 seed が破棄され顔半分が切れる不具合を解消。
+  - Step 1 異色分離で顔文脈ありの連結手・腕（高さ `< 65%` または本人枠内の幅 `< 11%`）を本人側へ保持し、異色他人物頭部除去で本人のライブ顔 bbox を削らない保護を追加。
+  - Step 2 無根拠横切断へ高さ `>= 70%` かつ下端接地判定（`outerBotNearPrimaryBot`）を導入し、上空へ浮いた挙手・肘の誤切断を防止。
+- **動画記憶（`lastPrimaryMask` 重なり連続性）と交換可能アダプタ (`PrimarySubjectTrackingAdapter`) を導入**:
+  - 前フレームの本人マスクを `TrackedSubjectState` に保持し、両手を顔・胸の前にかざして一時的に顔検出や服色が一変してもマスク重なり（`>= 48%`）で連続追跡を維持（退出後の別人乗換え拒否 `lost-lock` は厳格維持）。
+
+### 2. 髪や手の輪郭をきれいに残す処理の強化 (`BackgroundSegmenter.ts`, `VideoCompositor.ts`)
+- **照明変化耐性付き RGB 動き適応＆確信不確実性ベースの時間安定化**:
+  - `refineConfidenceMaskToUint8` に前後フレームの RGB 変化（画面全体の平均輝度変動を差し引き自動露出フリッカーを除外）と確信不確実性（`1 - |2p - 1|`）を導入し、静止中の髪・指のちらつきを抑えつつ、手・頭の実際の動きには即応。
+- **所有境界保護付き LUT 高速化バイラテラル輪郭補正**:
+  - `refineMaskJointBilateralFloat` を空間・色ガウス LUT で高速化しつつ `sigmaColor = 16` で細い髪・指のエッジ追従を向上。他人物除外領域（`hardExclusionMask`）をまたぐ補間を禁止し、他人物漏れゼロと高精細エッジを両立。
+
+### 3. 映像を遅れなく合成する処理の強化 (`WebGL2VideoCompositor.ts` [新規], `SharedSegmentationCache.ts` [新規], `VideoEffectsEngine.ts`, `types.ts`, `diagnosticsFormatter.ts`)
+- **WebGL2 GPU 合成パイプラインを新規実装**:
+  - 静止仮想背景テクスチャを GPU 上にキャッシュし、RGB ガイド付きバイラテラル輪郭補正・エッジ前景色デコンタミネーション（白ハロー除去）・仮想背景合成および 2 パス分離マスク重み付き背景ぼかしを GPU フラグメントシェーダで並列実行。WebGL2 非対応／`webglcontextlost` 時は fail-closed のまま Canvas2D へ安全フォールバック。
+- **プレビュー・本番間の生推論キャッシュ共有 (`SharedSegmentationCache`)**:
+  - 同一カメラトラック・`cameraSourceEpoch`・寸法・モデル・フレーム署名・45ms 以内の生 float 確信度のみ不変コピーで共有し、各エンジンの追跡・時間平滑・設定状態を完全分離したまま二重 MediaPipe 推論負荷を削減。
+- **診断情報拡張 & 回帰テスト追加**:
+  - 実稼働 `backend`（`webgl2` / `canvas2d`）・`gpuFallbackReason`・`sharedInferenceHit(s)`・`maskOverlapRatio`・確認済み／暫定他人物数を診断へ追加し、3 本柱それぞれの回帰テスト +3 件を追加（Vitest 438 件 / 22 ファイル、代表非 Windows 計 590 件 / 代表 Windows 計 591 件 / 3 OS 延べ 699 件）。
+
 ## v0.9.38 (2027-01-01)
 - **Playwright E2E #9（通話中 Strong Blur 切替 L1454）での非人物合成映像の過剰追跡回帰を解消しつつ M936-01・M936-02 を維持 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - `soloContinuous` の移動許容拡大（`0.28`）を `faces.length > 0 && tr.lastPrimaryFaceCenter !== null` に、Step 1 の短小異色付属物保持（高さ `< 45%`）を `hasPrimaryFaceContext`（`faces.length > 0 || trackedPrimary.lastPrimaryFaceCenter !== null`）にそれぞれ限定し、顔のない合成カメラ映像での偽前景追跡・引き継ぎ不一致を解消。

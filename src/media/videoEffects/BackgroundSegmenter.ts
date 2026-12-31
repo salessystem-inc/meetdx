@@ -1,4 +1,9 @@
 import { isLocalOnlyAssetUrl } from "./builtinBackgrounds";
+import {
+  computeRgbaFrameSignature,
+  sharedSegmentationCache,
+  type SharedSegmentationCache,
+} from "./SharedSegmentationCache";
 
 export const DEFAULT_LOCAL_MEDIAPIPE_WASM_DIR = "./models/mediapipe/wasm";
 export const DEFAULT_LOCAL_MEDIAPIPE_MODEL_PATH = "./models/mediapipe/selfie_segmenter.tflite";
@@ -22,7 +27,12 @@ export interface SegmentationBackend {
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
-    options?: { temporalAlpha?: number; frameDeltaMs?: number }
+    options?: {
+      temporalAlpha?: number;
+      frameDeltaMs?: number;
+      sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
+      onSharedCacheHit?: (hit: boolean) => void;
+    }
   ): Promise<Uint8ClampedArray | null> | Uint8ClampedArray | null;
   resetHistory?(): void;
   dispose(): void;
@@ -187,8 +197,11 @@ export function refineConfidenceMaskToUint8(params: {
   prevMask: Float32Array | null;
   temporalAlpha?: number;
   frameDeltaMs?: number;
+  /** v0.10.0 (Pillar 2): Optional RGB-motion-adaptive & illumination-immune stabilization inputs */
+  currentRgba?: Uint8ClampedArray | null;
+  prevRgba?: Uint8ClampedArray | null;
 }): { mask: Uint8ClampedArray; nextPrev: Float32Array } {
-  const { confidence, srcW, srcH, dstW, dstH, prevMask } = params;
+  const { confidence, srcW, srcH, dstW, dstH, prevMask, currentRgba, prevRgba } = params;
   const baseAlpha = Math.max(0.15, Math.min(0.95, params.temporalAlpha ?? 0.46));
   // Adapt smoothing strength to real frame interval (longer delta => trust new frame more, reducing ghosting)
   const dtScale =
@@ -201,6 +214,33 @@ export function refineConfidenceMaskToUint8(params: {
   const out = new Uint8ClampedArray(total);
   const nextPrev = new Float32Array(total);
   const usePrev = prevMask !== null && prevMask.length === total;
+  const useRgbMotion = Boolean(
+    usePrev &&
+      currentRgba &&
+      prevRgba &&
+      currentRgba.length === total * 4 &&
+      prevRgba.length === total * 4
+  );
+
+  // v0.10.0 (Pillar 2 — LiveKit / OSS Report 4.3): Subtract global illumination / auto-exposure shift
+  // so lighting changes are NOT mistaken for person motion across the entire frame!
+  let globalLumaShift = 0;
+  if (useRgbMotion && currentRgba && prevRgba) {
+    let shiftSum = 0;
+    let sampleCount = 0;
+    const step = Math.max(1, Math.floor(total / 128));
+    for (let i = 0; i < total; i += step) {
+      const p = i * 4;
+      const curL = currentRgba[p] * 0.299 + currentRgba[p + 1] * 0.587 + currentRgba[p + 2] * 0.114;
+      const prevL = prevRgba[p] * 0.299 + prevRgba[p + 1] * 0.587 + prevRgba[p + 2] * 0.114;
+      shiftSum += curL - prevL;
+      sampleCount += 1;
+    }
+    if (sampleCount > 0) {
+      globalLumaShift = shiftSum / sampleCount;
+    }
+  }
+
   const scaleX = srcW / dstW;
   const scaleY = srcH / dstH;
 
@@ -256,12 +296,29 @@ export function refineConfidenceMaskToUint8(params: {
           const alpha = Math.min(0.98, Math.max(0.92, adaptiveBaseAlpha + 0.45));
           finalP = prev * (1 - alpha) + shaped * alpha;
         } else {
-          const alpha =
+          let alpha =
             motion > 0.25
               ? Math.min(0.95, Math.max(0.85, adaptiveBaseAlpha + 0.34))
               : motion < 0.08
                 ? Math.max(0.22, adaptiveBaseAlpha * 0.7)
                 : adaptiveBaseAlpha;
+
+          if (useRgbMotion && currentRgba && prevRgba) {
+            const p4 = idx * 4;
+            const dR = Math.abs(currentRgba[p4] - prevRgba[p4] - globalLumaShift);
+            const dG = Math.abs(currentRgba[p4 + 1] - prevRgba[p4 + 1] - globalLumaShift);
+            const dB = Math.abs(currentRgba[p4 + 2] - prevRgba[p4 + 2] - globalLumaShift);
+            const adjRgbDiff = (dR + dG + dB) / 765;
+            // Confidence uncertainty peaks at 0.5 along fine hair/finger edges, 0 in solid interior/background
+            const uncertainty = 1 - Math.abs(2 * shaped - 1);
+            if (adjRgbDiff > 0.075) {
+              // Genuine head/hand movement in RGB -> snap rapidly to eliminate ghosting/trailing!
+              alpha = Math.min(0.96, Math.max(alpha, 0.86));
+            } else if (adjRgbDiff < 0.032 && uncertainty > 0.2) {
+              // Static RGB on uncertain hair/finger edge -> damp confidence shimmer!
+              alpha = Math.min(alpha, Math.max(0.18, adaptiveBaseAlpha * 0.52));
+            }
+          }
           finalP = prev * (1 - alpha) + shaped * alpha;
         }
       }
@@ -298,6 +355,8 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
   private workCanvas: HTMLCanvasElement | null = null;
   private workCtx: CanvasRenderingContext2D | null = null;
   private prevMask: Float32Array | null = null;
+  private prevRgba: Uint8ClampedArray | null = null;
+  private readonly sharedCache: SharedSegmentationCache | null;
   private lastTimestampMs = 0;
   private activeDelegate: "GPU" | "CPU" | null = null;
   private initSeq = 0;
@@ -318,6 +377,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     this.wasmTimeoutMs = options.wasmTimeoutMs ?? DEFAULT_WASM_INIT_TIMEOUT_MS;
     this.gpuTimeoutMs = options.gpuTimeoutMs ?? DEFAULT_GPU_CREATE_TIMEOUT_MS;
     this.cpuTimeoutMs = options.cpuTimeoutMs ?? DEFAULT_CPU_CREATE_TIMEOUT_MS;
+    this.sharedCache = options.visionLoader ? null : sharedSegmentationCache;
     this.hasCustomVisionLoader = Boolean(options.visionLoader);
     this.visionLoader =
       options.visionLoader ??
@@ -427,22 +487,69 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
 
   public resetHistory(): void {
     this.prevMask = null;
+    this.prevRgba = null;
   }
 
   public segment(
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
-    options?: { temporalAlpha?: number; frameDeltaMs?: number }
+    options?: {
+      temporalAlpha?: number;
+      frameDeltaMs?: number;
+      sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
+      onSharedCacheHit?: (hit: boolean) => void;
+    }
   ): Uint8ClampedArray {
     if (this.disposed || !this.segmenter) throw new Error("MediaPipe ImageSegmenter is not initialized.");
     if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
       throw new Error("Invalid RGBA frame buffer passed to MediaPipe segmenter.");
     }
-    const inputSource = this.prepareInputSource(rgba, width, height);
-    const rawNow = Math.round(performance.now());
+    const rawNowPerf = performance.now();
+    const rawNow = Math.round(rawNowPerf);
     const frameDeltaMs =
       this.lastTimestampMs > 0 ? Math.max(1, rawNow - this.lastTimestampMs) : (options?.frameDeltaMs ?? 33);
+
+    // v0.10.0 (Pillar 3 — OBS-inspired shared raw inference): Check shared raw confidence cache
+    // BEFORE running MediaPipe WASM inference! Each engine still applies its OWN independent temporal
+    // stabilization and PrimarySubjectTracker state.
+    const cacheCtx = options?.sharedCacheContext;
+    const cacheKey =
+      this.sharedCache && cacheCtx && cacheCtx.sourceTrackId
+        ? {
+            sourceTrackId: cacheCtx.sourceTrackId,
+            cameraSourceEpoch: cacheCtx.cameraSourceEpoch,
+            width,
+            height,
+            modelKey: this.modelAssetPath,
+            frameSignature: computeRgbaFrameSignature(rgba, width, height),
+          }
+        : null;
+
+    if (cacheKey && this.sharedCache) {
+      const cached = this.sharedCache.lookup(cacheKey, rawNowPerf);
+      if (cached) {
+        options?.onSharedCacheHit?.(true);
+        const { mask, nextPrev } = refineConfidenceMaskToUint8({
+          confidence: cached.confidence,
+          srcW: cached.srcW,
+          srcH: cached.srcH,
+          dstW: width,
+          dstH: height,
+          prevMask: this.prevMask,
+          temporalAlpha: options?.temporalAlpha,
+          frameDeltaMs: options?.frameDeltaMs ?? frameDeltaMs,
+          currentRgba: rgba,
+          prevRgba: this.prevRgba,
+        });
+        this.prevMask = nextPrev;
+        this.prevRgba = new Uint8ClampedArray(rgba);
+        return mask;
+      }
+    }
+    options?.onSharedCacheHit?.(false);
+
+    const inputSource = this.prepareInputSource(rgba, width, height);
     const nowMs = Math.max(this.lastTimestampMs + 1, rawNow);
     this.lastTimestampMs = nowMs;
 
@@ -457,17 +564,25 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
       const rawFloats = targetMask.getAsFloat32Array();
       const copiedFloats = new Float32Array(rawFloats.length);
       copiedFloats.set(rawFloats);
+      const srcW = targetMask.width || width;
+      const srcH = targetMask.height || height;
+      if (cacheKey && this.sharedCache) {
+        this.sharedCache.store(cacheKey, copiedFloats, srcW, srcH, rawNowPerf);
+      }
       const { mask, nextPrev } = refineConfidenceMaskToUint8({
         confidence: copiedFloats,
-        srcW: targetMask.width || width,
-        srcH: targetMask.height || height,
+        srcW,
+        srcH,
         dstW: width,
         dstH: height,
         prevMask: this.prevMask,
         temporalAlpha: options?.temporalAlpha,
         frameDeltaMs: options?.frameDeltaMs ?? frameDeltaMs,
+        currentRgba: rgba,
+        prevRgba: this.prevRgba,
       });
       this.prevMask = nextPrev;
+      this.prevRgba = new Uint8ClampedArray(rgba);
       return mask;
     } finally {
       if (result.confidenceMasks) {
@@ -507,6 +622,7 @@ export class MediaPipePersonSegmenterBackend implements SegmentationBackend {
     this.workCtx = null;
     this.workCanvas = null;
     this.prevMask = null;
+    this.prevRgba = null;
     this.labels = [];
   }
 }
@@ -678,10 +794,25 @@ export class BackgroundSegmenter {
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
-    signalOrOptions?: AbortSignal | { signal?: AbortSignal; temporalAlpha?: number; frameDeltaMs?: number }
+    signalOrOptions?:
+      | AbortSignal
+      | {
+          signal?: AbortSignal;
+          temporalAlpha?: number;
+          frameDeltaMs?: number;
+          sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
+          onSharedCacheHit?: (hit: boolean) => void;
+        }
   ): Promise<Uint8ClampedArray> {
     let signal: AbortSignal | undefined;
-    let segOptions: { temporalAlpha?: number; frameDeltaMs?: number } | undefined;
+    let segOptions:
+      | {
+          temporalAlpha?: number;
+          frameDeltaMs?: number;
+          sharedCacheContext?: { sourceTrackId: string; cameraSourceEpoch: number } | null;
+          onSharedCacheHit?: (hit: boolean) => void;
+        }
+      | undefined;
     if (signalOrOptions) {
       if ("aborted" in signalOrOptions) {
         signal = signalOrOptions;
@@ -690,6 +821,8 @@ export class BackgroundSegmenter {
         segOptions = {
           temporalAlpha: signalOrOptions.temporalAlpha,
           frameDeltaMs: signalOrOptions.frameDeltaMs,
+          sharedCacheContext: signalOrOptions.sharedCacheContext,
+          onSharedCacheHit: signalOrOptions.onSharedCacheHit,
         };
       }
     }

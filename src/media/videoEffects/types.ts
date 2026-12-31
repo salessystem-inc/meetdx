@@ -200,6 +200,15 @@ export interface VideoEffectsTelemetry {
   /** M930-03: Effective face detection cadence & whether appearance filter actually executed this frame */
   beautyInterval?: number;
   appearanceExecutedThisFrame?: boolean;
+  /** v0.10.0 (Pillar 3): GPU compositor fallback reason when running on canvas2d */
+  gpuFallbackReason?: string | null;
+  /** v0.10.0 (Pillar 3): Shared raw segmentation cache reuse telemetry */
+  sharedInferenceHit?: boolean;
+  sharedInferenceHits?: number;
+  /** v0.10.0 (Pillar 1): Video-memory mask overlap score & confirmed/tentative bystander counts */
+  maskOverlapRatio?: number | null;
+  confirmedBystanderCount?: number;
+  tentativeBystanderCount?: number;
 }
 
 export interface RenderedFrameInfo {

@@ -2,7 +2,30 @@ import type { TrackedFaceRegion } from "./FaceTracker";
 import type { CropRectNormalized, SubjectTrackingStatus } from "./types";
 import { FULL_FRAME_CROP } from "./types";
 
-export const PRIMARY_SUBJECT_BACKEND_ID = "meetdx-seeded-instance-tracker-v3";
+export const PRIMARY_SUBJECT_BACKEND_ID = "meetdx-video-memory-tracker-v4";
+
+/**
+ * v0.10.0 (Pillar 1 — OSS Report Section 4.1): Swappable tracking adapter contract so
+ * future backends (e.g. BodyPix multi-person or offline-verified Mask Tracker) can be
+ * benchmarked side-by-side against the same compositor & test suite.
+ */
+export interface PrimarySubjectTrackingAdapter {
+  readonly backendId: string;
+  readonly currentStatus: SubjectTrackingStatus;
+  readonly isReselectionRequired: boolean;
+  reset(cameraSourceEpoch?: number): void;
+  applySelectionIntent(intent: PrimarySubjectSelectionIntent | null): void;
+  processFrame(params: {
+    semanticMask: Uint8ClampedArray;
+    maskWidth: number;
+    maskHeight: number;
+    rgba: Uint8ClampedArray;
+    rgbaWidth: number;
+    rgbaHeight: number;
+    faces: ReadonlyArray<TrackedFaceRegion>;
+    nowMs: number;
+  }): PrimarySubjectFrameResult;
+}
 
 export interface NormalizedPoint {
   x: number;
@@ -67,6 +90,10 @@ export interface PrimarySubjectFrameResult {
   colorHist: Float32Array | null;
   reselectionRequired: boolean;
   processingMs: number;
+  /** v0.10.0 (Pillar 1): Video-memory mask overlap ratio [0..1] & bystander diagnostics */
+  maskOverlapRatio?: number | null;
+  confirmedBystanderCount?: number;
+  tentativeBystanderCount?: number;
 }
 
 export interface PrimaryFaceOnlyResult {
@@ -100,6 +127,10 @@ interface TrackedSubjectState {
   lastSeenAtMs: number;
   consecutiveHits: number;
   lostSinceMs: number | null;
+  /** v0.10.0 (Pillar 1): Previous primary mask memory for hand-over-face / gesture continuity */
+  lastPrimaryMask?: Uint8ClampedArray | null;
+  lastPrimaryMaskW?: number;
+  lastPrimaryMaskH?: number;
 }
 
 interface TrackedFaceOnlyState {
@@ -696,16 +727,19 @@ function partitionForegroundInstances(params: {
                   f.center.x >= fiMinNorm - 0.04 &&
                   f.center.x <= fiMaxNorm + 0.04
               );
+              const fiWidthNorm = fiMaxX >= fiMinX ? (fiMaxX - fiMinX + 1) / width : 0;
+              const overlapsPrimaryEnv = fiMaxNorm >= predMinX && fiMinNorm <= predMaxX;
               const hasPrimaryFaceContext =
                 faces.length > 0 || trackedPrimary.lastPrimaryFaceCenter !== null;
-              if (fPix.length < minCompPx) {
-                for (const pixIdx of fPix) labelMap[pixIdx] = -1;
-              } else if (
+              const isSelfAppendageOrHand =
                 hasPrimaryFaceContext &&
                 !matchesConfirmedBystander &&
                 !hasOtherFaceOnIsland &&
-                fiHeightNorm < trackedPrimary.height * 0.45
-              ) {
+                (fiHeightNorm < trackedPrimary.height * 0.65 ||
+                  (fiWidthNorm < 0.11 && overlapsPrimaryEnv));
+              if (fPix.length < minCompPx) {
+                for (const pixIdx of fPix) labelMap[pixIdx] = -1;
+              } else if (isSelfAppendageOrHand) {
                 for (const pixIdx of fPix) labelMap[pixIdx] = pId;
               } else {
                 const fIslId = realForeignIslands.length === 0 ? rawFId : ++nextLabelId;
@@ -725,9 +759,14 @@ function partitionForegroundInstances(params: {
                 labelMap[idx] = 0;
               }
             } else {
-            // M919-01: Exclude each real foreign bystander's skin-colored head/neck sitting above its torso!
+            // M919-01 & v0.10.0: Exclude each real foreign bystander's skin-colored head/neck sitting above its torso,
+            // while protecting a solo tracked primary's LIVE detected face bbox when no second face overlaps it!
             const aHeadMinX = Math.round((predNormX - trackedPrimary.width * 0.25) * width);
             const aHeadMaxX = Math.round((predNormX + trackedPrimary.width * 0.25) * width);
+            const soloLiveFaceBox =
+              faces.length === 1 && seeds.length === 1 && seeds[0].faceIdx !== null
+                ? faces[seeds[0].faceIdx].bbox
+                : null;
             for (const fIsl of realForeignIslands) {
               const fCx = (fIsl.minX + fIsl.maxX) * 0.5;
               const fW = fIsl.maxX - fIsl.minX + 1;
@@ -738,6 +777,18 @@ function partitionForegroundInstances(params: {
                 const x = idx % width;
                 const y = (idx - x) / width;
                 if (Math.abs(x - fCx) <= headHalfW && y >= headTopY && y <= fIsl.minY + 3) {
+                  if (soloLiveFaceBox) {
+                    const nx0 = (x + 0.5) / width;
+                    const ny0 = (y + 0.5) / height;
+                    if (
+                      nx0 >= soloLiveFaceBox.x &&
+                      nx0 <= soloLiveFaceBox.x + soloLiveFaceBox.width &&
+                      ny0 >= soloLiveFaceBox.y &&
+                      ny0 <= soloLiveFaceBox.y + soloLiveFaceBox.height
+                    ) {
+                      continue;
+                    }
+                  }
                   labelMap[idx] = x >= aHeadMinX && x <= aHeadMaxX ? -1 : fIsl.labelId;
                 }
               }
@@ -995,16 +1046,27 @@ function partitionForegroundInstances(params: {
               // vertical span < 55% of primary's height and MUST NOT trigger an unbacked person cut!
               let outerMinY = height;
               let outerMaxY = -1;
+              let workMaxY = -1;
               for (const idx of workPixels) {
                 const ox = idx % width;
                 const oy = (idx - ox) / width;
+                if (oy > workMaxY) workMaxY = oy;
                 if ((rightSide && ox > envMaxPx) || (!rightSide && ox < envMinPx)) {
                   if (oy < outerMinY) outerMinY = oy;
                   if (oy > outerMaxY) outerMaxY = oy;
                 }
               }
               const outerSpanNorm = outerMaxY >= outerMinY ? (outerMaxY - outerMinY + 1) / height : 0;
-              const isFullHeightPersonProtrusion = outerSpanNorm >= trackedPrimary.height * 0.55;
+              const outerBotNearPrimaryBot =
+                outerMaxY >= 0 && workMaxY >= 0 && outerMaxY >= workMaxY - Math.round(height * 0.14);
+              // v0.10.0 (Pillar 1): A raised arm beside the head floats above the bottom of the frame
+              // (`!outerBotNearPrimaryBot`) or spans <70% height — NEVER cut it as an unbacked bystander!
+              const isFullHeightPersonProtrusion =
+                outerSpanNorm >= trackedPrimary.height * 0.7 && outerBotNearPrimaryBot;
+              const minUnbackedProtrudePx =
+                faces.length === 1 && !hasActiveBystander
+                  ? Math.max(8, Math.round(width * 0.1))
+                  : Math.max(6, Math.round(width * 0.065));
 
               const allowUnbackedSideCut =
                 !cutsDetectedFace &&
@@ -1012,7 +1074,7 @@ function partitionForegroundInstances(params: {
                 (workCompNormW > trackedPrimary.width * 1.18 ||
                   workAreaRatio > trackedPrimary.areaRatio * 1.18) &&
                 (hasClearStep || protrudeWidthPx >= Math.max(8, Math.round(width * 0.085))) &&
-                protrudeWidthPx >= Math.max(6, Math.round(width * 0.065));
+                protrudeWidthPx >= minUnbackedProtrudePx;
 
               if (sideBystander || allowUnbackedSideCut) {
                 const pId = ++nextLabelId;
@@ -1157,7 +1219,9 @@ function partitionForegroundInstances(params: {
     }
 
     // 2c. M910-02 First-Frame & Unseeded Touching-People Splitter (any width & asymmetric pairs)
-    if (!directPartitioned && seeds.length <= 1) {
+    // v0.10.0 (Pillar 1): Guard with `!trackedOverlapsComp` so raising an arm/hand beside the head
+    // on an ALREADY-TRACKED solo user NEVER wipes the live face seed or cuts half the face off!
+    if (!directPartitioned && !trackedOverlapsComp && seeds.length <= 1) {
       if (compW >= Math.max(16, Math.round(width * 0.22)) && compH >= 10) {
         const smooth = new Float32Array(compW);
         for (let x = 0; x < compW; x += 1) {
@@ -1206,7 +1270,30 @@ function partitionForegroundInstances(params: {
               validatedPeaks[validatedPeaks.length - 1] = cur;
             }
           }
-          if (validatedPeaks.length >= 2) {
+          const valleyCutsSingleFace =
+            faces.length === 1 &&
+            validatedPeaks.length >= 2 &&
+            (() => {
+              const f0 = faces[0];
+              for (let k = 1; k < validatedPeaks.length; k += 1) {
+                const aX = validatedPeaks[k - 1].x;
+                const bX = validatedPeaks[k].x;
+                let minVx = aX;
+                let minV = Number.POSITIVE_INFINITY;
+                for (let vx = aX; vx <= bX; vx += 1) {
+                  if (smooth[vx] < minV) {
+                    minV = smooth[vx];
+                    minVx = vx;
+                  }
+                }
+                const vNormX = (comp.minX + minVx) / width;
+                if (vNormX > f0.bbox.x + 0.005 && vNormX < f0.bbox.x + f0.bbox.width - 0.005) {
+                  return true;
+                }
+              }
+              return false;
+            })();
+          if (validatedPeaks.length >= 2 && !valleyCutsSingleFace) {
             seeds.length = 0;
             for (const pk of validatedPeaks) {
               const sx = comp.minX + pk.x;
@@ -1662,7 +1749,8 @@ function partitionForegroundInstances(params: {
   };
 }
 
-export class PrimarySubjectTracker {
+export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
+  public readonly backendId = PRIMARY_SUBJECT_BACKEND_ID;
   private status: SubjectTrackingStatus = "acquiring";
   private tracked: TrackedSubjectState | null = null;
   private trackedFaceOnly: TrackedFaceOnlyState | null = null;
@@ -1704,6 +1792,9 @@ export class PrimarySubjectTracker {
             lastPrimaryFaceBox: this.tracked.lastPrimaryFaceBox
               ? { ...this.tracked.lastPrimaryFaceBox }
               : null,
+            lastPrimaryMask: this.tracked.lastPrimaryMask
+              ? new Uint8ClampedArray(this.tracked.lastPrimaryMask)
+              : null,
           }
         : null,
       trackedFaceOnly: this.trackedFaceOnly ? { ...this.trackedFaceOnly } : null,
@@ -1736,6 +1827,9 @@ export class PrimarySubjectTracker {
             : null,
           lastPrimaryFaceBox: snap.tracked.lastPrimaryFaceBox
             ? { ...snap.tracked.lastPrimaryFaceBox }
+            : null,
+          lastPrimaryMask: snap.tracked.lastPrimaryMask
+            ? new Uint8ClampedArray(snap.tracked.lastPrimaryMask)
             : null,
         }
       : null;
@@ -2090,6 +2184,7 @@ export class PrimarySubjectTracker {
     }
 
     let chosen: ObservedSubjectInstance | null = null;
+    let matchedMaskOverlap: number | null = null;
 
     if (this.pendingAnchorGeometry && !this.pendingExplicitPoint) {
       const anc = this.pendingAnchorGeometry;
@@ -2243,21 +2338,49 @@ export class PrimarySubjectTracker {
         const predX = Math.max(0, Math.min(1, tr.cx + tr.vx));
         const predY = Math.max(0, Math.min(1, tr.cy + tr.vy));
         const hasConfirmedBystanders = this.recentBystanders.some((rb) => rb.evidence !== "tentative");
-        const soloContinuous =
+        const soloContinuousFace =
           tr.lostSinceMs === null &&
           instances.length === 1 &&
           !hasConfirmedBystanders &&
           faces.length > 0 &&
           tr.lastPrimaryFaceCenter !== null;
+        // v0.10.0 (Pillar 1): Video-memory mask overlap helper (for hand-over-face continuous tracking!)
+        const prevMask =
+          tr.lastPrimaryMask &&
+          tr.lastPrimaryMaskW === maskWidth &&
+          tr.lastPrimaryMaskH === maskHeight
+            ? tr.lastPrimaryMask
+            : null;
+        let prevMaskFgCount = 0;
+        if (prevMask) {
+          for (let i = 0; i < totalPx; i += 1) {
+            if (prevMask[i] >= FG_BINARY_THRESHOLD) prevMaskFgCount += 1;
+          }
+        }
+        const computeMaskOverlap = (labelId: number): number => {
+          if (!prevMask || prevMaskFgCount <= 0) return 0;
+          let inter = 0;
+          for (let i = 0; i < totalPx; i += 1) {
+            if (prevMask[i] >= FG_BINARY_THRESHOLD && labelMap[i] === labelId) inter += 1;
+          }
+          return inter / prevMaskFgCount;
+        };
+
+        const soloContinuousWithPriorFace =
+          tr.lostSinceMs === null &&
+          instances.length === 1 &&
+          !hasConfirmedBystanders &&
+          tr.lastPrimaryFaceCenter !== null;
         const maxAllowedDist =
           tr.lostSinceMs !== null && absenceMs <= SHORT_OCCLUSION_RECOVERY_MS
             ? 0.24
-            : soloContinuous
+            : soloContinuousFace || soloContinuousWithPriorFace
               ? 0.28
               : 0.22;
 
         let bestCost = Number.POSITIVE_INFINITY;
         let bestInst: ObservedSubjectInstance | null = null;
+        let bestOverlapScore = 0;
         for (const inst of instances) {
           if (occludedPrimaryLabels.has(inst.labelId)) {
             // M919-01: During partial/deep occlusion, primary's visible remnant (e.g. head above overlapTopY)
@@ -2268,6 +2391,7 @@ export class PrimarySubjectTracker {
               if (cost < bestCost) {
                 bestCost = cost;
                 bestInst = inst;
+                bestOverlapScore = computeMaskOverlap(inst.labelId);
               }
             }
             continue;
@@ -2283,11 +2407,18 @@ export class PrimarySubjectTracker {
           const colorSim = computeHistogramSimilarity(tr.colorHist, inst.colorHist);
           const areaRatioDiff =
             Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio);
+          const maskOverlap = computeMaskOverlap(inst.labelId);
+          // Continuous video-memory lock: raising hands over face/chest shifts colorHist & drops
+          // face detection momentarily, but >=48% of the previous frame's body mask still overlaps!
+          const strongContinuousMaskMemory =
+            soloContinuousWithPriorFace && maskOverlap >= 0.48 && dist <= 0.28;
 
           if (dist > maxAllowedDist) continue;
-          if (dist > 0.22 && colorSim < 0.72) continue;
-          if (colorSim < 0.52 && dist > 0.12) continue;
-          if (areaRatioDiff > 1.8 && colorSim < 0.65) continue;
+          if (!strongContinuousMaskMemory) {
+            if (dist > 0.22 && colorSim < 0.72) continue;
+            if (colorSim < 0.52 && dist > 0.12) continue;
+            if (areaRatioDiff > 1.8 && colorSim < 0.65) continue;
+          }
 
           let faceContinuityBonus = 0;
           if (tr.lostSinceMs === null && tr.lastPrimaryFaceCenter && inst.matchedFaceIndices.length > 0) {
@@ -2302,19 +2433,28 @@ export class PrimarySubjectTracker {
               faceContinuityBonus = 0.25;
             }
           }
+          const maskContinuityBonus = strongContinuousMaskMemory
+            ? Math.min(0.45, maskOverlap * 0.52)
+            : 0;
 
           const cost = Math.max(
             0,
-            dist * 2.2 + (1 - colorSim) * 1.15 + Math.min(1.5, areaRatioDiff) * 0.35 - faceContinuityBonus
+            dist * 2.2 +
+              (1 - colorSim) * (strongContinuousMaskMemory ? 0.55 : 1.15) +
+              Math.min(1.5, areaRatioDiff) * 0.35 -
+              faceContinuityBonus -
+              maskContinuityBonus
           );
           if (cost < bestCost) {
             bestCost = cost;
             bestInst = inst;
+            bestOverlapScore = maskOverlap;
           }
         }
 
         if (bestInst && bestCost < 0.92) {
           chosen = bestInst;
+          matchedMaskOverlap = prevMask ? Math.round(bestOverlapScore * 1000) / 1000 : null;
           this.updateTracked(bestInst, faces, nowMs, occludedPrimaryLabels.has(bestInst.labelId));
         } else {
           if (tr.lostSinceMs === null) {
@@ -2623,6 +2763,18 @@ export class PrimarySubjectTracker {
       }
     }
 
+    if (this.tracked) {
+      this.tracked.lastPrimaryMask = new Uint8ClampedArray(primaryMask);
+      this.tracked.lastPrimaryMaskW = maskWidth;
+      this.tracked.lastPrimaryMaskH = maskHeight;
+    }
+    let confirmedBystanderCount = 0;
+    let tentativeBystanderCount = 0;
+    for (const rb of this.recentBystanders) {
+      if (rb.evidence === "tentative") tentativeBystanderCount += 1;
+      else confirmedBystanderCount += 1;
+    }
+
     return {
       status: "tracking",
       primaryMask: softOut,
@@ -2642,6 +2794,9 @@ export class PrimarySubjectTracker {
       colorHist: this.tracked ? new Float32Array(this.tracked.colorHist) : new Float32Array(chosen.colorHist),
       reselectionRequired: false,
       processingMs: Math.round((performance.now() - t0) * 10) / 10,
+      maskOverlapRatio: matchedMaskOverlap,
+      confirmedBystanderCount,
+      tentativeBystanderCount,
     };
   }
 

@@ -17,6 +17,8 @@ import {
   parseBackgroundCollectionManifest,
 } from "./builtinBackgrounds";
 import { buildEffectsDiagnosticsSnapshot, serializeEffectsDiagnostics } from "./diagnosticsFormatter";
+import { computeRgbaFrameSignature, SharedSegmentationCache } from "./SharedSegmentationCache";
+import { WebGL2VideoCompositor } from "./WebGL2VideoCompositor";
 import { PrimarySubjectCoordinator } from "./primarySubjectCoordinator";
 import { mapPreviewClickToRawPoint, PrimarySubjectTracker, selectPrimaryFaces } from "./PrimarySubjectTracker";
 import { refineConfidenceMaskToUint8 } from "./BackgroundSegmenter";
@@ -6555,5 +6557,238 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(aHeadKept).toBe(aHeadTot);
       t += 45;
     }
+  });
+  it("v0.10.0 [Pillar 1 — Hand-Raising & Video-Memory Tracking]: U-shape raised hand beside head (2c peak-valley), 60%-height bare skin hand in front of dark shirt/face (Step 1), 65%-height floating high arm (Step 2), and both hands over face (faces=[]) ALL keep 100% head & continuous tracking, while A-exit -> stranger-B stays strictly lost (0 B pixels)", () => {
+    const w = 192;
+    const h = 108;
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): number => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return 1;
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return 2;
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return 3;
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return 3;
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return 3;
+      return 0;
+    };
+    const skin: [number, number, number] = [210, 165, 130];
+    const renderGesture = (
+      p: { x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] },
+      gesture: "neutral" | "u_shape_raised_hand" | "skin_hand_over_chest_and_face" | "high_arm_65pct" | "both_hands_over_face"
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const parts = new Uint8Array(w * h);
+      const cx = (p.x0 + p.x1) / 2;
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          let reg = anatomicalPart(p, nx, ny);
+          let col: [number, number, number] = reg <= 2 ? skin : p.rgb;
+          if (gesture === "u_shape_raised_hand") {
+            if (nx >= p.x1 - 0.02 && nx <= p.x1 + 0.14 && ny >= 0.58 && ny <= 0.68) { reg = 3; col = p.rgb; }
+            if (nx >= p.x1 + 0.06 && nx <= p.x1 + 0.14 && ny >= 0.16 && ny <= 0.68) { reg = 3; col = ny < 0.36 ? skin : p.rgb; }
+          } else if (gesture === "skin_hand_over_chest_and_face") {
+            if (nx >= cx - 0.03 && nx <= cx + 0.05 && ny >= 0.24 && ny <= 0.74) { reg = 3; col = skin; }
+          } else if (gesture === "high_arm_65pct") {
+            if (nx >= p.x1 - 0.03 && nx <= p.x1 + 0.15 && ny >= 0.52 && ny <= 0.66) { reg = 3; col = p.rgb; }
+            if (nx >= p.x1 + 0.04 && nx <= p.x1 + 0.15 && ny >= 0.12 && ny <= 0.66) { reg = 3; col = ny < 0.35 ? skin : p.rgb; }
+          } else if (gesture === "both_hands_over_face") {
+            if (nx >= cx - 0.10 && nx <= cx + 0.10 && ny >= 0.14 && ny <= 0.56) { reg = 3; col = skin; }
+          }
+          if (!reg) continue;
+          mask[i] = 255; owners[i] = 1; parts[i] = reg;
+          rgba[i * 4] = col[0]; rgba[i * 4 + 1] = col[1]; rgba[i * 4 + 2] = col[2]; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba, owners, parts };
+    };
+    const mkFace = (cx: number, cy: number) => ({
+      center: { x: cx, y: cy },
+      bbox: { x: cx - 0.06, y: cy - 0.10, width: 0.12, height: 0.20 },
+      confidence: 0.94,
+    });
+    const base = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [25, 40, 75] as [number, number, number] };
+
+    for (const gesture of ["u_shape_raised_hand", "skin_hand_over_chest_and_face", "high_arm_65pct", "both_hands_over_face"] as const) {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+      const sNeutral = renderGesture(base, "neutral");
+      const sHand = renderGesture(base, gesture);
+      let t = 1_000;
+      // 3 neutral frames to lock on
+      for (let k = 0; k < 3; k += 1) {
+        const r = tr.processFrame({ semanticMask: sNeutral.mask, maskWidth: w, maskHeight: h, rgba: sNeutral.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.425, 0.25)], nowMs: t });
+        expect(r.status).toBe("tracking");
+        t += 120;
+      }
+      // 5 hand-raised frames (both_hands_over_face & skin_hand_over_chest temporarily occlude face -> faces=[])
+      const occludesFace = gesture === "both_hands_over_face" || gesture === "skin_hand_over_chest_and_face";
+      for (let k = 0; k < 5; k += 1) {
+        const r = tr.processFrame({
+          semanticMask: sHand.mask, maskWidth: w, maskHeight: h,
+          rgba: sHand.rgba, rgbaWidth: w, rgbaHeight: h,
+          faces: occludesFace ? [] : [mkFace(0.425, 0.25)], nowMs: t,
+        });
+        let aTot = 0, aKept = 0, hTot = 0, hKept = 0;
+        for (let i = 0; i < w * h; i += 1) {
+          if (sHand.owners[i] === 1) {
+            aTot += 1; if (r.primaryMask[i] > 0) aKept += 1;
+            if (sHand.parts[i] === 1) { hTot += 1; if (r.primaryMask[i] > 0) hKept += 1; }
+          }
+        }
+        expect(r.status).toBe("tracking");
+        expect(hKept).toBe(hTot);
+        expect(aKept).toBe(aTot);
+        expect(r.confirmedBystanderCount).toBe(0);
+        t += 120;
+      }
+      // Lower hands -> 10 neutral frames MUST retain 100% head & body
+      for (let k = 0; k < 10; k += 1) {
+        const r = tr.processFrame({ semanticMask: sNeutral.mask, maskWidth: w, maskHeight: h, rgba: sNeutral.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.425, 0.25)], nowMs: t });
+        let aTot = 0, aKept = 0;
+        for (let i = 0; i < w * h; i += 1) if (sNeutral.owners[i] === 1) { aTot += 1; if (r.primaryMask[i] > 0) aKept += 1; }
+        expect(r.status).toBe("tracking");
+        expect(aKept).toBe(aTot);
+        t += 120;
+      }
+    }
+
+    // Safety guard: primary A exits completely -> stranger B enters A's seat after 4.5s -> stays strictly `lost` (0 B pixels)!
+    const trExit = new PrimarySubjectTracker();
+    trExit.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    const sA = renderGesture(base, "neutral");
+    const emptyMask = new Uint8ClampedArray(w * h);
+    const emptyRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    const sStranger = renderGesture({ ...base, rgb: [215, 45, 45] }, "neutral");
+    expect(trExit.processFrame({ semanticMask: sA.mask, maskWidth: w, maskHeight: h, rgba: sA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.425, 0.25)], nowMs: 1_000 }).status).toBe("tracking");
+    expect(trExit.processFrame({ semanticMask: emptyMask, maskWidth: w, maskHeight: h, rgba: emptyRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_200 }).status).toBe("lost");
+    const rStranger = trExit.processFrame({ semanticMask: sStranger.mask, maskWidth: w, maskHeight: h, rgba: sStranger.rgba, rgbaWidth: w, rgbaHeight: h, faces: [mkFace(0.425, 0.25)], nowMs: 5_800 });
+    expect(rStranger.status).toBe("lost");
+    expect(rStranger.retainedSubjectCount).toBe(0);
+  });
+
+  it("v0.10.0 [Pillar 2 — RGB-Motion-Adaptive Temporal Stabilization & Ownership-Safe Hair/Hand Matting]: static uncertain hair edges damp flicker while RGB motion snaps fast, global illumination shift does not trigger false motion, and hardExclusionMask blocks all alpha bleed across bystander boundaries", () => {
+    const w = 32;
+    const h = 32;
+    const n = w * h;
+    const prevMask = new Float32Array(n).fill(0.5);
+    const confNext = new Float32Array(n).fill(0.7);
+    const rgbBase = new Uint8ClampedArray(n * 4);
+    const rgbMoved = new Uint8ClampedArray(n * 4);
+    const rgbLitShift = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i += 1) {
+      rgbBase[i * 4] = 80; rgbBase[i * 4 + 1] = 80; rgbBase[i * 4 + 2] = 80; rgbBase[i * 4 + 3] = 255;
+      rgbMoved[i * 4] = 80; rgbMoved[i * 4 + 1] = 80; rgbMoved[i * 4 + 2] = 80; rgbMoved[i * 4 + 3] = 255;
+      // Global +30 illumination shift across entire frame
+      rgbLitShift[i * 4] = 110; rgbLitShift[i * 4 + 1] = 110; rgbLitShift[i * 4 + 2] = 110; rgbLitShift[i * 4 + 3] = 255;
+    }
+    // Only center pixel actually moved in RGB (+120 local delta)
+    const cIdx = 16 * w + 16;
+    rgbMoved[cIdx * 4] = 200; rgbMoved[cIdx * 4 + 1] = 200; rgbMoved[cIdx * 4 + 2] = 200;
+
+    const rStatic = refineConfidenceMaskToUint8({
+      confidence: confNext, srcW: w, srcH: h, dstW: w, dstH: h,
+      prevMask, temporalAlpha: 0.46, frameDeltaMs: 33, currentRgba: rgbBase, prevRgba: rgbBase,
+    });
+    const rMoved = refineConfidenceMaskToUint8({
+      confidence: confNext, srcW: w, srcH: h, dstW: w, dstH: h,
+      prevMask, temporalAlpha: 0.46, frameDeltaMs: 33, currentRgba: rgbMoved, prevRgba: rgbBase,
+    });
+    const rLit = refineConfidenceMaskToUint8({
+      confidence: confNext, srcW: w, srcH: h, dstW: w, dstH: h,
+      prevMask, temporalAlpha: 0.46, frameDeltaMs: 33, currentRgba: rgbLitShift, prevRgba: rgbBase,
+    });
+
+    // Moving pixel snaps much closer to new confidence than static flickering hair pixel!
+    expect(rMoved.mask[cIdx]).toBeGreaterThan(rStatic.mask[cIdx] + 20);
+    // Global lighting shift stays damped just like static (not mistaken for motion)!
+    expect(Math.abs(rLit.mask[cIdx] - rStatic.mask[cIdx])).toBeLessThanOrEqual(2);
+
+    // Ownership-safe bilateral refinement: primary left (x < 16), excluded bystander right (x >= 16) with SAME RGB!
+    const srcMask = new Uint8ClampedArray(n);
+    const exclMask = new Uint8ClampedArray(n);
+    const sameRgb = new Uint8ClampedArray(n * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = y * w + x;
+        sameRgb[i * 4] = 40; sameRgb[i * 4 + 1] = 80; sameRgb[i * 4 + 2] = 200; sameRgb[i * 4 + 3] = 255;
+        if (x < 16) srcMask[i] = 255;
+        else exclMask[i] = 255;
+      }
+    }
+    const refined = refineMaskJointBilateralFloat({
+      srcMask, srcW: w, srcH: h, guideRgba: sameRgb, dstW: w, dstH: h, radius: 2, hardExclusionMask: exclMask,
+    });
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 16; x < w; x += 1) {
+        expect(refined[y * w + x]).toBe(0);
+      }
+    }
+  });
+
+  it("v0.10.0 [Pillar 3 — Shared Raw Segmentation Cache, WebGL2 Fallback & 4-Stage Diagnostics]: SharedSegmentationCache returns immutable copies on fresh matching frames, misses on epoch/frame/TTL mismatch, WebGL2VideoCompositor fails gracefully in headless env, and diagnosticsFormatter surfaces v0.10.0 telemetry", () => {
+    const cache = new SharedSegmentationCache(45);
+    const w = 16, h = 16;
+    const f1 = new Uint8ClampedArray(w * h * 4).fill(100);
+    const f2 = new Uint8ClampedArray(w * h * 4).fill(160);
+    const rawConf = new Float32Array(w * h).fill(0.85);
+    const sig1 = computeRgbaFrameSignature(f1, w, h);
+    const sig2 = computeRgbaFrameSignature(f2, w, h);
+    expect(sig1).not.toBe(sig2);
+
+    const k1 = { sourceTrackId: "cam-1", cameraSourceEpoch: 1, width: w, height: h, modelKey: "./m.tflite", frameSignature: sig1 };
+    expect(cache.lookup(k1, 1000)).toBeNull();
+    cache.store(k1, rawConf, w, h, 1000);
+
+    // Hit within 45ms returns defensive copy (mutating copy does not corrupt cache!)
+    const hit = cache.lookup(k1, 1020);
+    expect(hit).not.toBeNull();
+    expect(hit!.confidence[0]).toBeCloseTo(0.85, 5);
+    hit!.confidence[0] = 0.0;
+    expect(cache.lookup(k1, 1030)!.confidence[0]).toBeCloseTo(0.85, 5);
+
+    // Different frameSignature, cameraSourceEpoch, or expired TTL (>45ms) MUST miss!
+    expect(cache.lookup({ ...k1, frameSignature: sig2 }, 1030)).toBeNull();
+    expect(cache.lookup({ ...k1, cameraSourceEpoch: 2 }, 1030)).toBeNull();
+    expect(cache.lookup(k1, 1050)).toBeNull();
+
+    // WebGL2VideoCompositor degrades gracefully in Node/headless test environment
+    const glComp = new WebGL2VideoCompositor();
+    expect(glComp.ensureInitialized()).toBe(false);
+    expect(glComp.lastUnavailableReason).toBeTruthy();
+    glComp.dispose();
+
+    // Diagnostics snapshot exposes Pillar 1 & 3 telemetry cleanly
+    const diag = buildEffectsDiagnosticsSnapshot({
+      environment: { appVersion: "0.10.0", runtime: "desktop", os: "windows" },
+      selectedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background" },
+      previewRenderStatus: "applied",
+      compareMode: false,
+      activeRequestSeq: 1,
+      appliedMatchesSelection: true,
+      customBackgroundsStatus: "ready",
+      previewTelemetry: {
+        phase: "active", detectionMode: "ai", effect: "virtual_background",
+        effectiveFps: 30, avgInferenceMs: 12, avgCompositeMs: 2, maskWidth: 256, maskHeight: 144,
+        frameSkip: 1, droppedFrames: 0, backend: "webgl2", gpuFallbackReason: null,
+        sharedInferenceHit: true, sharedInferenceHits: 12,
+        maskOverlapRatio: 0.94, confirmedBystanderCount: 0, tentativeBystanderCount: 0,
+      },
+      appliedTelemetry: null,
+      renderedFrame: null,
+      selectionRevision: 1,
+    }) as Record<string, any>;
+    expect(diag.preview.backend).toBe("webgl2");
+    expect(diag.preview.sharedInferenceHit).toBe(true);
+    expect(diag.preview.sharedInferenceHits).toBe(12);
+    expect(diag.preview.maskOverlapRatio).toBe(0.94);
+    expect(diag.preview.confirmedBystanderCount).toBe(0);
   });
 });

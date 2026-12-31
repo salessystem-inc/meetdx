@@ -200,6 +200,12 @@ function buildEnginePipelineSection(
     primarySubjectMs: tm?.primarySubjectMs ?? null,
     stageTimings: tm?.stageTimings ?? null,
     backend: tm?.backend ?? null,
+    gpuFallbackReason: sanitizeDiagnosticMessage(tm?.gpuFallbackReason),
+    sharedInferenceHit: tm?.sharedInferenceHit ?? null,
+    sharedInferenceHits: tm?.sharedInferenceHits ?? null,
+    maskOverlapRatio: tm?.maskOverlapRatio ?? null,
+    confirmedBystanderCount: tm?.confirmedBystanderCount ?? null,
+    tentativeBystanderCount: tm?.tentativeBystanderCount ?? null,
     degradedReason: sanitizeDiagnosticMessage(tm?.degradedReason),
     errorCode: sanitizeDiagnosticMessage(tm?.primarySubjectErrorCode ?? tm?.lastFaceError),
   };
