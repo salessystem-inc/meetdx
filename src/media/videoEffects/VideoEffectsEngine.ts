@@ -69,7 +69,7 @@ function upscaleRgbaBilinear(
   srcH: number,
   dstW: number,
   dstH: number
-): Uint8ClampedArray {
+) {
   if (srcW === dstW && srcH === dstH) {
     return new Uint8ClampedArray(src);
   }

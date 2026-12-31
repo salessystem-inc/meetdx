@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.34 (2026-12-31)
+- **TypeScript 5.7+ 型検査（`tsc --noEmit`）の 2 件の型定義整合を修正 (`src/media/videoEffects/types.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**:
+  - `processingWidth` / `processingHeight` を誤って追加されていた `CustomBackgroundItem` から正しい `RenderedFrameInfo` へ移動（TS2353 / TS2339 解消）。
+  - `upscaleRgbaBilinear()` の戻り値型注釈を推論（`Uint8ClampedArray<ArrayBuffer>`）へ改め、`new ImageData(upscaledOut, w, h)` での TS2769（`ArrayBufferLike` vs `ArrayBuffer`）を解消。
+
 ## v0.9.33 (2026-12-31)
 **v0.9.33 単独腕伸ばし／一時スリット／退出他人物跡の本人欠損解消（M932-01 P1）・縮小 context 失敗時の全画面双線形拡大補完（M932-02 P2）・両顔近色接触の本人頭部保護・比較キャッシュ診断整合**
 

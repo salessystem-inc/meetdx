@@ -83,9 +83,6 @@ export interface CustomBackgroundItem {
   mimeType: string;
   width: number;
   height: number;
-  /** P3 (v0.9.33): Explicit processing grid dimensions distinct from output canvas `width`/`height` */
-  processingWidth?: number;
-  processingHeight?: number;
   sizeBytes: number;
   createdAtMs: number;
   dataUrl: string;
@@ -217,6 +214,9 @@ export interface RenderedFrameInfo {
   renderedAtMs: number;
   width: number;
   height: number;
+  /** P3 (v0.9.33): Explicit processing grid dimensions distinct from output canvas `width`/`height` */
+  processingWidth?: number;
+  processingHeight?: number;
   chromaKeyMatchedRatio?: number;
   paintedToCompareCanvases?: boolean;
   compareCanvasesAttached?: boolean;

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.34 (2026-12-31)
+- **Fix TypeScript 5.7+ `tsc --noEmit` errors (`src/media/videoEffects/types.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: Moved `processingWidth`/`processingHeight` from `CustomBackgroundItem` onto `RenderedFrameInfo` (resolving TS2353/TS2339), and removed the widened `: Uint8ClampedArray` return annotation on `upscaleRgbaBilinear()` so TypeScript infers `Uint8ClampedArray<ArrayBuffer>` compatible with `new ImageData(...)` (resolving TS2769).
+
 ## v0.9.33 (2026-12-31)
 **v0.9.33 Solo Arm/Slit/Exited-Slot Protection (M932-01 P1), Scaled Context-Null Full-Frame Upscale Fallback (M932-02 P2), Two-Face Head Retention & Cached Compare Diagnostics** — Added `confirmed`/`tentative` bystander provenance (`450ms` tentative TTL, no self-renewal), appendage vertical-span veto (`>= 55%` primary height), solo direction-reversal seed guard, `cx`-anchored envelope tracking, and clean exit pruning (`M932-01`); added `upscaleRgbaBilinear` full-frame fallback when `procCanvas` 2D context is `null` so 100% of `w x h` output pixels update cleanly (`M932-02`); refined `nearColorOtherZones` to B's true half-width while protecting A's visible skin head above B's shoulder (`0` B leaks, `0/176` A head erased); and preserved same-frame subject metadata plus distinct `outputWidth`/`Height` vs `processingWidth`/`Height` on `completedComparePair` (`P3`) (432 Vitest test cases across 22 files, +2 cases; 584 rep non-Win / 585 rep Win / 693 all-3-OS total).
 
