@@ -642,6 +642,7 @@ export const App: React.FC = () => {
   const pendingApplySettingsRef = useRef<VideoEffectsSettings | null>(null);
   const pendingDeleteBackgroundIdsRef = useRef<Map<string, number>>(new Map());
   const deletedBackgroundIdsRef = useRef<Set<string>>(new Set());
+  const uncertainBackgroundIdsRef = useRef<Set<string>>(new Set());
   const customBgRefreshSeqRef = useRef(0);
   const lastDirectAppliedSigRef = useRef("");
   const [lastApplyOutcome, setLastApplyOutcome] = useState<ApplyOutcomeDiagnostic>({
@@ -2141,17 +2142,20 @@ export const App: React.FC = () => {
     if (targetCustomBgId) {
       const deletingTarget = (pendingDeleteBackgroundIdsRef.current.get(targetCustomBgId) ?? 0) > 0;
       const deletedTarget = deletedBackgroundIdsRef.current.has(targetCustomBgId);
+      const uncertainTarget = uncertainBackgroundIdsRef.current.has(targetCustomBgId);
       const missingTarget =
         customBackgroundsStatus !== "loading" &&
         !customBackgroundsRef.current.some((b) => b.id === targetCustomBgId);
-      if (deletingTarget || deletedTarget || missingTarget) {
+      if (deletingTarget || deletedTarget || uncertainTarget || missingTarget) {
         setLastApplyOutcome({
           status: "rejected",
           reason: deletingTarget
             ? "background_delete_in_progress"
             : deletedTarget
               ? "background_already_deleted"
-              : "background_asset_missing",
+              : uncertainTarget
+                ? "background_delete_uncertain"
+                : "background_asset_missing",
           applyRequestId: reqId,
           cameraSourceEpoch: currentEpoch,
           occurredAtMs: Date.now(),
@@ -2414,7 +2418,9 @@ export const App: React.FC = () => {
       const hasResolvedTarget = Boolean(
         applySubject &&
           (applySubject.hasResolvedTarget ||
+            applySubject.targetLost ||
             applySubject.explicitlySelectedByUser ||
+            applySubject.selectionIntent.preserveLostLock ||
             applySubject.selectionIntent.mode === "explicit_point" ||
             (applySubject.selectionIntent.mode === "handoff_target" &&
               Boolean(applySubject.selectionIntent.anchorGeometry)) ||
@@ -2527,6 +2533,7 @@ export const App: React.FC = () => {
         targetCustomBgId &&
         ((pendingDeleteBackgroundIdsRef.current.get(targetCustomBgId) ?? 0) > 0 ||
           deletedBackgroundIdsRef.current.has(targetCustomBgId) ||
+          uncertainBackgroundIdsRef.current.has(targetCustomBgId) ||
           !customBackgroundsRef.current.some((b) => b.id === targetCustomBgId))
       ) {
         await restoreProductionOnFailure(engine);
@@ -2759,18 +2766,24 @@ export const App: React.FC = () => {
       return { ok: res.status === "ready", error: res.error };
     }
     if (res.status === "ready") {
-      // M921-02 (P2): Filter out any IDs whose persistent deletion already succeeded so a stale
-      // list response can NEVER resurrect a deleted custom background!
       const liveItems = res.items.filter((item) => !deletedBackgroundIdsRef.current.has(item.id));
+      const liveIdSet = new Set(liveItems.map((item) => item.id));
+      for (const uid of Array.from(uncertainBackgroundIdsRef.current)) {
+        uncertainBackgroundIdsRef.current.delete(uid);
+        if (!liveIdSet.has(uid)) {
+          deletedBackgroundIdsRef.current.add(uid);
+        }
+      }
       customBackgroundsRef.current = liveItems;
       setCustomBackgrounds(liveItems);
       setCustomBackgroundsStatus("ready");
       setCustomBackgroundsError("");
       return { ok: true };
     }
-    // Even on list failure, guarantee no already-deleted IDs remain in memory!
     const pruned = customBackgroundsRef.current.filter(
-      (item) => !deletedBackgroundIdsRef.current.has(item.id)
+      (item) =>
+        !deletedBackgroundIdsRef.current.has(item.id) &&
+        !uncertainBackgroundIdsRef.current.has(item.id)
     );
     if (pruned.length !== customBackgroundsRef.current.length) {
       customBackgroundsRef.current = pruned;
@@ -2792,6 +2805,7 @@ export const App: React.FC = () => {
     if (res.added.length > 0) {
       for (const item of res.added) {
         deletedBackgroundIdsRef.current.delete(item.id);
+        uncertainBackgroundIdsRef.current.delete(item.id);
       }
       await refreshCustomBackgrounds();
     }
@@ -2803,13 +2817,6 @@ export const App: React.FC = () => {
     await refreshCustomBackgrounds();
   };
 
-  // P1-02 (v0.5.4), M919-02 (v0.9.20) & M921-02 (v0.9.22):
-  // 1. Refuse deleting active OR applying-candidate backgrounds.
-  // 2. Track pending deletion IDs synchronously across delete + refresh.
-  // 3. The moment persistent `deleteCustomBackgrounds` succeeds, IMMEDIATELY mark those IDs in
-  //    `deletedBackgroundIdsRef` and prune them synchronously from `customBackgroundsRef` & state
-  //    so even if the subsequent `refreshCustomBackgrounds()` fails, deleted cards can NEVER be
-  //    reselected or applied from stale in-memory cache!
   const handleDeleteBackgrounds = async (ids: string[]) => {
     const cur = videoEffectsSettingsRef.current;
     const inUseId =
@@ -2833,15 +2840,32 @@ export const App: React.FC = () => {
     }
     try {
       await deleteCustomBackgrounds(deletable);
-      // Persistent delete committed: invalidate IDs & prune memory catalog BEFORE list refresh!
       const deletedSet = new Set(deletable);
       for (const id of deletable) {
+        uncertainBackgroundIdsRef.current.delete(id);
         deletedBackgroundIdsRef.current.add(id);
       }
       const nextItems = customBackgroundsRef.current.filter((item) => !deletedSet.has(item.id));
       customBackgroundsRef.current = nextItems;
       setCustomBackgrounds(nextItems);
       await refreshCustomBackgrounds();
+    } catch (delErr) {
+      // M925-03 (P2): Mark failed delete targets uncertain & immediately verify via fresh listing!
+      for (const id of deletable) {
+        uncertainBackgroundIdsRef.current.add(id);
+      }
+      try {
+        await refreshCustomBackgrounds();
+      } catch {
+        const pruned = customBackgroundsRef.current.filter(
+          (item) =>
+            !deletedBackgroundIdsRef.current.has(item.id) &&
+            !uncertainBackgroundIdsRef.current.has(item.id)
+        );
+        customBackgroundsRef.current = pruned;
+        setCustomBackgrounds(pruned);
+      }
+      throw delErr;
     } finally {
       for (const id of deletable) {
         const nextCount = (pendingDeleteBackgroundIdsRef.current.get(id) ?? 1) - 1;
@@ -5011,7 +5035,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.25"}
+          appVersion={runtime?.version ?? "0.9.26"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6306,7 +6330,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.25"}
+        appVersion={runtime?.version ?? "0.9.26"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

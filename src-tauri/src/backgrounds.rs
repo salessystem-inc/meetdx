@@ -339,10 +339,11 @@ pub fn delete_custom_backgrounds_in_dir(data_dir: &Path, ids: &[String]) -> Resu
     }
     let mut index = load_index(&dir)?;
     let mut removed = 0usize;
+    let mut files_to_remove: Vec<String> = Vec::new();
     index.items.retain(|item| {
         if valid_ids.iter().any(|id| id == &item.id) {
             if !item.file_name.contains('/') && !item.file_name.contains('\\') && !item.file_name.contains("..") {
-                let _ = fs::remove_file(dir.join(&item.file_name));
+                files_to_remove.push(item.file_name.clone());
             }
             removed += 1;
             false
@@ -350,7 +351,12 @@ pub fn delete_custom_backgrounds_in_dir(data_dir: &Path, ids: &[String]) -> Resu
             true
         }
     });
+    // M925-03 (P2): Commit updated index atomically FIRST so a disk-full / index-save error
+    // NEVER leaves dangling index entries pointing at already-deleted image files!
     save_index(&dir, &index)?;
+    for file_name in files_to_remove {
+        let _ = fs::remove_file(dir.join(&file_name));
+    }
     Ok(removed)
 }
 
@@ -480,6 +486,32 @@ mod tests {
         assert!(list_custom_backgrounds_in_dir(&dir).is_err());
         assert!(add_custom_background_in_dir(&dir, "bg_extra", "Extra", &b64, 640, 360).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn m925_03_delete_preserves_image_file_when_index_save_fails() {
+        let dir = make_temp_dir("m925_03_atomic_delete");
+        let b64 = b64_encode(&sample_png_bytes());
+        let added = add_custom_background_in_dir(&dir, "bg_atomic_1", "Atomic BG", &b64, 1, 1)
+            .expect("add background");
+        let bg_dir = backgrounds_dir(&dir);
+        let img_path = bg_dir.join(format!("{}.png", added.id));
+        assert!(img_path.is_file(), "image file should exist before delete");
+
+        let blocking_tmp_dir = bg_dir.join("index.json.tmp");
+        fs::create_dir_all(&blocking_tmp_dir).expect("create blocking tmp dir");
+
+        let del_res = delete_custom_backgrounds_in_dir(&dir, &[added.id.clone()]);
+        assert!(del_res.is_err(), "delete must return Err when index temp write fails");
+        assert!(
+            img_path.is_file(),
+            "image file MUST remain intact on disk when save_index fails"
+        );
+
+        let _ = fs::remove_dir_all(&blocking_tmp_dir);
+        let listed = list_custom_backgrounds_in_dir(&dir).expect("catalog remains readable");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, added.id);
         let _ = fs::remove_dir_all(&dir);
     }
 }

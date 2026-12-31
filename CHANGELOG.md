@@ -4,6 +4,24 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.26 (2026-12-31)
+**v0.9.26 本人 lost 後 Apply 別人再取得防止・3 人連結＆延長保護・背景 OFF→接触移動→ON 分離・ネイティブ削除原子化＆不確定 ID 保護（M925-01〜M925-04 全 4 件対応）**
+
+### P1 修正（M925-04・M925-01・M925-02）
+- **M925-04 既取得本人 lost 後の背景 Apply による別人再取得回帰を解消 (`primarySubjectCoordinator.ts`, `PrimarySubjectTracker.ts`, `App.tsx`)**:
+  - 初回未取得の空 auto（`hadResolvedSubject = false`）と既取得後 lost（`hadResolvedSubject = true` / `targetLost = true` / `preserveLostLock = true`）を厳密分離。`rawPoint`・`anchorGeometry` の双方を欠く `explicit_point`、`anchorGeometry` を欠く `handoff_target`、`preserveLostLock = true` の `auto` を `PrimarySubjectTracker` でフェイルクローズド `lost` 固定とし、設定 Apply だけで別人を再取得しない構造へ修正（未取得空 auto および通話中 Strong Blur 切替は維持）。
+- **M925-01 近い第三者 C との 3 人連結および元 3 人条件 60 フレーム延長での露出・本人喪失を解消 (`PrimarySubjectTracker.ts`)**:
+  - カラー高速パスの異色ラベル `fId` を空間連結成分に分解して `< minCompPx` の境界ノイズを除去し、他人物 bbox が本人 A を跨いで伸びる現象（元 3 人延長の A 喪失→B 乗っ取りの根因）を解消。
+  - 同側の複数既知他人物（例：近い C＋交差中 B）を先頭 1 名で打ち切らず全員分を合算評価し、2 名目以降も `deepOccludedBystanders` へ保全。さらに `lost` 復旧時の既知他人物乗っ取り防止ガードを追加。
+- **M925-02 肌補正 ON の背景 OFF 中に A・B 双方移動→接触状態で ON 復帰した際の B 取り込みを解消 (`PrimarySubjectTracker.ts`)**:
+  - `face_only -> body` 復帰時に A の既知幅・面積・色履歴を最新の `trackedFaceOnly.cx` へ平行移動した `recenteredFaceReturnPrimary` を分割へ渡し、単独移動 A の誤分割防止（M921-03）を維持したまま、顔欠測の接触 B（近似色・異色・矩形・人物形状）を復帰初フレームから全 67 フレーム除外。
+
+### P2 修正（M925-03）
+- **M925-03 ネイティブ背景削除の途中失敗・結果不確定からの欠落 ID 適用を解消 (`src-tauri/src/backgrounds.rs`, `src/App.tsx`)**:
+  - `delete_custom_backgrounds_in_dir` を `save_index()?` 先行コミット→成功後に画像ファイル削除へ原子化し、index 書込失敗時に画像ファイルを保持する Rust ユニットテストを追加（Tauri 45 / Win 46 件）。
+  - `App.tsx` に `uncertainBackgroundIdsRef` を導入し、削除エラー時に即座に `refreshCustomBackgrounds()` で実体を確認（削除前失敗で実体健在なら利用継続、部分削除等で一覧失敗時は不確定 ID をメモリ一覧から除去し Apply 入口・確定直前とも拒否）。
+- **独立回帰テスト追加（Vitest 426 件 / Tauri 45 (Win 46) 件 / 代表 1 OS 計 578 件 / 3 OS 延べ 687 件）**。
+
 ## v0.9.25 (2026-12-31)
 - **通話中エフェクト切替（E2E #9 Strong Blur 切替）での `handoff_target + null anchor` 不整合および `processingInFlight` 競合を解消 (`primarySubjectCoordinator.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**:
   - `primarySubjectCoordinator.ts` / `App.tsx`: `updateDraftObservedAnchor(null, null)` および `createApplySnapshot()` で `anchorGeometry === null` かつ自動選択由来の `handoff_target` を `auto` へ正規化し、`App.tsx` でも `handoff_target` は非 null の `anchorGeometry` を伴う場合のみ `hasResolvedTarget = true` とするよう整合（明示選択由来のフェイルクローズド保護および `lost` 再表示保護 M915-04 は維持）。

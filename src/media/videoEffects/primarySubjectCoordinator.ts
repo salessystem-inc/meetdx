@@ -16,6 +16,8 @@ export interface ApplySubjectSnapshot {
   explicitlySelectedByUser: boolean;
   /** M910-01: True whenever preview already resolved a concrete target (auto OR explicit) or explicit pick is pending */
   hasResolvedTarget: boolean;
+  /** M925-04: True when a previously acquired/explicit primary target is currently lost (blocks silent stranger re-acquisition on settings Apply) */
+  targetLost?: boolean;
   selectionIntent: PrimarySubjectSelectionIntent;
 }
 
@@ -64,10 +66,12 @@ export class PrimarySubjectCoordinator {
   private draftEpoch = 1;
   private minValidDraftEpoch = 1;
   private committedExplicitOrigin = false;
+  private committedHadResolvedSubject = false;
   private committedProductionStatus: SubjectTrackingStatus = "acquiring";
   private committed: PrimarySubjectSelectionIntent;
   private draft: PrimarySubjectSelectionIntent | null = null;
   private draftExplicitOrigin = false;
+  private draftHadResolvedSubject = false;
 
   constructor() {
     this.committed = {
@@ -120,6 +124,7 @@ export class PrimarySubjectCoordinator {
     this.minValidDraftEpoch = this.draftEpoch;
     const rev = this.nextSelectionRevision++;
     this.committedExplicitOrigin = false;
+    this.committedHadResolvedSubject = false;
     this.committedProductionStatus = "acquiring";
     this.committed = {
       mode: "auto",
@@ -133,6 +138,7 @@ export class PrimarySubjectCoordinator {
     };
     this.draft = null;
     this.draftExplicitOrigin = false;
+    this.draftHadResolvedSubject = false;
     return this.cameraSourceEpoch;
   }
 
@@ -146,6 +152,7 @@ export class PrimarySubjectCoordinator {
     }
     this.committedProductionStatus = obs.status;
     if (obs.status === "tracking" && obs.anchorGeometry) {
+      this.committedHadResolvedSubject = true;
       const obsMs = obs.observedAtMs ?? obs.anchorGeometry.observedAtMs ?? Date.now();
       this.committed.anchorGeometry = {
         cx: obs.anchorGeometry.cx,
@@ -191,6 +198,7 @@ export class PrimarySubjectCoordinator {
       base.rawPoint = null;
       base.handoffNonce = this.nextApplyRequestId++;
       if (isHealthyLive) {
+        base.preserveLostLock = false;
         base.anchorGeometry = {
           cx: base.anchorGeometry.cx,
           cy: base.anchorGeometry.cy,
@@ -204,6 +212,7 @@ export class PrimarySubjectCoordinator {
           typeof obsMs === "number" && Number.isFinite(obsMs)
             ? Math.min(obsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS, now - 1)
             : now - 1;
+        base.preserveLostLock = true;
         base.anchorGeometry = {
           cx: base.anchorGeometry.cx,
           cy: base.anchorGeometry.cy,
@@ -213,9 +222,13 @@ export class PrimarySubjectCoordinator {
           expiresAtMs: expiredAt,
         };
       }
+    } else if (this.committedHadResolvedSubject && this.committedProductionStatus === "lost") {
+      base.preserveLostLock = true;
     }
     this.draft = base;
     this.draftExplicitOrigin = this.committedExplicitOrigin;
+    this.draftHadResolvedSubject =
+      this.committedHadResolvedSubject || Boolean(base.anchorGeometry);
     return this.draftIntent;
   }
 
@@ -234,6 +247,7 @@ export class PrimarySubjectCoordinator {
     };
     this.draft = next;
     this.draftExplicitOrigin = true;
+    this.draftHadResolvedSubject = Boolean(anchorGeometry);
     return this.draftIntent;
   }
 
@@ -249,6 +263,7 @@ export class PrimarySubjectCoordinator {
     };
     this.draft = next;
     this.draftExplicitOrigin = false;
+    this.draftHadResolvedSubject = false;
     return this.draftIntent;
   }
 
@@ -259,8 +274,12 @@ export class PrimarySubjectCoordinator {
     if (!this.draft) {
       this.draft = cloneIntent(this.committed, true);
       this.draftExplicitOrigin = this.committedExplicitOrigin;
+      this.draftHadResolvedSubject =
+        this.committedHadResolvedSubject || Boolean(this.committed.anchorGeometry);
     }
     if (anchor) {
+      this.draftHadResolvedSubject = true;
+      this.draft.preserveLostLock = false;
       const obsMs = anchor.observedAtMs ?? Date.now();
       this.draft.anchorGeometry = {
         cx: anchor.cx,
@@ -274,8 +293,18 @@ export class PrimarySubjectCoordinator {
     } else {
       this.draft.anchorGeometry = null;
       this.draft.colorHist = null;
-      if (this.draft.mode === "handoff_target") {
-        this.draft.mode = this.draftExplicitOrigin ? "explicit_point" : "auto";
+      const wasPreviouslyResolved =
+        this.draftHadResolvedSubject || (this.draftExplicitOrigin && !this.draft.rawPoint);
+      if (wasPreviouslyResolved) {
+        this.draft.preserveLostLock = true;
+        if (this.draft.mode === "handoff_target") {
+          this.draft.mode = this.draftExplicitOrigin ? "explicit_point" : "auto";
+        }
+      } else {
+        this.draft.preserveLostLock = false;
+        if (this.draft.mode === "handoff_target") {
+          this.draft.mode = "auto";
+        }
       }
     }
   }
@@ -286,6 +315,7 @@ export class PrimarySubjectCoordinator {
   public cancelPreviewDraft(): void {
     this.draft = null;
     this.draftExplicitOrigin = false;
+    this.draftHadResolvedSubject = false;
     this.draftEpoch += 1;
     this.minValidDraftEpoch = this.draftEpoch;
   }
@@ -296,8 +326,27 @@ export class PrimarySubjectCoordinator {
     const now = Date.now();
     const explicitlySelectedByUser =
       this.draftExplicitOrigin || base.mode === "explicit_point" || base.mode === "reselect";
+    const anchorExpired = Boolean(
+      base.anchorGeometry &&
+        typeof base.anchorGeometry.expiresAtMs === "number" &&
+        Number.isFinite(base.anchorGeometry.expiresAtMs) &&
+        now > base.anchorGeometry.expiresAtMs
+    );
+    const hadSubjectBeforeLoss = Boolean(
+      this.draftHadResolvedSubject ||
+        base.preserveLostLock ||
+        (this.committedHadResolvedSubject && base.mode !== "reselect" && !base.rawPoint)
+    );
+    const targetLost = Boolean(
+      base.mode !== "reselect" &&
+        !base.rawPoint &&
+        ((!base.anchorGeometry && (hadSubjectBeforeLoss || explicitlySelectedByUser)) || anchorExpired)
+    );
     const hasResolvedTarget = Boolean(
-      base.anchorGeometry || base.mode === "explicit_point" || base.mode === "reselect"
+      base.anchorGeometry ||
+        base.mode === "explicit_point" ||
+        base.mode === "reselect" ||
+        targetLost
     );
 
     let intent: PrimarySubjectSelectionIntent;
@@ -317,6 +366,7 @@ export class PrimarySubjectCoordinator {
           expiresAtMs: base.anchorGeometry.expiresAtMs ?? obsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
         },
         issuedAtMs: now,
+        ...(targetLost ? { preserveLostLock: true } : {}),
       };
     } else {
       const normalizedMode =
@@ -330,6 +380,7 @@ export class PrimarySubjectCoordinator {
         mode: normalizedMode,
         handoffNonce: applyRequestId,
         issuedAtMs: now,
+        ...(targetLost ? { preserveLostLock: true } : {}),
       };
     }
     return {
@@ -339,6 +390,7 @@ export class PrimarySubjectCoordinator {
       draftEpoch: this.draftEpoch,
       explicitlySelectedByUser,
       hasResolvedTarget,
+      targetLost,
       selectionIntent: intent,
     };
   }
@@ -376,9 +428,15 @@ export class PrimarySubjectCoordinator {
     }
     this.committed = persisted;
     this.committedExplicitOrigin = snapshot.explicitlySelectedByUser;
+    if (persisted.anchorGeometry) {
+      this.committedHadResolvedSubject = true;
+    } else if (snapshot.selectionIntent.mode === "reselect") {
+      this.committedHadResolvedSubject = false;
+    }
     this.committedProductionStatus = persisted.anchorGeometry ? "tracking" : "acquiring";
     this.draft = null;
     this.draftExplicitOrigin = false;
+    this.draftHadResolvedSubject = false;
     return true;
   }
 }

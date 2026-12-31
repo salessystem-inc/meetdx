@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.26 (2026-12-31)
+**v0.9.26 Lost-Target Apply Guard, Multi-Bystander Close-Third & Tail Continuity, Face-Only Contact Return Isolation & Atomic Native Delete (M925-01..M925-04)** — Separated never-acquired empty auto from previously-acquired-then-lost (`hadResolvedSubject`, `targetLost`, `preserveLostLock`) and failed closed on null-point/null-anchor `explicit_point`/`handoff_target`/`preserveLostLock` intents (`M925-04`); split foreign `fId` into connected components (eliminating cross-A bbox stretch), aggregated all same-side active bystanders with secondary preservation in `deepOccludedBystanders`, and added an anti-hijack guard against known bystanders (`M925-01`); recentered A's known body geometry onto `trackedFaceOnly.cx` on `face_only -> body` return so contacting B with missing face is isolated across all 67 return frames while keeping solo moved A intact (`M925-02`); and committed `save_index()?` before `fs::remove_file(...)` in `backgrounds.rs` (+1 Rust test) plus `uncertainBackgroundIdsRef` verification refresh on delete error in `App.tsx` (`M925-03`) (426 Vitest tests, +3 suites; Tauri 45/Win 46; 578 representative-OS / 687 all-3-OS total).
+
 ## v0.9.25 (2026-12-31)
 - **Fix mid-call effect switch `handoff_target + null anchor` mismatch & in-flight `tickFrame` contention (`primarySubjectCoordinator.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**: Normalized auto-origin `handoff_target` with `anchorGeometry: null` back to `auto` in `updateDraftObservedAnchor()` and `createApplySnapshot()` and required non-null `anchorGeometry` for `handoff_target` in `App.tsx`'s `hasResolvedTarget` check (preserving explicit-selection and M915-04 fail-closed protection); immediately scheduled newer `runEpoch` from a superseded `tickFrame`'s `finally` block; and gave non-tracking frame confirmation a 6s budget (423 Vitest tests, +1 suite).
 
