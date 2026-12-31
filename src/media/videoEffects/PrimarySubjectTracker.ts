@@ -729,13 +729,20 @@ function partitionForegroundInstances(params: {
               );
               const fiWidthNorm = fiMaxX >= fiMinX ? (fiMaxX - fiMinX + 1) / width : 0;
               const overlapsPrimaryEnv = fiMaxNorm >= predMinX && fiMinNorm <= predMaxX;
+              const floatsAboveBottom =
+                fiMaxY >= 0 && fiMaxY < comp.maxY - Math.round(height * 0.12);
               const hasPrimaryFaceContext =
                 faces.length > 0 || trackedPrimary.lastPrimaryFaceCenter !== null;
+              // v0.10.2: A wide bottom-grounded foreign-colored torso (`!floatsAboveBottom` &&
+              // `fiWidthNorm >= 0.11` && `fiHeightNorm >= 0.45 * primary.height`) is a real bystander
+              // (e.g. M925-02 deep overlap), whereas a raised hand/forearm/sleeve either is short
+              // (<45% height), floats above the component bottom (<68% height), or is narrow (<11%) in-torso.
               const isSelfAppendageOrHand =
                 hasPrimaryFaceContext &&
                 !matchesConfirmedBystander &&
                 !hasOtherFaceOnIsland &&
-                (fiHeightNorm < trackedPrimary.height * 0.65 ||
+                (fiHeightNorm < trackedPrimary.height * 0.45 ||
+                  (floatsAboveBottom && fiHeightNorm < trackedPrimary.height * 0.68) ||
                   (fiWidthNorm < 0.11 && overlapsPrimaryEnv));
               if (fPix.length < minCompPx) {
                 for (const pixIdx of fPix) labelMap[pixIdx] = -1;

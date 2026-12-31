@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.2 (2027-01-01)
+- **Step 1 の手・袖保護（`isSelfAppendageOrHand`）へ下端浮遊判定を追加し、下端接地の全身異色他人物（`M925-02` 深い重なり `x=.24`）の 2,003 画素漏れを解消 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - 下端まで接地した幅広の異色胴体（`!floatsAboveBottom && fiWidthNorm >= 0.11 && fiHeightNorm >= 0.45 * height`）は実他人物として分離し、下端から浮いている挙手・前腕・袖（`floatsAboveBottom && fiHeightNorm < 0.68 * height`）や短い袖（`< 45%`）・枠内細手（`< 11%`）のみを本人側へ保持するよう厳密化（`v080MediaQuality.test.ts:5814` 解消、Vitest 全 438 件整合）。
+
 ## v0.10.1 (2027-01-01)
 - **Step 1 実異色他人物の頭部除外（`M925-02` 深い重なり `x=.24`）の漏れを解消 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - 本人の手・腕・袖は `isSelfAppendageOrHand` で既に本人側へ保持されているため、`realForeignIslands` へ到達した全身異色他人物の頭部除外ループから `soloLiveFaceBox` スキップを除去し、`v0.9.31 [M925-02]` 深い重なり（`bFace=false`）での他人物頭部 115 画素漏れを 0 画素へ解消（v0.10.0 の 3 本柱改善および Vitest 全 438 件を整合）。

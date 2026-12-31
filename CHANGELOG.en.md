@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.2 (2027-01-01)
+- **Refine Step 1 `isSelfAppendageOrHand` with bottom-elevation check (`floatsAboveBottom`) to eliminate `M925-02` deep-overlap bystander leak (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Grounded wide foreign-colored torsos reaching the bottom of the component (`!floatsAboveBottom && fiWidthNorm >= 0.11 && fiHeightNorm >= 0.45 * height`) are now cleanly separated as bystanders while floating raised hands/arms (`floatsAboveBottom && fiHeightNorm < 0.68 * height`), short sleeves (`< 45%`), and narrow in-torso hands (`< 11%`) remain protected on primary (resolving `v080MediaQuality.test.ts:5814` across all 438 Vitest test cases).
+
 ## v0.10.1 (2027-01-01)
 - **Restore Step 1 foreign-bystander head exclusion for `M925-02` deep overlap (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Removed the `soloLiveFaceBox` bypass inside the `realForeignIslands` head/neck exclusion loop (self hands/arms are already protected by `isSelfAppendageOrHand`), eliminating the 115-pixel bystander head leak in `v080MediaQuality.test.ts:5814` while preserving all v0.10.0 three-pillar improvements across all 438 Vitest test cases.
 
