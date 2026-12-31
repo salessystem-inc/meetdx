@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.29 (2026-12-31)
+- **Align M925-03 Rust test temp-file path with `write_bytes_atomic()` (`src-tauri/src/backgrounds.rs`)**: Updated `m925_03_delete_preserves_image_file_when_index_save_fails` to block `.index.json.tmp.<pid>` instead of `index.json.tmp` so `save_index()` failure injection deterministically triggers across Windows, macOS, and Linux without relaxing any assertion.
+
 ## v0.9.28 (2026-12-31)
 - **Normalize omitted `preserveLostLock` when unlocked (`src/media/videoEffects/primarySubjectCoordinator.ts`)**: Deleted `preserveLostLock` instead of assigning `false` in `cloneIntent()`, `beginPreviewDraft()`, `updateDraftObservedAnchor()`, and `createApplySnapshot()` so unlocked intents strictly omit `preserveLostLock` (`undefined`), satisfying all 426 Vitest tests without weakening any assertion.
 

@@ -498,7 +498,7 @@ mod tests {
         let img_path = bg_dir.join(format!("{}.png", added.id));
         assert!(img_path.is_file(), "image file should exist before delete");
 
-        let blocking_tmp_dir = bg_dir.join("index.json.tmp");
+        let blocking_tmp_dir = bg_dir.join(format!(".{INDEX_FILE_NAME}.tmp.{}", std::process::id()));
         fs::create_dir_all(&blocking_tmp_dir).expect("create blocking tmp dir");
 
         let del_res = delete_custom_backgrounds_in_dir(&dir, &[added.id.clone()]);

@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.29 (2026-12-31)
+- **M925-03 Rust 回帰テストの一時ファイル名整合を修正 (`src-tauri/src/backgrounds.rs`)**:
+  - `m925_03_delete_preserves_image_file_when_index_save_fails` の書込阻害用ディレクトリ名を `write_bytes_atomic()` の実一時ファイル名（`.index.json.tmp.<pid>`）へ一致させ、Windows / macOS / Linux 全 3 OS で `save_index` 失敗時の画像保持を確実に検証できるよう修正（製品実装・テスト期待値は無変更）。
+
 ## v0.9.28 (2026-12-31)
 - **`PrimarySubjectSelectionIntent.preserveLostLock` の非ロック時プロパティ正規化 (`src/media/videoEffects/primarySubjectCoordinator.ts`)**:
   - `cloneIntent()`・`beginPreviewDraft()`・`updateDraftObservedAnchor()`・`createApplySnapshot()` でロック解除／非ロック時に `preserveLostLock` へ `false` を残さず `delete` して未設定（`undefined`）へ正規化（`v080MediaQuality.test.ts:5077` の厳密一致および全 426 件の Vitest 整合を完了）。
