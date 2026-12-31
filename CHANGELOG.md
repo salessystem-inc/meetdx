@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.28 (2026-12-31)
+- **`PrimarySubjectSelectionIntent.preserveLostLock` の非ロック時プロパティ正規化 (`src/media/videoEffects/primarySubjectCoordinator.ts`)**:
+  - `cloneIntent()`・`beginPreviewDraft()`・`updateDraftObservedAnchor()`・`createApplySnapshot()` でロック解除／非ロック時に `preserveLostLock` へ `false` を残さず `delete` して未設定（`undefined`）へ正規化（`v080MediaQuality.test.ts:5077` の厳密一致および全 426 件の Vitest 整合を完了）。
+
 ## v0.9.27 (2026-12-31)
 - **M921-01 / M925-01 独立合流成分（B＋C）の他人物分離判定および M925-02 顔帰属の排他化を修正 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - 交差完了後に B と C が本人 A の外側の 1 つの独立成分 `c2` へ合流した際、`c2` の水平範囲（`[c2MinNorm - 0.02, c2MaxNorm + 0.02]`）内に中心が入る全既知他人物を `separateBystanderIndices` へ登録するよう補強し、合流成分内の 2 人目が単独 A に誤って深い遮蔽を発火して `lost` になる現象（`v0.9.22 [M921-01]`・`v0.9.26 [M925-01]`）を解消。

@@ -50,12 +50,16 @@ function cloneIntent(
   src: PrimarySubjectSelectionIntent,
   stripOneShotExpiry = false
 ): PrimarySubjectSelectionIntent {
-  return {
+  const cloned: PrimarySubjectSelectionIntent = {
     ...src,
     rawPoint: src.rawPoint ? { ...src.rawPoint } : null,
     anchorGeometry: cloneAnchor(src.anchorGeometry, stripOneShotExpiry),
     colorHist: src.colorHist ? new Float32Array(src.colorHist) : null,
   };
+  if (!cloned.preserveLostLock) {
+    delete cloned.preserveLostLock;
+  }
+  return cloned;
 }
 
 export class PrimarySubjectCoordinator {
@@ -198,7 +202,7 @@ export class PrimarySubjectCoordinator {
       base.rawPoint = null;
       base.handoffNonce = this.nextApplyRequestId++;
       if (isHealthyLive) {
-        base.preserveLostLock = false;
+        delete base.preserveLostLock;
         base.anchorGeometry = {
           cx: base.anchorGeometry.cx,
           cy: base.anchorGeometry.cy,
@@ -279,7 +283,7 @@ export class PrimarySubjectCoordinator {
     }
     if (anchor) {
       this.draftHadResolvedSubject = true;
-      this.draft.preserveLostLock = false;
+      delete this.draft.preserveLostLock;
       const obsMs = anchor.observedAtMs ?? Date.now();
       this.draft.anchorGeometry = {
         cx: anchor.cx,
@@ -301,7 +305,7 @@ export class PrimarySubjectCoordinator {
           this.draft.mode = this.draftExplicitOrigin ? "explicit_point" : "auto";
         }
       } else {
-        this.draft.preserveLostLock = false;
+        delete this.draft.preserveLostLock;
         if (this.draft.mode === "handoff_target") {
           this.draft.mode = "auto";
         }
@@ -382,6 +386,9 @@ export class PrimarySubjectCoordinator {
         issuedAtMs: now,
         ...(targetLost ? { preserveLostLock: true } : {}),
       };
+    }
+    if (!targetLost) {
+      delete intent.preserveLostLock;
     }
     return {
       applyRequestId,

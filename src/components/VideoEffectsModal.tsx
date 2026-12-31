@@ -171,7 +171,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.9.27",
+  appVersion = "0.9.28",
   runtimeOs = "web",
   initialTab = "video",
   t,
