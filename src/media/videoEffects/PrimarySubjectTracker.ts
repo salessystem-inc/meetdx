@@ -841,15 +841,25 @@ function partitionForegroundInstances(params: {
           }
 
           const hasActiveBystander = activeBystanderIndices.length > 0;
-          // M930-01 (P1): Without an active bystander, a solo person swaying sideways at 1-2 fps shifts
-          // `rightProtrudeNorm`/`leftProtrudeNorm` WITHOUT widening! Require genuine width/area growth
-          // when no bystander is active so solo movement NEVER slices a vertical rectangle out of the face!
+          const hasUnmatchedRecentBystander = recentBystanders.some(
+            (_, bi) => !separateBystanderIndices.has(bi)
+          );
+          // M930-01 & M910-02/M915-01:
+          // - When a bystander is actively overlapping (`hasActiveBystander`), check width, area, or protrusion.
+          // - When a known bystander vanished from their separate slot (`hasUnmatchedRecentBystander`, e.g. fast
+          //   1-frame jump into overlap), require genuine width (>1.09x) or area (>1.08x) growth so fast
+          //   overlap jumps are caught while constant-width rigid solo sway still NEVER slices the user!
+          // - When truly solo, require strong width/area growth (>1.14x).
           const expandedHorizontally = hasActiveBystander
             ? workCompNormW > trackedPrimary.width * 1.09 ||
               rightProtrudeNorm > 0.02 ||
               leftProtrudeNorm > 0.02
-            : workCompNormW > trackedPrimary.width * 1.14;
-          const expandedArea = workAreaRatio > trackedPrimary.areaRatio * (hasActiveBystander ? 1.08 : 1.14);
+            : hasUnmatchedRecentBystander
+              ? workCompNormW > trackedPrimary.width * 1.09
+              : workCompNormW > trackedPrimary.width * 1.14;
+          const expandedArea =
+            workAreaRatio >
+            trackedPrimary.areaRatio * (hasActiveBystander || hasUnmatchedRecentBystander ? 1.08 : 1.14);
 
           if (workPixels.length > 0 && (expandedHorizontally || expandedArea || hasActiveBystander)) {
             const protrudeThresh = hasActiveBystander ? 0.004 : 0.015;

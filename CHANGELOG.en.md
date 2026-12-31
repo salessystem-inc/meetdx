@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.32 (2026-12-31)
+- **Reconcile 1-frame fast bystander jump detection (`M910-02` / `M915-01`) with solo sway protection (`M930-01`) (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Added `hasUnmatchedRecentBystander` so a known bystander jumping from separated into overlap in 1 frame triggers Step 2 on genuine `>1.09x` width or `>1.08x` area growth while keeping rigid constant-width solo sway completely protected (resolves both 1,365px failures in `v080MediaQuality.test.ts` across all 430 Vitest test cases).
+
 ## v0.9.31 (2026-12-31)
 **v0.9.31 Solo Face-Cut & Recovery Fix (M930-01), Stale Click Consumption (M930-02), Deep/Both-Face Overlap Isolation (M925-02), Dynamic Composite Scaling & LUT Appearance (M930-03) & Same-Frame Diagnostics (P3)** — Guarded `PrimarySubjectTracker` against rigid solo sway vertical cuts, unbacked face cuts, narrow same-color self-fragments, stale occluded ghosts (`M930-01`), frame-1 `face_only -> body` deep-overlap tracking loss, and multi-face near-color Voronoi bleed (`M925-02`); consumed explicit draft `rawPoint` upon first anchor resolution (`M930-02`); added `outputScale` (`1.0/1.0/0.75/0.50`), 640x360 preview cap, 600ms face staleness cap, AABB + Gaussian LUT `AppearanceEnhancer`, and full stage timings (`M930-03`); and synchronized same-frame subject diagnostics with immediate telemetry on status/retained/tier transitions (`P3`) (430 Vitest test cases across 22 files, +3 cases; 582 rep non-Win / 583 rep Win / 691 all-3-OS total).
 
