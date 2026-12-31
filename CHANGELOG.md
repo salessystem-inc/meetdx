@@ -4,6 +4,10 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.6 (2027-01-01)
+- **新規 `v0.10.5` Vitest 回帰テストのモック `document`/`video` 不足を修正 (`src/media/videoEffects/v080MediaQuality.test.ts`)**:
+  - `attachSourceVideo()` が参照する `document.body.appendChild`・`video.style.cssText`・`video.setAttribute`・`video.isConnected` と `quality: "high_quality"` をモックへ補完し、`v080MediaQuality.test.ts:6944` のテスト起動失敗を解消（製品ロジックは v0.10.5 を維持、Vitest 全 441 件整合）。
+
 ## v0.10.5 (2027-01-01)
 - **冷間起動時の MediaPipe SwiftShader 遅延・WASM 再初期化・Apply 競合（E2E #9 L1454 `flaky=1`）を根絶 (`BackgroundSegmenter.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**:
   - `BackgroundSegmenter.ts` に実ブラウザ向け `probeRuntimeSoftwareWebGlForSegmenter()`（`isSoftwareWebGLRenderer` 利用）と `FilesetResolver.forVisionTasks` URL キャッシュを追加し、ヘッドレス CI / ソフトウェア WebGL 環境での 8 秒 GPU 試行・低速 SwiftShader 推論・通話中モーダル起動時の WASM 再初期化を解消（実ハードウェア GPU では引き続き GPU delegate を使用）。

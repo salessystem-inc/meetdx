@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.6 (2027-01-01)
+- **Fix DOM mock fields in `v0.10.5` Vitest regression test (`src/media/videoEffects/v080MediaQuality.test.ts`)**: Added `document.body.appendChild`, `video.style.cssText`, `video.setAttribute`, `video.isConnected`, and `quality: "high_quality"` to the test harness mock required by `attachSourceVideo()` (resolving `v080MediaQuality.test.ts:6944` across all 441 Vitest test cases; product code unchanged from v0.10.5).
+
 ## v0.10.5 (2027-01-01)
 - **Eliminate cold-start MediaPipe SwiftShader GPU-delegate stalls, repeated WASM init, Apply cleanup races & in-flight fast-path starvation (E2E #9 L1454 `flaky=1`) (`BackgroundSegmenter.ts`, `App.tsx`, `VideoEffectsEngine.ts`, `v080MediaQuality.test.ts`)**: Added software-WebGL probe + `FilesetResolver.forVisionTasks` caching for real browser sessions in `BackgroundSegmenter.ts`, guarded `App.tsx` effects `useEffect` cleanup with `!applyTransactionInFlightRef.current`, raised `FRAME_TIMEOUT_MS` to `10_000ms`, and ensured `tickFrame`'s `finally` immediately re-schedules superseded `(requestId, settingsKey, handoffNonce)` frames in `samePipelineTopology` (441 Vitest test cases across 22 files, +1 case; 593 rep non-Win / 594 rep Win / 702 all-3-OS total).
 

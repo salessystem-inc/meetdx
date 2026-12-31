@@ -6901,11 +6901,31 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       fillStyle: "", font: "", textAlign: "", textBaseline: "",
     });
     const fakeDoc = {
+      body: { appendChild: vi.fn() },
       createElement: (tag: string) => {
         if (tag === "video") {
-          return { muted: true, playsInline: true, autoplay: true, readyState: 4, videoWidth: w, videoHeight: h, srcObject: null, play: () => Promise.resolve(), pause: () => {}, remove: () => {} };
+          return {
+            muted: true,
+            playsInline: true,
+            autoplay: true,
+            style: { cssText: "" },
+            isConnected: true,
+            readyState: 4,
+            videoWidth: w,
+            videoHeight: h,
+            srcObject: null,
+            setAttribute: vi.fn(),
+            play: async () => {},
+            pause: vi.fn(),
+            remove: vi.fn(),
+          };
         }
-        return { width: w, height: h, getContext: (k: string) => (k === "2d" ? makeCtx() : null), captureStream: () => new SimpleMS([fakeOutTrack]) };
+        return {
+          width: w,
+          height: h,
+          getContext: (k: string) => (k === "2d" ? makeCtx() : null),
+          captureStream: () => new SimpleMS([fakeOutTrack]),
+        };
       },
     };
 
@@ -6932,8 +6952,8 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
 
       const eng = new VideoEffectsEngine({ isPreview: false, segmenterBackend: segBackend });
       const rawStream = new SimpleMS([fakeTrack]) as unknown as MediaStream;
-      const blurLight = normalizeVideoEffectsSettings({ ...createDefaultVideoEffectsSettings(), effect: "blur", blurPreset: "light", blurIntensity: 35 });
-      const blurStrong = normalizeVideoEffectsSettings({ ...createDefaultVideoEffectsSettings(), effect: "blur", blurPreset: "strong", blurIntensity: 85 });
+      const blurLight = normalizeVideoEffectsSettings({ ...createDefaultVideoEffectsSettings(), effect: "blur", blurPreset: "light", blurIntensity: 35, quality: "high_quality" });
+      const blurStrong = normalizeVideoEffectsSettings({ ...createDefaultVideoEffectsSettings(), effect: "blur", blurPreset: "strong", blurIntensity: 85, quality: "high_quality" });
 
       await eng.configure(rawStream, blurLight, [], { requestId: 10, awaitRenderedFrame: true });
       // Wait for scheduled frame #2 to enter `processingInFlight`
