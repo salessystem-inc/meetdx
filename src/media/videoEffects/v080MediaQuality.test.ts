@@ -6285,4 +6285,275 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       dateSpy.mockRestore();
     }
   });
+  it("v0.9.37 [M936-01 initial-slit & newly-visible red-sleeve]: initial vertical mask split sharing primary face AND newly extended different-colored sleeve/hand are NEVER confirmed as bystanders, keeping 100% head & body recovery across 192x108/144x81/112x63 and auto/explicit", () => {
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): number => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return 1;
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return 2;
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return 3;
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return 3;
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return 3;
+      return 0;
+    };
+    const render = (
+      p: { x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] },
+      w: number,
+      h: number,
+      opts?: { armRight?: boolean; armRgb?: [number, number, number] | null; slit?: number }
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const parts = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          let reg = anatomicalPart(p, nx, ny);
+          if (opts?.armRight && nx >= p.x1 - 0.04 && nx <= p.x1 + 0.20 && ny >= 0.48 && ny <= 0.64) reg = 3;
+          if (!reg) continue;
+          mask[i] = 255;
+          owners[i] = 1;
+          parts[i] = reg;
+          const c = opts?.armRgb && nx >= p.x1 - 0.04 && nx <= p.x1 + 0.20 && ny >= 0.48 && ny <= 0.64
+            ? opts.armRgb
+            : (reg <= 2 ? [190, 150, 115] : p.rgb);
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          if (opts?.slit !== undefined && Math.abs(nx - opts.slit) <= 0.004) mask[i] = 0;
+        }
+      }
+      return { mask, rgba, owners, parts };
+    };
+    const mkFace = (cx: number, cy: number) => ({
+      center: { x: cx, y: cy },
+      bbox: { x: cx - 0.06, y: cy - 0.10, width: 0.12, height: 0.20 },
+      confidence: 0.92,
+    });
+    const base = { x0: 0.30, x1: 0.55, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const mv = (x: number) => ({ ...base, x0: x, x1: x + 0.25 });
+
+    for (const [mw, mh] of [[192, 108], [144, 81], [112, 63]] as const) {
+      for (const mode of ["auto", "explicit"] as const) {
+        const tr = new PrimarySubjectTracker();
+        tr.applySelectionIntent(
+          mode === "explicit"
+            ? { mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 1, rawPoint: { x: 0.425, y: 0.55 }, issuedAtMs: 1_000 }
+            : { mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 }
+        );
+        const seq: Array<{ phase: string; p: typeof base; slit?: number }> = [
+          { phase: "initial-fragmented", p: base, slit: 0.43 },
+          { phase: "mask-fragmented", p: base, slit: 0.43 },
+          { phase: "mask-fragmented", p: base, slit: 0.43 },
+          { phase: "mask-fragmented", p: base, slit: 0.43 },
+          ...Array.from({ length: 5 }, () => ({ phase: "mask-restored", p: base })),
+          ...[0.37, 0.44, 0.38, 0.31, 0.30].map((x) => ({ phase: "movement", p: mv(x) })),
+          ...Array.from({ length: 14 }, () => ({ phase: "only-A-hold", p: base })),
+        ];
+        let t = 1_000;
+        for (let idx = 0; idx < seq.length; idx += 1) {
+          const row = seq[idx];
+          const sc = render(row.p, mw, mh, { slit: row.slit });
+          const res = tr.processFrame({
+            semanticMask: sc.mask, maskWidth: mw, maskHeight: mh,
+            rgba: sc.rgba, rgbaWidth: mw, rgbaHeight: mh,
+            faces: [mkFace((row.p.x0 + row.p.x1) / 2, 0.25)], nowMs: t,
+          });
+          if (idx >= 4) {
+            let hTot = 0, hKept = 0, aTot = 0, aKept = 0;
+            for (let i = 0; i < mw * mh; i += 1) {
+              if (sc.owners[i] === 1 && sc.mask[i] >= 110) {
+                aTot += 1;
+                if (res.primaryMask[i] > 0) aKept += 1;
+                if (sc.parts[i] === 1) { hTot += 1; if (res.primaryMask[i] > 0) hKept += 1; }
+              }
+            }
+            expect(res.status).toBe("tracking");
+            expect(hKept).toBe(hTot);
+            if (row.phase === "only-A-hold") expect(aKept).toBe(aTot);
+          }
+          t += 500;
+        }
+      }
+    }
+
+    for (const variant of ["red-sleeve", "red-sleeve-visible-initial", "skin-arm"] as const) {
+      const armCol: [number, number, number] = variant === "skin-arm" ? [190, 150, 115] : [215, 40, 40];
+      for (const [mw, mh] of [[192, 108], [144, 81], [112, 63]] as const) {
+        const tr = new PrimarySubjectTracker();
+        tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+        const seq: Array<{ p: typeof base; armRight?: boolean }> = [
+          { p: base },
+          { p: base, armRight: true },
+          { p: base, armRight: true },
+          { p: base, armRight: true },
+          { p: base },
+          ...[0.37, 0.44, 0.51, 0.44, 0.37, 0.30].map((x) => ({ p: mv(x) })),
+          ...Array.from({ length: 14 }, () => ({ p: base })),
+        ];
+        let t = 1_000;
+        for (const row of seq) {
+          const sc = render(row.p, mw, mh, {
+            armRight: row.armRight,
+            armRgb: row.armRight || variant === "red-sleeve-visible-initial" ? armCol : null,
+          });
+          const res = tr.processFrame({
+            semanticMask: sc.mask, maskWidth: mw, maskHeight: mh,
+            rgba: sc.rgba, rgbaWidth: mw, rgbaHeight: mh,
+            faces: [mkFace((row.p.x0 + row.p.x1) / 2, 0.25)], nowMs: t,
+          });
+          let hTot = 0, hKept = 0, aTot = 0, aKept = 0;
+          for (let i = 0; i < mw * mh; i += 1) {
+            if (sc.owners[i] === 1 && sc.mask[i] >= 110) {
+              aTot += 1;
+              if (res.primaryMask[i] > 0) aKept += 1;
+              if (sc.parts[i] === 1) { hTot += 1; if (res.primaryMask[i] > 0) hKept += 1; }
+            }
+          }
+          expect(res.status).toBe("tracking");
+          expect(hKept).toBe(hTot);
+          expect(aKept).toBe(aTot);
+          t += 500;
+        }
+      }
+    }
+  });
+
+  it("v0.9.37 [M936-02 two-face near-color deep separation & boundary bleed]: deep-followup (bLeft=0.24, 256x144) leaks 0 B pixels across 67 return + 15 separation frames while recovering 100% solo A, and matrix 0.32 keeps 0 B pixels, 0 2px-adjacent B boundary bleed, AND 100% A visible head", () => {
+    const anatomicalPart = (p: { x0: number; x1: number; y0: number; y1: number }, nx: number, ny: number): number => {
+      const cx = (p.x0 + p.x1) / 2;
+      const bw = p.x1 - p.x0;
+      if (((nx - cx) / (bw * 0.20)) ** 2 + ((ny - (p.y0 + 0.10)) / 0.10) ** 2 <= 1) return 1;
+      if (Math.abs(nx - cx) <= bw * 0.10 && ny > p.y0 + 0.16 && ny < p.y0 + 0.26) return 2;
+      if (ny >= p.y0 + 0.23 && ny < p.y0 + 0.35 && Math.abs(nx - cx) < bw * (0.29 + ((ny - p.y0 - 0.23) / 0.12) * 0.19)) return 3;
+      if (ny >= p.y0 + 0.34 && ny < p.y1 && Math.abs(nx - cx) < bw * 0.46) return 3;
+      if (ny >= p.y0 + 0.32 && ny < p.y0 + 0.67 && Math.abs(nx - cx) < bw * 0.50 && Math.abs(nx - cx) >= bw * 0.36) return 3;
+      return 0;
+    };
+    const render = (
+      people: Array<{ x0: number; x1: number; y0: number; y1: number; rgb: [number, number, number] }>,
+      w: number,
+      h: number
+    ) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const parts = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          const i = y * w + x;
+          for (let j = 0; j < people.length; j += 1) {
+            const p = people[j];
+            const reg = anatomicalPart(p, nx, ny);
+            if (!reg) continue;
+            mask[i] = 255;
+            owners[i] = j + 1;
+            parts[i] = reg;
+            const c = reg <= 2 ? [190, 150, 115] : p.rgb;
+            rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba, owners, parts };
+    };
+    const mkFace = (cx: number, cy: number) => ({
+      center: { x: cx, y: cy },
+      bbox: { x: cx - 0.06, y: cy - 0.10, width: 0.12, height: 0.20 },
+      confidence: 0.9,
+    });
+
+    const a0 = { x0: 0.10, x1: 0.30, y0: 0.15, y1: 0.975, rgb: [30, 70, 210] as [number, number, number] };
+    const aRet = { ...a0, x0: 0.20, x1: 0.40 };
+    const bNear = { x0: 0.70, x1: 0.88, y0: 0.25, y1: 0.975, rgb: [35, 75, 215] as [number, number, number] };
+
+    const w1 = 256, h1 = 144;
+    const trDF = new PrimarySubjectTracker();
+    trDF.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+    const sInit = render([a0, bNear], w1, h1);
+    trDF.processFrame({ semanticMask: sInit.mask, maskWidth: w1, maskHeight: h1, rgba: sInit.rgba, rgbaWidth: w1, rgbaHeight: h1, faces: [mkFace(0.20, 0.25), mkFace(0.79, 0.35)], nowMs: 1_000 });
+    let t = 1_050;
+    for (let i = 1; i <= 20; i += 1) {
+      const ax = 0.10 + 0.10 * (i / 20);
+      const bx = 0.70 + (0.24 - 0.70) * (i / 20);
+      trDF.processFaceOnlyFrame({ faces: [mkFace(ax + 0.10, 0.25), mkFace(bx + 0.09, 0.35)], nowMs: t });
+      t += 50;
+    }
+    const sDeep = render([aRet, { ...bNear, x0: 0.24, x1: 0.42 }], w1, h1);
+    for (let f = 0; f < 67; f += 1) {
+      const r = trDF.processFrame({ semanticMask: sDeep.mask, maskWidth: w1, maskHeight: h1, rgba: sDeep.rgba, rgbaWidth: w1, rgbaHeight: h1, faces: [mkFace(0.30, 0.25), mkFace(0.33, 0.35)], nowMs: t });
+      let bLeak = 0;
+      for (let i = 0; i < w1 * h1; i += 1) if (sDeep.owners[i] === 2 && r.primaryMask[i] > 0) bLeak += 1;
+      expect(bLeak).toBe(0);
+      t += 45;
+    }
+    for (let i = 1; i <= 15; i += 1) {
+      const bx = 0.24 + (0.70 - 0.24) * (i / 15);
+      const sSep = render([aRet, { ...bNear, x0: bx, x1: bx + 0.18 }], w1, h1);
+      const r = trDF.processFrame({ semanticMask: sSep.mask, maskWidth: w1, maskHeight: h1, rgba: sSep.rgba, rgbaWidth: w1, rgbaHeight: h1, faces: [mkFace(0.30, 0.25), mkFace(bx + 0.09, 0.35)], nowMs: t });
+      let bLeak = 0;
+      for (let k = 0; k < w1 * h1; k += 1) if (sSep.owners[k] === 2 && r.primaryMask[k] > 0) bLeak += 1;
+      expect(bLeak).toBe(0);
+      t += 45;
+    }
+    const sOnlyA = render([aRet], w1, h1);
+    for (let f = 0; f < 40; f += 1) {
+      const r = trDF.processFrame({ semanticMask: sOnlyA.mask, maskWidth: w1, maskHeight: h1, rgba: sOnlyA.rgba, rgbaWidth: w1, rgbaHeight: h1, faces: [mkFace(0.30, 0.25)], nowMs: t });
+      let aTot = 0, aKept = 0;
+      for (let k = 0; k < w1 * h1; k += 1) if (sOnlyA.owners[k] === 1) { aTot += 1; if (r.primaryMask[k] > 0) aKept += 1; }
+      expect(r.status).toBe("tracking");
+      expect(aKept).toBe(aTot);
+      t += 45;
+    }
+
+    const w2 = 160, h2 = 90;
+    const trM = new PrimarySubjectTracker();
+    trM.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 4, rawPoint: { x: 0.20, y: 0.55 }, issuedAtMs: 1_000 });
+    const sM0 = render([a0, bNear], w2, h2);
+    trM.processFrame({ semanticMask: sM0.mask, maskWidth: w2, maskHeight: h2, rgba: sM0.rgba, rgbaWidth: w2, rgbaHeight: h2, faces: [mkFace(0.20, 0.25), mkFace(0.79, 0.35)], nowMs: 1_000 });
+    t = 1_050;
+    for (let i = 1; i <= 20; i += 1) {
+      const ax = 0.10 + 0.10 * (i / 20);
+      const bx = 0.70 + (0.32 - 0.70) * (i / 20);
+      trM.processFaceOnlyFrame({ faces: [mkFace(ax + 0.10, 0.25), mkFace(bx + 0.09, 0.35)], nowMs: t });
+      t += 50;
+    }
+    const sM = render([aRet, { ...bNear, x0: 0.32, x1: 0.50 }], w2, h2);
+    for (let f = 0; f < 67; f += 1) {
+      const r = trM.processFrame({ semanticMask: sM.mask, maskWidth: w2, maskHeight: h2, rgba: sM.rgba, rgbaWidth: w2, rgbaHeight: h2, faces: [mkFace(0.30, 0.25), mkFace(0.41, 0.35)], nowMs: t });
+      let bLeak = 0, bAdj = 0, aHeadTot = 0, aHeadKept = 0;
+      for (let y = 0; y < h2; y += 1) {
+        for (let x = 0; x < w2; x += 1) {
+          const i = y * w2 + x;
+          if (sM.owners[i] === 2) {
+            if (r.primaryMask[i] > 0) bLeak += 1;
+            let hit = false;
+            for (let dy = -1; dy <= 1 && !hit; dy += 1) {
+              for (let dx = -2; dx <= 2; dx += 1) {
+                const nx2 = x + dx, ny2 = y + dy;
+                if (nx2 >= 0 && nx2 < w2 && ny2 >= 0 && ny2 < h2 && r.primaryMask[ny2 * w2 + nx2] > 0) { hit = true; break; }
+              }
+            }
+            if (hit) bAdj += 1;
+          } else if (sM.owners[i] === 1 && sM.parts[i] === 1) {
+            aHeadTot += 1;
+            if (r.primaryMask[i] > 0) aHeadKept += 1;
+          }
+        }
+      }
+      expect(r.status).toBe("tracking");
+      expect(bLeak).toBe(0);
+      expect(bAdj).toBe(0);
+      expect(aHeadKept).toBe(aHeadTot);
+      t += 45;
+    }
+  });
 });

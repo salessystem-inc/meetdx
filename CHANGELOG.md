@@ -4,6 +4,21 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.37 (2026-12-31)
+**v0.9.37 初回分断＆新規異色袖・手の別人誤確定解消（M936-01 P1）・近色 2 人分離時の胴体端＆境界混色解消＋本人頭部 100% 維持（M936-02 P2）**
+
+### P1 修正（M936-01）
+- **初回分断・新規異色腕／手の `confirmed` 他人物誤確定を解消 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - 他人物確定ロジックから「初回フレームであることだけ（`!hadTrackedBeforeFrame`）」「色差だけ（`colorSim < 0.72`）」の無条件確定を廃止し、同一の単一顔を共有する断片（`sharesPrimaryFace && !hasDistinctFace`）を他人物登録対象から除外。
+  - Step 1 の異色領域分離で、既知確定他人物・独立顔の裏付けがなく垂直高さが本人の 45% 未満の連結領域（腕・袖・手かざし）を本人 `pId` 側へ残すよう修正し、手や異色袖を挙げただけで本人の顔が削られたり偽他人物が確定したりする経路を遮断。
+  - 単独継続追跡時（`lostSinceMs === null`・確定他人物なし）の顔連続性ボーナスと低 fps 移動許容（`colorSim >= 0.72` で `<= 0.28`）を追加し、顔を動かしたり手をかざしたりした際の本人の追跡喪失を防止。
+
+### P2 修正（M936-02）
+- **近色 2 人接触・分離時の別人胴体端＆境界混色回帰を解消しつつ本人可視頭部を 100% 維持 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - `nearColorOtherZones` の胴体側半幅を `Math.max(s.radiusX * 0.72, bestRb ? bestRb.fullWidth * 0.5 * width : 0.095 * width) + 1.5` へ復元し、深い重なりからの分離（`bLeft=0.24` frame 69–72）および接触 67 フレーム（`bLeft=0.32`）での別人原画・2px 境界混色を 0 画素化。
+  - 本人可視頭部の保護例外を「他人物の肩より上・本人顔 bbox 内・他人物顔 bbox 外（`!insideOtherFaceBox`）」へ厳密化し、本人可視頭部 100% 保持（0/176 欠損）と別人頭部漏れ 0 を両立。
+- **独立回帰テスト +2 件追加（Vitest 435 件 / 22 ファイル、代表非 Windows 計 587 件 / 代表 Windows 計 588 件 / 3 OS 延べ 696 件）**。
+
 ## v0.9.36 (2026-12-31)
 - **`createApplySnapshot()` の期限切れアンカー正規化を lost-lock チケット限定へ適正化 (`src/media/videoEffects/primarySubjectCoordinator.ts`)**:
   - `anchorExpired && base.preserveLostLock` の場合のみ `anchorGeometry: null`・`preserveLostLock: true` へ正規化するよう限定し、通常のアクティブ引き継ぎ（`v0.9.6 [M092-01]` `v080MediaQuality.test.ts:3744`）で `mode: "handoff_target"` と事前検証 `validateApplySnapshot` を維持（Vitest 全 433 件整合）。

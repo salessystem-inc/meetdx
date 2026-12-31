@@ -648,6 +648,7 @@ function partitionForegroundInstances(params: {
               let fiMinX = width;
               let fiMaxX = -1;
               let fiMinY = height;
+              let fiMaxY = -1;
               let head = 0;
               while (head < fQueue.length) {
                 const cur = fQueue[head++];
@@ -657,6 +658,7 @@ function partitionForegroundInstances(params: {
                 if (cx0 < fiMinX) fiMinX = cx0;
                 if (cx0 > fiMaxX) fiMaxX = cx0;
                 if (cy0 < fiMinY) fiMinY = cy0;
+                if (cy0 > fiMaxY) fiMaxY = cy0;
                 if (cx0 > 0) {
                   const nb = cur - 1;
                   if (labelMap[nb] === rawFId && !fVisited[nb]) { fVisited[nb] = 1; fQueue.push(nb); }
@@ -674,8 +676,34 @@ function partitionForegroundInstances(params: {
                   if (labelMap[nb] === rawFId && !fVisited[nb]) { fVisited[nb] = 1; fQueue.push(nb); }
                 }
               }
+              // M936-01 (P1): A short connected foreign-color region (e.g., an extended red sleeve or
+              // bare hand raised in front of a dark shirt, height < 45% of primary) with NO matching
+              // confirmed bystander and NO distinct second face is a self-appendage — keep it on `pId`!
+              const fiHeightNorm = fiMaxY >= fiMinY ? (fiMaxY - fiMinY + 1) / height : 0;
+              const fiMinNorm = fiMinX / width;
+              const fiMaxNorm = (fiMaxX + 1) / width;
+              const fiCxNorm = (fiMinNorm + fiMaxNorm) * 0.5;
+              const matchesConfirmedBystander = recentBystanders.some(
+                (rb) =>
+                  rb.evidence !== "tentative" &&
+                  (Math.abs(rb.cx - fiCxNorm) < 0.24 ||
+                    (rb.occluded && rb.maxX >= fiMinNorm - 0.02 && rb.minX <= fiMaxNorm + 0.02))
+              );
+              const singleSeedFaceIdx = seeds.length === 1 ? seeds[0].faceIdx : null;
+              const hasOtherFaceOnIsland = faces.some(
+                (f, fi) =>
+                  fi !== singleSeedFaceIdx &&
+                  f.center.x >= fiMinNorm - 0.04 &&
+                  f.center.x <= fiMaxNorm + 0.04
+              );
               if (fPix.length < minCompPx) {
                 for (const pixIdx of fPix) labelMap[pixIdx] = -1;
+              } else if (
+                !matchesConfirmedBystander &&
+                !hasOtherFaceOnIsland &&
+                fiHeightNorm < trackedPrimary.height * 0.45
+              ) {
+                for (const pixIdx of fPix) labelMap[pixIdx] = pId;
               } else {
                 const fIslId = realForeignIslands.length === 0 ? rawFId : ++nextLabelId;
                 if (fIslId !== rawFId) {
@@ -689,6 +717,11 @@ function partitionForegroundInstances(params: {
                 });
               }
             }
+            if (realForeignIslands.length === 0) {
+              for (const idx of comp.pixels) {
+                labelMap[idx] = 0;
+              }
+            } else {
             // M919-01: Exclude each real foreign bystander's skin-colored head/neck sitting above its torso!
             const aHeadMinX = Math.round((predNormX - trackedPrimary.width * 0.25) * width);
             const aHeadMaxX = Math.round((predNormX + trackedPrimary.width * 0.25) * width);
@@ -831,6 +864,7 @@ function partitionForegroundInstances(params: {
               }
             }
             directPartitioned = true;
+            }
           }
 
           // Step 2 (v0.9.24): Continue horizontal-protrusion / known-bystander / deep-occlusion separation
@@ -1387,6 +1421,7 @@ function partitionForegroundInstances(params: {
           r: number;
           g: number;
           b: number;
+          otherFaceBox: { x: number; y: number; width: number; height: number } | null;
         }> = [];
         if (primarySeed) {
           for (const s of seeds) {
@@ -1407,11 +1442,14 @@ function partitionForegroundInstances(params: {
                   bestRb = rb;
                 }
               }
-              // v0.9.33 (Section 5): Use true known half-width & preserve B's fullWidth via occludedFragmentLabels
-              // so B's overlap band never shrinks AND never pushes past B's edge into A's visible head!
-              const halfWPx = bestRb
-                ? bestRb.fullWidth * 0.5 * width
-                : Math.min(s.radiusX * 0.62, 0.095 * width);
+              // M936-02 (P2): Use the full conservative body half-width (`Math.max(s.radiusX * 0.72, ...) + 1.5`)
+              // so occluded Voronoi slivers never shrink B's torso exclusion band during contact or separation
+              // (0 B raw + 0 B boundary bleed), while preserving A's visible skin head strictly outside B's face box!
+              const halfWPx =
+                Math.max(
+                  s.radiusX * 0.72,
+                  bestRb ? bestRb.fullWidth * 0.5 * width : 0.095 * width
+                ) + 1.5;
               const otherFace = s.faceIdx !== null && faces[s.faceIdx] ? faces[s.faceIdx] : null;
               const topYPx = otherFace
                 ? Math.max(comp.minY, Math.round(otherFace.bbox.y * height))
@@ -1422,12 +1460,13 @@ function partitionForegroundInstances(params: {
               occludedFragmentLabels.add(s.seedId);
               nearColorOtherZones.push({
                 cxPx: s.x,
-                halfWPx: halfWPx + 1.0,
+                halfWPx,
                 topYPx,
                 bodyStartYPx,
                 r: s.colorR,
                 g: s.colorG,
                 b: s.colorB,
+                otherFaceBox: otherFace ? otherFace.bbox : null,
               });
             }
           }
@@ -1479,8 +1518,16 @@ function partitionForegroundInstances(params: {
             let inOtherZone = false;
             for (const z of nearColorOtherZones) {
               if (Math.abs(px - z.cxPx) <= z.halfWPx && py >= z.topYPx) {
-                if (py < z.bodyStartYPx && insidePrimaryFaceBox) {
-                  // Above bystander's shoulder & inside primary's head bbox: keep primary's visible skin head!
+                const insideOtherFaceBox = Boolean(
+                  z.otherFaceBox &&
+                    nx0 >= z.otherFaceBox.x &&
+                    nx0 <= z.otherFaceBox.x + z.otherFaceBox.width &&
+                    ny0 >= z.otherFaceBox.y &&
+                    ny0 <= z.otherFaceBox.y + z.otherFaceBox.height
+                );
+                if (py < z.bodyStartYPx && insidePrimaryFaceBox && !insideOtherFaceBox) {
+                  // Above bystander's shoulder, inside primary's head bbox & strictly outside B's face box:
+                  // preserve primary's visible skin head without ever leaking B's head during deep separation!
                   const zDr = (r - z.r) / 255;
                   const zDg = (g - z.g) / 255;
                   const zDb = (b - z.b) / 255;
@@ -1913,7 +1960,6 @@ export class PrimarySubjectTracker {
     const partitionTrackedPrimary =
       this.lastActiveTrackingMode === "face_only" ? recenteredFaceReturnPrimary : this.tracked;
 
-    const hadTrackedBeforeFrame = this.tracked !== null;
     const {
       labelMap,
       instances,
@@ -2193,10 +2239,14 @@ export class PrimarySubjectTracker {
       } else {
         const predX = Math.max(0, Math.min(1, tr.cx + tr.vx));
         const predY = Math.max(0, Math.min(1, tr.cy + tr.vy));
+        const hasConfirmedBystanders = this.recentBystanders.some((rb) => rb.evidence !== "tentative");
+        const soloContinuous = tr.lostSinceMs === null && instances.length === 1 && !hasConfirmedBystanders;
         const maxAllowedDist =
           tr.lostSinceMs !== null && absenceMs <= SHORT_OCCLUSION_RECOVERY_MS
             ? 0.24
-            : 0.22;
+            : soloContinuous
+              ? 0.28
+              : 0.22;
 
         let bestCost = Number.POSITIVE_INFINITY;
         let bestInst: ObservedSubjectInstance | null = null;
@@ -2227,10 +2277,28 @@ export class PrimarySubjectTracker {
             Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio);
 
           if (dist > maxAllowedDist) continue;
+          if (dist > 0.22 && colorSim < 0.72) continue;
           if (colorSim < 0.52 && dist > 0.12) continue;
           if (areaRatioDiff > 1.8 && colorSim < 0.65) continue;
 
-          const cost = dist * 2.2 + (1 - colorSim) * 1.15 + Math.min(1.5, areaRatioDiff) * 0.35;
+          let faceContinuityBonus = 0;
+          if (tr.lostSinceMs === null && tr.lastPrimaryFaceCenter && inst.matchedFaceIndices.length > 0) {
+            const matchedFace = faces[inst.matchedFaceIndices[0]];
+            if (
+              matchedFace &&
+              Math.hypot(
+                matchedFace.center.x - tr.lastPrimaryFaceCenter.x,
+                matchedFace.center.y - tr.lastPrimaryFaceCenter.y
+              ) <= 0.16
+            ) {
+              faceContinuityBonus = 0.25;
+            }
+          }
+
+          const cost = Math.max(
+            0,
+            dist * 2.2 + (1 - colorSim) * 1.15 + Math.min(1.5, areaRatioDiff) * 0.35 - faceContinuityBonus
+          );
           if (cost < bestCost) {
             bestCost = cost;
             bestInst = inst;
@@ -2409,29 +2477,41 @@ export class PrimarySubjectTracker {
           const sameCompAsChosen = chosenCompId > 0 && instCompId === chosenCompId;
           const horizGap = Math.max(0, Math.max(instMinX - chosenMaxX, chosenMinX - instMaxX));
           const hasDistinctFace = inst.matchedFaceIndices.some((fi) => !chosenFaceSet.has(fi));
+          const sharesPrimaryFace = inst.matchedFaceIndices.some((fi) => chosenFaceSet.has(fi));
           const straddlesPrimaryFace = Boolean(
             primaryFaceBox &&
               instMinX <= primaryFaceBox.x + primaryFaceBox.width &&
               instMaxX >= primaryFaceBox.x
           );
           const isUnbackedCut = unbackedCutLabels.has(inst.labelId);
+          const refPrimaryH = Math.max(chosen!.bbox.height, this.tracked?.height ?? 0);
+          const hasFullPersonHeight = inst.bbox.height >= refPrimaryH * 0.5;
 
-          // M932-01 (P1): Only mark as `confirmed` when backed by independent bystander evidence
-          // (prior confirmation, distinct face, foreign color, first-frame split, or genuine >=2.5% spatial gap not straddling primary's face).
+          // M936-01 (P1): Two halves sharing primary's single face index (e.g. initial vertical slit
+          // across the user) are fragments of ONE person — never record as an independent bystander!
+          if (sharesPrimaryFace && !hasDistinctFace) {
+            continue;
+          }
+
+          // M936-01 (P1): NEVER confirm a bystander solely because it is frame 0 (`!hadTrackedBeforeFrame`)
+          // OR solely because a connected arm/sleeve has a different color (`colorSim < 0.72`)!
+          // Require genuine independent evidence: prior confirmation, distinct face, clean separate component
+          // (`>= 1.2%` gap not straddling primary's face), OR full-height foreign-colored person in contact.
           let isConfirmed = false;
           if (prev && prev.evidence !== "tentative") {
             isConfirmed = true;
           } else if (hasDistinctFace) {
             isConfirmed = true;
-          } else if (colorSimToPrimary < 0.72) {
+          } else if (!sameCompAsChosen && horizGap >= 0.012 && !straddlesPrimaryFace) {
             isConfirmed = true;
-          } else if (!hadTrackedBeforeFrame) {
+          } else if (
+            sameCompAsChosen &&
+            !isUnbackedCut &&
+            colorSimToPrimary < 0.72 &&
+            hasFullPersonHeight &&
+            !straddlesPrimaryFace
+          ) {
             isConfirmed = true;
-          } else if (!sameCompAsChosen && horizGap >= 0.025 && !straddlesPrimaryFace) {
-            isConfirmed = true;
-          }
-          if (isUnbackedCut && !hasDistinctFace && colorSimToPrimary >= 0.72) {
-            isConfirmed = false;
           }
 
           if (
@@ -2468,7 +2548,7 @@ export class PrimarySubjectTracker {
             width: stableFullW,
             height: inst.bbox.height,
             visibleWidth: inst.bbox.width,
-            occluded: false,
+            occluded: isOccludedSliver,
             deepOccludedSinceMs: null,
             fullObservedAtMs: nowMs,
             colorHist: new Float32Array(inst.colorHist),

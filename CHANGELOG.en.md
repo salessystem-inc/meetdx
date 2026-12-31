@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.37 (2026-12-31)
+**v0.9.37 Fix Initial-Split & Foreign-Color Sleeve/Hand Misclassification (M936-01 P1) & Two-Face Near-Color Separation Bleed (M936-02 P2)** — Removed blanket first-frame (`!hadTrackedBeforeFrame`) and color-only (`colorSim < 0.72`) bystander confirmation in `PrimarySubjectTracker.ts`, excluded fragments sharing primary's single face (`sharesPrimaryFace && !hasDistinctFace`), kept short connected foreign-color appendages (`< 45%` primary height without confirmed bystander or second face) attached to primary in Step 1, added continuous solo face-anchor continuity & low-FPS sway resilience (`M936-01`), and restored full conservative body `halfWPx` in `nearColorOtherZones` while guarding primary skin-head preservation outside the bystander's face box (`!insideOtherFaceBox`) for 0 bystander raw/boundary leaks and 100% primary visible head retention (`M936-02`) (435 Vitest test cases across 22 files, +2 cases; 587 rep non-Win / 588 rep Win / 696 all-3-OS total).
+
 ## v0.9.36 (2026-12-31)
 - **Scope expired-anchor normalization in `createApplySnapshot()` strictly to lost-lock tickets (`src/media/videoEffects/primarySubjectCoordinator.ts`)**: Limited `anchorGeometry: null` normalization to `anchorExpired && base.preserveLostLock` so active handoff drafts preserve `mode: "handoff_target"` and `validateApplySnapshot` expiration checks (resolving `v080MediaQuality.test.ts:3744` across all 433 Vitest test cases).
 
