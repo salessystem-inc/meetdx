@@ -370,7 +370,7 @@ export class PrimarySubjectCoordinator {
     );
 
     let intent: PrimarySubjectSelectionIntent;
-    if (base.anchorGeometry) {
+    if (base.anchorGeometry && !anchorExpired) {
       const obsMs = base.anchorGeometry.observedAtMs ?? now;
       intent = {
         ...base,
@@ -399,6 +399,8 @@ export class PrimarySubjectCoordinator {
         ...base,
         mode: normalizedMode,
         rawPoint: effectiveRawPoint ?? null,
+        anchorGeometry: null,
+        colorHist: null,
         handoffNonce: applyRequestId,
         issuedAtMs: now,
         ...(targetLost ? { preserveLostLock: true } : {}),

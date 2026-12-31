@@ -171,7 +171,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.9.34",
+  appVersion = "0.9.35",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -1389,7 +1389,12 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     setApplying(true);
     try {
       if (hasUnsavedVideo) {
-        if (subjectCoordinator && previewEngineRef.current) {
+        if (
+          subjectCoordinator &&
+          previewEngineRef.current &&
+          previewEngineRef.current.currentPhase === "active" &&
+          previewEngineRef.current.currentFrameCounter > 0
+        ) {
           subjectCoordinator.updateDraftObservedAnchor(
             previewEngineRef.current.currentPrimarySubjectAnchor,
             previewEngineRef.current.currentPrimarySubjectColorHist

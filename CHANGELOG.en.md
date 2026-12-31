@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.35 (2026-12-31)
+- **Eliminate mid-call effect-switch Apply race/flake (E2E #9 L1454) (`App.tsx`, `VideoEffectsEngine.ts`, `VideoEffectsModal.tsx`, `primarySubjectCoordinator.ts`, `v080MediaQuality.test.ts`)**: Raised resolved-target confirmation wait headroom to `5,000ms`, reduced `processingInFlight` reschedule delay to `8ms`, guarded pre-Apply `updateDraftObservedAnchor` on active preview engines with rendered frames, and normalized already-expired lost-ticket anchors in `createApplySnapshot()` to `anchorGeometry: null` + `preserveLostLock: true` while preserving M925-04 stranger rejection (433 Vitest test cases across 22 files, +1 case; 585 rep non-Win / 586 rep Win / 694 all-3-OS total).
+
 ## v0.9.34 (2026-12-31)
 - **Fix TypeScript 5.7+ `tsc --noEmit` errors (`src/media/videoEffects/types.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**: Moved `processingWidth`/`processingHeight` from `CustomBackgroundItem` onto `RenderedFrameInfo` (resolving TS2353/TS2339), and removed the widened `: Uint8ClampedArray` return annotation on `upscaleRgbaBilinear()` so TypeScript infers `Uint8ClampedArray<ArrayBuffer>` compatible with `new ImageData(...)` (resolving TS2769).
 

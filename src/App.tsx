@@ -2452,7 +2452,7 @@ export const App: React.FC = () => {
           requestId: reqId,
           settingsKey: nextSettingsKey,
           requireTracking: Boolean((requiresPrimaryMask || requiresPrimarySel) && hasResolvedTarget),
-          timeoutMs: hasResolvedTarget ? 2_600 : 6_000,
+          timeoutMs: hasResolvedTarget ? 5_000 : 6_000,
         });
         if (effectsApplySeqRef.current !== mySeq) {
           setLastApplyOutcome({
@@ -5049,7 +5049,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.34"}
+          appVersion={runtime?.version ?? "0.9.35"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6344,7 +6344,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.34"}
+        appVersion={runtime?.version ?? "0.9.35"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

@@ -6224,4 +6224,65 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
     }
   });
+  it("v0.9.35 [Mid-call E2E stability & expired-ticket lost-lock normalization]: createApplySnapshot normalizes already-expired lost draft anchor to anchorGeometry=null + preserveLostLock=true (passing pre-configure validation while still blocking stranger B), and preserves fresh snapshot expiration checks", () => {
+    const w = 160;
+    const h = 90;
+    const buildBox = (x0: number, x1: number, rgb: [number, number, number]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      for (let y = Math.round(0.15 * h); y < Math.round(0.975 * h); y += 1) {
+        for (let x = Math.round(x0 * w); x < Math.round(x1 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255;
+          rgba[i * 4] = rgb[0]; rgba[i * 4 + 1] = rgb[1]; rgba[i * 4 + 2] = rgb[2]; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba };
+    };
+    const sceneB = buildBox(0.76, 0.94, [215, 40, 40]);
+
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-v0935-expired-lost");
+      coord.beginPreviewDraft();
+      coord.updateDraftObservedAnchor({
+        cx: 0.425, cy: 0.55, width: 0.25, height: 0.80, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000,
+      });
+      const sInit = coord.createApplySnapshot();
+      expect(coord.validateApplySnapshot(sInit).ok).toBe(true);
+      expect(coord.commitApplySnapshot(sInit)).toBe(true);
+
+      // Advance >25s & reopen modal when production is lost (beginPreviewDraft issues expired ticket)
+      nowMs += 35_000;
+      const reopened = coord.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+      });
+      expect(reopened.anchorGeometry?.expiresAtMs).toBeLessThan(nowMs);
+
+      // Clicking Apply immediately (even before preview overwrites anchor) MUST produce a valid
+      // lost-lock snapshot with anchorGeometry=null & preserveLostLock=true (no false subject_anchor_expired!)
+      const snapLost = coord.createApplySnapshot();
+      expect(snapLost.targetLost).toBe(true);
+      expect(snapLost.selectionIntent.anchorGeometry).toBeNull();
+      expect(snapLost.selectionIntent.preserveLostLock).toBe(true);
+      expect(coord.validateApplySnapshot(snapLost).ok).toBe(true);
+
+      // Applying that snapshot on production with stranger B present MUST STILL stay lost with 0 B pixels!
+      const trProd = new PrimarySubjectTracker();
+      trProd.applySelectionIntent(snapLost.selectionIntent);
+      const rB = trProd.processFrame({
+        semanticMask: sceneB.mask, maskWidth: w, maskHeight: h,
+        rgba: sceneB.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: nowMs + 50,
+      });
+      expect(rB.status).toBe("lost");
+      expect(rB.retainedSubjectCount).toBe(0);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });

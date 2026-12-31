@@ -2177,7 +2177,7 @@ export class VideoEffectsEngine {
     if (this.disposed || this.runEpoch !== epoch || this.phase !== "active") return;
     if (this.processingInFlight) {
       this.perf.recordDroppedFrame();
-      this.scheduleNextFrame(epoch);
+      this.scheduleNextFrame(epoch, 8);
       return;
     }
 

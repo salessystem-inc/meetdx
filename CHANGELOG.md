@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.35 (2026-12-31)
+- **通話中エフェクト切替 Apply（E2E #9 L1454 `flaky=1`）の競合・待機タイムアウトを解消 (`App.tsx`, `VideoEffectsEngine.ts`, `VideoEffectsModal.tsx`, `primarySubjectCoordinator.ts`, `v080MediaQuality.test.ts`)**:
+  - `App.tsx` の対象確認待機上限を `2,600ms -> 5,000ms` へ拡張し、`VideoEffectsEngine.ts` の `processingInFlight` 再スケジュール遅延を `8ms` へ短縮して、低コア環境での通話中 `virtual_background -> blur-strong` 切替時の `production_frame_unconfirmed` 発生を解消。
+  - `VideoEffectsModal.tsx` の Apply 直前 `updateDraftObservedAnchor` をプレビュー `active && currentFrameCounter > 0` 時に限定し、未描画プレビューによる健全アンカーの `null` 上書きを防止。
+  - `primarySubjectCoordinator.ts` の `createApplySnapshot()` で既に期限切れの `anchorExpired` を `anchorGeometry: null`・`preserveLostLock: true` へ正規化し、別人 B 存在時の M925-04 拒否を維持しつつ無人シーンでの設定切替時の `subject_anchor_expired` 誤拒否を解消（Vitest 433 件 / +1 テスト）。
+
 ## v0.9.34 (2026-12-31)
 - **TypeScript 5.7+ 型検査（`tsc --noEmit`）の 2 件の型定義整合を修正 (`src/media/videoEffects/types.ts`, `src/media/videoEffects/VideoEffectsEngine.ts`)**:
   - `processingWidth` / `processingHeight` を誤って追加されていた `CustomBackgroundItem` から正しい `RenderedFrameInfo` へ移動（TS2353 / TS2339 解消）。
