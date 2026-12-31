@@ -563,6 +563,23 @@ function partitionForegroundInstances(params: {
             claimedC2.add(pair.c2Id);
             separateBystanderIndices.add(pair.bi);
           }
+          // v0.9.27 (M921-01 / M925-01): If 2+ bystanders (e.g. B and C) merged into ONE separate
+          // non-primary component `c2` completely outside primary `comp`, mark EVERY bystander whose
+          // center `rb.cx` lies directly inside `c2`'s horizontal span as separate so the second
+          // bystander NEVER falsely triggers deep occlusion on solo primary A!
+          for (let bi = 0; bi < recentBystanders.length; bi += 1) {
+            if (separateBystanderIndices.has(bi)) continue;
+            const rb = recentBystanders[bi];
+            const insideSeparateComp = comps.some((c2) => {
+              if (c2.id === comp.id) return false;
+              const c2MinNorm = c2.minX / width;
+              const c2MaxNorm = (c2.maxX + 1) / width;
+              return rb.cx >= c2MinNorm - 0.02 && rb.cx <= c2MaxNorm + 0.02;
+            });
+            if (insideSeparateComp) {
+              separateBystanderIndices.add(bi);
+            }
+          }
 
           let colorForeignCount = 0;
           let primaryMatchCount = 0;
@@ -1384,8 +1401,12 @@ function partitionForegroundInstances(params: {
       const f = faces[fi];
       const fx = Math.min(width - 1, Math.max(0, Math.round(f.center.x * width)));
       const fy = Math.min(height - 1, Math.max(0, Math.round(f.center.y * height)));
-      const inLabel = labelMap[fy * width + fx] === lid;
+      const faceOwnerLabel = labelMap[fy * width + fx];
+      const inLabel = faceOwnerLabel === lid;
+      // v0.9.27 (M925-02): If the face center pixel already belongs to a concrete labeled person
+      // (`faceOwnerLabel > 0`), NEVER assign that face to an adjacent overlapping bystander via `inBbox` padding!
       const inBbox =
+        faceOwnerLabel <= 0 &&
         f.center.x >= bbox.x - 0.04 &&
         f.center.x <= bbox.x + bbox.width + 0.04 &&
         f.center.y >= bbox.y - 0.06 &&

@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.27 (2026-12-31)
+- **Fix merged non-primary component separation (`M921-01` / `M925-01`) & exclusive face label ownership (`M925-02`) (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Marked every known bystander whose center lies inside a separate non-primary component `c2`'s horizontal span (`[c2MinNorm - 0.02, c2MaxNorm + 0.02]`) as separate so merged `B + C` never falsely triggers deep occlusion on solo A; and restricted `inBbox` face matching to `faceOwnerLabel <= 0` so A's face cannot also be claimed by an adjacent overlapping bystander B during `face_only -> body` return.
+
 ## v0.9.26 (2026-12-31)
 **v0.9.26 Lost-Target Apply Guard, Multi-Bystander Close-Third & Tail Continuity, Face-Only Contact Return Isolation & Atomic Native Delete (M925-01..M925-04)** — Separated never-acquired empty auto from previously-acquired-then-lost (`hadResolvedSubject`, `targetLost`, `preserveLostLock`) and failed closed on null-point/null-anchor `explicit_point`/`handoff_target`/`preserveLostLock` intents (`M925-04`); split foreign `fId` into connected components (eliminating cross-A bbox stretch), aggregated all same-side active bystanders with secondary preservation in `deepOccludedBystanders`, and added an anti-hijack guard against known bystanders (`M925-01`); recentered A's known body geometry onto `trackedFaceOnly.cx` on `face_only -> body` return so contacting B with missing face is isolated across all 67 return frames while keeping solo moved A intact (`M925-02`); and committed `save_index()?` before `fs::remove_file(...)` in `backgrounds.rs` (+1 Rust test) plus `uncertainBackgroundIdsRef` verification refresh on delete error in `App.tsx` (`M925-03`) (426 Vitest tests, +3 suites; Tauri 45/Win 46; 578 representative-OS / 687 all-3-OS total).
 
