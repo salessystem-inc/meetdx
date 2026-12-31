@@ -5462,4 +5462,69 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       }
     }
   });
+  it("v0.9.30 [Lobby chroma_key toggle & empty-scene lost-lock preservation]: uncommitted preview anchor cleared back to null does NOT engage preserveLostLock, while committed lost-lock stays locked across empty-scene settings commit so a later stranger B still gets 0 pixels", () => {
+    const w = 160;
+    const h = 90;
+    const buildBox = (x0: number, x1: number, rgb: [number, number, number]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      for (let y = Math.round(0.15 * h); y < Math.round(0.975 * h); y += 1) {
+        for (let x = Math.round(x0 * w); x < Math.round(x1 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255;
+          rgba[i * 4] = rgb[0]; rgba[i * 4 + 1] = rgb[1]; rgba[i * 4 + 2] = rgb[2]; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba };
+    };
+    const sceneA = buildBox(0.30, 0.55, [30, 70, 210]);
+    const sceneB = buildBox(0.76, 0.94, [215, 40, 40]);
+
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      // 1. Lobby before any commit: chroma_key briefly produces an anchor, then user unchecks back to AI (empty)
+      const lobbyCoord = new PrimarySubjectCoordinator();
+      lobbyCoord.syncCameraSource("cam-v0930-lobby");
+      lobbyCoord.beginPreviewDraft();
+      lobbyCoord.updateDraftObservedAnchor({ cx: 0.5, cy: 0.5, width: 0.4, height: 0.7, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000 });
+      // User unchecks solid backdrop -> AI sees empty scene -> anchor cleared to null
+      lobbyCoord.updateDraftObservedAnchor(null, null);
+      const lobbySnap = lobbyCoord.createApplySnapshot();
+      expect(lobbySnap.targetLost).toBe(false);
+      expect(lobbySnap.hasResolvedTarget).toBe(false);
+      expect(lobbySnap.selectionIntent.mode).toBe("auto");
+      expect(lobbySnap.selectionIntent.preserveLostLock).toBeUndefined();
+
+      // 2. Committed A -> lost on empty scene -> Apply Strong Blur commits while preserving lost-lock so later stranger B stays 0 pixels!
+      const callCoord = new PrimarySubjectCoordinator();
+      callCoord.syncCameraSource("cam-v0930-call");
+      callCoord.beginPreviewDraft();
+      callCoord.updateDraftObservedAnchor({ cx: 0.425, cy: 0.55, width: 0.25, height: 0.80, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000 });
+      const sInit = callCoord.createApplySnapshot();
+      expect(callCoord.commitApplySnapshot(sInit)).toBe(true);
+
+      nowMs += 30_000;
+      callCoord.beginPreviewDraft({ cameraSourceEpoch: 1, status: "lost", anchorGeometry: null, observedAtMs: nowMs });
+      callCoord.updateDraftObservedAnchor(null, null);
+      const blurSnap = callCoord.createApplySnapshot();
+      expect(blurSnap.targetLost).toBe(true);
+      expect(blurSnap.selectionIntent.preserveLostLock).toBe(true);
+      expect(callCoord.commitApplySnapshot(blurSnap)).toBe(true);
+
+      // Reopening or applying committedIntent after empty-scene blur commit MUST STILL keep stranger B hidden!
+      const trProd = new PrimarySubjectTracker();
+      trProd.applySelectionIntent(sInit.selectionIntent);
+      trProd.processFrame({ semanticMask: sceneA.mask, maskWidth: w, maskHeight: h, rgba: sceneA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 });
+      trProd.applySelectionIntent(blurSnap.selectionIntent);
+      const rStranger = trProd.processFrame({ semanticMask: sceneB.mask, maskWidth: w, maskHeight: h, rgba: sceneB.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: nowMs + 100 });
+      expect(rStranger.status).toBe("lost");
+      expect(rStranger.retainedSubjectCount).toBe(0);
+
+      const nextDraft = callCoord.beginPreviewDraft({ cameraSourceEpoch: 1, status: "lost", anchorGeometry: null, observedAtMs: nowMs + 200 });
+      expect(nextDraft.preserveLostLock).toBe(true);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });

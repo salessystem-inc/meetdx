@@ -2489,9 +2489,23 @@ export const App: React.FC = () => {
       const prodObservedSubjects =
         (completedMeta ? completedMeta.observedSubjectCount : engine.currentObservedSubjectCount) ?? 0;
 
+      // v0.9.30: Permit settings-only Apply (e.g. switching to Strong Blur) while lost ONLY when
+      // ZERO subjects/strangers are in frame (`prodObservedSubjects === 0`) and lost-lock remains intact;
+      // if ANY stranger is present (`prodObservedSubjects > 0`, M925-04), reject as `production_subject_lost`!
+      const allowEmptySceneLostLockSettingsApply = Boolean(
+        applySubject?.targetLost &&
+          !applySubject.selectionIntent.rawPoint &&
+          !applySubject.selectionIntent.anchorGeometry &&
+          hasMatchedRenderedFrame &&
+          prodSubjectStatus === "lost" &&
+          prodObservedSubjects === 0
+      );
+
       if (requiresPrimaryMask) {
         const resolvedTargetUnconfirmed =
-          hasResolvedTarget && (!hasMatchedRenderedFrame || prodSubjectStatus !== "tracking");
+          hasResolvedTarget &&
+          !allowEmptySceneLostLockSettingsApply &&
+          (!hasMatchedRenderedFrame || prodSubjectStatus !== "tracking");
         const autoTargetFailedWithPersonPresent =
           !hasResolvedTarget && prodObservedSubjects > 0 && prodSubjectStatus === "lost";
         if (resolvedTargetUnconfirmed || autoTargetFailedWithPersonPresent) {
@@ -5035,7 +5049,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.9.29"}
+          appVersion={runtime?.version ?? "0.9.30"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6330,7 +6344,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.9.29"}
+        appVersion={runtime?.version ?? "0.9.30"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

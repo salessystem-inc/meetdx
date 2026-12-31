@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.9.30 (2026-12-31)
+- **M925-04 の lost ロック保護を維持しつつ、ロビー `chroma_key -> ai` 切替および無人シーンでの設定 Apply（E2E #9 L1358 / L1454）を両立 (`primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**:
+  - `primarySubjectCoordinator.ts` / `VideoEffectsEngine.ts`: 未確定ドラフトでのプレビュー一時検出（ロビーで単色背景チェック ON→OFF 切替時のカラーバー検出等）で `preserveLostLock` を誤発動しないよう、`committedHadResolvedSubject` または明示選択由来（`draftExplicitOrigin`）に限定し、プレビューの `detectionMode` 切替時に `primarySubjectTracker` をリセット。
+  - `App.tsx` / `primarySubjectCoordinator.ts`: 既取得対象が `lost` 中の非再選択設定変更（例：通話中 Strong Blur 切替）について、**画面内に別人が 1 人もいない無人シーン（`prodObservedSubjects === 0`）かつ `lost` 保護維持時**に限り設定適用を許可（別人が映っている M925-04 条件 `prodObservedSubjects > 0` では従来通り `production_subject_lost` で拒否し、無人シーン適用後も `committedProductionStatus = "lost"`・`preserveLostLock = true` を継続保持して後から現れた別人を遮断。Vitest 427 件 / +1 テスト）。
+
 ## v0.9.29 (2026-12-31)
 - **M925-03 Rust 回帰テストの一時ファイル名整合を修正 (`src-tauri/src/backgrounds.rs`)**:
   - `m925_03_delete_preserves_image_file_when_index_save_fails` の書込阻害用ディレクトリ名を `write_bytes_atomic()` の実一時ファイル名（`.index.json.tmp.<pid>`）へ一致させ、Windows / macOS / Linux 全 3 OS で `save_index` 失敗時の画像保持を確実に検証できるよう修正（製品実装・テスト期待値は無変更）。

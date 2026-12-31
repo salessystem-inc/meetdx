@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.9.30 (2026-12-31)
+- **Reconcile M925-04 lost-lock protection with lobby `chroma_key -> ai` toggle & empty-scene settings Apply (E2E #9 L1358 / L1454) (`primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `v080MediaQuality.test.ts`)**: Scoped `preserveLostLock` to committed or explicitly selected subjects (preventing uncommitted lobby `chroma_key` toggles from locking out first Apply), reset preview `primarySubjectTracker` on `detectionMode` switches, and allowed settings-only Apply while lost ONLY when zero subjects are observed (`prodObservedSubjects === 0`) while preserving `committedProductionStatus = "lost"` and `preserveLostLock = true` so any stranger entering afterward remains hidden (and stranger-present M925-04 cases still reject with `production_subject_lost`) (427 Vitest tests, +1 suite).
+
 ## v0.9.29 (2026-12-31)
 - **Align M925-03 Rust test temp-file path with `write_bytes_atomic()` (`src-tauri/src/backgrounds.rs`)**: Updated `m925_03_delete_preserves_image_file_when_index_save_fails` to block `.index.json.tmp.<pid>` instead of `index.json.tmp` so `save_index()` failure injection deterministically triggers across Windows, macOS, and Linux without relaxing any assertion.
 

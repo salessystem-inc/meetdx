@@ -1198,6 +1198,7 @@ export class VideoEffectsEngine {
     this.firstRenderedFrameAtMs = 0;
     this.lastRenderedFrameAtMs = 0;
     this.lastChromaKeyMatchedRatio = undefined;
+    const prevDetectionMode = this.settings.detectionMode;
     this.settings = normalizedNext;
     this.perf.setQualityMode(normalizedNext.quality);
 
@@ -1225,6 +1226,15 @@ export class VideoEffectsEngine {
       this.lowLightEnhancer.reset();
       this.autoFramer.reset();
       this.activeCrop = { ...FULL_FRAME_CROP };
+    }
+
+    // v0.9.30: Switching detectionMode (chroma_key <-> ai) in preview resets stale chroma/AI
+    // tracker blobs before re-applying any committed/explicit selectionIntent below.
+    if (this.isPreview && prevDetectionMode !== normalizedNext.detectionMode) {
+      this.primarySubjectTracker.reset();
+      this.lastPrimarySubjectAnchor = null;
+      this.lastPrimarySubjectColorHist = null;
+      this.lastTargetAcceptedFrameId = null;
     }
 
     // M092-01-B (v0.9.3): Apply incoming selectionIntent strictly AFTER track-change reset

@@ -297,8 +297,13 @@ export class PrimarySubjectCoordinator {
     } else {
       this.draft.anchorGeometry = null;
       this.draft.colorHist = null;
+      // v0.9.30: Only lock as lost when a subject was ACTUALLY committed to production OR
+      // explicitly picked by the user — never lock out first-time Apply due to a transient
+      // uncommitted preview auto-detection (e.g. toggling chroma_key ON -> OFF in lobby)!
       const wasPreviouslyResolved =
-        this.draftHadResolvedSubject || (this.draftExplicitOrigin && !this.draft.rawPoint);
+        this.committedHadResolvedSubject ||
+        Boolean(this.draft.preserveLostLock) ||
+        (this.draftExplicitOrigin && !this.draft.rawPoint);
       if (wasPreviouslyResolved) {
         this.draft.preserveLostLock = true;
         if (this.draft.mode === "handoff_target") {
@@ -337,9 +342,9 @@ export class PrimarySubjectCoordinator {
         now > base.anchorGeometry.expiresAtMs
     );
     const hadSubjectBeforeLoss = Boolean(
-      this.draftHadResolvedSubject ||
-        base.preserveLostLock ||
-        (this.committedHadResolvedSubject && base.mode !== "reselect" && !base.rawPoint)
+      base.preserveLostLock ||
+        (this.committedHadResolvedSubject && base.mode !== "reselect" && !base.rawPoint) ||
+        (this.draftExplicitOrigin && this.draftHadResolvedSubject && !base.rawPoint)
     );
     const targetLost = Boolean(
       base.mode !== "reselect" &&
@@ -440,7 +445,12 @@ export class PrimarySubjectCoordinator {
     } else if (snapshot.selectionIntent.mode === "reselect") {
       this.committedHadResolvedSubject = false;
     }
-    this.committedProductionStatus = persisted.anchorGeometry ? "tracking" : "acquiring";
+    if (snapshot.targetLost && !persisted.anchorGeometry) {
+      this.committed.preserveLostLock = true;
+      this.committedProductionStatus = "lost";
+    } else {
+      this.committedProductionStatus = persisted.anchorGeometry ? "tracking" : "acquiring";
+    }
     this.draft = null;
     this.draftExplicitOrigin = false;
     this.draftHadResolvedSubject = false;
