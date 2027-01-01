@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.13 (2027-01-01)
+- **Fix strict `tsc --noEmit` typecheck errors (`VideoEffectsEngine.ts`, `types.ts`, `v080MediaQuality.test.ts`)**: Narrowed `new Uint8ClampedArray(composited)` via `const cpuSnapshot` for TypeScript 5.7+ `ImageData` `ArrayBuffer` compatibility (`TS2769`), removed duplicate `captureToPublishMs` property in `VideoEffectsTelemetry` (`TS2300`/`TS2717`) and `onTelemetry` spread (`TS2783`), and removed unused local `buf` in M1011-04 Vitest (`TS6133`) while preserving all M1011-01..05 fixes and 452 Vitest test cases.
+
 ## v0.10.12 (2027-01-01)
 **Resolve all 5 v0.10.11 review findings (`M1011-01`..`M1011-05`)** — Suppressed promoting interior self-fragments of an already-tracked solo primary during hand occlusion to confirmed bystanders, preserved primary envelope/mask across transient splits, separated `lastIndependentAtMs` with bounded `MAX_SLIVER_ONLY_LIFETIME_MS = 4_500ms`, and pruned enclosed bystanders on `handoff_target` lock-on (`M1011-01`); restricted `refreshDraftHandoffIntent()`'s `liveObs` fallback to the same committed subject so expired explicit draft B is never silently replaced by production A (`M1011-02`); added complete transition & terminal `pendingAnchorDiag` logging across all empty-scene, grace-expiry, explicit-miss, and face-only paths plus separate `firstReselectionLockEvent` and `recentBystanderEvents` (`M1011-03`); included camera capture and final output canvas write/blit + `requestCapturedFrame()` in `lastCaptureToPublishMs` and `perf.recordFrameTiming` while skipping unused 3.68 MB GPU buffer copies (`M1011-04`); and premultiplied source texels by background weight before bilinear filtering in `BLUR_FRAG_SRC` Pass 0 to eliminate `.375` blur-scale foreground bleed (`M1011-05`) (452 Vitest test cases across 22 files, +4 cases; 604 rep non-Win / 605 rep Win / 713 all-3-OS total).
 

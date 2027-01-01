@@ -222,7 +222,6 @@ export interface VideoEffectsTelemetry {
   firstReselectionLockEvent?: Record<string, unknown> | null;
   recentSubjectTransitions?: ReadonlyArray<Record<string, unknown>>;
   recentBystanderEvents?: ReadonlyArray<Record<string, unknown>>;
-  captureToPublishMs?: number | null;
   pendingAnchorDiag?: Record<string, unknown> | null;
   lastConfigurePath?: "fast_noop" | "fast_topology" | "full_configure" | null;
   gpuSkipReason?: string | null;

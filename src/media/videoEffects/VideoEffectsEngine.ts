@@ -2603,9 +2603,10 @@ export class VideoEffectsEngine {
         // v0.10.0 (Pillar 3): Zero-readback GPU canvas blit directly onto output canvas!
         outCtx.drawImage(this.webglCompositor.outputCanvas, 0, 0, w, h);
       } else {
-        compositedSnapshot = new Uint8ClampedArray(composited);
+        const cpuSnapshot = new Uint8ClampedArray(composited);
+        compositedSnapshot = cpuSnapshot;
         if (procW === w && procH === h) {
-          const compositedImageData = new ImageData(compositedSnapshot, w, h);
+          const compositedImageData = new ImageData(cpuSnapshot, w, h);
           outCtx.putImageData(compositedImageData, 0, 0);
         } else {
           let drewFullOutput = false;
@@ -2621,7 +2622,7 @@ export class VideoEffectsEngine {
               this.procCtx = this.procCanvas.getContext("2d");
             }
             if (this.procCtx) {
-              const compositedImageData = new ImageData(compositedSnapshot, procW, procH);
+              const compositedImageData = new ImageData(cpuSnapshot, procW, procH);
               this.procCtx.putImageData(compositedImageData, 0, 0);
               outCtx.drawImage(this.procCanvas, 0, 0, w, h);
               drewFullOutput = true;
@@ -2631,7 +2632,7 @@ export class VideoEffectsEngine {
           // output canvas (which would leave 43.75%+ stale pixels on the right/bottom!). Upscale in
           // software so 100% of `w x h` output pixels are freshly updated even if `procCtx` is null.
           if (!drewFullOutput) {
-            const upscaledOut = upscaleRgbaBilinear(compositedSnapshot, procW, procH, w, h);
+            const upscaledOut = upscaleRgbaBilinear(cpuSnapshot, procW, procH, w, h);
             outCtx.putImageData(new ImageData(upscaledOut, w, h), 0, 0);
           }
         }
@@ -2840,7 +2841,6 @@ export class VideoEffectsEngine {
               recentSubjectTransitions: trDiag.recentSubjectTransitions as unknown as ReadonlyArray<Record<string, unknown>>,
               recentBystanderEvents: trDiag.recentBystanderEvents as unknown as ReadonlyArray<Record<string, unknown>>,
               pendingAnchorDiag: trDiag.pendingAnchorDiag as unknown as Record<string, unknown> | null,
-              captureToPublishMs: this.lastCaptureToPublishMs,
               maskOverlapRatio: this.lastMaskOverlapRatio,
               confirmedBystanderCount: trDiag.confirmedBystanderCount,
               tentativeBystanderCount: trDiag.tentativeBystanderCount,

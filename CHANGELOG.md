@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.13 (2027-01-01)
+- **TypeScript 厳格型検査（`tsc --noEmit`）エラー 3 箇所の解消 (`VideoEffectsEngine.ts`, `types.ts`, `v080MediaQuality.test.ts`)**:
+  - `VideoEffectsEngine.ts`: CPU 出力用 `new Uint8ClampedArray(composited)` を `const cpuSnapshot` 経由で `new ImageData(...)` へ渡すことで TypeScript 5.7+ の `ArrayBuffer` 型絞り込み（TS2769）を解消し、`onTelemetry` 内の重複 `captureToPublishMs` 指定（TS2783）を除去。
+  - `types.ts`: `VideoEffectsTelemetry` 内の重複 `captureToPublishMs` 宣言（TS2300 / TS2717）を除去。
+  - `v080MediaQuality.test.ts`: M1011-04 テスト内の未使用ローカル変数 `buf`（TS6133）を除去（Vitest 全 452 件・M1011-01〜05 修正内容をすべて維持）。
+
 ## v0.10.12 (2027-01-01)
 **v0.10.11 レビュー全 5 件（M1011-01 P1・M1011-02〜04 P2・M1011-05 P3）一括修正：手かざし一時分断での本人誤除外・復帰不能・保存後全消失の解消／明示選択 B の A 置換防止／全経路遷移診断／最終描画込み性能計測／GPU `.375` ぼかしにじみ解消**
 - **M1011-01（P1・手かざし時の一時分断による誤他人物確定＆復帰不能＆保存後全消失を根絶） (`PrimarySubjectTracker.ts`)**:

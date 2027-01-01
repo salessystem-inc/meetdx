@@ -7616,7 +7616,6 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         const makeCanvas = () => {
           const idx = ++canvasCount;
           let cw = w, ch = h;
-          const buf = new Uint8ClampedArray(cw * ch * 4).fill(150);
           return {
             get width() { return cw; }, set width(v: number) { cw = v; },
             get height() { return ch; }, set height(v: number) { ch = v; },
