@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.16 (2027-01-01)
+**v0.10.15 レビュー P1 2 件（M1015-02・M1015-01）＆ 720p 美肌 CPU 最適化＆候補拒否診断一括対応：外へ伸びた腕の誤他人物確定・顔矩形欠け根絶／大移動後の単独再照合と 4 秒不在ロック整合／フル 720p RGB 維持のまま美肌処理高速化**
+- **M1015-02（P1・既存体枠外へ伸ばした腕・手の誤他人物確定＆顔・肩矩形欠け根絶） (`PrimarySubjectTracker.ts`)**:
+  - 既存本人枠の外側へ出た一時分断でも、下部胴体へ届かない浮遊肢体（`!reachesLowerTorso && horizGap <= 0.18 && !hasDistinctFace`）を `arm_fragment_suppressed` として独立他人物への昇格を遮断。
+  - `separate_component`・`foreign_color_full_height` の確定条件に人体相当の高さ・下端到達（または明確な距離・別顔）を要求し、`confirmedByFace` 追跡と Step 2 の浮遊手ガードを追加することで、完全マスク復帰後の顔矩形欠け・`deep_occlusion_expired` 連鎖を解消（本物の他人物の接触・交差除外および背景漏れ 0 は維持）。
+- **M1015-01（P1・大移動での候補事前除外＆4 秒ロック整合解消） (`PrimarySubjectTracker.ts`)**:
+  - 真の無人退出時間 `emptyAbsenceSinceMs`（4 秒超で `reselectionRequired = true`＋`long_absence_lockout` 遷移記録）と、人物が映り続けた対応付け失敗時間（15 秒上限）を明確に分離。
+  - 連続配信・単独人物（`!hasStaleDeliveryGap && !hasConfirmedBystanders && instances.length === 1`）では、外観色一致 `colorSim >= 0.78`・面積整合 `areaRatioDiff <= 1.25`・顔裏付け（または `colorSim >= 0.86`）を満たす場合に `dist <= 0.55` まで再照合を許可し、32% 大移動や画面端からの急復帰でも本人を保持（異色他人・4 秒超の無人退出後・4.5 秒配信停止後の別人拒否は維持）。
+- **P2 性能最適化（フル 720p/360p RGB 維持のまま美肌 CPU 負荷を大幅削減） (`AppearanceEnhancer.ts`, `VideoEffectsEngine.ts`)**: 全画素レイキャストを正確な水平スキャンライン多角形ラスタライズへ置換し、スクラッチ `Float32Array` 再利用・奇偶保持スパース bilateral タップ・GPU パスでの `inPlace: true`（不要な 3.68MB コピー削減）を実装。
+- **P2 候補拒否診断追加 (`PrimarySubjectTracker.ts`, `types.ts`, `VideoEffectsEngine.ts`, `diagnosticsFormatter.ts`)**: 予測位置・許容距離・候補ごとの距離／色一致／拒否理由を保持する `lastMatchDiagnostics` を診断 JSON へ出力。回帰テスト +2 件を追加（Vitest 456 件 / 22 ファイル、代表非 Windows 計 608 件 / 代表 Windows 計 609 件 / 3 OS 延べ 717 件）。
+
 ## v0.10.15 (2027-01-01)
 - **モーダル展開時の一瞬の空フレーム（`<= 1.6s` の一時 `lost`）による `handoff_empty_expired` 誤ロックおよび回復済み本番の上書きを根絶 (`primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `VideoEffectsModal.tsx`, `v080MediaQuality.test.ts`)**:
   - `beginPreviewDraft()` で、本番が `reselectionRequired === false` かつ直前観測から `<= 1,600ms` の一時的な空フレーム瞬断（`!preserveLostLock`）中にモーダルを開いた際、即座に期限切れチケット（`now - 1`）を発行せず残り復帰猶予窓（`obsMs + 2,500ms`）付きの有限チケットを発行するよう修正（`>= 2,600ms` の実不在 M930-02 や `reselectionRequired === true`・M925-04・M915-04 は従来通り即時期限切れ・ロック維持）。

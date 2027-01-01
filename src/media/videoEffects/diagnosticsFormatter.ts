@@ -217,6 +217,7 @@ function buildEnginePipelineSection(
     firstReselectionLockEvent: tm?.firstReselectionLockEvent ?? null,
     recentSubjectTransitions: tm?.recentSubjectTransitions ?? null,
     recentBystanderEvents: tm?.recentBystanderEvents ?? null,
+    lastMatchDiagnostics: tm?.lastMatchDiagnostics ?? null,
     pendingAnchorDiag: tm?.pendingAnchorDiag ?? null,
     lastConfigurePath: tm?.lastConfigurePath ?? null,
     maskOverlapRatio: tm?.maskOverlapRatio ?? null,

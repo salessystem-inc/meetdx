@@ -1,7 +1,7 @@
-# MeetDX v0.10.15 映像・音声品質向上仕様書（Media Quality）
+# MeetDX v0.10.16 映像・音声品質向上仕様書（Media Quality）
 
 ## 1. 概要と v0.7.30 残存修正
-MeetDX v0.10.15 は、v0.7.30 レビュー指摘（FIX-01: M30-01 / FIX-02: N30-01 / C30-01 分離対応）を解消しつつ、映像・音声品質を端末内処理（外部 AI API / CDN 不要）で大幅に向上させるリリースです。
+MeetDX v0.10.16 は、v0.7.30 レビュー指摘（FIX-01: M30-01 / FIX-02: N30-01 / C30-01 分離対応）を解消しつつ、映像・音声品質を端末内処理（外部 AI API / CDN 不要）で大幅に向上させるリリースです。
 
 * **FIX-01（M30-01）:** 非管理者の新旧混在復元における旧版失敗を `failedPeers` に記録し、`settleOutboundRestoreBatch()` で収束させることで、未完了の新版相手への定期再送を継続。
 * **FIX-02（N30-01）:** `DetachedOverflowArchiveEntry.ownedSpillSegments` を未回収 `pendingSpillSegments` から分離し、部分回収→別項目保存→後日保存／破棄の全経路で所有キーを漏れなく清掃。

@@ -7849,4 +7849,210 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       dateSpy.mockRestore();
     }
   });
+  it("v0.10.16 [M1015-02 — Outstretched Arm Outside Prior Body Envelope (Left & Right) + Post-Save 10s + Zero Background Leak]: floating extended arm fragment with 1 face is suppressed as arm_fragment_suppressed (0 confirmed bystanders), keeps 100% head/body/arm across extension, hand-inward, hand-near-face, arm-return & 10s+ post-save, while leaking 0 non-owner background pixels", () => {
+    const w = 192;
+    const h = 108;
+    const skin: [number, number, number] = [210, 165, 130];
+    const shirt: [number, number, number] = [25, 40, 75];
+    const renderArm = (side: "right" | "left", arm: boolean, cut: boolean, inside: number) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const head = new Uint8Array(w * h);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = y * w + x;
+          const nx = (x + 0.5) / w;
+          const ny = (y + 0.5) / h;
+          const rx = nx - 0.425;
+          let part = 0;
+          if ((rx / 0.05) ** 2 + ((ny - 0.25) / 0.1) ** 2 <= 1) { part = 1; head[i] = 1; }
+          else if (Math.abs(rx) <= 0.025 && ny > 0.31 && ny < 0.41) part = 2;
+          else if (ny >= 0.38 && ny < 0.5 && Math.abs(rx) < 0.25 * (0.29 + ((ny - 0.38) / 0.12) * 0.19)) part = 3;
+          else if (ny >= 0.49 && ny < 0.975 && Math.abs(rx) < 0.25 * 0.46) part = 3;
+          else if (ny >= 0.47 && ny < 0.82 && Math.abs(rx) < 0.25 * 0.5 && Math.abs(rx) >= 0.25 * 0.36) part = 3;
+          const c = part ? (part <= 2 ? skin : shirt) : ([180, 180, 180] as [number, number, number]);
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          if (part) { mask[i] = 255; owners[i] = 1; }
+        }
+      }
+      if (arm) {
+        const sign = side === "right" ? 1 : -1;
+        const shift = inside * sign;
+        const x0 = side === "right" ? 0.57 - shift : 0.15 - shift;
+        const x1 = side === "right" ? 0.70 - shift : 0.28 - shift;
+        const b0 = Math.min(x0, 0.425);
+        const b1 = Math.max(x1, 0.425);
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const nx = (x + 0.5) / w;
+            const ny = (y + 0.5) / h;
+            const i = y * w + x;
+            const inArm = nx >= x0 && nx <= x1 && ny >= 0.14 && ny <= 0.70;
+            const inBridge = nx >= b0 && nx <= b1 && ny >= 0.50 && ny <= 0.57;
+            if (inArm || inBridge) {
+              rgba[i * 4] = skin[0]; rgba[i * 4 + 1] = skin[1]; rgba[i * 4 + 2] = skin[2]; rgba[i * 4 + 3] = 255;
+              mask[i] = 255; owners[i] = 1;
+            }
+          }
+        }
+        if (cut) {
+          for (let y = 0; y < h; y += 1) {
+            for (let x = 0; x < w; x += 1) {
+              const nx = (x + 0.5) / w;
+              if (side === "right" ? (nx > 0.55 && nx < 0.57) : (nx > 0.28 && nx < 0.30)) {
+                mask[y * w + x] = 0;
+              }
+            }
+          }
+        }
+      }
+      const faces = [{ center: { x: 0.425, y: 0.25 }, bbox: { x: 0.375, y: 0.15, width: 0.10, height: 0.20 }, confidence: 0.99 }];
+      return { mask, rgba, owners, head, faces };
+    };
+
+    for (const side of ["right", "left"] as const) {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+      const seq: Array<{ arm: boolean; cut: boolean; inside: number }> = [
+        { arm: false, cut: false, inside: 0 }, { arm: false, cut: false, inside: 0 }, { arm: false, cut: false, inside: 0 },
+        { arm: true, cut: true, inside: 0 }, { arm: true, cut: true, inside: 0 },
+        { arm: true, cut: false, inside: 0 }, { arm: true, cut: false, inside: 0 }, { arm: true, cut: false, inside: 0 },
+        { arm: true, cut: false, inside: 0.04 }, { arm: true, cut: false, inside: 0.08 }, { arm: true, cut: false, inside: 0.12 }, { arm: true, cut: false, inside: 0.16 },
+        { arm: true, cut: false, inside: 0.16 }, { arm: true, cut: false, inside: 0.16 },
+        { arm: false, cut: false, inside: 0 }, { arm: false, cut: false, inside: 0 }, { arm: false, cut: false, inside: 0 },
+      ];
+      let nowMs = 1_000;
+      let lastRes: ReturnType<PrimarySubjectTracker["processFrame"]> | null = null;
+      for (const step of seq) {
+        const sc = renderArm(side, step.arm, step.cut, step.inside);
+        const r = tr.processFrame({
+          semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+          rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: sc.faces, nowMs,
+        });
+        lastRes = r;
+        expect(r.status).toBe("tracking");
+        expect(r.confirmedBystanderCount).toBe(0);
+        let headTot = 0, headKept = 0, ownerTot = 0, ownerKept = 0, bgLeak = 0;
+        for (let i = 0; i < w * h; i += 1) {
+          if (sc.mask[i] > 0) {
+            ownerTot += 1;
+            if (r.primaryMask[i] > 0) ownerKept += 1;
+          } else if (r.primaryMask[i] > 0) {
+            bgLeak += 1;
+          }
+          if (sc.head[i]) {
+            headTot += 1;
+            if (r.primaryMask[i] > 0) headKept += 1;
+          }
+        }
+        expect(headKept).toBe(headTot);
+        if (!step.cut) expect(ownerKept).toBe(ownerTot);
+        expect(bgLeak).toBe(0);
+        nowMs += 120;
+      }
+      expect(tr.getDiagnosticsSummary().recentBystanderEvents.some((e) => e.action === "arm_fragment_suppressed")).toBe(true);
+
+      // Post-save handoff retention across 10s+
+      const neutral = renderArm(side, false, false, 0);
+      tr.applySelectionIntent({
+        mode: "handoff_target",
+        cameraSourceEpoch: 1,
+        selectionRevision: 1,
+        handoffNonce: 9,
+        rawPoint: null,
+        anchorGeometry: { ...lastRes!.anchorGeometry!, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000 },
+        colorHist: lastRes!.colorHist,
+        issuedAtMs: nowMs,
+      });
+      for (let f = 0; f < 25; f += 1) {
+        nowMs += 450;
+        const rp = tr.processFrame({
+          semanticMask: neutral.mask, maskWidth: w, maskHeight: h,
+          rgba: neutral.rgba, rgbaWidth: w, rgbaHeight: h, faces: neutral.faces, nowMs,
+        });
+        expect(rp.status).toBe("tracking");
+        expect(rp.reselectionRequired).toBe(false);
+      }
+    }
+  });
+
+  it("v0.10.16 [M1015-01 — Large Solo Translation (32% Jump at 120ms & 500ms, Edge-Fast Return) + True Empty-Absence Lockout Consistency]: solo user jumping 32% or returning quickly from screen edge stays tracking with 100% head/body retention, while true >4s empty-room departure sets reselectionRequired=true & rejects stranger B", () => {
+    const w = 192;
+    const h = 108;
+    const renderMove = (cx: number, rgb: [number, number, number] = [25, 40, 75]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const head = new Uint8Array(w * h);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = y * w + x;
+          const nx = (x + 0.5) / w;
+          const ny = (y + 0.5) / h;
+          const rx = nx - cx;
+          let part = 0;
+          if ((rx / 0.05) ** 2 + ((ny - 0.25) / 0.1) ** 2 <= 1) { part = 1; head[i] = 1; }
+          else if (Math.abs(rx) <= 0.025 && ny > 0.31 && ny < 0.41) part = 2;
+          else if (ny >= 0.38 && ny < 0.5 && Math.abs(rx) < 0.25 * (0.29 + ((ny - 0.38) / 0.12) * 0.19)) part = 3;
+          else if (ny >= 0.49 && ny < 0.975 && Math.abs(rx) < 0.25 * 0.46) part = 3;
+          else if (ny >= 0.47 && ny < 0.82 && Math.abs(rx) < 0.25 * 0.5 && Math.abs(rx) >= 0.25 * 0.36) part = 3;
+          const c = part ? (part <= 2 ? ([210, 165, 130] as [number, number, number]) : rgb) : ([180, 180, 180] as [number, number, number]);
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          if (part) mask[i] = 255;
+        }
+      }
+      const faces = cx >= 0.05 && cx <= 0.95
+        ? [{ center: { x: cx, y: 0.25 }, bbox: { x: cx - 0.05, y: 0.15, width: 0.10, height: 0.20 }, confidence: 0.99 }]
+        : [];
+      return { mask, rgba, head, faces };
+    };
+
+    // 1. 32% jump at 120ms and 500ms (12s hold) + return to 0.425
+    for (const dt of [120, 500]) {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+      const seq = [0.425, 0.425, 0.425, 0.425, ...Array(24).fill(0.745), ...Array(10).fill(0.425)];
+      let nowMs = 1_000;
+      for (const cx of seq) {
+        const sc = renderMove(cx);
+        const r = tr.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: sc.faces, nowMs });
+        expect(r.status).toBe("tracking");
+        expect(r.reselectionRequired).toBe(false);
+        nowMs += dt;
+      }
+    }
+
+    // 2. Gradual approach to edge (cx=0.055) then fast return straight to center (cx=0.425)
+    {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+      const seq = [0.425, 0.425, 0.425, 0.325, 0.225, 0.125, 0.055, 0.055, 0.055, 0.425, 0.425, 0.425];
+      let nowMs = 1_000;
+      for (const cx of seq) {
+        const sc = renderMove(cx);
+        const r = tr.processFrame({ semanticMask: sc.mask, maskWidth: w, maskHeight: h, rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: sc.faces, nowMs });
+        expect(r.status).toBe("tracking");
+        nowMs += 120;
+      }
+    }
+
+    // 3. True empty-room absence > 4s -> sets reselectionRequired=true, logs long_absence_lockout, rejects stranger B!
+    {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+      const scA = renderMove(0.425);
+      const emptyMask = new Uint8ClampedArray(w * h);
+      const emptyRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      const scStranger = renderMove(0.425, [215, 40, 40]);
+      expect(tr.processFrame({ semanticMask: scA.mask, maskWidth: w, maskHeight: h, rgba: scA.rgba, rgbaWidth: w, rgbaHeight: h, faces: scA.faces, nowMs: 1_000 }).status).toBe("tracking");
+      expect(tr.processFrame({ semanticMask: emptyMask, maskWidth: w, maskHeight: h, rgba: emptyRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_200 }).status).toBe("lost");
+      const rLock = tr.processFrame({ semanticMask: scStranger.mask, maskWidth: w, maskHeight: h, rgba: scStranger.rgba, rgbaWidth: w, rgbaHeight: h, faces: scStranger.faces, nowMs: 5_800 });
+      expect(rLock.status).toBe("lost");
+      expect(rLock.reselectionRequired).toBe(true);
+      expect(rLock.retainedSubjectCount).toBe(0);
+      const diag = tr.getDiagnosticsSummary();
+      expect(diag.firstReselectionLockEvent?.reason).toBe("long_absence_lockout");
+      expect(diag.lastMatchDiagnostics?.candidates[0]?.reason).toBe("long_absence_lockout");
+    }
+  });
 });

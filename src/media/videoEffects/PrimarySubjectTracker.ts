@@ -129,12 +129,33 @@ export interface BystanderDiagnosticEvent {
   action:
     | "confirmed"
     | "self_fragment_suppressed"
+    | "arm_fragment_suppressed"
     | "pruned_sliver_expired"
     | "pruned_handoff_enclosed"
     | "pruned_solo_exit";
   minX: number;
   maxX: number;
   reason: string;
+}
+
+export interface CandidateMatchDiagnostic {
+  labelId: number;
+  cx: number;
+  cy: number;
+  dist: number;
+  colorSim: number;
+  areaRatioDiff: number;
+  reason: string;
+}
+
+export interface LastMatchDiagnostics {
+  atMs: number;
+  predX: number;
+  predY: number;
+  maxAllowedDist: number;
+  absenceMs: number;
+  emptyAbsenceMs: number;
+  candidates: CandidateMatchDiagnostic[];
 }
 
 export interface PrimaryFaceOnlyResult {
@@ -174,6 +195,8 @@ interface TrackedSubjectState {
   lastPrimaryMaskH?: number;
   /** M106-04 (v0.10.9): Set after a silent frame-delivery pause (>1.5s) or clock reversal until re-verified */
   staleAfterGap?: boolean;
+  /** M1015-01 (v0.10.16): Timestamp when scene actually became empty (observedSubjectCount===0), distinct from match-failure lostSinceMs */
+  emptyAbsenceSinceMs?: number | null;
 }
 
 interface TrackedFaceOnlyState {
@@ -213,6 +236,8 @@ interface RecentBystanderMemory {
   lastIndependentAtMs?: number;
   /** M1011-01 (P1): Origin classification */
   origin?: "independent" | "self_fragment";
+  /** M1015-02 (P1): True if this bystander was ever backed by a distinct detected face */
+  confirmedByFace?: boolean;
 }
 
 export interface PrimarySubjectTrackerSnapshot {
@@ -238,6 +263,8 @@ const MIN_SUBJECT_AREA_RATIO = 0.008;
 const MIN_AUTO_ACQUIRE_AREA_RATIO = 0.025;
 const SHORT_OCCLUSION_RECOVERY_MS = 1_600;
 const LONG_ABSENCE_LOCKOUT_MS = 4_000;
+/** M1015-01 (v0.10.16): Lockout threshold when a person stays continuously visible but unmatchable */
+const LONG_CONTINUOUS_MATCH_FAILURE_LOCKOUT_MS = 15_000;
 /** M106-04 (v0.10.7): Max source-frame interval where short video-memory / face-continuity bonuses apply */
 const MAX_CONTINUOUS_MEMORY_GAP_MS = 1_500;
 const MAX_TRANSITION_HISTORY = 12;
@@ -1120,7 +1147,17 @@ function partitionForegroundInstances(params: {
                 (hasClearStep || protrudeWidthPx >= Math.max(8, Math.round(width * 0.085))) &&
                 protrudeWidthPx >= minUnbackedProtrudePx;
 
-              if (sideBystander || allowUnbackedSideCut) {
+              // M1015-02 (P1): If a narrow, never-face-backed bystander memory only overlaps a floating
+              // upper protrusion (not reaching lower torso), treat it as a raised arm/hand rather than slicing!
+              const sideBystanderIsFloatingHandOnly = Boolean(
+                sideBystander &&
+                  !sideBystander.confirmedByFace &&
+                  sideBystander.fullWidth < 0.14 &&
+                  !outerBotNearPrimaryBot &&
+                  !sideBystander.occluded
+              );
+
+              if ((sideBystander && !sideBystanderIsFloatingHandOnly) || allowUnbackedSideCut) {
                 const pId = ++nextLabelId;
                 const fId = ++nextLabelId;
                 if (!sideBystander) {
@@ -1821,6 +1858,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
   private transitionHistory: SubjectTransitionEvent[] = [];
   private bystanderEventSeq = 0;
   private bystanderEventHistory: BystanderDiagnosticEvent[] = [];
+  private lastMatchDiagnostics: LastMatchDiagnostics | null = null;
   /** M106-04 (v0.10.9): Wall-clock timestamp of last delivered frame (body or face-only) to detect silent delivery pauses */
   private lastProcessedFrameMs: number | null = null;
 
@@ -1840,6 +1878,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     firstReselectionLockEvent: SubjectTransitionEvent | null;
     recentSubjectTransitions: SubjectTransitionEvent[];
     recentBystanderEvents: BystanderDiagnosticEvent[];
+    lastMatchDiagnostics: LastMatchDiagnostics | null;
     pendingAnchorDiag: PendingAnchorDiagnostic | null;
     confirmedBystanderCount: number;
     tentativeBystanderCount: number;
@@ -1855,6 +1894,12 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         : null,
       recentSubjectTransitions: this.transitionHistory.map((e) => ({ ...e })),
       recentBystanderEvents: this.bystanderEventHistory.map((e) => ({ ...e })),
+      lastMatchDiagnostics: this.lastMatchDiagnostics
+        ? {
+            ...this.lastMatchDiagnostics,
+            candidates: this.lastMatchDiagnostics.candidates.map((c) => ({ ...c })),
+          }
+        : null,
       pendingAnchorDiag: this.pendingAnchorDiag ? { ...this.pendingAnchorDiag } : null,
       confirmedBystanderCount: counts.confirmed,
       tentativeBystanderCount: counts.tentative,
@@ -2021,6 +2066,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     this.firstLostLockEvent = null;
     this.firstReselectionLockEvent = null;
     this.bystanderEventHistory = [];
+    this.lastMatchDiagnostics = null;
     this.lastTransitionReason = `reset:${reason}`;
     this.status = "acquiring";
     this.tracked = null;
@@ -2450,6 +2496,9 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         if (this.tracked.lostSinceMs === null) {
           this.tracked.lostSinceMs = nowMs;
         }
+        if (this.tracked.emptyAbsenceSinceMs == null) {
+          this.tracked.emptyAbsenceSinceMs = nowMs;
+        }
         this.status = "lost";
         if (prevStatusBeforeFrame !== "lost") {
           emptyReason = "empty_scene_subject_lost";
@@ -2783,9 +2832,54 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         tr.vy = 0;
       }
 
-      if (tr.lostSinceMs !== null && absenceMs > LONG_ABSENCE_LOCKOUT_MS) {
+      const emptyAbsenceMs =
+        tr.emptyAbsenceSinceMs != null ? nowMs - tr.emptyAbsenceSinceMs : 0;
+      const isTrueEmptyAbsenceLockout =
+        tr.emptyAbsenceSinceMs != null && emptyAbsenceMs > LONG_ABSENCE_LOCKOUT_MS;
+      const isLongContinuousFailureLockout =
+        tr.lostSinceMs !== null && absenceMs > LONG_CONTINUOUS_MATCH_FAILURE_LOCKOUT_MS;
+
+      if (isTrueEmptyAbsenceLockout || isLongContinuousFailureLockout) {
         this.status = "lost";
-        frameTransitionReason = "long_absence_lockout";
+        this.reselectionRequired = true;
+        frameTransitionReason = isTrueEmptyAbsenceLockout
+          ? "long_absence_lockout"
+          : "continuous_match_failure_lockout";
+        this.lastMatchDiagnostics = {
+          atMs: nowMs,
+          predX: Math.round(tr.cx * 1000) / 1000,
+          predY: Math.round(tr.cy * 1000) / 1000,
+          maxAllowedDist: 0,
+          absenceMs,
+          emptyAbsenceMs,
+          candidates: instances.slice(0, 6).map((inst) => ({
+            labelId: inst.labelId,
+            cx: Math.round(inst.cx * 1000) / 1000,
+            cy: Math.round(inst.cy * 1000) / 1000,
+            dist: Math.round(Math.hypot(inst.cx - tr.cx, inst.cy - tr.cy) * 1000) / 1000,
+            colorSim: Math.round(computeHistogramSimilarity(tr.colorHist, inst.colorHist) * 1000) / 1000,
+            areaRatioDiff:
+              Math.round(
+                (Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio)) * 1000
+              ) / 1000,
+            reason: frameTransitionReason!,
+          })),
+        };
+        if (
+          prevStatusBeforeFrame !== "lost" ||
+          !prevReselBeforeFrame ||
+          this.lastTransitionReason !== frameTransitionReason
+        ) {
+          this.recordTransition({
+            atMs: nowMs,
+            fromStatus: prevStatusBeforeFrame,
+            toStatus: "lost",
+            fromReselection: prevReselBeforeFrame,
+            toReselection: true,
+            reason: frameTransitionReason,
+            observedCount: observedSubjectCount,
+          });
+        }
       } else {
         const predX = hasStaleDeliveryGap ? tr.cx : Math.max(0, Math.min(1, tr.cx + tr.vx));
         const predY = hasStaleDeliveryGap ? tr.cy : Math.max(0, Math.min(1, tr.cy + tr.vy));
@@ -2836,6 +2930,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         let bestCost = Number.POSITIVE_INFINITY;
         let bestInst: ObservedSubjectInstance | null = null;
         let bestOverlapScore = 0;
+        const candDiags: CandidateMatchDiagnostic[] = [];
         for (const inst of instances) {
           if (!hasStaleDeliveryGap && occludedPrimaryLabels.has(inst.labelId)) {
             const dx = Math.abs(inst.cx - predX);
@@ -2846,31 +2941,88 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
                 bestInst = inst;
                 bestOverlapScore = computeMaskOverlap(inst.labelId);
               }
+              if (candDiags.length < 6) {
+                candDiags.push({
+                  labelId: inst.labelId,
+                  cx: Math.round(inst.cx * 1000) / 1000,
+                  cy: Math.round(inst.cy * 1000) / 1000,
+                  dist: Math.round(dx * 1000) / 1000,
+                  colorSim: 1,
+                  areaRatioDiff: 0,
+                  reason: "occluded_primary_candidate",
+                });
+              }
             }
             continue;
           }
           const dist = Math.hypot(inst.cx - predX, inst.cy - predY);
+          const colorSim = computeHistogramSimilarity(tr.colorHist, inst.colorHist);
+          const areaRatioDiff =
+            Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio);
+          const pushDiag = (reason: string) => {
+            if (candDiags.length < 6) {
+              candDiags.push({
+                labelId: inst.labelId,
+                cx: Math.round(inst.cx * 1000) / 1000,
+                cy: Math.round(inst.cy * 1000) / 1000,
+                dist: Math.round(dist * 1000) / 1000,
+                colorSim: Math.round(colorSim * 1000) / 1000,
+                areaRatioDiff: Math.round(areaRatioDiff * 1000) / 1000,
+                reason,
+              });
+            }
+          };
+
           const belongsToKnownBystander = this.recentBystanders.some((rb) => {
             if (rb.occluded || rb.evidence === "tentative") return false;
             const dToB = Math.hypot(inst.cx - rb.cx, inst.cy - rb.cy);
             return dToB < 0.08 && dist > dToB + 0.08;
           });
-          if (belongsToKnownBystander) continue;
+          if (belongsToKnownBystander) {
+            pushDiag("known_bystander_match");
+            continue;
+          }
 
-          const colorSim = computeHistogramSimilarity(tr.colorHist, inst.colorHist);
-          const areaRatioDiff =
-            Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio);
           const maskOverlap = computeMaskOverlap(inst.labelId);
           // Continuous video-memory lock ONLY when `isRecentContinuousFrame` (<= 1.5s since last observation)!
           const strongContinuousMaskMemory =
             soloContinuousWithPriorFace && maskOverlap >= 0.48 && dist <= 0.28;
 
-          if (dist > maxAllowedDist) continue;
-          if (hasStaleDeliveryGap && colorSim < 0.58) continue;
-          if (!strongContinuousMaskMemory) {
-            if (dist > 0.22 && colorSim < 0.72) continue;
-            if (colorSim < 0.52 && dist > 0.12) continue;
-            if (areaRatioDiff > 1.8 && colorSim < 0.65) continue;
+          // M1015-01 (P1): Allow evidence-backed solo fast translation / rapid edge-return re-association
+          // up to `dist <= 0.55` ONLY when delivery is continuous (`!hasStaleDeliveryGap`), scene is solo
+          // (`instances.length === 1 && !hasConfirmedBystanders`), appearance strongly matches (`colorSim >= 0.78`),
+          // scale is consistent (`areaRatioDiff <= 1.25`), and either a face is attached or colorSim >= 0.86.
+          const soloFastTranslationMatch =
+            !hasStaleDeliveryGap &&
+            !hasConfirmedBystanders &&
+            instances.length === 1 &&
+            dist > maxAllowedDist &&
+            dist <= 0.55 &&
+            colorSim >= 0.78 &&
+            areaRatioDiff <= 1.25 &&
+            (inst.matchedFaceIndices.length > 0 || colorSim >= 0.86);
+
+          if (dist > maxAllowedDist && !soloFastTranslationMatch) {
+            pushDiag("distance_exceeded");
+            continue;
+          }
+          if (hasStaleDeliveryGap && colorSim < 0.58) {
+            pushDiag("stale_gap_color_mismatch");
+            continue;
+          }
+          if (!strongContinuousMaskMemory && !soloFastTranslationMatch) {
+            if (dist > 0.22 && colorSim < 0.72) {
+              pushDiag("dist_color_mismatch");
+              continue;
+            }
+            if (colorSim < 0.52 && dist > 0.12) {
+              pushDiag("color_mismatch");
+              continue;
+            }
+            if (areaRatioDiff > 1.8 && colorSim < 0.65) {
+              pushDiag("area_color_mismatch");
+              continue;
+            }
           }
 
           let faceContinuityBonus = 0;
@@ -2894,21 +3046,37 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const maskContinuityBonus = strongContinuousMaskMemory
             ? Math.min(0.45, maskOverlap * 0.52)
             : 0;
+          const distPenalty = soloFastTranslationMatch
+            ? Math.min(dist, 0.28) * 1.6 + Math.max(0, dist - 0.28) * 0.65
+            : dist * 2.2;
+          const soloFaceIdentityBonus =
+            soloFastTranslationMatch && inst.matchedFaceIndices.length > 0 ? 0.18 : 0;
 
           const cost = Math.max(
             0,
-            dist * 2.2 +
+            distPenalty +
               (1 - colorSim) * (strongContinuousMaskMemory ? 0.55 : 1.15) +
               Math.min(1.5, areaRatioDiff) * 0.35 -
               faceContinuityBonus -
-              maskContinuityBonus
+              maskContinuityBonus -
+              soloFaceIdentityBonus
           );
+          pushDiag(cost < 0.92 ? "eligible" : "cost_exceeded");
           if (cost < bestCost) {
             bestCost = cost;
             bestInst = inst;
             bestOverlapScore = maskOverlap;
           }
         }
+        this.lastMatchDiagnostics = {
+          atMs: nowMs,
+          predX: Math.round(predX * 1000) / 1000,
+          predY: Math.round(predY * 1000) / 1000,
+          maxAllowedDist,
+          absenceMs,
+          emptyAbsenceMs,
+          candidates: candDiags,
+        };
 
         if (bestInst && bestCost < 0.92) {
           chosen = bestInst;
@@ -3112,6 +3280,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
               ? nowMs
               : (prev.lastIndependentAtMs ?? prev.fullObservedAtMs),
             origin: prev.origin ?? "independent",
+            confirmedByFace: Boolean(prev.confirmedByFace || sliverHasDistinctFace),
           });
         } else {
           const instMinX = inst.bbox.x;
@@ -3131,11 +3300,40 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           );
           const isUnbackedCut = unbackedCutLabels.has(inst.labelId);
           const refPrimaryH = Math.max(chosen!.bbox.height, this.tracked?.height ?? 0);
-          const hasFullPersonHeight = inst.bbox.height >= refPrimaryH * 0.5;
+          const chosenMaxY = chosen!.bbox.y + chosen!.bbox.height;
+          const refPrimaryMaxY = Math.max(chosenMaxY, prevTrackedBeforeFrame?.maxY ?? chosenMaxY);
+          const instMaxY = inst.bbox.y + inst.bbox.height;
+          // M1015-02 (P1): A standing/seated person reaches the lower torso/frame bottom; a raised
+          // arm or hand floats >=14% above primary's bottom edge!
+          const reachesLowerTorso = instMaxY >= refPrimaryMaxY - 0.14;
+          const hasFullPersonHeight = inst.bbox.height >= refPrimaryH * 0.62 && reachesLowerTorso;
 
           // M936-01 (P1): Two halves sharing primary's single face index (e.g. initial vertical slit
           // across the user) are fragments of ONE person — never record as an independent bystander!
           if (sharesPrimaryFace && !hasDistinctFace) {
+            continue;
+          }
+
+          // M1015-02 (P1): An outstretched/raised arm or hand extending OUTSIDE primary's prior body
+          // envelope (`horizGap <= 0.18`, `!reachesLowerTorso`, `!hasDistinctFace`, `!prev`) MUST NOT
+          // be promoted to a confirmed bystander! Otherwise restoring the whole mask triggers Step 2
+          // rectangular face cuts & deep-occlusion lockout.
+          const isFloatingAppendageFragment = Boolean(
+            prevTrackedBeforeFrame &&
+              !prev &&
+              !hasDistinctFace &&
+              !sameCompAsChosen &&
+              !reachesLowerTorso &&
+              horizGap <= 0.18
+          );
+          if (isFloatingAppendageFragment) {
+            this.recordBystanderEvent({
+              atMs: nowMs,
+              action: "arm_fragment_suppressed",
+              minX: instMinX,
+              maxX: instMaxX,
+              reason: "floating_appendage_outside_envelope",
+            });
             continue;
           }
 
@@ -3208,19 +3406,28 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             continue;
           }
 
-          // M936-01 & M1011-01 (P1): Require genuine independent evidence to confirm a bystander!
+          // M936-01, M1011-01 & M1015-02 (P1): Require genuine independent person evidence to confirm a bystander!
+          const separateHasPersonGeometry =
+            (reachesLowerTorso && inst.bbox.height >= refPrimaryH * 0.55) ||
+            (horizGap > 0.18 && inst.bbox.width >= 0.065);
           let isConfirmed = false;
           if (prev && prev.evidence !== "tentative") {
             isConfirmed = true;
           } else if (hasDistinctFace) {
             isConfirmed = true;
-          } else if (!sameCompAsChosen && horizGap >= 0.012 && !straddlesPrimaryFace) {
+          } else if (
+            !sameCompAsChosen &&
+            horizGap >= 0.012 &&
+            !straddlesPrimaryFace &&
+            separateHasPersonGeometry
+          ) {
             isConfirmed = true;
           } else if (
             sameCompAsChosen &&
             !isUnbackedCut &&
             colorSimToPrimary < 0.72 &&
             hasFullPersonHeight &&
+            inst.bbox.width >= 0.07 &&
             !straddlesPrimaryFace
           ) {
             isConfirmed = true;
@@ -3288,6 +3495,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             evidence,
             lastIndependentAtMs: indepAtMs,
             origin: "independent",
+            confirmedByFace: Boolean(hasDistinctFace || prev?.confirmedByFace),
           });
         }
       }
@@ -3735,6 +3943,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       lastSeenAtMs: nowMs,
       consecutiveHits: 1,
       lostSinceMs: null,
+      emptyAbsenceSinceMs: null,
     };
     if (primaryFace) {
       this.trackedFaceOnly = {
@@ -3782,6 +3991,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     }
     const tr = this.tracked;
     tr.staleAfterGap = false;
+    tr.emptyAbsenceSinceMs = null;
     if (!isOccluded) {
       const rawVx = inst.cx - tr.cx;
       const rawVy = inst.cy - tr.cy;

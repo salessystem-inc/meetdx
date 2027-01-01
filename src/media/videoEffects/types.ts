@@ -222,6 +222,7 @@ export interface VideoEffectsTelemetry {
   firstReselectionLockEvent?: Record<string, unknown> | null;
   recentSubjectTransitions?: ReadonlyArray<Record<string, unknown>>;
   recentBystanderEvents?: ReadonlyArray<Record<string, unknown>>;
+  lastMatchDiagnostics?: Record<string, unknown> | null;
   pendingAnchorDiag?: Record<string, unknown> | null;
   lastConfigurePath?: "fast_noop" | "fast_topology" | "full_configure" | null;
   gpuSkipReason?: string | null;

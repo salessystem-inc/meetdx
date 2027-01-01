@@ -2013,6 +2013,7 @@ export class VideoEffectsEngine {
             height,
             strength: snapSettings.appearance.strength,
             faces: effectiveFaces,
+            inPlace: true,
           });
         }
         compositeMetrics.appearanceExecuted = runAppearanceOnGpuFg;
@@ -2844,6 +2845,7 @@ export class VideoEffectsEngine {
               firstReselectionLockEvent: trDiag.firstReselectionLockEvent as unknown as Record<string, unknown> | null,
               recentSubjectTransitions: trDiag.recentSubjectTransitions as unknown as ReadonlyArray<Record<string, unknown>>,
               recentBystanderEvents: trDiag.recentBystanderEvents as unknown as ReadonlyArray<Record<string, unknown>>,
+              lastMatchDiagnostics: trDiag.lastMatchDiagnostics as unknown as Record<string, unknown> | null,
               pendingAnchorDiag: trDiag.pendingAnchorDiag as unknown as Record<string, unknown> | null,
               maskOverlapRatio: this.lastMaskOverlapRatio,
               confirmedBystanderCount: trDiag.confirmedBystanderCount,
