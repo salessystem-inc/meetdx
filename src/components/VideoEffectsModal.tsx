@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MessageKey } from "../i18n/messages";
 import type {
   AudioFallbackReason,
@@ -138,6 +138,9 @@ type VideoElWithRvfc = HTMLVideoElement & {
 };
 
 const VISIBLE_PREVIEW_DISPLAY_TIMEOUT_MS = 10_000;
+// v0.10.10: Run modal open/close session initialization synchronously before paint in browser/jsdom
+// so immediate clicks right after modal open can never race against passive `useEffect` resets.
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function fallbackReasonToKey(reason: AudioFallbackReason): MessageKey | null {
   switch (reason) {
@@ -171,7 +174,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.10.9",
+  appVersion = "0.10.10",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -292,7 +295,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     micTestCtrlRef.current = new PreCallMicTestController((snap) => setMicTestSnap(snap));
   }
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
       previewEngineRef.current?.setCompareCanvases(null, null);
@@ -1395,7 +1398,8 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
           subjectCoordinator &&
           previewEngineRef.current &&
           previewEngineRef.current.currentPhase === "active" &&
-          previewEngineRef.current.currentFrameCounter > 0
+          previewEngineRef.current.currentFrameCounter > 0 &&
+          previewEngineRef.current.currentPrimarySubjectStatus !== "off"
         ) {
           subjectCoordinator.updateDraftObservedAnchor(
             previewEngineRef.current.currentPrimarySubjectAnchor,

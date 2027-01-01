@@ -2490,22 +2490,27 @@ export const App: React.FC = () => {
 
       const prodObservedSubjects =
         (completedMeta ? completedMeta.observedSubjectCount : engine.currentObservedSubjectCount) ?? 0;
+      const prodSignificantObservedSubjects =
+        completedMeta && typeof completedMeta.significantObservedSubjectCount === "number"
+          ? completedMeta.significantObservedSubjectCount
+          : prodObservedSubjects;
 
-      // v0.9.30 & v0.10.4: Permit settings-only Apply (e.g. switching to Strong Blur) while lost ONLY when
-      // ZERO subjects/strangers are in frame (`prodObservedSubjects === 0`) and either:
-      //  (a) lost-lock was already preserved (`targetLost && !anchorGeometry`), OR
-      //  (b) an auto-origin (never explicitly clicked) transient subject vanished into an empty scene.
+      // v0.9.30, v0.10.4 & v0.10.10: Permit settings-only Apply (e.g. switching to Strong Blur) while lost ONLY when
+      // ZERO real subjects/strangers are in frame and either:
+      //  (a) lost-lock was already preserved (`targetLost && !anchorGeometry` with `prodObservedSubjects === 0`), OR
+      //  (b) an auto-origin (never explicitly clicked) transient subject vanished with zero significant subjects (`prodSignificantObservedSubjects === 0`).
       // Explicit clicks (`explicitlySelectedByUser`), `reselect`, unconfirmed frames, and ANY scene with
-      // a person/stranger present (`prodObservedSubjects > 0`, M925-04) remain strictly rejected!
+      // a real person/stranger present (M925-04 / M930-02) remain strictly rejected!
       const allowEmptySceneLostLockSettingsApply = Boolean(
         applySubject &&
           !applySubject.selectionIntent.rawPoint &&
           applySubject.selectionIntent.mode !== "reselect" &&
           hasMatchedRenderedFrame &&
           prodSubjectStatus === "lost" &&
-          prodObservedSubjects === 0 &&
-          ((applySubject.targetLost && !applySubject.selectionIntent.anchorGeometry) ||
-            !applySubject.explicitlySelectedByUser)
+          ((applySubject.targetLost &&
+            !applySubject.selectionIntent.anchorGeometry &&
+            prodObservedSubjects === 0) ||
+            (!applySubject.explicitlySelectedByUser && prodSignificantObservedSubjects === 0))
       );
 
       if (requiresPrimaryMask) {
@@ -5073,7 +5078,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.10.9"}
+          appVersion={runtime?.version ?? "0.10.10"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6368,7 +6373,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.10.9"}
+        appVersion={runtime?.version ?? "0.10.10"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

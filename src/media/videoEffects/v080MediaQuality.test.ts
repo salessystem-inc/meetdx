@@ -7325,4 +7325,44 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(zeroOut[0]).toBe(0);
     expect(zeroOut[4]).toBe(255);
   });
+  it("v0.10.10 [Significant Observed Subject Count]: faceless <2.5% noise speck reports observedSubjectCount=1 & significantObservedSubjectCount=0 while >=2.5% real person/stranger reports significantObservedSubjectCount=1", () => {
+    const w = 160;
+    const h = 90;
+    // 1.33% faceless noise speck (< 2.5%, >= 0.8%)
+    const speckMask = new Uint8ClampedArray(w * h);
+    const speckRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    for (let y = 38; y < 50; y += 1) {
+      for (let x = 72; x < 88; x += 1) {
+        const i = y * w + x;
+        speckMask[i] = 255;
+        speckRgba[i * 4] = 40; speckRgba[i * 4 + 1] = 210; speckRgba[i * 4 + 2] = 60; speckRgba[i * 4 + 3] = 255;
+      }
+    }
+    const tr = new PrimarySubjectTracker();
+    tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    const speckRes = tr.processFrame({
+      semanticMask: speckMask, maskWidth: w, maskHeight: h,
+      rgba: speckRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_050,
+    });
+    expect(speckRes.observedSubjectCount).toBe(1);
+    expect(speckRes.significantObservedSubjectCount).toBe(0);
+
+    // Real person (~14% area, >= 2.5%) reports significantObservedSubjectCount === 1
+    const personMask = new Uint8ClampedArray(w * h);
+    const personRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    for (let y = 14; y < 86; y += 1) {
+      for (let x = 48; x < 76; x += 1) {
+        const i = y * w + x;
+        personMask[i] = 255;
+        personRgba[i * 4] = 30; personRgba[i * 4 + 1] = 70; personRgba[i * 4 + 2] = 210; personRgba[i * 4 + 3] = 255;
+      }
+    }
+    const personRes = tr.processFrame({
+      semanticMask: personMask, maskWidth: w, maskHeight: h,
+      rgba: personRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100,
+    });
+    expect(personRes.observedSubjectCount).toBe(1);
+    expect(personRes.significantObservedSubjectCount).toBe(1);
+    expect(personRes.status).toBe("tracking");
+  });
 });

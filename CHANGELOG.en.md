@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.10 (2027-01-01)
+- **Eliminate modal-open passive `useEffect` race & `<2.5%` faceless noise-speck Apply false rejection (E2E #9 L1454) (`VideoEffectsModal.tsx`, `PrimarySubjectTracker.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `e2e/meeting.spec.ts`, `v080MediaQuality.test.ts`)**: Switched `VideoEffectsModal` open/close lifecycle initialization to `useIsomorphicLayoutEffect` (synchronous pre-paint `useLayoutEffect` in browser/jsdom) so immediate clicks after opening can never race against delayed `setDraft` / `modalSessionGenRef` increments skipping `onClose()`, added `currentPrimarySubjectStatus !== "off"` guard in `handleApplyClick`, added `significantObservedSubjectCount` (`>=2.5%` area or face-backed) for auto-origin empty-scene Apply validation while preserving strict explicit & M925-04/M930-02 stranger rejection, and added non-intrusive Test #9 failure diagnostics (447 Vitest test cases across 22 files, +1 case; 599 rep non-Win / 600 rep Win / 708 all-3-OS total).
+
 ## v0.10.9 (2027-01-01)
 - **Scope M106-04 silent-gap detection to true frame-delivery interval (`lastProcessedFrameMs`) (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Track `lastProcessedFrameMs` across both `processFrame` and `processFaceOnlyFrame` and latch `tracked.staleAfterGap` only on genuine >1.5s frame-delivery pauses or clock reversals, restoring continuous 67-frame deep-overlap bystander separation (`v080MediaQuality.test.ts:5814` & `6508`) while preserving M106-04 stranger rejection after a 4.5s silent pause (446 Vitest test cases).
 

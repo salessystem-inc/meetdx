@@ -372,6 +372,7 @@ export interface CompletedFrameMeta {
   frameId: number;
   subjectStatus: SubjectTrackingStatus;
   observedSubjectCount: number | null;
+  significantObservedSubjectCount?: number | null;
   renderedAtMs: number;
 }
 
@@ -497,6 +498,7 @@ export class VideoEffectsEngine {
   private currentHandoffNonce = 0;
   private lastPrimarySubjectStatus: SubjectTrackingStatus = "off";
   private lastObservedSubjectCount: number | null = null;
+  private lastSignificantObservedSubjectCount: number | null = null;
   private lastRetainedSubjectCount: number | null = null;
   private lastPrimarySubjectMs: number | null = null;
   private lastPrimarySubjectErrorCode: string | null = null;
@@ -1261,6 +1263,7 @@ export class VideoEffectsEngine {
           if (normalizedNext.recognizeOtherPeople) {
             this.lastPrimarySubjectStatus = "off";
             this.lastObservedSubjectCount = null;
+            this.lastSignificantObservedSubjectCount = null;
             this.lastRetainedSubjectCount = null;
             this.lastPrimarySubjectMs = null;
             this.lastPrimarySubjectErrorCode = null;
@@ -1854,6 +1857,8 @@ export class VideoEffectsEngine {
         if (!this.disposed && this.runEpoch === activeEpoch) {
           this.lastPrimarySubjectStatus = subjRes.status;
           this.lastObservedSubjectCount = subjRes.observedSubjectCount;
+          this.lastSignificantObservedSubjectCount =
+            subjRes.significantObservedSubjectCount ?? subjRes.observedSubjectCount;
           this.lastRetainedSubjectCount = subjRes.retainedSubjectCount;
           this.lastPrimarySubjectMs = subjRes.processingMs;
           this.lastPrimaryMaskCoverage = subjRes.primaryMaskCoverage;
@@ -1866,6 +1871,7 @@ export class VideoEffectsEngine {
         if (!this.disposed && this.runEpoch === activeEpoch) {
           this.lastPrimarySubjectStatus = "unsupported";
           this.lastObservedSubjectCount = null;
+          this.lastSignificantObservedSubjectCount = null;
           this.lastRetainedSubjectCount = 0;
           this.lastPrimaryMaskCoverage = 0;
           this.lastPrimarySubjectErrorCode = "PRIMARY_SUBJECT_FAILED";
@@ -1890,6 +1896,7 @@ export class VideoEffectsEngine {
       if (!this.disposed && this.runEpoch === activeEpoch) {
         this.lastPrimarySubjectStatus = faceRes.status;
         this.lastObservedSubjectCount = faceRes.observedFaceCount > 0 ? faceRes.observedFaceCount : null;
+        this.lastSignificantObservedSubjectCount = this.lastObservedSubjectCount;
         this.lastRetainedSubjectCount = faceRes.retainedFaceCount;
         this.lastPrimarySubjectMs = faceRes.processingMs;
         this.lastPrimaryMaskCoverage = null;
@@ -1901,6 +1908,7 @@ export class VideoEffectsEngine {
       if (!this.disposed && this.runEpoch === activeEpoch) {
         this.lastPrimarySubjectStatus = "off";
         this.lastObservedSubjectCount = null;
+        this.lastSignificantObservedSubjectCount = null;
         this.lastRetainedSubjectCount = null;
         this.lastPrimarySubjectMs = null;
         this.lastPrimaryMaskCoverage = null;
@@ -2659,6 +2667,7 @@ export class VideoEffectsEngine {
         frameId: this.frameCounter,
         subjectStatus: this.lastPrimarySubjectStatus,
         observedSubjectCount: this.lastObservedSubjectCount,
+        significantObservedSubjectCount: this.lastSignificantObservedSubjectCount,
         renderedAtMs,
       };
       this.notifyFrameCompletedWaiters();
@@ -2940,6 +2949,7 @@ export class VideoEffectsEngine {
     this.lastTargetAcceptedResetGen = null;
     this.lastPrimarySubjectStatus = "off";
     this.lastObservedSubjectCount = null;
+    this.lastSignificantObservedSubjectCount = null;
     this.lastRetainedSubjectCount = null;
     this.lastPrimarySubjectMs = null;
     this.lastPrimarySubjectErrorCode = null;

@@ -82,6 +82,8 @@ export interface PrimarySubjectFrameResult {
   /** Fraction [0..1] of frame pixels kept in primaryMask (safe aggregate metric for diagnostics) */
   primaryMaskCoverage: number;
   observedSubjectCount: number;
+  /** v0.10.10: Count of observed instances meeting auto-subject significance (>=2.5% area or face-backed) */
+  significantObservedSubjectCount?: number;
   retainedSubjectCount: number;
   primaryBbox: SubjectBoxNormalized | null;
   primaryFaceIndices: number[];
@@ -2235,6 +2237,12 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     });
 
     const observedSubjectCount = instances.length;
+    let significantObservedSubjectCount = 0;
+    for (const inst of instances) {
+      if (inst.areaRatio >= MIN_AUTO_ACQUIRE_AREA_RATIO || inst.matchedFaceIndices.length > 0) {
+        significantObservedSubjectCount += 1;
+      }
+    }
 
     const buildAdvancedDeepBystanders = (
       prevList: ReadonlyArray<RecentBystanderMemory>,
@@ -2331,6 +2339,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         primaryMask: emptyMask,
         primaryMaskCoverage: 0,
         observedSubjectCount: 0,
+        significantObservedSubjectCount: 0,
         retainedSubjectCount: 0,
         primaryBbox: null,
         primaryFaceIndices: [],
@@ -2830,6 +2839,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         primaryMask: emptyMask,
         primaryMaskCoverage: 0,
         observedSubjectCount,
+        significantObservedSubjectCount,
         retainedSubjectCount: 0,
         primaryBbox: null,
         primaryFaceIndices: [],
@@ -3090,6 +3100,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       primaryMask: softOut,
       primaryMaskCoverage: totalPx > 0 ? Math.round((nonZeroCount / totalPx) * 1000) / 1000 : 0,
       observedSubjectCount,
+      significantObservedSubjectCount,
       retainedSubjectCount: 1,
       primaryBbox: { ...chosen.bbox },
       primaryFaceIndices: [...chosen.matchedFaceIndices],

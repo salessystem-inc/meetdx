@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.10 (2027-01-01)
+- **モーダル展開直後のクリック競合（`useEffect` 遅延による `draft` 上書き・`modalSessionGenRef` 進行で `onClose()` がスキップされる不具合）および `<2.5%` 顔なしノイズ片での誤拒否を解消 (`VideoEffectsModal.tsx`, `PrimarySubjectTracker.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `e2e/meeting.spec.ts`, `v080MediaQuality.test.ts`)**:
+  - `VideoEffectsModal.tsx` のモーダル開閉初期化フックを `useIsomorphicLayoutEffect`（ブラウザ / jsdom ではペイント前同期 `useLayoutEffect`、SSR では `useEffect`）へ変更し、モーダル表示直後の操作が遅延初期化の `setDraft` / `modalSessionGenRef += 1` と競合して E2E #9 L1454 で閉じなくなる不具合を根絶。あわせて `handleApplyClick` にも `currentPrimarySubjectStatus !== "off"` ガードを追加。
+  - `PrimarySubjectTracker` / `VideoEffectsEngine` に `significantObservedSubjectCount`（`areaRatio >= 2.5%` または顔裏付けあり）を追加し、非明示自動取得由来の無人シーン設定適用が `<2.5%` 顔なしノイズ片で誤拒否されないよう改善（明示選択および M925-04 / M930-02 の他人物拒否は従来通り維持）。
+  - `e2e/meeting.spec.ts` Test #9 にアサーション・タイムアウト非変更の失敗時診断ログを追加し、Vitest 回帰テストを 1 件追加（Vitest 447 件 / 22 ファイル、代表非 Windows 計 599 件 / 代表 Windows 計 600 件 / 3 OS 延べ 708 件）。
+
 ## v0.10.9 (2027-01-01)
 - **M106-04 無配信停止判定を真のフレーム配信間隔（`lastProcessedFrameMs`）へ厳密化し、連続 67 フレーム深い重なり（`M925-02`）での他人物分離維持と 4.5 秒無配信停止後の別人拒否を両立 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
   - `lastSeenAtMs` ではなく直近処理フレーム時刻 `lastProcessedFrameMs`（`processFrame` / `processFaceOnlyFrame` 双方で更新）との差分から真の無配信停止・時刻逆行を判定し、`staleAfterGap` フラグで再検証まで管理。
