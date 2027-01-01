@@ -1132,8 +1132,11 @@ function partitionForegroundInstances(params: {
                 }
               }
               const outerSpanNorm = outerMaxY >= outerMinY ? (outerMaxY - outerMinY + 1) / height : 0;
+              // v0.10.19 (M1016-01): Require an unbacked full-person protrusion to reach within 7%
+              // of primary's bottom edge so a raised/lowered forearm (e.g. y=0.86 vs torso y=0.972)
+              // is NEVER sliced off by `allowUnbackedSideCut`, while touching bystanders at frame bottom still cut!
               const outerBotNearPrimaryBot =
-                outerMaxY >= 0 && workMaxY >= 0 && outerMaxY >= workMaxY - Math.round(height * 0.14);
+                outerMaxY >= 0 && workMaxY >= 0 && outerMaxY >= workMaxY - Math.round(height * 0.07);
               // v0.10.0 (Pillar 1): A raised arm beside the head floats above the bottom of the frame
               // (`!outerBotNearPrimaryBot`) or spans <70% height — NEVER cut it as an unbacked bystander!
               const isFullHeightPersonProtrusion =
@@ -3223,6 +3226,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     const nonPrimary = instances.filter((inst) => inst.labelId !== chosen!.labelId);
     if (nonPrimary.length > 0 || deepOccludedBystanders.length > 0) {
       const prevBystanders = this.recentBystanders;
+      const hasConfirmedBystandersBeforeUpdate = prevBystanders.some((b) => b.evidence !== "tentative");
       const updatedBystanders: RecentBystanderMemory[] = [];
       const usedPrev = new Set<number>();
       const primaryRefCx = this.tracked ? this.tracked.cx : chosen!.cx;
@@ -3326,9 +3330,9 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const chosenMaxY = chosen!.bbox.y + chosen!.bbox.height;
           const refPrimaryMaxY = Math.max(chosenMaxY, prevTrackedBeforeFrame?.maxY ?? chosenMaxY);
           const instMaxY = inst.bbox.y + inst.bbox.height;
-          // M1015-02 (P1): A standing/seated person reaches the lower torso/frame bottom; a raised
-          // arm or hand floats >=14% above primary's bottom edge!
-          const reachesLowerTorso = instMaxY >= refPrimaryMaxY - 0.14;
+          // M1015-02 & v0.10.19 (P1): A standing/seated person reaches within 7% of primary's
+          // bottom edge; a raised arm/forearm stops clearly above primary's bottom!
+          const reachesLowerTorso = instMaxY >= refPrimaryMaxY - 0.07;
           const hasFullPersonHeight = inst.bbox.height >= refPrimaryH * 0.62 && reachesLowerTorso;
 
           // M1016-01 (P1): Never treat a single stale/held face (faces.length === 1 when chosen has
@@ -3373,10 +3377,12 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const isLowerAdjacentLimbFragment = Boolean(
             prevTrackedBeforeFrame &&
               !prev &&
+              !hasConfirmedBystandersBeforeUpdate &&
               !hasDistinctFace &&
               !sameCompAsChosen &&
+              instMaxY <= refPrimaryMaxY - 0.06 &&
               horizGap < 0.05 &&
-              inst.bbox.width <= 0.18 &&
+              inst.bbox.width <= 0.16 &&
               inst.areaRatio <= refPrimaryArea * 0.78 &&
               faces.length <= 1
           );

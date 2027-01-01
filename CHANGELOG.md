@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.19 (2027-01-01)
+- **Vitest 2 件（`M921-01` 3 人交差の他人物誤採用・`M1016-01` 接続後前腕の `allowUnbackedSideCut` 誤切断）の修正 (`PrimarySubjectTracker.ts`)**:
+  - `partitionForegroundInstances` Step 2 の `outerBotNearPrimaryBot` および `reachesLowerTorso` の下端到達閾値を `0.14` から `0.07` へ適正化し、完全マスク復旧後に `y = 0.86` まで伸びた本人前腕が未裏付け側面切断（`allowUnbackedSideCut`）で削られる不具合を解消（フレーム下端 `y = 0.975` へ届く実他人物の接触切断は維持）。
+  - `isLowerAdjacentLimbFragment` に `!hasConfirmedBystandersBeforeUpdate`・`instMaxY <= refPrimaryMaxY - 0.06`・`width <= 0.16` ガードを追加し、`M921-01` の 3 人交差後に下端到達で離脱する実他人物 B が `primaryMask` へ誤採用されないよう厳密保護（Vitest 全 459 件整合）。
+
 ## v0.10.18 (2027-01-01)
 - **TypeScript 厳格型検査（`tsc --noEmit`）エラー 1 件の修正 (`v080MediaQuality.test.ts`)**: `DIAG1016-01` テスト内の `buildEffectsDiagnosticsSnapshot(...)` 呼び出し引数を `EffectsDiagnosticsInput` 定義（`environment`, `appliedMatchesSelection`, `appliedTelemetry`, `renderedFrame` 等）へ完全整合（M1016-01〜03・DIAG1016-01 全修正および Vitest 459 件を維持）。
 
