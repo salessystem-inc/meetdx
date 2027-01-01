@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.14 (2027-01-01)
+- **初回コールドスタート引き継ぎ時の単独人物許容幅の適正化（`handoff_mismatch` スコア `0.423`/`0.455` 解消） (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**:
+  - プレビュー（負荷計測反映後の降格マスク解像度）から初回本番（Tier 0 コールドスタート）への引き継ぎ時に発生する軽微な枠サイズ・位置差（`bestScore = 0.42..0.55`）で同一単独人物が誤拒否される問題を修正。
+  - 単独かつ非曖昧・非部分マスク（`!isPartialMaskObservation`）・移動幅 `<= 0.30`・色一致 `>= 0.52` をすべて満たす場合のみ `bestScore < 0.56` まで受理するよう調整（複数人物・M106-01 部分マスク待機・遠方候補 M092-03・異色他人 M106-01/M106-04 は従来通り厳格拒否）。回帰テストを 1 件追加（Vitest 453 件 / 22 ファイル、代表非 Windows 計 605 件 / 代表 Windows 計 606 件 / 3 OS 延べ 714 件）。
+
 ## v0.10.13 (2027-01-01)
 - **TypeScript 厳格型検査（`tsc --noEmit`）エラー 3 箇所の解消 (`VideoEffectsEngine.ts`, `types.ts`, `v080MediaQuality.test.ts`)**:
   - `VideoEffectsEngine.ts`: CPU 出力用 `new Uint8ClampedArray(composited)` を `const cpuSnapshot` 経由で `new ImageData(...)` へ渡すことで TypeScript 5.7+ の `ArrayBuffer` 型絞り込み（TS2769）を解消し、`onTelemetry` 内の重複 `captureToPublishMs` 指定（TS2783）を除去。

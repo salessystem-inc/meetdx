@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.14 (2027-01-01)
+- **Calibrate solo cold-start handoff tolerance (`handoff_mismatch` at `bestScore` `0.423`/`0.455`) (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**: Accept a non-ambiguous solo, non-partial handoff candidate up to `bestScore < 0.56` ONLY when `instances.length === 1`, `!isPartialMaskObservation`, `bestDist <= 0.30`, and `(!ancColor || bestColorSim >= 0.52)` so mask-tier / cold-start bbox deltas between preview and fresh production never falsely reject the same solo subject, while keeping multi-person scenes, M106-01 partial-mask waiting, distant subjects (M092-03), and differently colored strangers strictly rejected (+1 Vitest test case; 453 Vitest cases across 22 files, 605 rep non-Win / 606 rep Win / 714 all-3-OS total).
+
 ## v0.10.13 (2027-01-01)
 - **Fix strict `tsc --noEmit` typecheck errors (`VideoEffectsEngine.ts`, `types.ts`, `v080MediaQuality.test.ts`)**: Narrowed `new Uint8ClampedArray(composited)` via `const cpuSnapshot` for TypeScript 5.7+ `ImageData` `ArrayBuffer` compatibility (`TS2769`), removed duplicate `captureToPublishMs` property in `VideoEffectsTelemetry` (`TS2300`/`TS2717`) and `onTelemetry` spread (`TS2783`), and removed unused local `buf` in M1011-04 Vitest (`TS6133`) while preserving all M1011-01..05 fixes and 452 Vitest test cases.
 

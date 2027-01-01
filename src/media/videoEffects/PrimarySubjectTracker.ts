@@ -2528,18 +2528,21 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         let bestScore = Number.POSITIVE_INFINITY;
         let secondScore = Number.POSITIVE_INFINITY;
         let bestInst: ObservedSubjectInstance | null = null;
+        let bestDist = Number.POSITIVE_INFINITY;
+        let bestColorSim = 1;
         for (const inst of instances) {
           const dist = Math.hypot(inst.cx - anc.cx, inst.cy - anc.cy);
           const sizeDiff =
             Math.abs(inst.bbox.width - anc.width) + Math.abs(inst.bbox.height - anc.height);
-          const colorPenalty = ancColor
-            ? (1 - computeHistogramSimilarity(ancColor, inst.colorHist)) * 0.9
-            : 0;
+          const colorSim = ancColor ? computeHistogramSimilarity(ancColor, inst.colorHist) : 1;
+          const colorPenalty = ancColor ? (1 - colorSim) * 0.9 : 0;
           const score = dist * 1.4 + sizeDiff * 0.6 + colorPenalty;
           if (score < bestScore) {
             secondScore = bestScore;
             bestScore = score;
             bestInst = inst;
+            bestDist = dist;
+            bestColorSim = colorSim;
           } else if (score < secondScore) {
             secondScore = score;
           }
@@ -2548,7 +2551,36 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           bestInst !== null &&
           secondScore < Number.POSITIVE_INFINITY &&
           secondScore - bestScore < 0.05;
-        if (bestInst && bestScore < 0.42 && !isAmbiguous) {
+
+        const ancMinX = anc.cx - anc.width * 0.5;
+        const ancMaxX = anc.cx + anc.width * 0.5;
+        const ancMinY = anc.cy - anc.height * 0.5;
+        const ancMaxY = anc.cy + anc.height * 0.5;
+        const overlapsAnchorBox =
+          bestInst !== null &&
+          bestInst.bbox.x <= ancMaxX + 0.04 &&
+          bestInst.bbox.x + bestInst.bbox.width >= ancMinX - 0.04 &&
+          bestInst.bbox.y <= ancMaxY + 0.04 &&
+          bestInst.bbox.y + bestInst.bbox.height >= ancMinY - 0.04;
+        const isPartialMaskObservation =
+          bestInst !== null &&
+          overlapsAnchorBox &&
+          (bestInst.bbox.height < anc.height * 0.85 || bestInst.bbox.width < anc.width * 0.85);
+
+        // v0.10.14: On cold-start preview -> production handoff (where different mask tiers or ~0.5s
+        // initialization introduce slight bbox/shift variance like score 0.42..0.55), accept a solo
+        // non-partial subject ONLY when spatial shift is bounded (`bestDist <= 0.30`) and appearance
+        // color matches (`!ancColor || bestColorSim >= 0.52`). Multi-person scenes, partial first
+        // masks (M106-01), distant subjects (M092-03), and differently colored strangers remain rejected.
+        const soloHandoffWithinColdStartTolerance =
+          instances.length === 1 &&
+          bestInst !== null &&
+          !isPartialMaskObservation &&
+          bestDist <= 0.30 &&
+          (!ancColor || bestColorSim >= 0.52) &&
+          bestScore < 0.56;
+
+        if (bestInst && !isAmbiguous && (bestScore < 0.42 || soloHandoffWithinColdStartTolerance)) {
           this.pendingAnchorGeometry = null;
           this.pendingAnchorColorHist = null;
           this.pendingAnchorGraceDeadlineMs = null;
@@ -2575,20 +2607,6 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           // M106-01 (P1): Do NOT prematurely discard a fresh handoff anchor when a single partial
           // mask (e.g. head-only or upper-half inside the anchor envelope) arrives during the grace window!
           // Keep output hidden (`acquiring` -> empty mask) and wait to re-match the next full mask.
-          const ancMinX = anc.cx - anc.width * 0.5;
-          const ancMaxX = anc.cx + anc.width * 0.5;
-          const ancMinY = anc.cy - anc.height * 0.5;
-          const ancMaxY = anc.cy + anc.height * 0.5;
-          const overlapsAnchorBox =
-            bestInst !== null &&
-            bestInst.bbox.x <= ancMaxX + 0.04 &&
-            bestInst.bbox.x + bestInst.bbox.width >= ancMinX - 0.04 &&
-            bestInst.bbox.y <= ancMaxY + 0.04 &&
-            bestInst.bbox.y + bestInst.bbox.height >= ancMinY - 0.04;
-          const isPartialMaskObservation =
-            bestInst !== null &&
-            overlapsAnchorBox &&
-            (bestInst.bbox.height < anc.height * 0.85 || bestInst.bbox.width < anc.width * 0.85);
 
           if (graceActive && !isAmbiguous && isPartialMaskObservation) {
             this.status = "acquiring";

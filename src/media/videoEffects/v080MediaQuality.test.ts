@@ -7684,4 +7684,93 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
     }
   });
+  it("v0.10.14 [Solo Cold-Start Handoff Tolerance]: same-color solo subject with slight shift/resize during cold-start Apply (score ~0.45) is accepted cleanly, while differently colored stranger (colorSim ~0.10) and distant subject (>0.30) remain strictly rejected", () => {
+    const w = 112;
+    const h = 63;
+    const renderBox = (x0: number, x1: number, y0: number, y1: number, rgb: [number, number, number]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      for (let y = 0; y < h; y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = 0; x < w; x += 1) {
+          const nx = (x + 0.5) / w;
+          if (nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1) {
+            const i = y * w + x;
+            mask[i] = 255;
+            rgba[i * 4] = rgb[0]; rgba[i * 4 + 1] = rgb[1]; rgba[i * 4 + 2] = rgb[2]; rgba[i * 4 + 3] = 255;
+          }
+        }
+      }
+      return { mask, rgba };
+    };
+
+    const previewA = renderBox(0.30, 0.55, 0.20, 0.90, [30, 70, 210]);
+    const prevTr = new PrimarySubjectTracker();
+    prevTr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    const prevRes = prevTr.processFrame({
+      semanticMask: previewA.mask, maskWidth: w, maskHeight: h,
+      rgba: previewA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000,
+    });
+    expect(prevRes.status).toBe("tracking");
+
+    // 1. Same solo user leaned slightly closer & shifted ~0.19 during cold-start Apply (score ~0.45) -> accepted!
+    const shiftedSameA = renderBox(0.42, 0.81, 0.14, 0.96, [30, 70, 210]);
+    const prodOk = new PrimarySubjectTracker();
+    prodOk.applySelectionIntent({
+      mode: "handoff_target",
+      cameraSourceEpoch: 1,
+      selectionRevision: 1,
+      handoffNonce: 2,
+      rawPoint: null,
+      anchorGeometry: { ...prevRes.anchorGeometry!, observedAtMs: 1_000, expiresAtMs: 26_000 },
+      colorHist: prevRes.colorHist,
+      issuedAtMs: 1_500,
+    });
+    const rOk = prodOk.processFrame({
+      semanticMask: shiftedSameA.mask, maskWidth: w, maskHeight: h,
+      rgba: shiftedSameA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_600,
+    });
+    expect(rOk.status).toBe("tracking");
+    expect(rOk.transitionReason).toBe("handoff_accepted");
+
+    // 2. Differently colored stranger at same seat -> strictly rejected!
+    const strangerRed = renderBox(0.30, 0.55, 0.20, 0.90, [215, 40, 40]);
+    const prodRejectColor = new PrimarySubjectTracker();
+    prodRejectColor.applySelectionIntent({
+      mode: "handoff_target",
+      cameraSourceEpoch: 1,
+      selectionRevision: 1,
+      handoffNonce: 3,
+      rawPoint: null,
+      anchorGeometry: { ...prevRes.anchorGeometry!, observedAtMs: 1_000, expiresAtMs: 26_000 },
+      colorHist: prevRes.colorHist,
+      issuedAtMs: 1_500,
+    });
+    const rRejColor = prodRejectColor.processFrame({
+      semanticMask: strangerRed.mask, maskWidth: w, maskHeight: h,
+      rgba: strangerRed.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_600,
+    });
+    expect(rRejColor.status).toBe("lost");
+    expect(rRejColor.reselectionRequired).toBe(true);
+
+    // 3. Same-color subject way across the frame (dist > 0.35) -> strictly rejected!
+    const farSameColor = renderBox(0.70, 0.95, 0.20, 0.90, [30, 70, 210]);
+    const prodRejectFar = new PrimarySubjectTracker();
+    prodRejectFar.applySelectionIntent({
+      mode: "handoff_target",
+      cameraSourceEpoch: 1,
+      selectionRevision: 1,
+      handoffNonce: 4,
+      rawPoint: null,
+      anchorGeometry: { ...prevRes.anchorGeometry!, observedAtMs: 1_000, expiresAtMs: 26_000 },
+      colorHist: prevRes.colorHist,
+      issuedAtMs: 1_500,
+    });
+    const rRejFar = prodRejectFar.processFrame({
+      semanticMask: farSameColor.mask, maskWidth: w, maskHeight: h,
+      rgba: farSameColor.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_600,
+    });
+    expect(rRejFar.status).toBe("lost");
+    expect(rRejFar.reselectionRequired).toBe(true);
+  });
 });
