@@ -156,6 +156,8 @@ interface TrackedSubjectState {
   lastPrimaryMask?: Uint8ClampedArray | null;
   lastPrimaryMaskW?: number;
   lastPrimaryMaskH?: number;
+  /** M106-04 (v0.10.9): Set after a silent frame-delivery pause (>1.5s) or clock reversal until re-verified */
+  staleAfterGap?: boolean;
 }
 
 interface TrackedFaceOnlyState {
@@ -1793,6 +1795,8 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
   private lastTransitionReason: string | null = null;
   private firstLostLockEvent: SubjectTransitionEvent | null = null;
   private transitionHistory: SubjectTransitionEvent[] = [];
+  /** M106-04 (v0.10.9): Wall-clock timestamp of last delivered frame (body or face-only) to detect silent delivery pauses */
+  private lastProcessedFrameMs: number | null = null;
 
   public get currentStatus(): SubjectTrackingStatus {
     return this.status;
@@ -1975,6 +1979,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     this.reselectionRequired = false;
     this.lastAppliedSelectionRevision = -1;
     this.lastAppliedHandoffNonce = -1;
+    this.lastProcessedFrameMs = null;
     if (cameraSourceEpoch !== undefined) {
       this.lastCameraSourceEpoch = cameraSourceEpoch;
     }
@@ -2185,19 +2190,24 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             lastPrimaryFaceCenter: { x: this.trackedFaceOnly.cx, y: this.trackedFaceOnly.cy },
           }
         : null;
-    // M106-04 (v0.10.8): After a long silent frame-delivery gap (>1.5s) or timestamp reversal,
-    // do NOT pass stale `this.tracked` into `partitionForegroundInstances` Step 1/2 — otherwise a
-    // brand-new stranger wearing a different shirt at A's position gets its shirt split off as a
-    // "foreign bystander" while its matching skin head slips through `occludedPrimaryLabels`!
-    const lastActiveObsMs =
-      this.lastActiveTrackingMode === "face_only" && this.trackedFaceOnly
-        ? this.trackedFaceOnly.lastSeenAtMs
-        : this.tracked
-          ? this.tracked.lastSeenAtMs
-          : null;
+    // M106-04 (v0.10.9): Measure TRUE silent frame-delivery gap (`nowMs - lastProcessedFrameMs`),
+    // distinct from continuous frames where primary is temporarily occluded/lost (e.g. M925-02 67-frame
+    // overlap at 45ms cadence). After a genuine >1.5s delivery pause or clock reversal, mark tracked
+    // state `staleAfterGap` and omit it from Step 1/2 splitting until re-verified!
+    const deliveryDeltaMs =
+      this.lastProcessedFrameMs !== null ? nowMs - this.lastProcessedFrameMs : 0;
+    const isSilentDeliveryGap =
+      this.lastProcessedFrameMs !== null &&
+      (deliveryDeltaMs > MAX_CONTINUOUS_MEMORY_GAP_MS || deliveryDeltaMs < -250);
+    this.lastProcessedFrameMs = nowMs;
+    if (isSilentDeliveryGap && this.tracked) {
+      this.tracked.staleAfterGap = true;
+      this.tracked.lastPrimaryMask = null;
+      this.tracked.vx = 0;
+      this.tracked.vy = 0;
+    }
     const staleDeliveryGapBeforePartition =
-      lastActiveObsMs !== null &&
-      (nowMs - lastActiveObsMs > MAX_CONTINUOUS_MEMORY_GAP_MS || nowMs - lastActiveObsMs < -250);
+      isSilentDeliveryGap || Boolean(this.tracked?.staleAfterGap);
     const partitionTrackedPrimary = staleDeliveryGapBeforePartition
       ? null
       : this.lastActiveTrackingMode === "face_only"
@@ -2577,13 +2587,15 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     } else if (this.tracked) {
       const tr = this.tracked;
       const absenceMs = tr.lostSinceMs !== null ? nowMs - tr.lostSinceMs : 0;
-      // M106-04 (v0.10.7): Measure true elapsed wall time since last valid observation, catching
-      // silent frame-delivery pauses (where `lostSinceMs` stayed null!) AND timestamp reversals.
+      // M106-04 (v0.10.9): Gate video-memory & face-continuity bonuses on true delivery continuity
+      // (`!isSilentDeliveryGap && !tr.staleAfterGap`) AND bounded time since last observation.
+      const timestampReversed = deliveryDeltaMs < -250;
+      const hasStaleDeliveryGap = isSilentDeliveryGap || Boolean(tr.staleAfterGap);
       const sinceLastSeenMs = nowMs - tr.lastSeenAtMs;
-      const timestampReversed = sinceLastSeenMs < -250;
       const isRecentContinuousFrame =
-        !timestampReversed && sinceLastSeenMs >= 0 && sinceLastSeenMs <= MAX_CONTINUOUS_MEMORY_GAP_MS;
-      const hasStaleDeliveryGap = timestampReversed || sinceLastSeenMs > MAX_CONTINUOUS_MEMORY_GAP_MS;
+        !hasStaleDeliveryGap &&
+        sinceLastSeenMs >= 0 &&
+        sinceLastSeenMs <= MAX_CONTINUOUS_MEMORY_GAP_MS;
       if (hasStaleDeliveryGap) {
         tr.lastPrimaryMask = null;
         tr.vx = 0;
@@ -3105,6 +3117,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
   }): PrimaryFaceOnlyResult {
     const t0 = performance.now();
     const { faces, nowMs } = params;
+    this.lastProcessedFrameMs = nowMs;
 
     if (faces.length === 0) {
       if (this.pendingAnchorGeometry && !this.pendingExplicitPoint) {
@@ -3448,6 +3461,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       return;
     }
     const tr = this.tracked;
+    tr.staleAfterGap = false;
     if (!isOccluded) {
       const rawVx = inst.cx - tr.cx;
       const rawVy = inst.cy - tr.cy;

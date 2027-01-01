@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.9 (2027-01-01)
+- **Scope M106-04 silent-gap detection to true frame-delivery interval (`lastProcessedFrameMs`) (`src/media/videoEffects/PrimarySubjectTracker.ts`)**: Track `lastProcessedFrameMs` across both `processFrame` and `processFaceOnlyFrame` and latch `tracked.staleAfterGap` only on genuine >1.5s frame-delivery pauses or clock reversals, restoring continuous 67-frame deep-overlap bystander separation (`v080MediaQuality.test.ts:5814` & `6508`) while preserving M106-04 stranger rejection after a 4.5s silent pause (446 Vitest test cases).
+
 ## v0.10.8 (2027-01-01)
 - **Close M106-04 stale-gap `occludedPrimaryLabels` bypass & fix M106-02 test `backgroundId` (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**: Skip passing stale `this.tracked` into `partitionForegroundInstances` and guard the `occludedPrimaryLabels` shortcut whenever `nowMs - lastActiveObsMs > 1_500ms` or clock reverses so a stranger's skin head after a 4.5s delivery pause can never slip past color re-verification; supplied builtin `backgroundId` in the M106-02 Vitest harness (446 Vitest test cases).
 

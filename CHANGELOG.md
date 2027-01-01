@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.9 (2027-01-01)
+- **M106-04 無配信停止判定を真のフレーム配信間隔（`lastProcessedFrameMs`）へ厳密化し、連続 67 フレーム深い重なり（`M925-02`）での他人物分離維持と 4.5 秒無配信停止後の別人拒否を両立 (`src/media/videoEffects/PrimarySubjectTracker.ts`)**:
+  - `lastSeenAtMs` ではなく直近処理フレーム時刻 `lastProcessedFrameMs`（`processFrame` / `processFaceOnlyFrame` 双方で更新）との差分から真の無配信停止・時刻逆行を判定し、`staleAfterGap` フラグで再検証まで管理。
+  - これにより 45ms 間隔の連続フレーム上で一時 `lost` が 1.5 秒を超えた際（`v080MediaQuality.test.ts:5814`・`6508`）に `partitionTrackedPrimary` が誤って `null` 化される回帰を解消しつつ、4.5 秒無配信停止後の異色別人 B 拒否（`M106-04`）を維持（Vitest 全 446 件整合）。
+
 ## v0.10.8 (2027-01-01)
 - **M106-04 長時間フレーム停止後の `partitionForegroundInstances` 異色分離バイパスを遮断＆`M106-02` テストの `backgroundId` 補完 (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**:
   - 前回観測から `> 1,500ms` の無配信停止または時刻逆行時は `partitionForegroundInstances` へ古い `this.tracked` を渡さないよう修正し、4.5 秒停止後に同位置へ現れた異色他人物 B の服が Step 1 で分離され肌色頭部だけ `occludedPrimaryLabels` 経由で誤一致する抜け道を完全閉鎖（同一人物 A の復帰は維持）。
