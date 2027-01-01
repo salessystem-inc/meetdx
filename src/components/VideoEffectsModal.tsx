@@ -174,7 +174,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.10.10",
+  appVersion = "0.10.11",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -608,12 +608,16 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
               return;
             }
             setRenderedFrame(info);
-            // M106-03 (v0.10.7): While `recognizeOtherPeople` is ON (`primarySubjectStatus === "off"`),
-            // do NOT overwrite the draft's last tracked anchor with `null` (which would falsely engage lost-lock!).
-            if (subjectCoordinator && info.primarySubjectStatus !== "off") {
+            // M106-03 & v0.10.11: Sync draft observation ONLY for definitive `"tracking"` or `"lost"` states!
+            // NEVER overwrite a healthy handoff anchor with `null` during `"acquiring"` (grace/partial-mask wait),
+            // `"off"` (`recognizeOtherPeople` ON), or `"unsupported"`, which would falsely latch `preserveLostLock: true`.
+            if (
+              subjectCoordinator &&
+              (info.primarySubjectStatus === "tracking" || info.primarySubjectStatus === "lost")
+            ) {
               subjectCoordinator.updateDraftObservedAnchor(
-                created.currentPrimarySubjectAnchor,
-                created.currentPrimarySubjectColorHist
+                info.primarySubjectStatus === "tracking" ? created.currentPrimarySubjectAnchor : null,
+                info.primarySubjectStatus === "tracking" ? created.currentPrimarySubjectColorHist : null
               );
             }
             // M826-03 (v0.8.27): Evaluate compare canvas draw status (initial & post-success)!
@@ -1394,16 +1398,17 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
     setApplying(true);
     try {
       if (hasUnsavedVideo) {
+        const previewSubjStatus = previewEngineRef.current?.currentPrimarySubjectStatus;
         if (
           subjectCoordinator &&
           previewEngineRef.current &&
           previewEngineRef.current.currentPhase === "active" &&
           previewEngineRef.current.currentFrameCounter > 0 &&
-          previewEngineRef.current.currentPrimarySubjectStatus !== "off"
+          (previewSubjStatus === "tracking" || previewSubjStatus === "lost")
         ) {
           subjectCoordinator.updateDraftObservedAnchor(
-            previewEngineRef.current.currentPrimarySubjectAnchor,
-            previewEngineRef.current.currentPrimarySubjectColorHist
+            previewSubjStatus === "tracking" ? previewEngineRef.current.currentPrimarySubjectAnchor : null,
+            previewSubjStatus === "tracking" ? previewEngineRef.current.currentPrimarySubjectColorHist : null
           );
         }
         const applySnapshot = subjectCoordinator ? subjectCoordinator.createApplySnapshot() : null;

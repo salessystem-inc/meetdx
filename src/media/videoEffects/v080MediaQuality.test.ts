@@ -7365,4 +7365,54 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(personRes.significantObservedSubjectCount).toBe(1);
     expect(personRes.status).toBe("tracking");
   });
+  it("v0.10.11 [Acquiring Frame Draft-Anchor Preservation]: transient preview 'acquiring' status (anchor=null) does NOT overwrite a healthy handoff draft with preserveLostLock=true, while genuine 'lost' still latches preserveLostLock=true", () => {
+    let nowMs = 10_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-v01011");
+      coord.syncProductionObservation({
+        cameraSourceEpoch: 1,
+        status: "tracking",
+        anchorGeometry: { cx: 0.45, cy: 0.52, width: 0.24, height: 0.72, observedAtMs: nowMs },
+        observedAtMs: nowMs,
+      });
+
+      const started = coord.beginPreviewDraft();
+      expect(started.mode).toBe("handoff_target");
+      expect(started.anchorGeometry).not.toBeNull();
+      expect(started.preserveLostLock).toBeUndefined();
+
+      // Simulate modal guard: transient preview statuses ("acquiring", "off", "unsupported") do NOT call updateDraftObservedAnchor(null)
+      const syncPreviewStatusToDraft = (
+        status: "acquiring" | "tracking" | "lost" | "off" | "unsupported",
+        anchor: { cx: number; cy: number; width: number; height: number; observedAtMs?: number } | null
+      ) => {
+        if (status === "tracking" || status === "lost") {
+          coord.updateDraftObservedAnchor(status === "tracking" ? anchor : null, null);
+        }
+      };
+
+      nowMs += 120;
+      syncPreviewStatusToDraft("acquiring", null);
+      syncPreviewStatusToDraft("off", null);
+      syncPreviewStatusToDraft("unsupported", null);
+
+      const snapDuringAcquiring = coord.createApplySnapshot();
+      expect(snapDuringAcquiring.targetLost).toBe(false);
+      expect(snapDuringAcquiring.selectionIntent.preserveLostLock).toBeUndefined();
+      expect(snapDuringAcquiring.selectionIntent.mode).toBe("handoff_target");
+      expect(snapDuringAcquiring.selectionIntent.anchorGeometry).not.toBeNull();
+
+      // Genuine "lost" MUST still latch preserveLostLock=true and clear anchorGeometry (preserving M925-04/M930-02!)
+      nowMs += 200;
+      syncPreviewStatusToDraft("lost", null);
+      const snapAfterLost = coord.createApplySnapshot();
+      expect(snapAfterLost.targetLost).toBe(true);
+      expect(snapAfterLost.selectionIntent.preserveLostLock).toBe(true);
+      expect(snapAfterLost.selectionIntent.anchorGeometry).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });

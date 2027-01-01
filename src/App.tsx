@@ -2519,7 +2519,7 @@ export const App: React.FC = () => {
           !allowEmptySceneLostLockSettingsApply &&
           (!hasMatchedRenderedFrame || prodSubjectStatus !== "tracking");
         const autoTargetFailedWithPersonPresent =
-          !hasResolvedTarget && prodObservedSubjects > 0 && prodSubjectStatus === "lost";
+          !hasResolvedTarget && prodSignificantObservedSubjects > 0 && prodSubjectStatus === "lost";
         if (resolvedTargetUnconfirmed || autoTargetFailedWithPersonPresent) {
           await restoreProductionOnFailure(engine);
           const rejectReason = !hasMatchedRenderedFrame
@@ -5078,7 +5078,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.10.10"}
+          appVersion={runtime?.version ?? "0.10.11"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6373,7 +6373,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.10.10"}
+        appVersion={runtime?.version ?? "0.10.11"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

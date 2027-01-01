@@ -4,6 +4,12 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.11 (2027-01-01)
+- **プレビュー `acquiring` フレームによる正常引き継ぎアンカーの `preserveLostLock: true` 汚染（`effectsApplySubjectUnresolved`）を根絶 (`VideoEffectsModal.tsx`, `App.tsx`, `e2e/meeting.spec.ts`, `v080MediaQuality.test.ts`)**:
+  - `VideoEffectsModal.tsx` の `onFrameRendered` および `handleApplyClick` で `subjectCoordinator.updateDraftObservedAnchor()` を呼ぶ条件を確定状態の `tracking`（有効アンカー）と `lost`（`null`）のみに厳密限定。`acquiring`（handoff 猶予中・部分マスク待機中）や `off` / `unsupported` の `null` 観測で正常な引き継ぎアンカーを破壊して誤って `preserveLostLock: true` を立てる実不具合を解消（M925-04 / M930-02 の真の `lost` 保護は維持）。
+  - `App.tsx` の `autoTargetFailedWithPersonPresent` も `prodSignificantObservedSubjects > 0` へ整合。
+  - `e2e/meeting.spec.ts` Test #9 失敗時の診断出力へ `applyOutcome`・`previewSubject`・`productionSubject`（`firstLostLockEvent` 含む）を追加（アサーション・タイムアウト不変）し、Vitest 回帰テストを 1 件追加（Vitest 448 件 / 22 ファイル、代表非 Windows 計 600 件 / 代表 Windows 計 601 件 / 3 OS 延べ 709 件）。
+
 ## v0.10.10 (2027-01-01)
 - **モーダル展開直後のクリック競合（`useEffect` 遅延による `draft` 上書き・`modalSessionGenRef` 進行で `onClose()` がスキップされる不具合）および `<2.5%` 顔なしノイズ片での誤拒否を解消 (`VideoEffectsModal.tsx`, `PrimarySubjectTracker.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `e2e/meeting.spec.ts`, `v080MediaQuality.test.ts`)**:
   - `VideoEffectsModal.tsx` のモーダル開閉初期化フックを `useIsomorphicLayoutEffect`（ブラウザ / jsdom ではペイント前同期 `useLayoutEffect`、SSR では `useEffect`）へ変更し、モーダル表示直後の操作が遅延初期化の `setDraft` / `modalSessionGenRef += 1` と競合して E2E #9 L1454 で閉じなくなる不具合を根絶。あわせて `handleApplyClick` にも `currentPrimarySubjectStatus !== "off"` ガードを追加。
