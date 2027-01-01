@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.8 (2027-01-01)
+- **Close M106-04 stale-gap `occludedPrimaryLabels` bypass & fix M106-02 test `backgroundId` (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**: Skip passing stale `this.tracked` into `partitionForegroundInstances` and guard the `occludedPrimaryLabels` shortcut whenever `nowMs - lastActiveObsMs > 1_500ms` or clock reverses so a stranger's skin head after a 4.5s delivery pause can never slip past color re-verification; supplied builtin `backgroundId` in the M106-02 Vitest harness (446 Vitest test cases).
+
 ## v0.10.7 (2027-01-01)
 **Resolve all v0.10.6 review findings (`M106-01`..`M106-06` + `DIAG-01`)** — Kept fresh handoff anchors across partial first masks (`head-only` / `upper-half`) within grace window (`M106-01`); preserved full 1.0x foreground camera RGB (1280×720 prod / 640×360 preview) across all `auto` tiers, enabled WebGL2 GPU compositing with Appearance & LowLight active, decoupled `blurScale`, and fixed `EffectsPerformanceManager` upgrade cooldown (`M106-02`); guarded `updateDraftObservedAnchor` while `primarySubjectStatus === "off"` and added `refreshDraftHandoffIntent()` for long-open ON→OFF toggles (`M106-03`); time-gated video-memory/face continuity bonuses to `<=1_500ms` with strict color re-verification after long pauses or clock reversal (`M106-04`); enforced full-buffer `Uint32Array` RGBA byte equality (`areRgbaBuffersEqual`) / `sourceFrameId` identity in `SharedSegmentationCache` (`M106-05`); fixed GPU blur `u_cropRect` alignment, premultiplied H→V mask-weight normalization (zero foreground halo bleed), and crisp 0% passthrough (`M106-06`); and exposed `firstLostLockEvent`, transition history, reset generation, pending anchor metadata, `gpuSkipReason`, and `sharedCacheLastReason` in diagnostics (`DIAG-01`) (446 Vitest test cases across 22 files, +5 cases; 598 rep non-Win / 599 rep Win / 707 all-3-OS total).
 

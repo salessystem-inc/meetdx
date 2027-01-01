@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.8 (2027-01-01)
+- **M106-04 長時間フレーム停止後の `partitionForegroundInstances` 異色分離バイパスを遮断＆`M106-02` テストの `backgroundId` 補完 (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**:
+  - 前回観測から `> 1,500ms` の無配信停止または時刻逆行時は `partitionForegroundInstances` へ古い `this.tracked` を渡さないよう修正し、4.5 秒停止後に同位置へ現れた異色他人物 B の服が Step 1 で分離され肌色頭部だけ `occludedPrimaryLabels` 経由で誤一致する抜け道を完全閉鎖（同一人物 A の復帰は維持）。
+  - `v080MediaQuality.test.ts` の新規 `M106-02` テストへ `backgroundId` を明示指定（Vitest 全 446 件整合）。
+
 ## v0.10.7 (2027-01-01)
 **v0.10.6 レビュー全指摘（P1×2・P2×4・DIAG-01）一括修正：720p 本人画質維持＋美肌 ON での WebGL2 GPU 合成／初回部分マスク handoff 復帰／26 秒後モード切替リフレッシュ／長時間停止後の別人再検証／完全一致共有キャッシュ／GPU ぼかし crop・重み修正**
 - **M106-01（P1・初回部分マスクでの永続 `lost-lock` 解消） (`PrimarySubjectTracker.ts`)**: fresh な handoff 猶予期間内にアンカー枠と重なる部分マスク（頭のみ・上半身のみ等）が 1 枚来た際、照合失敗前にアンカーを破棄せず `acquiring`（背景表示）で待機して次フレームの正常マスクで確実にロックオン・消費するよう修正（期限切れ・曖昧候補・全身別人は即時拒否を維持）。

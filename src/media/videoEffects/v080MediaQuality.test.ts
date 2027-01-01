@@ -7174,7 +7174,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         bgCache: { async loadRgba(_u: string, w: number, h: number) { return { rgba: new Uint8ClampedArray(w * h * 4).fill(20), width: w, height: h }; }, clear() {} } as any,
         callbacks: { onFrameRendered: (info) => renderedEvents.push(info) },
       });
-      await eng.configure(rawStream, { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", quality: "auto", recognizeOtherPeople: true }, [], { requestId: 1, awaitRenderedFrame: true });
+      await eng.configure(rawStream, { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office", quality: "auto", recognizeOtherPeople: true }, [], { requestId: 1, awaitRenderedFrame: true });
       for (let i = 0; i < 16; i += 1) (eng as any).perf.recordFrameTiming(20, 80, Date.now() + i * 100, 10);
       expect((eng as any).perf.currentTierIndex).toBe(3);
       await (eng as any).tickFrame((eng as any).runEpoch);

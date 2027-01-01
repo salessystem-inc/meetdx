@@ -2185,8 +2185,24 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             lastPrimaryFaceCenter: { x: this.trackedFaceOnly.cx, y: this.trackedFaceOnly.cy },
           }
         : null;
-    const partitionTrackedPrimary =
-      this.lastActiveTrackingMode === "face_only" ? recenteredFaceReturnPrimary : this.tracked;
+    // M106-04 (v0.10.8): After a long silent frame-delivery gap (>1.5s) or timestamp reversal,
+    // do NOT pass stale `this.tracked` into `partitionForegroundInstances` Step 1/2 — otherwise a
+    // brand-new stranger wearing a different shirt at A's position gets its shirt split off as a
+    // "foreign bystander" while its matching skin head slips through `occludedPrimaryLabels`!
+    const lastActiveObsMs =
+      this.lastActiveTrackingMode === "face_only" && this.trackedFaceOnly
+        ? this.trackedFaceOnly.lastSeenAtMs
+        : this.tracked
+          ? this.tracked.lastSeenAtMs
+          : null;
+    const staleDeliveryGapBeforePartition =
+      lastActiveObsMs !== null &&
+      (nowMs - lastActiveObsMs > MAX_CONTINUOUS_MEMORY_GAP_MS || nowMs - lastActiveObsMs < -250);
+    const partitionTrackedPrimary = staleDeliveryGapBeforePartition
+      ? null
+      : this.lastActiveTrackingMode === "face_only"
+        ? recenteredFaceReturnPrimary
+        : this.tracked;
 
     const {
       labelMap,
@@ -2628,7 +2644,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         let bestInst: ObservedSubjectInstance | null = null;
         let bestOverlapScore = 0;
         for (const inst of instances) {
-          if (occludedPrimaryLabels.has(inst.labelId)) {
+          if (!hasStaleDeliveryGap && occludedPrimaryLabels.has(inst.labelId)) {
             const dx = Math.abs(inst.cx - predX);
             if (dx <= 0.20) {
               const cost = dx * 1.5;
