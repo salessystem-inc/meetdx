@@ -8282,7 +8282,7 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
 
     const formatted = buildEffectsDiagnosticsSnapshot({
       environment: {
-        appVersion: "0.10.19",
+        appVersion: "0.10.20",
         runtime: "desktop",
         os: "windows",
       },

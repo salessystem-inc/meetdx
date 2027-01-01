@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.20 (2027-01-01)
+- **腕展開時の速度予測オーバーシュートによる偽第 2 Voronoi シード注入（頭部切断）の解消 (`PrimarySubjectTracker.ts`)**: `partitionForegroundInstances` の `hasCloseSeed` 判定を予測位置 `px` のみから、実中心 `curCxPx` および直前本人顔位置（`lastPrimaryFaceCenter <= 0.14`）との照合へ拡張。移動直後に腕が体へ接続して `tr.cx + tr.vx` が腕側へ張り出した際にも、本人の顔シードに対して腕側へ偽の第 2 シードを注入せず頭部を保持（Vitest 459 件全整合）。
+
 ## v0.10.19 (2027-01-01)
 - **Vitest 2 件（`M921-01` 3 人交差の他人物誤採用・`M1016-01` 接続後前腕の `allowUnbackedSideCut` 誤切断）の修正 (`PrimarySubjectTracker.ts`)**:
   - `partitionForegroundInstances` Step 2 の `outerBotNearPrimaryBot` および `reachesLowerTorso` の下端到達閾値を `0.14` から `0.07` へ適正化し、完全マスク復旧後に `y = 0.86` まで伸びた本人前腕が未裏付け側面切断（`allowUnbackedSideCut`）で削られる不具合を解消（フレーム下端 `y = 0.975` へ届く実他人物の接触切断は維持）。

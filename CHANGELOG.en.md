@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.20 (2027-01-01)
+- **Prevent phantom 2nd Voronoi seed injection on extended arms when velocity extrapolation overshoots primary face (`PrimarySubjectTracker.ts`)**: Extended `hasCloseSeed` in `partitionForegroundInstances` to also check proximity to un-extrapolated `trackedPrimary.cx` (`curCxPx`) and `trackedPrimary.lastPrimaryFaceCenter` (`<= 0.14`), stopping `tr.cx + tr.vx` overshoot after arm reconnection from splitting the user's head off their extended arm (aligning all 459 Vitest cases).
+
 ## v0.10.19 (2027-01-01)
 - **Fix 2 Vitest regressions (`M921-01` 3-person crossing bystander adoption & `M1016-01` post-reconnection forearm unbacked cut) (`PrimarySubjectTracker.ts`)**: Tightened `outerBotNearPrimaryBot` and `reachesLowerTorso` bottom-reach margin from `0.14` to `0.07` so an extended forearm (`y = 0.86` vs torso `0.972`) is not sliced by `allowUnbackedSideCut` once reconnected while preserving touching full-height bystander cuts (`y = 0.975`); guarded `isLowerAdjacentLimbFragment` with `!hasConfirmedBystandersBeforeUpdate`, `instMaxY <= refPrimaryMaxY - 0.06`, and `width <= 0.16` so a full-height crossing bystander B in `M921-01` is never adopted into `primaryMask`.
 

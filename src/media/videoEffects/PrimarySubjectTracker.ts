@@ -636,9 +636,27 @@ function partitionForegroundInstances(params: {
         (px >= comp.minX - 2 && px <= comp.maxX + 2 && py >= comp.minY - 2 && py <= comp.maxY + 2);
 
       if (trackedOverlapsComp) {
-        const hasCloseSeed = seeds.some(
-          (s) => Math.abs(s.x - px) < Math.max(8, trackedPrimary.width * width * 0.45)
+        const curCxPx = Math.min(width - 1, Math.max(0, Math.round(trackedPrimary.cx * width)));
+        const closeSeedRadius = Math.max(8, trackedPrimary.width * width * 0.45);
+        // v0.10.20 (M1016-01): Never inject a phantom 2nd `fromTrackedPrimary` seed onto the user's
+        // own extended arm when velocity extrapolation `tr.cx + tr.vx` overshoots their own face!
+        const seedMatchesPriorPrimaryFace = Boolean(
+          trackedPrimary.lastPrimaryFaceCenter &&
+            seeds.some(
+              (s) =>
+                s.faceIdx !== null &&
+                faces[s.faceIdx] &&
+                Math.hypot(
+                  faces[s.faceIdx].center.x - trackedPrimary.lastPrimaryFaceCenter!.x,
+                  faces[s.faceIdx].center.y - trackedPrimary.lastPrimaryFaceCenter!.y
+                ) <= 0.14
+            )
         );
+        const hasCloseSeed =
+          seedMatchesPriorPrimaryFace ||
+          seeds.some(
+            (s) => Math.abs(s.x - px) < closeSeedRadius || Math.abs(s.x - curCxPx) < closeSeedRadius
+          );
         const compAreaRatio = comp.pixels.length / totalPx;
         // M932-01 (P1): NEVER inject a phantom second seed onto a single-person-sized component
         // when the user reverses direction at low FPS and `predNormX` overshoots their single face!
