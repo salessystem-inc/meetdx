@@ -1876,6 +1876,7 @@ export const App: React.FC = () => {
               anchorGeometry: eng.currentPrimarySubjectAnchor,
               colorHist: eng.currentPrimarySubjectColorHist,
               observedAtMs: Date.now(),
+              reselectionRequired: eng.isPrimarySubjectReselectionRequired,
             });
           },
           onTelemetry: (tm) => setEffectsTelemetry(tm),
@@ -2098,6 +2099,7 @@ export const App: React.FC = () => {
       anchorGeometry: eng.currentPrimarySubjectAnchor,
       colorHist: eng.currentPrimarySubjectColorHist,
       observedAtMs: Date.now(),
+      reselectionRequired: eng.isPrimarySubjectReselectionRequired,
     };
   }, []);
 
@@ -5078,7 +5080,7 @@ export const App: React.FC = () => {
           subjectCoordinator={subjectCoordinatorRef.current}
           getLiveProductionSubject={getLiveProductionSubjectObservation}
           applyOutcome={lastApplyOutcome}
-          appVersion={runtime?.version ?? "0.10.14"}
+          appVersion={runtime?.version ?? "0.10.15"}
           runtimeOs={runtime?.os ?? "web"}
           t={t}
           onClose={() => setEffectsModalOpen(false)}
@@ -6373,7 +6375,7 @@ export const App: React.FC = () => {
         subjectCoordinator={subjectCoordinatorRef.current}
         getLiveProductionSubject={getLiveProductionSubjectObservation}
         applyOutcome={lastApplyOutcome}
-        appVersion={runtime?.version ?? "0.10.14"}
+        appVersion={runtime?.version ?? "0.10.15"}
         runtimeOs={runtime?.os ?? "web"}
         t={t}
         onClose={() => setEffectsModalOpen(false)}

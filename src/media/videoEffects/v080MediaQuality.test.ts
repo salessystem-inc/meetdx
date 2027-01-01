@@ -7773,4 +7773,80 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(rRejFar.status).toBe("lost");
     expect(rRejFar.reselectionRequired).toBe(true);
   });
+  it("v0.10.15 [Transient Modal-Open Blink & Recovered-Production Sync]: opening modal during a <=1.6s transient production blink (not reselectionRequired) issues a bounded short-lived handoff ticket instead of an already-expired ticket, while >=2.6s absence or reselectionRequired stays expired; recovered production sync protects unchanged settings Apply without touching explicit draft B or lost production", () => {
+    let nowMs = 10_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-v01015");
+      coord.beginPreviewDraft();
+      const anchorA = { cx: 0.42, cy: 0.55, width: 0.24, height: 0.76, observedAtMs: nowMs, expiresAtMs: nowMs + 25_000 };
+      coord.updateDraftObservedAnchor(anchorA);
+      const sInit = coord.createApplySnapshot();
+      expect(coord.commitApplySnapshot(sInit)).toBe(true);
+
+      // 1. Transient 400ms blink (`status: "lost"`, `reselectionRequired: false`) -> bounded ticket (obsMs + 2500), NOT already-expired!
+      nowMs += 400;
+      const blinkDraft = coord.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+        reselectionRequired: false,
+      });
+      expect(blinkDraft.preserveLostLock).toBeUndefined();
+      expect(blinkDraft.anchorGeometry?.expiresAtMs).toBe(12_500);
+      expect(blinkDraft.anchorGeometry!.expiresAtMs!).toBeGreaterThan(nowMs);
+
+      // 2. Permanent reselectionRequired=true even at 400ms -> STILL immediately expired & preserveLostLock=true!
+      const lockedDraft = coord.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+        reselectionRequired: true,
+      });
+      expect(lockedDraft.preserveLostLock).toBe(true);
+      expect(lockedDraft.anchorGeometry!.expiresAtMs!).toBeLessThan(nowMs);
+
+      // 3. Genuine >=2.6s absence (M930-02 boundary) -> STILL immediately expired & preserveLostLock=true!
+      nowMs = 12_600;
+      const absentDraft = coord.beginPreviewDraft({
+        cameraSourceEpoch: 1,
+        status: "lost",
+        anchorGeometry: null,
+        observedAtMs: nowMs,
+        reselectionRequired: false,
+      });
+      expect(absentDraft.preserveLostLock).toBe(true);
+      expect(absentDraft.anchorGeometry!.expiresAtMs!).toBeLessThan(nowMs);
+
+      // 4. Recovered production sync on unchanged subject draft:
+      //    - Blocked while production is still "lost" (M925-04 preserved!)
+      expect(coord.syncRecoveredProductionForUnchangedDraft({
+        cameraSourceEpoch: 1, status: "lost", anchorGeometry: null, observedAtMs: nowMs, reselectionRequired: false,
+      })).toBe(false);
+      //    - Succeeds once production itself recovered healthy "tracking" on the same committed subject!
+      expect(coord.syncRecoveredProductionForUnchangedDraft({
+        cameraSourceEpoch: 1, status: "tracking", anchorGeometry: { ...anchorA, observedAtMs: nowMs }, observedAtMs: nowMs, reselectionRequired: false,
+      })).toBe(true);
+      const recoveredSnap = coord.createApplySnapshot();
+      expect(recoveredSnap.targetLost).toBe(false);
+      expect(recoveredSnap.selectionIntent.preserveLostLock).toBeUndefined();
+      expect(recoveredSnap.selectionIntent.anchorGeometry?.cx).toBeCloseTo(0.42, 2);
+
+      // 5. Explicitly picked distinct person B -> syncRecoveredProductionForUnchangedDraft MUST refuse to overwrite B with A!
+      coord.selectDraftExplicitPoint({ x: 0.78, y: 0.55 });
+      coord.updateDraftObservedAnchor({ cx: 0.78, cy: 0.55, width: 0.20, height: 0.70, observedAtMs: nowMs });
+      coord.updateDraftObservedAnchor(null);
+      expect(coord.syncRecoveredProductionForUnchangedDraft({
+        cameraSourceEpoch: 1, status: "tracking", anchorGeometry: { ...anchorA, observedAtMs: nowMs }, observedAtMs: nowMs, reselectionRequired: false,
+      })).toBe(false);
+      const snapB = coord.createApplySnapshot();
+      expect(snapB.targetLost).toBe(true);
+      expect(snapB.selectionIntent.preserveLostLock).toBe(true);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });

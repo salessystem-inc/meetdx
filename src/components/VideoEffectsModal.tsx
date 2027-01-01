@@ -174,7 +174,7 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
   subjectCoordinator = null,
   getLiveProductionSubject,
   applyOutcome = null,
-  appVersion = "0.10.14",
+  appVersion = "0.10.15",
   runtimeOs = "web",
   initialTab = "video",
   t,
@@ -1409,6 +1409,14 @@ export const VideoEffectsModal: React.FC<VideoEffectsModalProps> = ({
           subjectCoordinator.updateDraftObservedAnchor(
             previewSubjStatus === "tracking" ? previewEngineRef.current.currentPrimarySubjectAnchor : null,
             previewSubjStatus === "tracking" ? previewEngineRef.current.currentPrimarySubjectColorHist : null
+          );
+        }
+        // v0.10.15: If preview was stuck in transient-loss on an unchanged subject while live
+        // production already recovered healthy `"tracking"` on the same committed revision,
+        // carry production's live anchor forward instead of poisoning production with lost-lock!
+        if (subjectCoordinator && previewSubjStatus === "lost") {
+          subjectCoordinator.syncRecoveredProductionForUnchangedDraft(
+            getLiveProductionSubject?.() ?? null
           );
         }
         const applySnapshot = subjectCoordinator ? subjectCoordinator.createApplySnapshot() : null;

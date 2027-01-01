@@ -27,7 +27,13 @@ export interface LiveProductionSubjectObservation {
   anchorGeometry: PrimarySubjectAnchorGeometry | null;
   colorHist?: Float32Array | null;
   observedAtMs?: number;
+  /** v0.10.15: True when production tracker has entered a permanent reselection lock */
+  reselectionRequired?: boolean;
 }
+
+/** v0.10.15: Matches tracker SHORT_OCCLUSION_RECOVERY_MS (< 2.6s M930-02 empty-scene threshold) */
+const SHORT_OCCLUSION_HANDOFF_GRACE_MS = 1_600;
+const TRANSIENT_LOSS_TICKET_WINDOW_MS = 2_500;
 
 function cloneAnchor(
   anchor: PrimarySubjectAnchorGeometry | null | undefined,
@@ -72,6 +78,7 @@ export class PrimarySubjectCoordinator {
   private committedExplicitOrigin = false;
   private committedHadResolvedSubject = false;
   private committedProductionStatus: SubjectTrackingStatus = "acquiring";
+  private committedProductionReselectionRequired = false;
   private committed: PrimarySubjectSelectionIntent;
   private draft: PrimarySubjectSelectionIntent | null = null;
   private draftExplicitOrigin = false;
@@ -132,6 +139,7 @@ export class PrimarySubjectCoordinator {
     this.committedExplicitOrigin = false;
     this.committedHadResolvedSubject = false;
     this.committedProductionStatus = "acquiring";
+    this.committedProductionReselectionRequired = false;
     this.committed = {
       mode: "auto",
       cameraSourceEpoch: this.cameraSourceEpoch,
@@ -158,6 +166,11 @@ export class PrimarySubjectCoordinator {
       return;
     }
     this.committedProductionStatus = obs.status;
+    if (typeof obs.reselectionRequired === "boolean") {
+      this.committedProductionReselectionRequired = obs.reselectionRequired;
+    } else if (obs.status === "tracking") {
+      this.committedProductionReselectionRequired = false;
+    }
     if (obs.status === "tracking" && obs.anchorGeometry) {
       this.committedHadResolvedSubject = true;
       const obsMs = obs.observedAtMs ?? obs.anchorGeometry.observedAtMs ?? Date.now();
@@ -201,18 +214,34 @@ export class PrimarySubjectCoordinator {
         now - obsMs <= DEFAULT_HANDOFF_ANCHOR_TTL_MS;
       const isHealthyLive =
         this.committedProductionStatus === "tracking" && isObservationFresh;
+      // v0.10.15: A brief transient 1-frame empty blink on production (<= 1.6s, NOT reselectionRequired,
+      // NOT committed preserveLostLock) must NOT immediately issue an already-expired ticket (`now - 1`)
+      // that permanently poisons preview into `handoff_empty_expired`. Grant only the bounded remaining
+      // recovery window (`obsMs + 2.5s`); genuine >=2.6s absences (M930-02 / M925-04 / M915-04) remain expired!
+      const isTransientRecoverableLoss =
+        this.committedProductionStatus === "lost" &&
+        !base.preserveLostLock &&
+        !this.committedProductionReselectionRequired &&
+        liveObs?.reselectionRequired !== true &&
+        typeof obsMs === "number" &&
+        Number.isFinite(obsMs) &&
+        now - obsMs >= 0 &&
+        now - obsMs <= SHORT_OCCLUSION_HANDOFF_GRACE_MS;
       base.mode = "handoff_target";
       base.rawPoint = null;
       base.handoffNonce = this.nextApplyRequestId++;
-      if (isHealthyLive) {
+      if (isHealthyLive || isTransientRecoverableLoss) {
         delete base.preserveLostLock;
+        const ticketExpiresAt = isHealthyLive
+          ? now + DEFAULT_HANDOFF_ANCHOR_TTL_MS
+          : (obsMs as number) + TRANSIENT_LOSS_TICKET_WINDOW_MS;
         base.anchorGeometry = {
           cx: base.anchorGeometry.cx,
           cy: base.anchorGeometry.cy,
           width: base.anchorGeometry.width,
           height: base.anchorGeometry.height,
           observedAtMs: obsMs,
-          expiresAtMs: now + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
+          expiresAtMs: ticketExpiresAt,
         };
       } else {
         const expiredAt =
@@ -450,6 +479,68 @@ export class PrimarySubjectCoordinator {
       return this.draftIntent;
     }
     return this.draftIntent;
+  }
+
+  /**
+   * v0.10.15: When the user opens settings solely to change visual effects (same committed
+   * `selectionRevision`, no explicit re-pick/reselect, no committed lost-lock) and production
+   * itself is actively `"tracking"` a fresh anchor (`!reselectionRequired`), prevent a stale
+   * transient-loss preview ticket from overwriting healthy production with `preserveLostLock: true`.
+   * Strictly no-op when user picked a distinct target (M1011-02), when production is lost
+   * (M925-04 / M930-02), or when a committed lost-lock is active.
+   */
+  public syncRecoveredProductionForUnchangedDraft(
+    liveObs: LiveProductionSubjectObservation | null | undefined
+  ): boolean {
+    if (
+      !liveObs ||
+      liveObs.cameraSourceEpoch !== this.cameraSourceEpoch ||
+      liveObs.status !== "tracking" ||
+      liveObs.reselectionRequired === true ||
+      !liveObs.anchorGeometry ||
+      this.committed.preserveLostLock
+    ) {
+      return false;
+    }
+    const cur = this.draft;
+    if (!cur) return false;
+    const isUnchangedSubjectDraft =
+      cur.selectionRevision === this.committed.selectionRevision &&
+      cur.mode !== "explicit_point" &&
+      cur.mode !== "reselect" &&
+      !cur.rawPoint;
+    if (!isUnchangedSubjectDraft) return false;
+
+    const now = Date.now();
+    const obsMs = liveObs.observedAtMs ?? liveObs.anchorGeometry.observedAtMs ?? now;
+    if (!Number.isFinite(obsMs) || now - obsMs > DEFAULT_HANDOFF_ANCHOR_TTL_MS) {
+      return false;
+    }
+
+    this.syncProductionObservation(liveObs);
+    const next: PrimarySubjectSelectionIntent = {
+      ...cur,
+      mode: "handoff_target",
+      rawPoint: null,
+      handoffNonce: this.nextApplyRequestId++,
+      issuedAtMs: now,
+      anchorGeometry: {
+        cx: liveObs.anchorGeometry.cx,
+        cy: liveObs.anchorGeometry.cy,
+        width: liveObs.anchorGeometry.width,
+        height: liveObs.anchorGeometry.height,
+        observedAtMs: obsMs,
+        expiresAtMs: now + DEFAULT_HANDOFF_ANCHOR_TTL_MS,
+      },
+      colorHist: liveObs.colorHist
+        ? new Float32Array(liveObs.colorHist)
+        : this.committed.colorHist
+          ? new Float32Array(this.committed.colorHist)
+          : null,
+    };
+    delete next.preserveLostLock;
+    this.draft = next;
+    return true;
   }
 
   /**

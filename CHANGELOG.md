@@ -4,6 +4,11 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.15 (2027-01-01)
+- **モーダル展開時の一瞬の空フレーム（`<= 1.6s` の一時 `lost`）による `handoff_empty_expired` 誤ロックおよび回復済み本番の上書きを根絶 (`primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `VideoEffectsModal.tsx`, `v080MediaQuality.test.ts`)**:
+  - `beginPreviewDraft()` で、本番が `reselectionRequired === false` かつ直前観測から `<= 1,600ms` の一時的な空フレーム瞬断（`!preserveLostLock`）中にモーダルを開いた際、即座に期限切れチケット（`now - 1`）を発行せず残り復帰猶予窓（`obsMs + 2,500ms`）付きの有限チケットを発行するよう修正（`>= 2,600ms` の実不在 M930-02 や `reselectionRequired === true`・M925-04・M915-04 は従来通り即時期限切れ・ロック維持）。
+  - `syncRecoveredProductionForUnchangedDraft()` を追加し、人物選択を変更していない設定変更 Apply 直前に本番が同一コミット対象で正常 `tracking` へ復帰している場合、モーダル展開時の一時 `lost` チケットで正常な本番を `preserveLostLock: true` へ破壊しないよう保護（明示選択 B の保護 M1011-02 および本番 `lost` 時の M925-04 は維持）。回帰テストを 1 件追加（Vitest 454 件 / 22 ファイル、代表非 Windows 計 606 件 / 代表 Windows 計 607 件 / 3 OS 延べ 715 件）。
+
 ## v0.10.14 (2027-01-01)
 - **初回コールドスタート引き継ぎ時の単独人物許容幅の適正化（`handoff_mismatch` スコア `0.423`/`0.455` 解消） (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**:
   - プレビュー（負荷計測反映後の降格マスク解像度）から初回本番（Tier 0 コールドスタート）への引き継ぎ時に発生する軽微な枠サイズ・位置差（`bestScore = 0.42..0.55`）で同一単独人物が誤拒否される問題を修正。

@@ -870,6 +870,10 @@ export class VideoEffectsEngine {
     return this.lastPrimarySubjectStatus;
   }
 
+  public get isPrimarySubjectReselectionRequired(): boolean {
+    return this.primarySubjectTracker.isReselectionRequired;
+  }
+
   public get currentObservedSubjectCount(): number | null {
     return this.lastObservedSubjectCount;
   }

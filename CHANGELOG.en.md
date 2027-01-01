@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.15 (2027-01-01)
+- **Eliminate `handoff_empty_expired` false lock on brief (`<=1.6s`) transient modal-open blink & protect recovered live production on unchanged-subject Apply (`primarySubjectCoordinator.ts`, `VideoEffectsEngine.ts`, `App.tsx`, `VideoEffectsModal.tsx`, `v080MediaQuality.test.ts`)**: Issued a bounded short-lived handoff ticket (`obsMs + 2_500ms`) in `beginPreviewDraft()` when production is in a transient `<=1_600ms` non-locked blink (`!reselectionRequired && !preserveLostLock`), while keeping >=2.6s absences (M930-02), `reselectionRequired=true`, M925-04, and M915-04 strictly expired; added `syncRecoveredProductionForUnchangedDraft()` so an unchanged-subject settings Apply never overwrites healthy recovered production tracking with a stale transient-loss preview lock (preserving M1011-02 explicit B protection and M925-04) (+1 Vitest test case; 454 Vitest cases across 22 files, 606 rep non-Win / 607 rep Win / 715 all-3-OS total).
+
 ## v0.10.14 (2027-01-01)
 - **Calibrate solo cold-start handoff tolerance (`handoff_mismatch` at `bestScore` `0.423`/`0.455`) (`PrimarySubjectTracker.ts`, `v080MediaQuality.test.ts`)**: Accept a non-ambiguous solo, non-partial handoff candidate up to `bestScore < 0.56` ONLY when `instances.length === 1`, `!isPartialMaskObservation`, `bestDist <= 0.30`, and `(!ancColor || bestColorSim >= 0.52)` so mask-tier / cold-start bbox deltas between preview and fresh production never falsely reject the same solo subject, while keeping multi-person scenes, M106-01 partial-mask waiting, distant subjects (M092-03), and differently colored strangers strictly rejected (+1 Vitest test case; 453 Vitest cases across 22 files, 605 rep non-Win / 606 rep Win / 714 all-3-OS total).
 
