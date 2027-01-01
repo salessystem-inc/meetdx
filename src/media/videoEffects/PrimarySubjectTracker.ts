@@ -123,6 +123,20 @@ export interface PendingAnchorDiagnostic {
   state: "none" | "pending" | "consumed" | "expired" | "failed";
 }
 
+export interface BystanderDiagnosticEvent {
+  seq: number;
+  atMs: number;
+  action:
+    | "confirmed"
+    | "self_fragment_suppressed"
+    | "pruned_sliver_expired"
+    | "pruned_handoff_enclosed"
+    | "pruned_solo_exit";
+  minX: number;
+  maxX: number;
+  reason: string;
+}
+
 export interface PrimaryFaceOnlyResult {
   status: SubjectTrackingStatus;
   selectedFaces: TrackedFaceRegion[];
@@ -195,6 +209,10 @@ interface RecentBystanderMemory {
   lastSeenAtMs: number;
   /** M932-01 (P1): Distinguish independently confirmed bystanders from tentative self-derived fragments */
   evidence?: "confirmed" | "tentative";
+  /** M1011-01 (P1): Timestamp of last truly independent (non-sliver, non-self-cut) observation */
+  lastIndependentAtMs?: number;
+  /** M1011-01 (P1): Origin classification */
+  origin?: "independent" | "self_fragment";
 }
 
 export interface PrimarySubjectTrackerSnapshot {
@@ -227,6 +245,9 @@ const HANDOFF_EMPTY_GRACE_MS = 2_500;
 const RECENT_BYSTANDER_TTL_MS = 2_000;
 const TENTATIVE_BYSTANDER_TTL_MS = 450;
 const DEEP_OCCLUSION_MAX_MS = 2_000;
+/** M1011-01 (v0.10.12): Max lifetime of a sliver-only occluded bystander with zero fresh independent observation */
+const MAX_SLIVER_ONLY_LIFETIME_MS = 4_500;
+const MAX_BYSTANDER_EVENT_HISTORY = 12;
 export const DEFAULT_HANDOFF_ANCHOR_TTL_MS = 25_000;
 
 function computeHistogramSimilarity(a: Float32Array, b: Float32Array): number {
@@ -1796,7 +1817,10 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
   private transitionSeq = 0;
   private lastTransitionReason: string | null = null;
   private firstLostLockEvent: SubjectTransitionEvent | null = null;
+  private firstReselectionLockEvent: SubjectTransitionEvent | null = null;
   private transitionHistory: SubjectTransitionEvent[] = [];
+  private bystanderEventSeq = 0;
+  private bystanderEventHistory: BystanderDiagnosticEvent[] = [];
   /** M106-04 (v0.10.9): Wall-clock timestamp of last delivered frame (body or face-only) to detect silent delivery pauses */
   private lastProcessedFrameMs: number | null = null;
 
@@ -1813,7 +1837,9 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     lastResetReason: string | null;
     lastTransitionReason: string | null;
     firstLostLockEvent: SubjectTransitionEvent | null;
+    firstReselectionLockEvent: SubjectTransitionEvent | null;
     recentSubjectTransitions: SubjectTransitionEvent[];
+    recentBystanderEvents: BystanderDiagnosticEvent[];
     pendingAnchorDiag: PendingAnchorDiagnostic | null;
     confirmedBystanderCount: number;
     tentativeBystanderCount: number;
@@ -1824,11 +1850,35 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       lastResetReason: this.lastResetReason,
       lastTransitionReason: this.lastTransitionReason,
       firstLostLockEvent: this.firstLostLockEvent ? { ...this.firstLostLockEvent } : null,
+      firstReselectionLockEvent: this.firstReselectionLockEvent
+        ? { ...this.firstReselectionLockEvent }
+        : null,
       recentSubjectTransitions: this.transitionHistory.map((e) => ({ ...e })),
+      recentBystanderEvents: this.bystanderEventHistory.map((e) => ({ ...e })),
       pendingAnchorDiag: this.pendingAnchorDiag ? { ...this.pendingAnchorDiag } : null,
       confirmedBystanderCount: counts.confirmed,
       tentativeBystanderCount: counts.tentative,
     };
+  }
+
+  private recordBystanderEvent(params: {
+    atMs: number;
+    action: BystanderDiagnosticEvent["action"];
+    minX: number;
+    maxX: number;
+    reason: string;
+  }): void {
+    this.bystanderEventHistory.push({
+      seq: ++this.bystanderEventSeq,
+      atMs: params.atMs,
+      action: params.action,
+      minX: Math.round(params.minX * 1000) / 1000,
+      maxX: Math.round(params.maxX * 1000) / 1000,
+      reason: params.reason,
+    });
+    if (this.bystanderEventHistory.length > MAX_BYSTANDER_EVENT_HISTORY) {
+      this.bystanderEventHistory.shift();
+    }
   }
 
   private getBystanderCounts(): { confirmed: number; tentative: number } {
@@ -1883,6 +1933,9 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         (params.fromStatus === "tracking" && params.toStatus === "lost"))
     ) {
       this.firstLostLockEvent = { ...evt };
+    }
+    if (!this.firstReselectionLockEvent && !params.fromReselection && params.toReselection) {
+      this.firstReselectionLockEvent = { ...evt };
     }
   }
 
@@ -1966,6 +2019,8 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     this.trackerResetGeneration += 1;
     this.lastResetReason = reason;
     this.firstLostLockEvent = null;
+    this.firstReselectionLockEvent = null;
+    this.bystanderEventHistory = [];
     this.lastTransitionReason = `reset:${reason}`;
     this.status = "acquiring";
     this.tracked = null;
@@ -2146,6 +2201,29 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     const { semanticMask, maskWidth, maskHeight, rgba, rgbaWidth, rgbaHeight, faces, nowMs } = params;
     const totalPx = maskWidth * maskHeight;
     const emptyMask = new Uint8ClampedArray(totalPx);
+    const prevStatusBeforeFrame = this.status;
+    const prevReselBeforeFrame = this.reselectionRequired;
+    const prevTrackedBeforeFrame = this.tracked
+      ? {
+          cx: this.tracked.cx,
+          cy: this.tracked.cy,
+          minX: this.tracked.minX,
+          maxX: this.tracked.maxX,
+          minY: this.tracked.minY,
+          maxY: this.tracked.maxY,
+          width: this.tracked.width,
+          height: this.tracked.height,
+          areaRatio: this.tracked.areaRatio,
+          lastPrimaryFaceBox: this.tracked.lastPrimaryFaceBox
+            ? { ...this.tracked.lastPrimaryFaceBox }
+            : null,
+          lastPrimaryMask: this.tracked.lastPrimaryMask
+            ? new Uint8ClampedArray(this.tracked.lastPrimaryMask)
+            : null,
+          lastPrimaryMaskW: this.tracked.lastPrimaryMaskW ?? 0,
+          lastPrimaryMaskH: this.tracked.lastPrimaryMaskH ?? 0,
+        }
+      : null;
 
     let deepOcclusionExpired = false;
     this.recentBystanders = this.recentBystanders.filter((b) => {
@@ -2154,6 +2232,21 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           deepOcclusionExpired = true;
         }
         return false;
+      }
+      // M1011-01 (P1): Sliver-only occluded bystander memories MUST NOT self-renew indefinitely
+      // without fresh independent observation!
+      if (b.occluded) {
+        const indepAt = b.lastIndependentAtMs ?? b.fullObservedAtMs;
+        if (nowMs - indepAt > MAX_SLIVER_ONLY_LIFETIME_MS) {
+          this.recordBystanderEvent({
+            atMs: nowMs,
+            action: "pruned_sliver_expired",
+            minX: b.minX,
+            maxX: b.maxX,
+            reason: "sliver_without_independent_observation_expired",
+          });
+          return false;
+        }
       }
       const ttlMs = b.evidence === "tentative" ? TENTATIVE_BYSTANDER_TTL_MS : RECENT_BYSTANDER_TTL_MS;
       return nowMs - b.lastSeenAtMs <= ttlMs;
@@ -2283,11 +2376,22 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           this.recentBystanders = advancedDeep;
         }
         this.status = "lost";
+        this.recordTransition({
+          atMs: nowMs,
+          fromStatus: prevStatusBeforeFrame,
+          toStatus: "lost",
+          fromReselection: prevReselBeforeFrame,
+          toReselection: this.reselectionRequired,
+          reason: "deep_occlusion_empty_remnant",
+          observedCount: 0,
+        });
+        const deepBystCounts = this.getBystanderCounts();
         return {
           status: this.status,
           primaryMask: emptyMask,
           primaryMaskCoverage: 0,
           observedSubjectCount: 0,
+          significantObservedSubjectCount: 0,
           retainedSubjectCount: 0,
           primaryBbox: null,
           primaryFaceIndices: [],
@@ -2295,8 +2399,13 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           colorHist: null,
           reselectionRequired: this.reselectionRequired,
           processingMs: Math.round((performance.now() - t0) * 10) / 10,
+          maskOverlapRatio: null,
+          confirmedBystanderCount: deepBystCounts.confirmed,
+          tentativeBystanderCount: deepBystCounts.tentative,
+          transitionReason: "deep_occlusion_empty_remnant",
         };
       }
+      let emptyReason: string | null = null;
       if (this.pendingAnchorGeometry && !this.pendingExplicitPoint) {
         const anc = this.pendingAnchorGeometry;
         const expiredAnchor =
@@ -2311,18 +2420,30 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           this.pendingAnchorGeometry = null;
           this.pendingAnchorColorHist = null;
           this.pendingAnchorGraceDeadlineMs = null;
+          if (this.pendingAnchorDiag) {
+            this.pendingAnchorDiag = {
+              ...this.pendingAnchorDiag,
+              consumedAtMs: nowMs,
+              state: expiredAnchor ? "expired" : "failed",
+            };
+          }
           this.tracked = null;
           this.reselectionRequired = true;
           this.status = "lost";
+          emptyReason = expiredAnchor ? "handoff_empty_expired" : "handoff_empty_grace_expired";
         }
       } else if (this.pendingExplicitPoint) {
         this.pendingExplicitPoint = null;
         this.pendingAnchorGeometry = null;
         this.pendingAnchorColorHist = null;
         this.pendingAnchorGraceDeadlineMs = null;
+        if (this.pendingAnchorDiag && this.pendingAnchorDiag.state === "pending") {
+          this.pendingAnchorDiag = { ...this.pendingAnchorDiag, consumedAtMs: nowMs, state: "failed" };
+        }
         this.tracked = null;
         this.reselectionRequired = true;
         this.status = "lost";
+        emptyReason = "explicit_point_empty_scene";
       } else if (this.reselectionRequired) {
         this.status = "lost";
       } else if (this.tracked) {
@@ -2330,8 +2451,22 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           this.tracked.lostSinceMs = nowMs;
         }
         this.status = "lost";
+        if (prevStatusBeforeFrame !== "lost") {
+          emptyReason = "empty_scene_subject_lost";
+        }
       } else {
         this.status = "acquiring";
+      }
+      if (emptyReason) {
+        this.recordTransition({
+          atMs: nowMs,
+          fromStatus: prevStatusBeforeFrame,
+          toStatus: this.status,
+          fromReselection: prevReselBeforeFrame,
+          toReselection: this.reselectionRequired,
+          reason: emptyReason,
+          observedCount: 0,
+        });
       }
       const emptyBystCounts = this.getBystanderCounts();
       return {
@@ -2350,15 +2485,12 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         maskOverlapRatio: null,
         confirmedBystanderCount: emptyBystCounts.confirmed,
         tentativeBystanderCount: emptyBystCounts.tentative,
-        transitionReason: this.lastTransitionReason,
+        transitionReason: emptyReason ?? this.lastTransitionReason,
       };
     }
 
     let chosen: ObservedSubjectInstance | null = null;
     let matchedMaskOverlap: number | null = null;
-
-    const prevStatusBeforeFrame = this.status;
-    const prevReselBeforeFrame = this.reselectionRequired;
     let frameTransitionReason: string | null = null;
 
     if (this.pendingAnchorGeometry && !this.pendingExplicitPoint) {
@@ -2425,7 +2557,9 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           }
           chosen = bestInst;
           this.reselectionRequired = false;
-          this.lockOn(bestInst, faces, nowMs);
+          // M1011-01 (Requirement D): Prune stale bystander memories enclosed inside the newly
+          // accepted handoff subject so post-save frames NEVER spiral into false deep-occlusion loss!
+          this.lockOn(bestInst, faces, nowMs, true);
           frameTransitionReason = "handoff_accepted";
           this.recordTransition({
             atMs: nowMs,
@@ -2530,10 +2664,30 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       if (chosen) {
         this.reselectionRequired = false;
         this.lockOn(chosen, faces, nowMs, true);
+        frameTransitionReason = "explicit_point_accepted";
+        this.recordTransition({
+          atMs: nowMs,
+          fromStatus: prevStatusBeforeFrame,
+          toStatus: "tracking",
+          fromReselection: prevReselBeforeFrame,
+          toReselection: false,
+          reason: "explicit_point_accepted",
+          observedCount: observedSubjectCount,
+        });
       } else {
         this.tracked = null;
         this.reselectionRequired = true;
         this.status = "lost";
+        frameTransitionReason = "explicit_point_missed_subject";
+        this.recordTransition({
+          atMs: nowMs,
+          fromStatus: prevStatusBeforeFrame,
+          toStatus: "lost",
+          fromReselection: prevReselBeforeFrame,
+          toReselection: true,
+          reason: "explicit_point_missed_subject",
+          observedCount: observedSubjectCount,
+        });
       }
     } else if (this.reselectionRequired) {
       this.status = "lost";
@@ -2915,6 +3069,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const nextMinX = onRight ? Math.max(0, nextMaxX - prev.fullWidth) : inst.bbox.x;
           const edgeDelta = onRight ? nextMaxX - prev.maxX : nextMinX - prev.minX;
           const nextVx = Math.max(-0.12, Math.min(0.12, prev.vx * 0.5 + edgeDelta * 0.5));
+          const sliverHasDistinctFace = inst.matchedFaceIndices.some((fi) => !chosenFaceSet.has(fi));
           updatedBystanders.push({
             cx: (nextMinX + nextMaxX) * 0.5,
             cy: prev.cy,
@@ -2934,6 +3089,11 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             colorHist: new Float32Array(prev.colorHist),
             lastSeenAtMs: nowMs,
             evidence: prev.evidence ?? "confirmed",
+            // M1011-01 (P1): NEVER renew `lastIndependentAtMs` from a self-derived sliver alone!
+            lastIndependentAtMs: sliverHasDistinctFace
+              ? nowMs
+              : (prev.lastIndependentAtMs ?? prev.fullObservedAtMs),
+            origin: prev.origin ?? "independent",
           });
         } else {
           const instMinX = inst.bbox.x;
@@ -2961,10 +3121,76 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             continue;
           }
 
-          // M936-01 (P1): NEVER confirm a bystander solely because it is frame 0 (`!hadTrackedBeforeFrame`)
-          // OR solely because a connected arm/sleeve has a different color (`colorSim < 0.72`)!
-          // Require genuine independent evidence: prior confirmation, distinct face, clean separate component
-          // (`>= 1.2%` gap not straddling primary's face), OR full-height foreign-colored person in contact.
+          // M1011-01 (P1): Detect when an already-tracked solo primary splits temporarily (e.g. hand
+          // raised in front of face with `faces=[]` + vertical semantic slit) into two pieces inside
+          // the primary's OWN prior envelope/mask! Never promote a self-fragment to a confirmed bystander!
+          let isInteriorSelfFragment = false;
+          if (prevTrackedBeforeFrame && !prev && !hasDistinctFace) {
+            const unionMinX = Math.min(chosenMinX, instMinX);
+            const unionMaxX = Math.max(chosenMaxX, instMaxX);
+            const unionWidth = unionMaxX - unionMinX;
+            const withinPriorEnvelope =
+              instMinX >= prevTrackedBeforeFrame.minX - 0.04 &&
+              instMaxX <= prevTrackedBeforeFrame.maxX + 0.04 &&
+              unionWidth <= Math.max(prevTrackedBeforeFrame.width * 1.18, prevTrackedBeforeFrame.width + 0.045);
+            const priorFace = prevTrackedBeforeFrame.lastPrimaryFaceBox;
+            const straddlesPriorFaceWhileOccluded = Boolean(
+              faces.length === 0 &&
+                priorFace &&
+                instMinX <= priorFace.x + priorFace.width &&
+                instMaxX >= priorFace.x &&
+                unionWidth <= prevTrackedBeforeFrame.width * 1.25
+            );
+            let highPrevPrimaryMaskOverlap = false;
+            if (
+              prevTrackedBeforeFrame.lastPrimaryMask &&
+              prevTrackedBeforeFrame.lastPrimaryMaskW === maskWidth &&
+              prevTrackedBeforeFrame.lastPrimaryMaskH === maskHeight &&
+              unionWidth <= prevTrackedBeforeFrame.width * 1.22
+            ) {
+              let instPx = 0;
+              let overlapPx = 0;
+              const pMask = prevTrackedBeforeFrame.lastPrimaryMask;
+              for (let pi = 0; pi < totalPx; pi += 1) {
+                if (labelMap[pi] === inst.labelId) {
+                  instPx += 1;
+                  if (pMask[pi] >= FG_BINARY_THRESHOLD) overlapPx += 1;
+                }
+              }
+              if (instPx > 0 && overlapPx / instPx >= 0.6) {
+                highPrevPrimaryMaskOverlap = true;
+              }
+            }
+            isInteriorSelfFragment =
+              withinPriorEnvelope || straddlesPriorFaceWhileOccluded || highPrevPrimaryMaskOverlap;
+          }
+
+          if (isInteriorSelfFragment) {
+            this.recordBystanderEvent({
+              atMs: nowMs,
+              action: "self_fragment_suppressed",
+              minX: instMinX,
+              maxX: instMaxX,
+              reason: "interior_split_of_tracked_primary",
+            });
+            // Preserve the tracked primary's unshrunk prior envelope so restoring the whole mask
+            // on the next frame immediately keeps 100% of head & body without triggering Step 2 cuts!
+            if (this.tracked && prevTrackedBeforeFrame) {
+              this.tracked.minX = prevTrackedBeforeFrame.minX;
+              this.tracked.maxX = prevTrackedBeforeFrame.maxX;
+              this.tracked.width = Math.max(this.tracked.width, prevTrackedBeforeFrame.width);
+              this.tracked.cx = prevTrackedBeforeFrame.cx;
+              this.tracked.areaRatio = Math.max(this.tracked.areaRatio, prevTrackedBeforeFrame.areaRatio);
+              if (prevTrackedBeforeFrame.lastPrimaryMask) {
+                this.tracked.lastPrimaryMask = new Uint8ClampedArray(prevTrackedBeforeFrame.lastPrimaryMask);
+                this.tracked.lastPrimaryMaskW = prevTrackedBeforeFrame.lastPrimaryMaskW;
+                this.tracked.lastPrimaryMaskH = prevTrackedBeforeFrame.lastPrimaryMaskH;
+              }
+            }
+            continue;
+          }
+
+          // M936-01 & M1011-01 (P1): Require genuine independent evidence to confirm a bystander!
           let isConfirmed = false;
           if (prev && prev.evidence !== "tentative") {
             isConfirmed = true;
@@ -2994,8 +3220,28 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           }
 
           const evidence: "confirmed" | "tentative" = isConfirmed ? "confirmed" : "tentative";
+          const isIndependentObs = Boolean(
+            hasDistinctFace ||
+              (!sameCompAsChosen && horizGap >= 0.012 && !straddlesPrimaryFace)
+          );
+          if (evidence === "confirmed" && (!prev || prev.evidence === "tentative")) {
+            this.recordBystanderEvent({
+              atMs: nowMs,
+              action: "confirmed",
+              minX: instMinX,
+              maxX: instMaxX,
+              reason: hasDistinctFace
+                ? "distinct_face"
+                : !sameCompAsChosen
+                  ? "separate_component"
+                  : "foreign_color_full_height",
+            });
+          }
           // Tentative memories NEVER self-renew indefinitely from same-component re-cuts!
           const seenAtMs = evidence === "tentative" && prev && sameCompAsChosen ? prev.lastSeenAtMs : nowMs;
+          const indepAtMs = isIndependentObs
+            ? nowMs
+            : (prev?.lastIndependentAtMs ?? prev?.fullObservedAtMs ?? nowMs);
           const nextVx = prev
             ? Math.max(-0.12, Math.min(0.12, prev.vx * 0.4 + (inst.cx - prev.cx) * 0.6))
             : 0;
@@ -3018,10 +3264,12 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             visibleWidth: inst.bbox.width,
             occluded: false,
             deepOccludedSinceMs: null,
-            fullObservedAtMs: nowMs,
+            fullObservedAtMs: isIndependentObs ? nowMs : (prev?.fullObservedAtMs ?? nowMs),
             colorHist: new Float32Array(inst.colorHist),
             lastSeenAtMs: seenAtMs,
             evidence,
+            lastIndependentAtMs: indepAtMs,
+            origin: "independent",
           });
         }
       }
@@ -3084,9 +3332,14 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     }
 
     if (this.tracked) {
-      this.tracked.lastPrimaryMask = new Uint8ClampedArray(primaryMask);
-      this.tracked.lastPrimaryMaskW = maskWidth;
-      this.tracked.lastPrimaryMaskH = maskHeight;
+      const keptWholeEnvelope =
+        !prevTrackedBeforeFrame ||
+        chosen.bbox.width >= prevTrackedBeforeFrame.width * 0.82;
+      if (keptWholeEnvelope || !this.tracked.lastPrimaryMask) {
+        this.tracked.lastPrimaryMask = new Uint8ClampedArray(primaryMask);
+        this.tracked.lastPrimaryMaskW = maskWidth;
+        this.tracked.lastPrimaryMaskH = maskHeight;
+      }
     }
     let confirmedBystanderCount = 0;
     let tentativeBystanderCount = 0;
@@ -3129,8 +3382,11 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     const t0 = performance.now();
     const { faces, nowMs } = params;
     this.lastProcessedFrameMs = nowMs;
+    const prevFaceStatus = this.status;
+    const prevFaceResel = this.reselectionRequired;
 
     if (faces.length === 0) {
+      let emptyFaceReason: string | null = null;
       if (this.pendingAnchorGeometry && !this.pendingExplicitPoint) {
         const anc = this.pendingAnchorGeometry;
         const expiredAnchor =
@@ -3145,9 +3401,19 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           this.pendingAnchorGeometry = null;
           this.pendingAnchorColorHist = null;
           this.pendingAnchorGraceDeadlineMs = null;
+          if (this.pendingAnchorDiag) {
+            this.pendingAnchorDiag = {
+              ...this.pendingAnchorDiag,
+              consumedAtMs: nowMs,
+              state: expiredAnchor ? "expired" : "failed",
+            };
+          }
           this.trackedFaceOnly = null;
           this.reselectionRequired = true;
           this.status = "lost";
+          emptyFaceReason = expiredAnchor
+            ? "face_only_handoff_expired"
+            : "face_only_handoff_grace_expired";
         }
       } else if (this.pendingExplicitPoint) {
         this.pendingExplicitPoint = null;
@@ -3157,6 +3423,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         this.trackedFaceOnly = null;
         this.reselectionRequired = true;
         this.status = "lost";
+        emptyFaceReason = "face_only_explicit_point_empty";
       } else if (this.reselectionRequired) {
         this.status = "lost";
       } else if (this.trackedFaceOnly) {
@@ -3165,11 +3432,24 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         }
         this.lastActiveTrackingMode = "face_only";
         this.status = "lost";
+        if (prevFaceStatus !== "lost") emptyFaceReason = "face_only_empty_lost";
       } else if (this.tracked) {
         this.lastActiveTrackingMode = "face_only";
         this.status = "lost";
+        if (prevFaceStatus !== "lost") emptyFaceReason = "face_only_empty_lost";
       } else {
         this.status = "acquiring";
+      }
+      if (emptyFaceReason) {
+        this.recordTransition({
+          atMs: nowMs,
+          fromStatus: prevFaceStatus,
+          toStatus: this.status,
+          fromReselection: prevFaceResel,
+          toReselection: this.reselectionRequired,
+          reason: emptyFaceReason,
+          observedCount: 0,
+        });
       }
       return {
         status: this.status,
@@ -3453,9 +3733,20 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     if (pruneEnclosedBystanders) {
       const cMin = inst.bbox.x;
       const cMax = inst.bbox.x + inst.bbox.width;
-      this.recentBystanders = this.recentBystanders.filter(
-        (rb) => !(rb.minX >= cMin - 0.015 && rb.maxX <= cMax + 0.015)
-      );
+      this.recentBystanders = this.recentBystanders.filter((rb) => {
+        const enclosed = rb.minX >= cMin - 0.015 && rb.maxX <= cMax + 0.015;
+        if (enclosed) {
+          this.recordBystanderEvent({
+            atMs: nowMs,
+            action: "pruned_handoff_enclosed",
+            minX: rb.minX,
+            maxX: rb.maxX,
+            reason: "enclosed_inside_locked_primary",
+          });
+          return false;
+        }
+        return true;
+      });
     }
     this.lastActiveTrackingMode = "body";
     this.status = "tracking";

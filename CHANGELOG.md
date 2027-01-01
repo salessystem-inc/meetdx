@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.12 (2027-01-01)
+**v0.10.11 レビュー全 5 件（M1011-01 P1・M1011-02〜04 P2・M1011-05 P3）一括修正：手かざし一時分断での本人誤除外・復帰不能・保存後全消失の解消／明示選択 B の A 置換防止／全経路遷移診断／最終描画込み性能計測／GPU `.375` ぼかしにじみ解消**
+- **M1011-01（P1・手かざし時の一時分断による誤他人物確定＆復帰不能＆保存後全消失を根絶） (`PrimarySubjectTracker.ts`)**:
+  - 追跡済み本人の既存枠内・顔消失中の直前顔枠またぎ・直前本人マスク 60% 以上重複に該当する新規断片（`!prev && !hasDistinctFace`）を自己分断（`self_fragment_suppressed`）として独立他人物への `confirmed` 昇格を遮断し、分断フレームでも本人の既存幅・マスク記憶を縮小させないことで正常マスク復帰直後に頭部・全身 100% へ即時回復。
+  - 自己切断由来スライバーでは独立観測時刻 `lastIndependentAtMs` を更新せず、`MAX_SLIVER_ONLY_LIFETIME_MS = 4,500ms` で有限期限化。
+  - `handoff_target` 受理時にも `lockOn(..., true)` で受理枠内に内包された古い他人物記憶を整理し、保存後 10 秒以上の連続保持を確保（本物の他人物の接触・交差・離脱除外および auto フル 720p/360p RGB 画質は維持）。
+- **M1011-02（P2・明示選択 B の 26 秒後 ON→OFF で本番 A へ置換される不具合を修正） (`primarySubjectCoordinator.ts`)**: `refreshDraftHandoffIntent()` の本番 `liveObs` フォールバックを同一コミット対象（`selectionRevision` 不変かつ非明示再選択）に限定し、期限切れの別明示対象 B を A へ書き換えず期限切れ・要再選択として保護。
+- **M1011-03（P2・空観測・猶予超過・明示クリック不一致・face-only 経路の診断漏れを補完） (`PrimarySubjectTracker.ts`, `types.ts`, `diagnosticsFormatter.ts`)**: 全状態遷移経路で `recordTransition()` と `pendingAnchorDiag` 終端状態（`expired`/`failed`）を確定記録し、`firstLostLockEvent` と `firstReselectionLockEvent` を分離保持、さらに上限付き `recentBystanderEvents` を追加。
+- **M1011-04（P2・最終出力描画時間を `captureToPublishMs` と `recordFrameTiming` へ算入＋GPU 時不要 3.68MB コピー削減） (`VideoEffectsEngine.ts`, `types.ts`, `diagnosticsFormatter.ts`)**: カメラ取得開始（`tCap0`）から最終出力 `putImageData` / `drawImage`・`requestCapturedFrame()` 完了までを計測して負荷制御と診断へ反映し、GPU 描画時は未使用の `compositedSnapshot` 全画素コピーを省略。
+- **M1011-05（P3・GPU `blurScale = 0.375` の小さな境界色にじみ解消） (`WebGL2VideoCompositor.ts`)**: `BLUR_FRAG_SRC` Pass 0 で整数ソース texel ごとに背景重み `1 - fgA` を乗算してから双線形補間することで、任意縮小比での前景赤にじみをゼロ化。回帰テスト +4 件を追加（Vitest 452 件 / 22 ファイル、代表非 Windows 計 604 件 / 代表 Windows 計 605 件 / 3 OS 延べ 713 件）。
+
 ## v0.10.11 (2027-01-01)
 - **プレビュー `acquiring` フレームによる正常引き継ぎアンカーの `preserveLostLock: true` 汚染（`effectsApplySubjectUnresolved`）を根絶 (`VideoEffectsModal.tsx`, `App.tsx`, `e2e/meeting.spec.ts`, `v080MediaQuality.test.ts`)**:
   - `VideoEffectsModal.tsx` の `onFrameRendered` および `handleApplyClick` で `subjectCoordinator.updateDraftObservedAnchor()` を呼ぶ条件を確定状態の `tracking`（有効アンカー）と `lost`（`null`）のみに厳密限定。`acquiring`（handoff 猶予中・部分マスク待機中）や `off` / `unsupported` の `null` 観測で正常な引き継ぎアンカーを破壊して誤って `preserveLostLock: true` を立てる実不具合を解消（M925-04 / M930-02 の真の `lost` 保護は維持）。

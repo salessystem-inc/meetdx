@@ -132,6 +132,8 @@ export interface StageTimingBreakdown {
   lowLightMs: number;
   cropMs: number;
   compositeMs: number;
+  /** M1011-04 (v0.10.12): Final output canvas write/blit + requestFrame duration */
+  outputMs?: number;
 }
 
 export interface VideoEffectsTelemetry {
@@ -217,7 +219,10 @@ export interface VideoEffectsTelemetry {
   lastResetReason?: string | null;
   lastTransitionReason?: string | null;
   firstLostLockEvent?: Record<string, unknown> | null;
+  firstReselectionLockEvent?: Record<string, unknown> | null;
   recentSubjectTransitions?: ReadonlyArray<Record<string, unknown>>;
+  recentBystanderEvents?: ReadonlyArray<Record<string, unknown>>;
+  captureToPublishMs?: number | null;
   pendingAnchorDiag?: Record<string, unknown> | null;
   lastConfigurePath?: "fast_noop" | "fast_topology" | "full_configure" | null;
   gpuSkipReason?: string | null;

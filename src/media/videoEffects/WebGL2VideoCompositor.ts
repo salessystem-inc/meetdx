@@ -191,6 +191,9 @@ void main() {
   float wSum = 0.0;
 
   if (u_pass == 0) {
+    ivec2 srcSize = textureSize(u_srcTex, 0);
+    vec2 srcSizeF = vec2(srcSize);
+    ivec2 maxCoord = srcSize - ivec2(1);
     for (int k = -14; k <= 14; k++) {
       if (k < -rad || k > rad) continue;
       vec2 sampleUv = clamp(v_uv + float(k) * u_dirTexel, vec2(0.0), vec2(1.0));
@@ -198,10 +201,35 @@ void main() {
         u_cropRect.x + sampleUv.x * u_cropRect.z,
         u_cropRect.y + sampleUv.y * u_cropRect.w
       );
-      float fgA = texture(u_maskTex, srcUv).r;
-      float w = clamp(1.0 - fgA, 0.0, 1.0);
-      acc += texture(u_srcTex, srcUv).rgb * w;
-      wSum += w;
+      // M1011-05 (P3): Premultiply each integer source texel by its own background weight BEFORE
+      // bilinear filtering so fractional scales (e.g. blurScale=0.375) NEVER bleed foreground color!
+      vec2 fCoord = srcUv * srcSizeF - vec2(0.5);
+      ivec2 i0 = clamp(ivec2(floor(fCoord)), ivec2(0), maxCoord);
+      ivec2 i1 = clamp(i0 + ivec2(1), ivec2(0), maxCoord);
+      vec2 frac = clamp(fCoord - floor(fCoord), vec2(0.0), vec2(1.0));
+
+      vec2 uv00 = (vec2(i0) + vec2(0.5)) / srcSizeF;
+      vec2 uv10 = (vec2(i1.x, i0.y) + vec2(0.5)) / srcSizeF;
+      vec2 uv01 = (vec2(i0.x, i1.y) + vec2(0.5)) / srcSizeF;
+      vec2 uv11 = (vec2(i1) + vec2(0.5)) / srcSizeF;
+
+      float w00 = clamp(1.0 - texture(u_maskTex, uv00).r, 0.0, 1.0);
+      float w10 = clamp(1.0 - texture(u_maskTex, uv10).r, 0.0, 1.0);
+      float w01 = clamp(1.0 - texture(u_maskTex, uv01).r, 0.0, 1.0);
+      float w11 = clamp(1.0 - texture(u_maskTex, uv11).r, 0.0, 1.0);
+
+      vec3 p00 = texelFetch(u_srcTex, i0, 0).rgb * w00;
+      vec3 p10 = texelFetch(u_srcTex, ivec2(i1.x, i0.y), 0).rgb * w10;
+      vec3 p01 = texelFetch(u_srcTex, ivec2(i0.x, i1.y), 0).rgb * w01;
+      vec3 p11 = texelFetch(u_srcTex, i1, 0).rgb * w11;
+
+      vec3 pTop = mix(p00, p10, frac.x);
+      vec3 pBot = mix(p01, p11, frac.x);
+      float wTop = mix(w00, w10, frac.x);
+      float wBot = mix(w01, w11, frac.x);
+
+      acc += mix(pTop, pBot, frac.y);
+      wSum += mix(wTop, wBot, frac.y);
     }
     outColor = vec4(acc / taps, wSum / taps);
   } else {

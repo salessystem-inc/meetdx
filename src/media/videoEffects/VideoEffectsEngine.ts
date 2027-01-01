@@ -460,6 +460,8 @@ export class VideoEffectsEngine {
   private lastTargetAcceptedResetGen: number | null = null;
   private lastConfigurePath: "fast_noop" | "fast_topology" | "full_configure" | null = null;
   private lastForegroundRgbScale = 1.0;
+  private lastDeferredInferMs = 0;
+  private lastDeferredCompMs = 0;
   private cachedAiMask: Uint8ClampedArray | null = null;
   private cachedAiMaskW = 0;
   private cachedAiMaskH = 0;
@@ -1635,6 +1637,9 @@ export class VideoEffectsEngine {
       selectionRevision: number;
       handoffNonce: number;
       sourceTrackId: string;
+      /** M1011-04 (v0.10.12): Outer tickFrame capture start timestamp & deferred output timing */
+      captureStartPerfMs?: number;
+      deferFrameTiming?: boolean;
     }
   ): Promise<Uint8ClampedArray> {
     if (this.disposed) throw new Error("VideoEffectsEngine is disposed.");
@@ -1652,7 +1657,7 @@ export class VideoEffectsEngine {
     const snapBgRgba = overrideBackgroundRgba ?? this.activeBgRgba?.rgba ?? null;
     if (!isEffectActive(snapSettings)) return rgba;
 
-    const frameCaptureMs = performance.now();
+    const frameCaptureMs = expectedRequest?.captureStartPerfMs ?? performance.now();
 
     this.lastRawRgba = rgba;
     this.lastRawW = width;
@@ -2150,7 +2155,8 @@ export class VideoEffectsEngine {
         isSolidBackdropChromaActive(snapSettings) && compositeMetrics.chromaKeyMatchedRatio !== undefined
           ? compositeMetrics.chromaKeyMatchedRatio
           : undefined;
-      this.lastCaptureToPublishMs = Math.max(0, Math.round((performance.now() - frameCaptureMs) * 10) / 10);
+      this.lastDeferredInferMs = personInferMs + faceInferMs;
+      this.lastDeferredCompMs = compMs;
       this.perf.recordStageTimings({
         personInferMs: Math.round(personInferMs * 10) / 10,
         faceInferMs: Math.round(faceInferMs * 10) / 10,
@@ -2161,12 +2167,15 @@ export class VideoEffectsEngine {
         cropMs: compositeMetrics.cropMs ?? 0,
         compositeMs: Math.round(compMs * 10) / 10,
       });
-      this.perf.recordFrameTiming(
-        personInferMs + faceInferMs,
-        compMs,
-        Date.now(),
-        this.lastCaptureMs + (this.lastPrimarySubjectMs ?? 0)
-      );
+      if (!expectedRequest?.deferFrameTiming) {
+        this.lastCaptureToPublishMs = Math.max(0, Math.round((performance.now() - frameCaptureMs) * 10) / 10);
+        this.perf.recordFrameTiming(
+          this.lastDeferredInferMs,
+          this.lastDeferredCompMs,
+          Date.now(),
+          this.lastCaptureMs + (this.lastPrimarySubjectMs ?? 0)
+        );
+      }
     }
     return out;
   }
@@ -2568,6 +2577,8 @@ export class VideoEffectsEngine {
           selectionRevision: capturedSelectionRevision,
           handoffNonce: capturedHandoffNonce,
           sourceTrackId: capturedSourceTrackId,
+          captureStartPerfMs: tCap0,
+          deferFrameTiming: true,
         }
       );
       if (
@@ -2585,49 +2596,64 @@ export class VideoEffectsEngine {
         }
         return;
       }
-      const compositedSnapshot = new Uint8ClampedArray(composited);
+      // M1011-04 (P2): Measure final output write/blit + requestFrame AND skip unused 3.68 MB copy on GPU frames!
+      const tOut0 = performance.now();
+      let compositedSnapshot: Uint8ClampedArray | null = null;
       if (this.lastGpuRenderedFrame && this.webglCompositor?.outputCanvas) {
         // v0.10.0 (Pillar 3): Zero-readback GPU canvas blit directly onto output canvas!
         outCtx.drawImage(this.webglCompositor.outputCanvas, 0, 0, w, h);
-      } else if (procW === w && procH === h) {
-        const compositedImageData = new ImageData(compositedSnapshot, w, h);
-        outCtx.putImageData(compositedImageData, 0, 0);
       } else {
-        let drewFullOutput = false;
-        if (!this.procCanvas && typeof document !== "undefined") {
-          this.procCanvas = document.createElement("canvas");
-        }
-        if (this.procCanvas) {
-          if (this.procCanvas.width !== procW || this.procCanvas.height !== procH) {
-            this.procCanvas.width = procW;
-            this.procCanvas.height = procH;
+        compositedSnapshot = new Uint8ClampedArray(composited);
+        if (procW === w && procH === h) {
+          const compositedImageData = new ImageData(compositedSnapshot, w, h);
+          outCtx.putImageData(compositedImageData, 0, 0);
+        } else {
+          let drewFullOutput = false;
+          if (!this.procCanvas && typeof document !== "undefined") {
+            this.procCanvas = document.createElement("canvas");
           }
-          if (!this.procCtx) {
-            this.procCtx = this.procCanvas.getContext("2d");
+          if (this.procCanvas) {
+            if (this.procCanvas.width !== procW || this.procCanvas.height !== procH) {
+              this.procCanvas.width = procW;
+              this.procCanvas.height = procH;
+            }
+            if (!this.procCtx) {
+              this.procCtx = this.procCanvas.getContext("2d");
+            }
+            if (this.procCtx) {
+              const compositedImageData = new ImageData(compositedSnapshot, procW, procH);
+              this.procCtx.putImageData(compositedImageData, 0, 0);
+              outCtx.drawImage(this.procCanvas, 0, 0, w, h);
+              drewFullOutput = true;
+            }
           }
-          if (this.procCtx) {
-            const compositedImageData = new ImageData(compositedSnapshot, procW, procH);
-            this.procCtx.putImageData(compositedImageData, 0, 0);
-            outCtx.drawImage(this.procCanvas, 0, 0, w, h);
-            drewFullOutput = true;
+          // M932-02 (P2): NEVER write an unscaled `procW x procH` ImageData onto a larger `w x h`
+          // output canvas (which would leave 43.75%+ stale pixels on the right/bottom!). Upscale in
+          // software so 100% of `w x h` output pixels are freshly updated even if `procCtx` is null.
+          if (!drewFullOutput) {
+            const upscaledOut = upscaleRgbaBilinear(compositedSnapshot, procW, procH, w, h);
+            outCtx.putImageData(new ImageData(upscaledOut, w, h), 0, 0);
           }
-        }
-        // M932-02 (P2): NEVER write an unscaled `procW x procH` ImageData onto a larger `w x h`
-        // output canvas (which would leave 43.75%+ stale pixels on the right/bottom!). Upscale in
-        // software so 100% of `w x h` output pixels are freshly updated even if `procCtx` is null.
-        if (!drewFullOutput) {
-          const upscaledOut = upscaleRgbaBilinear(compositedSnapshot, procW, procH, w, h);
-          outCtx.putImageData(new ImageData(upscaledOut, w, h), 0, 0);
         }
       }
       this.requestCapturedFrame();
+      const tOutEnd = performance.now();
+      const outputPublishMs = Math.max(0, tOutEnd - tOut0);
+      this.lastCaptureToPublishMs = Math.max(0, Math.round((tOutEnd - tCap0) * 10) / 10);
+      this.perf.recordStageTimings({ outputMs: Math.round(outputPublishMs * 10) / 10 });
+      this.perf.recordFrameTiming(
+        this.lastDeferredInferMs,
+        this.lastDeferredCompMs,
+        Date.now(),
+        this.lastCaptureMs + (this.lastPrimarySubjectMs ?? 0) + outputPublishMs
+      );
 
       // T24 (v0.8.24), P3 (v0.9.33) & v0.10.3: Publish atomic completed raw+processed pair ONLY
       // when CPU composited RGBA is available (never publish raw `rgba` as `compositedRgba` on GPU frames!).
       const currentHasResolvedTarget = Boolean(
         this.lastPrimarySubjectAnchor || this.subjectSelectionIntent?.anchorGeometry
       );
-      if (this.lastGpuRenderedFrame) {
+      if (this.lastGpuRenderedFrame || !compositedSnapshot) {
         this.completedComparePair = null;
       } else {
         this.completedComparePair = {
@@ -2810,8 +2836,11 @@ export class VideoEffectsEngine {
               lastResetReason: trDiag.lastResetReason,
               lastTransitionReason: trDiag.lastTransitionReason,
               firstLostLockEvent: trDiag.firstLostLockEvent as unknown as Record<string, unknown> | null,
+              firstReselectionLockEvent: trDiag.firstReselectionLockEvent as unknown as Record<string, unknown> | null,
               recentSubjectTransitions: trDiag.recentSubjectTransitions as unknown as ReadonlyArray<Record<string, unknown>>,
+              recentBystanderEvents: trDiag.recentBystanderEvents as unknown as ReadonlyArray<Record<string, unknown>>,
               pendingAnchorDiag: trDiag.pendingAnchorDiag as unknown as Record<string, unknown> | null,
+              captureToPublishMs: this.lastCaptureToPublishMs,
               maskOverlapRatio: this.lastMaskOverlapRatio,
               confirmedBystanderCount: trDiag.confirmedBystanderCount,
               tentativeBystanderCount: trDiag.tentativeBystanderCount,

@@ -385,7 +385,17 @@ export class PrimarySubjectCoordinator {
       this.draft = next;
       return this.draftIntent;
     }
-    if (isLiveAnchorFresh && liveAnc && typeof liveObsMs === "number") {
+    // M1011-02 (P2): Only fall back to production's `liveObs` when the draft still represents
+    // the EXACT SAME committed subject (`selectionRevision` unchanged and NOT an explicit preview
+    // re-pick of a different person B!). Otherwise an expired explicit draft B MUST stay expired/lost
+    // and NEVER silently swap to production's person A!
+    const draftTargetsSameCommittedSubject =
+      cur.selectionRevision === this.committed.selectionRevision &&
+      cur.mode !== "explicit_point" &&
+      cur.mode !== "reselect" &&
+      (!liveObs || liveObs.cameraSourceEpoch === this.cameraSourceEpoch);
+
+    if (draftTargetsSameCommittedSubject && isLiveAnchorFresh && liveAnc && typeof liveObsMs === "number") {
       const next: PrimarySubjectSelectionIntent = {
         ...cur,
         mode: "handoff_target",
@@ -408,6 +418,35 @@ export class PrimarySubjectCoordinator {
       };
       delete next.preserveLostLock;
       this.draft = next;
+      return this.draftIntent;
+    }
+
+    // Expired distinct explicit draft (e.g. preview picked B while production tracked A, then >25s passed):
+    // bump handoffNonce with its expired anchor intact so preview tracker deterministically enters
+    // `lost` / `reselectionRequired=true` instead of silently acquiring A!
+    if (!draftTargetsSameCommittedSubject && draftAnc && !isDraftAnchorFresh) {
+      const expiredAt =
+        typeof draftObsMs === "number" && Number.isFinite(draftObsMs)
+          ? Math.min(draftObsMs + DEFAULT_HANDOFF_ANCHOR_TTL_MS, now - 1)
+          : now - 1;
+      const expiredDraft: PrimarySubjectSelectionIntent = {
+        ...cur,
+        mode: "handoff_target",
+        rawPoint: null,
+        handoffNonce: this.nextApplyRequestId++,
+        issuedAtMs: now,
+        preserveLostLock: true,
+        anchorGeometry: {
+          cx: draftAnc.cx,
+          cy: draftAnc.cy,
+          width: draftAnc.width,
+          height: draftAnc.height,
+          observedAtMs: draftObsMs,
+          expiresAtMs: expiredAt,
+        },
+        colorHist: cur.colorHist ? new Float32Array(cur.colorHist) : null,
+      };
+      this.draft = expiredDraft;
       return this.draftIntent;
     }
     return this.draftIntent;

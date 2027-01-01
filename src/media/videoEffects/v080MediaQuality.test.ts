@@ -7415,4 +7415,274 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       dateSpy.mockRestore();
     }
   });
+  it("v0.10.12 [M1011-01 — Solo Hand-Occlusion 2-Frame Vertical Mask Split & Post-Save 10s Retention]: across all 15 cut positions/widths (cutCenter=0.38..0.47, cutWidth=0.015..0.04) with face occluded, temporary mask split NEVER promotes an interior self-fragment to confirmed bystander, recovers 100% head & body immediately on normal mask return, AND retains 100% tracking for 10s+ after handoff Save", () => {
+    const w = 192;
+    const h = 108;
+    const skin: [number, number, number] = [210, 165, 130];
+    const shirt: [number, number, number] = [25, 40, 75];
+    const renderGesture = (gesture: boolean) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const head = new Uint8Array(w * h);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = y * w + x;
+          const nx = (x + 0.5) / w;
+          const ny = (y + 0.5) / h;
+          let part = 0;
+          let col: [number, number, number] = shirt;
+          if (((nx - 0.425) / (0.25 * 0.2)) ** 2 + ((ny - 0.25) / 0.1) ** 2 <= 1) { part = 1; head[i] = 1; }
+          else if (Math.abs(nx - 0.425) <= 0.25 * 0.1 && ny > 0.31 && ny < 0.41) part = 2;
+          else if (ny >= 0.38 && ny < 0.5 && Math.abs(nx - 0.425) < 0.25 * (0.29 + ((ny - 0.38) / 0.12) * 0.19)) part = 3;
+          else if (ny >= 0.49 && ny < 0.975 && Math.abs(nx - 0.425) < 0.25 * 0.46) part = 3;
+          else if (ny >= 0.47 && ny < 0.82 && Math.abs(nx - 0.425) < 0.25 * 0.5 && Math.abs(nx - 0.425) >= 0.25 * 0.36) part = 3;
+          if (part <= 2) col = skin;
+          if (gesture && nx >= 0.325 && nx <= 0.525 && ny >= 0.14 && ny <= 0.56) { part = 3; col = skin; }
+          const c = part ? col : ([180, 180, 180] as [number, number, number]);
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          if (part) { mask[i] = 255; owners[i] = 1; }
+        }
+      }
+      return { mask, rgba, owners, head };
+    };
+    const faceA = { center: { x: 0.425, y: 0.25 }, bbox: { x: 0.365, y: 0.15, width: 0.12, height: 0.20 }, confidence: 0.94 };
+    const neutral = renderGesture(false);
+    const handWhole = renderGesture(true);
+    const totalNeutral = neutral.owners.reduce((n, v) => n + v, 0);
+    const totalHead = neutral.head.reduce((n, v) => n + v, 0);
+
+    for (const cutCenter of [0.38, 0.40, 0.425, 0.45, 0.47]) {
+      for (const cutWidth of [0.015, 0.025, 0.04]) {
+        const tracker = new PrimarySubjectTracker();
+        tracker.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+        let t = 1_000;
+        for (let i = 0; i < 3; i += 1) {
+          tracker.processFrame({ semanticMask: neutral.mask, maskWidth: w, maskHeight: h, rgba: neutral.rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA], nowMs: t });
+          t += 120;
+        }
+        // 2 frames of hand-occluded face (`faces=[]`) with vertical semantic slit!
+        const cutMask = new Uint8ClampedArray(handWhole.mask);
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            if (Math.abs((x + 0.5) / w - cutCenter) < cutWidth / 2) cutMask[y * w + x] = 0;
+          }
+        }
+        for (let i = 0; i < 2; i += 1) {
+          const rCut = tracker.processFrame({ semanticMask: cutMask, maskWidth: w, maskHeight: h, rgba: handWhole.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: t });
+          expect(rCut.confirmedBystanderCount).toBe(0);
+          t += 120;
+        }
+        // Hand whole mask & recovery -> MUST immediately recover 100% head & body!
+        for (let i = 0; i < 4; i += 1) {
+          tracker.processFrame({ semanticMask: handWhole.mask, maskWidth: w, maskHeight: h, rgba: handWhole.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: t });
+          t += 120;
+        }
+        const rRec = tracker.processFrame({ semanticMask: neutral.mask, maskWidth: w, maskHeight: h, rgba: neutral.rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA], nowMs: t });
+        let kept = 0, headKept = 0;
+        for (let i = 0; i < w * h; i += 1) {
+          if (neutral.owners[i] && rRec.primaryMask[i] > 0) kept += 1;
+          if (neutral.head[i] && rRec.primaryMask[i] > 0) headKept += 1;
+        }
+        expect(rRec.status).toBe("tracking");
+        expect(rRec.confirmedBystanderCount).toBe(0);
+        expect(headKept).toBe(totalHead);
+        expect(kept).toBe(totalNeutral);
+
+        // Save handoff on the center cut case & verify 10s+ continuous retention (zero post-save total loss)!
+        if (cutCenter === 0.425 && cutWidth === 0.025) {
+          tracker.applySelectionIntent({
+            mode: "handoff_target",
+            cameraSourceEpoch: 1,
+            selectionRevision: 1,
+            handoffNonce: 7,
+            rawPoint: null,
+            anchorGeometry: { ...rRec.anchorGeometry!, observedAtMs: t, expiresAtMs: t + 25_000 },
+            colorHist: rRec.colorHist,
+            issuedAtMs: t,
+          });
+          for (let f = 0; f < 25; f += 1) {
+            t += 450;
+            const rPost = tracker.processFrame({ semanticMask: neutral.mask, maskWidth: w, maskHeight: h, rgba: neutral.rgba, rgbaWidth: w, rgbaHeight: h, faces: [faceA], nowMs: t });
+            expect(rPost.status).toBe("tracking");
+            expect(rPost.reselectionRequired).toBe(false);
+            let hPost = 0;
+            for (let i = 0; i < w * h; i += 1) if (neutral.head[i] && rPost.primaryMask[i] > 0) hPost += 1;
+            expect(hPost).toBe(totalHead);
+          }
+        }
+      }
+    }
+  });
+
+  it("v0.10.12 [M1011-02 — Explicit Draft B Never Replaced by Production A on 26s ON->OFF]: when preview explicitly selects person B while production tracks A, toggling recognizeOtherPeople ON for 26s then OFF refuses to substitute production A into draft B", () => {
+    let nowMs = 1_000;
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      const coord = new PrimarySubjectCoordinator();
+      coord.syncCameraSource("cam-m101102");
+      const anchorA = { cx: 0.25, cy: 0.55, width: 0.22, height: 0.78, observedAtMs: nowMs };
+      coord.syncProductionObservation({
+        cameraSourceEpoch: 1,
+        status: "tracking",
+        anchorGeometry: anchorA,
+        observedAtMs: nowMs,
+      });
+
+      coord.beginPreviewDraft();
+      // User explicitly picks person B in preview (selectionRevision increments > committed revision!)
+      coord.selectDraftExplicitPoint({ x: 0.78, y: 0.55 });
+      const anchorB = { cx: 0.78, cy: 0.55, width: 0.20, height: 0.74, observedAtMs: nowMs + 100 };
+      nowMs += 100;
+      coord.updateDraftObservedAnchor(anchorB);
+
+      // Recognize Other People ON for 26 seconds while production keeps tracking A!
+      nowMs += 26_000;
+      const liveProdA = {
+        cameraSourceEpoch: 1,
+        status: "tracking" as const,
+        anchorGeometry: { ...anchorA, observedAtMs: nowMs },
+        observedAtMs: nowMs,
+      };
+      const refreshed = coord.refreshDraftHandoffIntent(liveProdA);
+      // MUST NOT substitute production A's cx=0.25 into explicit draft B!
+      expect(refreshed.anchorGeometry?.cx).toBeCloseTo(0.78, 2);
+      expect(refreshed.anchorGeometry?.expiresAtMs).toBeLessThan(nowMs);
+      expect(refreshed.preserveLostLock).toBe(true);
+      const snap = coord.createApplySnapshot();
+      expect(snap.targetLost).toBe(true);
+      expect(snap.selectionIntent.anchorGeometry).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  it("v0.10.12 [M1011-03 — Complete Diagnostic Transition Logging & Terminal Pending Anchor]: empty-scene tracking->lost, empty handoff grace expiry, and explicit-point miss ALL populate firstLostLockEvent, firstReselectionLockEvent, transitionHistory, and terminal pendingAnchorDiag", () => {
+    const w = 112;
+    const h = 63;
+    const emptyMask = new Uint8ClampedArray(w * h);
+    const bgRgba = new Uint8ClampedArray(w * h * 4).fill(180);
+
+    // 1. Handoff empty-mask grace expiry -> terminal pendingAnchorDiag + firstLostLockEvent + firstReselectionLockEvent!
+    const trGrace = new PrimarySubjectTracker();
+    trGrace.applySelectionIntent({
+      mode: "handoff_target",
+      cameraSourceEpoch: 1,
+      selectionRevision: 1,
+      handoffNonce: 1,
+      rawPoint: null,
+      anchorGeometry: { cx: 0.45, cy: 0.55, width: 0.24, height: 0.72, observedAtMs: 1_000, expiresAtMs: 26_000 },
+      issuedAtMs: 1_000,
+    });
+    expect(trGrace.processFrame({ semanticMask: emptyMask, maskWidth: w, maskHeight: h, rgba: bgRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_500 }).status).toBe("acquiring");
+    const rExp = trGrace.processFrame({ semanticMask: emptyMask, maskWidth: w, maskHeight: h, rgba: bgRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 3_600 });
+    expect(rExp.status).toBe("lost");
+    expect(rExp.reselectionRequired).toBe(true);
+    const dGrace = trGrace.getDiagnosticsSummary();
+    expect(dGrace.firstLostLockEvent?.reason).toBe("handoff_empty_grace_expired");
+    expect(dGrace.firstReselectionLockEvent?.reason).toBe("handoff_empty_grace_expired");
+    expect(dGrace.pendingAnchorDiag?.state).toBe("failed");
+    expect(dGrace.pendingAnchorDiag?.consumedAtMs).toBe(3_600);
+
+    // 2. Tracking -> empty scene -> firstLostLockEvent records `empty_scene_subject_lost`!
+    const personMask = new Uint8ClampedArray(w * h);
+    for (let y = 10; y < 58; y += 1) for (let x = 35; x < 65; x += 1) personMask[y * w + x] = 255;
+    const trEmpty = new PrimarySubjectTracker();
+    trEmpty.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    expect(trEmpty.processFrame({ semanticMask: personMask, maskWidth: w, maskHeight: h, rgba: bgRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 }).status).toBe("tracking");
+    expect(trEmpty.processFrame({ semanticMask: emptyMask, maskWidth: w, maskHeight: h, rgba: bgRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 }).status).toBe("lost");
+    expect(trEmpty.getDiagnosticsSummary().firstLostLockEvent?.reason).toBe("empty_scene_subject_lost");
+
+    // 3. Explicit click missing observed subject -> firstLostLockEvent records `explicit_point_missed_subject`!
+    const trMiss = new PrimarySubjectTracker();
+    trMiss.applySelectionIntent({ mode: "explicit_point", cameraSourceEpoch: 1, selectionRevision: 2, rawPoint: { x: 0.02, y: 0.02 }, issuedAtMs: 1_000 });
+    expect(trMiss.processFrame({ semanticMask: personMask, maskWidth: w, maskHeight: h, rgba: bgRgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_050 }).status).toBe("lost");
+    expect(trMiss.getDiagnosticsSummary().firstLostLockEvent?.reason).toBe("explicit_point_missed_subject");
+  });
+
+  it("v0.10.12 [M1011-04 — Full Capture-to-Publish Timing Includes Final Output Canvas Write]: injecting 0ms vs 20ms vs 200ms into outCanvas.putImageData updates BOTH lastCaptureToPublishMs AND p50FrameMs accurately", async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origMsDesc = Object.getOwnPropertyDescriptor(globalThis, "MediaStream");
+    const origImgDesc = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+    const origPerfNow = performance.now.bind(performance);
+    let fakeNow = 1_000;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+
+    try {
+      for (const injectedOutputMs of [0, 20, 200]) {
+        fakeNow = 1_000;
+        let canvasCount = 0;
+        const w = 160, h = 90;
+        const makeCanvas = () => {
+          const idx = ++canvasCount;
+          let cw = w, ch = h;
+          const buf = new Uint8ClampedArray(cw * ch * 4).fill(150);
+          return {
+            get width() { return cw; }, set width(v: number) { cw = v; },
+            get height() { return ch; }, set height(v: number) { ch = v; },
+            captureStream() {
+              return new (globalThis as any).MediaStream([{ kind: "video", id: "out-m101104", readyState: "live", enabled: true, requestFrame() {}, stop() {} }]);
+            },
+            getContext(k: string) {
+              if (k !== "2d") return null;
+              return {
+                drawImage() { if (idx === 1) fakeNow += 10; },
+                getImageData(_x: number, _y: number, gw: number, gh: number) {
+                  return new (globalThis as any).ImageData(new Uint8ClampedArray(gw * gh * 4).fill(150), gw, gh);
+                },
+                putImageData() { if (idx === 2) fakeNow += injectedOutputMs; },
+                save() {}, restore() {}, fillRect() {}, beginPath() {}, arc() {}, fill() {}, fillText() {},
+              };
+            },
+          };
+        };
+        class SimpleMS {
+          constructor(public tracks: any[] = []) {}
+          getTracks() { return [...this.tracks]; }
+          getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
+          getAudioTracks() { return this.tracks.filter((t) => t.kind === "audio"); }
+          addTrack(t: any) { this.tracks.push(t); }
+          removeTrack(t: any) { this.tracks = this.tracks.filter((x) => x !== t); }
+        }
+        class SimpleImg { constructor(public data: Uint8ClampedArray, public width: number, public height: number) {} }
+        Object.defineProperty(globalThis, "MediaStream", { configurable: true, value: SimpleMS });
+        Object.defineProperty(globalThis, "ImageData", { configurable: true, value: SimpleImg });
+        Object.defineProperty(globalThis, "document", {
+          configurable: true,
+          value: {
+            body: { appendChild() {} },
+            createElement(tag: string) {
+              if (tag === "canvas") return makeCanvas();
+              return { readyState: 4, videoWidth: w, videoHeight: h, isConnected: true, muted: true, playsInline: true, autoplay: true, style: {}, setAttribute() {}, play: async () => {}, pause() {}, remove() {} };
+            },
+          },
+        });
+        const telemetryList: any[] = [];
+        const rawTrack = { kind: "video", id: "cam-m101104", readyState: "live", enabled: true, getSettings: () => ({ width: w, height: h }), stop() {} };
+        const eng = new VideoEffectsEngine({
+          isPreview: false,
+          segmenterBackend: { name: "5ms-seg", async init() {}, segment(_r, mw, mh) { fakeNow += 5; return new Uint8ClampedArray(mw * mh).fill(255); }, dispose() {} },
+          bgCache: { async loadRgba(_u: string, bw: number, bh: number) { return { rgba: new Uint8ClampedArray(bw * bh * 4).fill(20), width: bw, height: bh }; }, clear() {} } as any,
+          callbacks: { onTelemetry: (tm) => telemetryList.push(tm) },
+        });
+        await eng.configure(
+          new SimpleMS([rawTrack]) as unknown as MediaStream,
+          { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office", quality: "auto", recognizeOtherPeople: true },
+          [],
+          { requestId: 1, awaitRenderedFrame: true }
+        );
+        const m = (eng as any).perf.getMetrics();
+        expect((eng as any).lastCaptureToPublishMs).toBe(15 + injectedOutputMs);
+        expect(m.p50FrameMs).toBe(15 + injectedOutputMs);
+        expect(telemetryList[telemetryList.length - 1]?.captureToPublishMs).toBe(15 + injectedOutputMs);
+        eng.dispose();
+      }
+    } finally {
+      perfSpy.mockRestore();
+      void origPerfNow;
+      if (origDocDesc) Object.defineProperty(globalThis, "document", origDocDesc);
+      if (origMsDesc) Object.defineProperty(globalThis, "MediaStream", origMsDesc);
+      if (origImgDesc) Object.defineProperty(globalThis, "ImageData", origImgDesc);
+    }
+  });
 });
