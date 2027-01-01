@@ -223,6 +223,9 @@ export interface VideoEffectsTelemetry {
   recentSubjectTransitions?: ReadonlyArray<Record<string, unknown>>;
   recentBystanderEvents?: ReadonlyArray<Record<string, unknown>>;
   lastMatchDiagnostics?: Record<string, unknown> | null;
+  semanticForegroundPx?: number | null;
+  primaryForegroundPx?: number | null;
+  hardExclusionPx?: number | null;
   pendingAnchorDiag?: Record<string, unknown> | null;
   lastConfigurePath?: "fast_noop" | "fast_topology" | "full_configure" | null;
   gpuSkipReason?: string | null;

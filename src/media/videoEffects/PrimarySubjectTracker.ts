@@ -143,6 +143,8 @@ export interface CandidateMatchDiagnostic {
   cx: number;
   cy: number;
   dist: number;
+  distanceMetric: "horizontal_dx" | "euclidean_2d";
+  matchMethod: "occluded_primary" | "normal" | "solo_fast_translation" | "lockout";
   colorSim: number;
   areaRatioDiff: number;
   reason: string;
@@ -238,6 +240,8 @@ interface RecentBystanderMemory {
   origin?: "independent" | "self_fragment";
   /** M1015-02 (P1): True if this bystander was ever backed by a distinct detected face */
   confirmedByFace?: boolean;
+  /** M1016-01 (P1): First observation timestamp for narrow-gap tentative persistence promotion */
+  firstSeenAtMs?: number;
 }
 
 export interface PrimarySubjectTrackerSnapshot {
@@ -2260,6 +2264,9 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           width: this.tracked.width,
           height: this.tracked.height,
           areaRatio: this.tracked.areaRatio,
+          lastPrimaryFaceCenter: this.tracked.lastPrimaryFaceCenter
+            ? { ...this.tracked.lastPrimaryFaceCenter }
+            : null,
           lastPrimaryFaceBox: this.tracked.lastPrimaryFaceBox
             ? { ...this.tracked.lastPrimaryFaceBox }
             : null,
@@ -2857,6 +2864,8 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             cx: Math.round(inst.cx * 1000) / 1000,
             cy: Math.round(inst.cy * 1000) / 1000,
             dist: Math.round(Math.hypot(inst.cx - tr.cx, inst.cy - tr.cy) * 1000) / 1000,
+            distanceMetric: "euclidean_2d",
+            matchMethod: "lockout",
             colorSim: Math.round(computeHistogramSimilarity(tr.colorHist, inst.colorHist) * 1000) / 1000,
             areaRatioDiff:
               Math.round(
@@ -2942,13 +2951,18 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
                 bestOverlapScore = computeMaskOverlap(inst.labelId);
               }
               if (candDiags.length < 6) {
+                const occColorSim = computeHistogramSimilarity(tr.colorHist, inst.colorHist);
+                const occAreaDiff =
+                  Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio);
                 candDiags.push({
                   labelId: inst.labelId,
                   cx: Math.round(inst.cx * 1000) / 1000,
                   cy: Math.round(inst.cy * 1000) / 1000,
                   dist: Math.round(dx * 1000) / 1000,
-                  colorSim: 1,
-                  areaRatioDiff: 0,
+                  distanceMetric: "horizontal_dx",
+                  matchMethod: "occluded_primary",
+                  colorSim: Math.round(occColorSim * 1000) / 1000,
+                  areaRatioDiff: Math.round(occAreaDiff * 1000) / 1000,
                   reason: "occluded_primary_candidate",
                 });
               }
@@ -2959,13 +2973,18 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const colorSim = computeHistogramSimilarity(tr.colorHist, inst.colorHist);
           const areaRatioDiff =
             Math.abs(inst.areaRatio - tr.areaRatio) / Math.max(0.02, tr.areaRatio);
-          const pushDiag = (reason: string) => {
+          const pushDiag = (
+            reason: string,
+            method: CandidateMatchDiagnostic["matchMethod"] = "normal"
+          ) => {
             if (candDiags.length < 6) {
               candDiags.push({
                 labelId: inst.labelId,
                 cx: Math.round(inst.cx * 1000) / 1000,
                 cy: Math.round(inst.cy * 1000) / 1000,
                 dist: Math.round(dist * 1000) / 1000,
+                distanceMetric: "euclidean_2d",
+                matchMethod: method,
                 colorSim: Math.round(colorSim * 1000) / 1000,
                 areaRatioDiff: Math.round(areaRatioDiff * 1000) / 1000,
                 reason,
@@ -3061,7 +3080,10 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
               maskContinuityBonus -
               soloFaceIdentityBonus
           );
-          pushDiag(cost < 0.92 ? "eligible" : "cost_exceeded");
+          pushDiag(
+            cost < 0.92 ? "eligible" : "cost_exceeded",
+            soloFastTranslationMatch ? "solo_fast_translation" : "normal"
+          );
           if (cost < bestCost) {
             bestCost = cost;
             bestInst = inst;
@@ -3194,9 +3216,10 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       };
     }
 
-    // M915-01, M919-01 & M921-01 (P1): Unified multi-bystander update from immutable `prevBystanders` snapshot!
-    // Simultaneously updates visible bystanders (e.g. separate C) AND preserves deeply occluded bystanders
-    // (e.g. B crossing inside A) in the SAME frame without index corruption, duplication, or memory loss!
+    // M915-01, M919-01, M921-01 & M1016-01 (P1): Unified multi-bystander update from immutable `prevBystanders` snapshot!
+    // Track label IDs of suppressed own-limb / interior self-fragments so their current semantic foreground
+    // pixels are re-integrated into `primaryMask` (keeping arms/body intact during transient splits with 0 background leak!).
+    const adoptedPrimaryLabelIds = new Set<number>([chosen!.labelId]);
     const nonPrimary = instances.filter((inst) => inst.labelId !== chosen!.labelId);
     if (nonPrimary.length > 0 || deepOccludedBystanders.length > 0) {
       const prevBystanders = this.recentBystanders;
@@ -3291,7 +3314,6 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const instCompId = labelCompIds.get(inst.labelId) ?? 0;
           const sameCompAsChosen = chosenCompId > 0 && instCompId === chosenCompId;
           const horizGap = Math.max(0, Math.max(instMinX - chosenMaxX, chosenMinX - instMaxX));
-          const hasDistinctFace = inst.matchedFaceIndices.some((fi) => !chosenFaceSet.has(fi));
           const sharesPrimaryFace = inst.matchedFaceIndices.some((fi) => chosenFaceSet.has(fi));
           const straddlesPrimaryFace = Boolean(
             primaryFaceBox &&
@@ -3300,6 +3322,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           );
           const isUnbackedCut = unbackedCutLabels.has(inst.labelId);
           const refPrimaryH = Math.max(chosen!.bbox.height, this.tracked?.height ?? 0);
+          const refPrimaryArea = Math.max(chosen!.areaRatio, prevTrackedBeforeFrame?.areaRatio ?? 0);
           const chosenMaxY = chosen!.bbox.y + chosen!.bbox.height;
           const refPrimaryMaxY = Math.max(chosenMaxY, prevTrackedBeforeFrame?.maxY ?? chosenMaxY);
           const instMaxY = inst.bbox.y + inst.bbox.height;
@@ -3308,16 +3331,37 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           const reachesLowerTorso = instMaxY >= refPrimaryMaxY - 0.14;
           const hasFullPersonHeight = inst.bbox.height >= refPrimaryH * 0.62 && reachesLowerTorso;
 
+          // M1016-01 (P1): Never treat a single stale/held face (faces.length === 1 when chosen has
+          // no matched face, e.g. 120-486ms FaceTracker lag after a horizontal shift) as a distinct
+          // second person's face! Genuine 2nd-person face requires >=2 faces / primary having its own
+          // face, an already-confirmed bystander, OR a face clearly distant from primary's prior face
+          // on a full-body separated component.
+          const hasDistinctFace = inst.matchedFaceIndices.some((fi) => {
+            if (chosenFaceSet.has(fi)) return false;
+            if (chosenFaceSet.size > 0 || faces.length >= 2) return true;
+            if (prev && prev.evidence !== "tentative") return true;
+            const f = faces[fi];
+            const priorFaceCenter = prevTrackedBeforeFrame?.lastPrimaryFaceCenter ?? null;
+            const nearPriorPrimaryFace = Boolean(
+              f &&
+                priorFaceCenter &&
+                Math.hypot(f.center.x - priorFaceCenter.x, f.center.y - priorFaceCenter.y) <= 0.22
+            );
+            if (nearPriorPrimaryFace) return false;
+            return reachesLowerTorso && horizGap >= 0.06;
+          });
+
           // M936-01 (P1): Two halves sharing primary's single face index (e.g. initial vertical slit
           // across the user) are fragments of ONE person — never record as an independent bystander!
           if (sharesPrimaryFace && !hasDistinctFace) {
+            adoptedPrimaryLabelIds.add(inst.labelId);
             continue;
           }
 
-          // M1015-02 (P1): An outstretched/raised arm or hand extending OUTSIDE primary's prior body
-          // envelope (`horizGap <= 0.18`, `!reachesLowerTorso`, `!hasDistinctFace`, `!prev`) MUST NOT
-          // be promoted to a confirmed bystander! Otherwise restoring the whole mask triggers Step 2
-          // rectangular face cuts & deep-occlusion lockout.
+          // M1015-02 & M1016-01 (P1): Suppress BOTH floating appendages (`!reachesLowerTorso`) AND
+          // narrow lower-reaching adjacent slit-split limbs (`horizGap < 0.05`, `width <= 0.18`,
+          // `area <= 0.78 * refPrimaryArea`, `faces.length <= 1`) on an already-tracked solo primary!
+          // Re-integrate their current semantic foreground pixels into `primaryMask` (0 background leak!).
           const isFloatingAppendageFragment = Boolean(
             prevTrackedBeforeFrame &&
               !prev &&
@@ -3326,13 +3370,26 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
               !reachesLowerTorso &&
               horizGap <= 0.18
           );
-          if (isFloatingAppendageFragment) {
+          const isLowerAdjacentLimbFragment = Boolean(
+            prevTrackedBeforeFrame &&
+              !prev &&
+              !hasDistinctFace &&
+              !sameCompAsChosen &&
+              horizGap < 0.05 &&
+              inst.bbox.width <= 0.18 &&
+              inst.areaRatio <= refPrimaryArea * 0.78 &&
+              faces.length <= 1
+          );
+          if (isFloatingAppendageFragment || isLowerAdjacentLimbFragment) {
+            adoptedPrimaryLabelIds.add(inst.labelId);
             this.recordBystanderEvent({
               atMs: nowMs,
               action: "arm_fragment_suppressed",
               minX: instMinX,
               maxX: instMaxX,
-              reason: "floating_appendage_outside_envelope",
+              reason: isFloatingAppendageFragment
+                ? "floating_appendage_outside_envelope"
+                : "adjacent_lower_limb_split",
             });
             continue;
           }
@@ -3382,6 +3439,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           }
 
           if (isInteriorSelfFragment) {
+            adoptedPrimaryLabelIds.add(inst.labelId);
             this.recordBystanderEvent({
               atMs: nowMs,
               action: "self_fragment_suppressed",
@@ -3406,10 +3464,21 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             continue;
           }
 
-          // M936-01, M1011-01 & M1015-02 (P1): Require genuine independent person evidence to confirm a bystander!
+          // M936-01, M1011-01, M1015-02 & M1016-01 (P1): Require genuine independent person evidence!
+          // On an already-tracked user (`prevTrackedBeforeFrame !== null`), a brand-new faceless
+          // component separated only by a tiny mask slit (`horizGap < 0.05`) starts as `tentative`
+          // and promotes to `confirmed` only after >= 240ms of independent separate persistence!
           const separateHasPersonGeometry =
             (reachesLowerTorso && inst.bbox.height >= refPrimaryH * 0.55) ||
             (horizGap > 0.18 && inst.bbox.width >= 0.065);
+          const narrowSlitPersisted = Boolean(
+            prev &&
+              prev.evidence === "tentative" &&
+              horizGap >= 0.012 &&
+              nowMs - (prev.firstSeenAtMs ?? prev.fullObservedAtMs) >= 240
+          );
+          const separateGapConfirmed =
+            horizGap >= 0.05 || !prevTrackedBeforeFrame || narrowSlitPersisted;
           let isConfirmed = false;
           if (prev && prev.evidence !== "tentative") {
             isConfirmed = true;
@@ -3419,7 +3488,8 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             !sameCompAsChosen &&
             horizGap >= 0.012 &&
             !straddlesPrimaryFace &&
-            separateHasPersonGeometry
+            separateHasPersonGeometry &&
+            separateGapConfirmed
           ) {
             isConfirmed = true;
           } else if (
@@ -3496,6 +3566,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             lastIndependentAtMs: indepAtMs,
             origin: "independent",
             confirmedByFace: Boolean(hasDistinctFace || prev?.confirmedByFace),
+            firstSeenAtMs: prev?.firstSeenAtMs ?? nowMs,
           });
         }
       }
@@ -3524,9 +3595,8 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     }
 
     const primaryMask = new Uint8ClampedArray(totalPx);
-    const chosenId = chosen.labelId;
     for (let i = 0; i < totalPx; i += 1) {
-      if (labelMap[i] === chosenId) {
+      if (adoptedPrimaryLabelIds.has(labelMap[i])) {
         primaryMask[i] = semanticMask[i];
       }
     }
@@ -3546,10 +3616,10 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         const sem = semanticMask[i];
         if (sem < 16) continue;
         if (
-          labelMap[i - 1] === chosenId ||
-          labelMap[i + 1] === chosenId ||
-          labelMap[i - maskWidth] === chosenId ||
-          labelMap[i + maskWidth] === chosenId
+          adoptedPrimaryLabelIds.has(labelMap[i - 1]) ||
+          adoptedPrimaryLabelIds.has(labelMap[i + 1]) ||
+          adoptedPrimaryLabelIds.has(labelMap[i - maskWidth]) ||
+          adoptedPrimaryLabelIds.has(labelMap[i + maskWidth])
         ) {
           softOut[i] = sem;
           nonZeroCount += 1;

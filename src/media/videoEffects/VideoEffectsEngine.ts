@@ -505,6 +505,9 @@ export class VideoEffectsEngine {
   private lastPrimarySubjectMs: number | null = null;
   private lastPrimarySubjectErrorCode: string | null = null;
   private lastPrimaryMaskCoverage: number | null = null;
+  private lastSemanticForegroundPx: number | null = null;
+  private lastPrimaryForegroundPx: number | null = null;
+  private lastHardExclusionPx: number | null = null;
   private lastTargetAcceptedFrameId: number | null = null;
   private lastPrimarySubjectAnchor: PrimarySubjectAnchorGeometry | null = null;
   private lastPrimarySubjectColorHist: Float32Array | null = null;
@@ -1274,6 +1277,9 @@ export class VideoEffectsEngine {
             this.lastPrimarySubjectMs = null;
             this.lastPrimarySubjectErrorCode = null;
             this.lastPrimaryMaskCoverage = null;
+    this.lastSemanticForegroundPx = null;
+    this.lastPrimaryForegroundPx = null;
+    this.lastHardExclusionPx = null;
             this.lastPrimarySubjectAnchor = null;
             this.lastPrimarySubjectColorHist = null;
           } else if (subjectModeChanged) {
@@ -1951,18 +1957,44 @@ export class VideoEffectsEngine {
     // 4. Build bystander hard-exclusion map (`semantic >= 110 && primary === 0`) so edge refinement
     //    NEVER interpolates hair/hand alpha across an excluded bystander's boundary (v0.10.0 Pillar 2)!
     let hardExclusionMask: Uint8ClampedArray | null = null;
+    let semFgPx: number | null = null;
+    let priFgPx: number | null = null;
+    let exclPx: number | null = null;
     if (wantsPrimaryMask && aiMask && primarySubjectMask && aiMask.length === primarySubjectMask.length) {
       let hasExcluded = false;
+      let sCnt = 0;
+      let pCnt = 0;
+      let eCnt = 0;
       const excl = new Uint8ClampedArray(aiMask.length);
       for (let i = 0; i < aiMask.length; i += 1) {
-        if (aiMask[i] >= 110 && primarySubjectMask[i] === 0) {
+        const isSemFg = aiMask[i] >= 110;
+        if (isSemFg) sCnt += 1;
+        if (primarySubjectMask[i] > 0) pCnt += 1;
+        if (isSemFg && primarySubjectMask[i] === 0) {
           excl[i] = 255;
           hasExcluded = true;
+          eCnt += 1;
         }
       }
+      semFgPx = sCnt;
+      priFgPx = pCnt;
+      exclPx = eCnt;
       if (hasExcluded) {
         hardExclusionMask = excl;
       }
+    } else if (aiMask) {
+      let sCnt = 0;
+      for (let i = 0; i < aiMask.length; i += 1) {
+        if (aiMask[i] >= 110) sCnt += 1;
+      }
+      semFgPx = sCnt;
+      priFgPx = sCnt;
+      exclPx = 0;
+    }
+    if (!this.disposed && this.runEpoch === activeEpoch) {
+      this.lastSemanticForegroundPx = semFgPx;
+      this.lastPrimaryForegroundPx = priFgPx;
+      this.lastHardExclusionPx = exclPx;
     }
 
     // 4b. v0.10.0 (Pillar 3): Try WebGL2 GPU compositor for full-resolution AI blur/virtual_background
@@ -2007,13 +2039,16 @@ export class VideoEffectsEngine {
         );
         const tAppGpu0 = performance.now();
         if (runAppearanceOnGpuFg) {
+          // M1016-03 (P3): Only mutate a single-copy buffer in-place for single-face frames;
+          // multi-face scenes read unmodified `rgba` so overlapping face ROIs match CPU 100%!
+          const useSingleFaceInPlace = effectiveFaces.length <= 1;
           gpuFgRgba = applyAppearanceEnhancementRgba({
-            rgba: new Uint8ClampedArray(rgba),
+            rgba: useSingleFaceInPlace ? new Uint8ClampedArray(rgba) : rgba,
             width,
             height,
             strength: snapSettings.appearance.strength,
             faces: effectiveFaces,
-            inPlace: true,
+            inPlace: useSingleFaceInPlace,
           });
         }
         compositeMetrics.appearanceExecuted = runAppearanceOnGpuFg;
@@ -2846,6 +2881,9 @@ export class VideoEffectsEngine {
               recentSubjectTransitions: trDiag.recentSubjectTransitions as unknown as ReadonlyArray<Record<string, unknown>>,
               recentBystanderEvents: trDiag.recentBystanderEvents as unknown as ReadonlyArray<Record<string, unknown>>,
               lastMatchDiagnostics: trDiag.lastMatchDiagnostics as unknown as Record<string, unknown> | null,
+              semanticForegroundPx: this.lastSemanticForegroundPx,
+              primaryForegroundPx: this.lastPrimaryForegroundPx,
+              hardExclusionPx: this.lastHardExclusionPx,
               pendingAnchorDiag: trDiag.pendingAnchorDiag as unknown as Record<string, unknown> | null,
               maskOverlapRatio: this.lastMaskOverlapRatio,
               confirmedBystanderCount: trDiag.confirmedBystanderCount,

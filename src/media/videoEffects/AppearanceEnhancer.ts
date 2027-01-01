@@ -87,6 +87,18 @@ let scratchTmpB = new Float32Array(0);
 let scratchPolyMask = new Uint8Array(0);
 const scratchIntersections: number[] = [];
 
+let halfScratchCap = 0;
+let halfSrcR = new Float32Array(0);
+let halfSrcG = new Float32Array(0);
+let halfSrcB = new Float32Array(0);
+let halfSkin = new Uint8Array(0);
+let halfTmpR = new Float32Array(0);
+let halfTmpG = new Float32Array(0);
+let halfTmpB = new Float32Array(0);
+let halfOutR = new Float32Array(0);
+let halfOutG = new Float32Array(0);
+let halfOutB = new Float32Array(0);
+
 function ensureAppearanceScratch(size: number): void {
   if (size <= scratchCap) return;
   scratchCap = size;
@@ -97,13 +109,31 @@ function ensureAppearanceScratch(size: number): void {
   scratchPolyMask = new Uint8Array(size);
 }
 
+function ensureHalfAppearanceScratch(size: number): void {
+  if (size <= halfScratchCap) return;
+  halfScratchCap = size;
+  halfSrcR = new Float32Array(size);
+  halfSrcG = new Float32Array(size);
+  halfSrcB = new Float32Array(size);
+  halfSkin = new Uint8Array(size);
+  halfTmpR = new Float32Array(size);
+  halfTmpG = new Float32Array(size);
+  halfTmpB = new Float32Array(size);
+  halfOutR = new Float32Array(size);
+  halfOutG = new Float32Array(size);
+  halfOutB = new Float32Array(size);
+}
+
 /**
- * V-02, v0.8.8 & v0.10.16 Quality + Performance Upgrade:
+ * V-02, v0.8.8, v0.10.16 & v0.10.17 Quality + Performance Upgrade:
  * Face-size-adaptive, separable edge-preserving bilateral skin smoothing inside tracked face ROIs.
  * - `strength === 0` or zero confident faces => strict no-op (returns original buffer untouched).
  * - Preserves full 1280x720 / 640x360 RGB sharpness everywhere outside protected skin regions.
- * - Uses scanline polygon rasterization, scratch buffer reuse, and parity-preserving sparse bilateral
- *   taps so 720p Beauty 100 runs several times faster on CPU without dropping RGB resolution!
+ * - M1016-03: Never applies `inPlace` across multiple faces so overlapping faces ALWAYS read
+ *   identical unmodified source RGB (0-pixel CPU/GPU preprocessing parity).
+ * - M1016-02: For large 720p/1080p face ROIs (`roiW >= 200 && roiH >= 200`), computes the
+ *   bilateral smoothed skin layer on a 2x ROI grid (~8x faster CPU) and blends back through
+ *   full-resolution eye/eyebrow/lip exclusion polygons + full-resolution edge-preserving range gate.
  */
 export function applyAppearanceEnhancementRgba(params: {
   rgba: Uint8ClampedArray;
@@ -111,7 +141,7 @@ export function applyAppearanceEnhancementRgba(params: {
   height: number;
   strength: number;
   faces: ReadonlyArray<TrackedFaceRegion>;
-  /** v0.10.16: When true, writes smoothed face pixels directly into `params.rgba` to avoid a redundant 3.68MB frame copy */
+  /** v0.10.16/v0.10.17: Single-face-only in-place optimization (automatically disabled for multi-face scenes) */
   inPlace?: boolean;
 }): Uint8ClampedArray {
   const { rgba, width, height, faces, inPlace = false } = params;
@@ -126,27 +156,16 @@ export function applyAppearanceEnhancementRgba(params: {
   const sigmaColor = 20 + s * 42;
   const invTwoSigmaColorSq = 1 / (2 * sigmaColor * sigmaColor);
 
-  const out = inPlace ? rgba : new Uint8ClampedArray(rgba);
+  // M1016-03 (P3): Only allow in-place write when there is at most 1 face so overlapping faces
+  // never double-smooth or diverge between CPU and GPU preprocessing paths!
+  const effectiveInPlace = inPlace && faces.length <= 1;
+  const out = effectiveInPlace ? rgba : new Uint8ClampedArray(rgba);
 
   for (const face of faces) {
     if (face.confidence < 0.45) continue;
 
     const facePx = Math.max(face.bbox.width * width, face.bbox.height * height);
-    // Scale radius to face pixel size so 720p/1080p gets the same visual smoothing scale as 360p!
     const radius = Math.max(2, Math.min(8, Math.round((facePx / 75) * (0.8 + s * 1.1))));
-    const invTwoSigmaSpatialSq = 1 / (2 * Math.max(1, (radius * 0.65) * (radius * 0.65)));
-
-    // Parity-preserving symmetric tap offsets (always includes +/-1, +/-2, then even steps up to radius)
-    const tapOffsets: number[] = [];
-    const tapSpatialWeights: number[] = [];
-    for (let k = 1; k <= radius; k += 1) {
-      if (k <= 2 || k % 2 === 0 || k === radius) {
-        const swK = Math.exp(-(k * k) * invTwoSigmaSpatialSq);
-        tapOffsets.push(-k, k);
-        tapSpatialWeights.push(swK, swK);
-      }
-    }
-    const tapCount = tapOffsets.length;
 
     const COLOR_LUT_SIZE = 256;
     const COLOR_LUT_MAX_DIST_SQ = 255 * 255;
@@ -167,9 +186,6 @@ export function applyAppearanceEnhancementRgba(params: {
     const roiPixels = roiW * roiH;
     ensureAppearanceScratch(roiPixels);
     const skinWeight = scratchSkinWeight;
-    const tmpR = scratchTmpR;
-    const tmpG = scratchTmpG;
-    const tmpB = scratchTmpB;
     const polyMask = scratchPolyMask;
     skinWeight.fill(0, 0, roiPixels);
 
@@ -219,6 +235,220 @@ export function applyAppearanceEnhancementRgba(params: {
       }
     }
 
+    const confScale = blendMax * Math.min(1, face.confidence);
+
+    // M1016-02 (P2): For large 720p/1080p face ROIs, build the smooth skin layer on a 2x ROI grid
+    // (~8x faster CPU) and blend at FULL resolution through `skinWeight` + edge-preserving `colorLut`!
+    if (roiW >= 200 && roiH >= 200) {
+      const halfW = (roiW + 1) >> 1;
+      const halfH = (roiH + 1) >> 1;
+      const halfPixels = halfW * halfH;
+      ensureHalfAppearanceScratch(halfPixels);
+
+      for (let hy = 0; hy < halfH; hy += 1) {
+        const ry0 = hy << 1;
+        const ry1 = Math.min(roiH - 1, ry0 + 1);
+        const y0 = yStart + ry0;
+        const y1 = yStart + ry1;
+        const hRow = hy * halfW;
+        for (let hx = 0; hx < halfW; hx += 1) {
+          const rx0 = hx << 1;
+          const rx1 = Math.min(roiW - 1, rx0 + 1);
+          const x0 = xStart + rx0;
+          const x1 = xStart + rx1;
+          let sumR = 0;
+          let sumG = 0;
+          let sumB = 0;
+          let skinCnt = 0;
+          const coords: ReadonlyArray<readonly [number, number, number]> = [
+            [ry0 * roiW + rx0, (y0 * width + x0) * 4, 1],
+            [ry0 * roiW + rx1, (y0 * width + x1) * 4, rx1 !== rx0 ? 1 : 0],
+            [ry1 * roiW + rx0, (y1 * width + x0) * 4, ry1 !== ry0 ? 1 : 0],
+            [ry1 * roiW + rx1, (y1 * width + x1) * 4, rx1 !== rx0 && ry1 !== ry0 ? 1 : 0],
+          ];
+          for (let ci = 0; ci < 4; ci += 1) {
+            if (coords[ci][2] === 0) continue;
+            if (skinWeight[coords[ci][0]] > 0) {
+              const cp = coords[ci][1];
+              sumR += rgba[cp];
+              sumG += rgba[cp + 1];
+              sumB += rgba[cp + 2];
+              skinCnt += 1;
+            }
+          }
+          const hIdx = hRow + hx;
+          if (skinCnt > 0) {
+            halfSkin[hIdx] = 1;
+            const invC = 1 / skinCnt;
+            halfSrcR[hIdx] = sumR * invC;
+            halfSrcG[hIdx] = sumG * invC;
+            halfSrcB[hIdx] = sumB * invC;
+          } else {
+            halfSkin[hIdx] = 0;
+            const cp0 = (y0 * width + x0) * 4;
+            halfSrcR[hIdx] = rgba[cp0];
+            halfSrcG[hIdx] = rgba[cp0 + 1];
+            halfSrcB[hIdx] = rgba[cp0 + 2];
+          }
+        }
+      }
+
+      const halfRad = Math.max(2, Math.min(4, Math.round(radius * 0.5)));
+      const invTwoHalfSpatialSq = 1 / (2 * Math.max(1, (halfRad * 0.7) * (halfRad * 0.7)));
+      const halfSpatialLut = new Float32Array(halfRad + 1);
+      for (let k = 1; k <= halfRad; k += 1) {
+        halfSpatialLut[k] = Math.exp(-(k * k) * invTwoHalfSpatialSq);
+      }
+
+      // Horizontal pass on 2x ROI
+      for (let hy = 0; hy < halfH; hy += 1) {
+        const hRow = hy * halfW;
+        for (let hx = 0; hx < halfW; hx += 1) {
+          const hIdx = hRow + hx;
+          const cR = halfSrcR[hIdx];
+          const cG = halfSrcG[hIdx];
+          const cB = halfSrcB[hIdx];
+          if (halfSkin[hIdx] === 0) {
+            halfTmpR[hIdx] = cR;
+            halfTmpG[hIdx] = cG;
+            halfTmpB[hIdx] = cB;
+            continue;
+          }
+          let sR = cR;
+          let sG = cG;
+          let sB = cB;
+          let sW = 1;
+          const kMin = Math.max(-halfRad, -hx);
+          const kMax = Math.min(halfRad, halfW - 1 - hx);
+          for (let kx = kMin; kx <= kMax; kx += 1) {
+            if (kx === 0) continue;
+            const nIdx = hRow + hx + kx;
+            if (halfSkin[nIdx] === 0) continue;
+            const dR = halfSrcR[nIdx] - cR;
+            const dG = halfSrcG[nIdx] - cG;
+            const dB = halfSrcB[nIdx] - cB;
+            const colorDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
+            const cLutIdx = Math.min(COLOR_LUT_SIZE - 1, (colorDistSq * colorLutScale) | 0);
+            const w = halfSpatialLut[kx < 0 ? -kx : kx] * colorLut[cLutIdx];
+            sR += halfSrcR[nIdx] * w;
+            sG += halfSrcG[nIdx] * w;
+            sB += halfSrcB[nIdx] * w;
+            sW += w;
+          }
+          halfTmpR[hIdx] = sR / sW;
+          halfTmpG[hIdx] = sG / sW;
+          halfTmpB[hIdx] = sB / sW;
+        }
+      }
+
+      // Vertical pass on 2x ROI
+      for (let hy = 0; hy < halfH; hy += 1) {
+        const hRow = hy * halfW;
+        for (let hx = 0; hx < halfW; hx += 1) {
+          const hIdx = hRow + hx;
+          const cR = halfTmpR[hIdx];
+          const cG = halfTmpG[hIdx];
+          const cB = halfTmpB[hIdx];
+          if (halfSkin[hIdx] === 0) {
+            halfOutR[hIdx] = cR;
+            halfOutG[hIdx] = cG;
+            halfOutB[hIdx] = cB;
+            continue;
+          }
+          let sR = cR;
+          let sG = cG;
+          let sB = cB;
+          let sW = 1;
+          const kMin = Math.max(-halfRad, -hy);
+          const kMax = Math.min(halfRad, halfH - 1 - hy);
+          for (let ky = kMin; ky <= kMax; ky += 1) {
+            if (ky === 0) continue;
+            const nIdx = (hy + ky) * halfW + hx;
+            if (halfSkin[nIdx] === 0) continue;
+            const dR = halfTmpR[nIdx] - cR;
+            const dG = halfTmpG[nIdx] - cG;
+            const dB = halfTmpB[nIdx] - cB;
+            const colorDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
+            const cLutIdx = Math.min(COLOR_LUT_SIZE - 1, (colorDistSq * colorLutScale) | 0);
+            const w = halfSpatialLut[ky < 0 ? -ky : ky] * colorLut[cLutIdx];
+            sR += halfTmpR[nIdx] * w;
+            sG += halfTmpG[nIdx] * w;
+            sB += halfTmpB[nIdx] * w;
+            sW += w;
+          }
+          halfOutR[hIdx] = sR / sW;
+          halfOutG[hIdx] = sG / sW;
+          halfOutB[hIdx] = sB / sW;
+        }
+      }
+
+      // Full-resolution edge-preserving blend back onto crisp 1280x720 RGB!
+      for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
+        const rowOff = ryIdx * roiW;
+        const rowPxBase = (yStart + ryIdx) * width;
+        const fy = (ryIdx + 0.5) * 0.5 - 0.5;
+        const hy0 = Math.max(0, Math.min(halfH - 1, Math.floor(fy)));
+        const hy1 = Math.min(halfH - 1, hy0 + 1);
+        const ty = Math.max(0, Math.min(1, fy - hy0));
+        const hRow0 = hy0 * halfW;
+        const hRow1 = hy1 * halfW;
+        for (let rxIdx = 0; rxIdx < roiW; rxIdx += 1) {
+          const rIdx = rowOff + rxIdx;
+          const sw = skinWeight[rIdx];
+          if (sw <= 0) continue;
+          const fx = (rxIdx + 0.5) * 0.5 - 0.5;
+          const hx0 = Math.max(0, Math.min(halfW - 1, Math.floor(fx)));
+          const hx1 = Math.min(halfW - 1, hx0 + 1);
+          const tx = Math.max(0, Math.min(1, fx - hx0));
+          const i00 = hRow0 + hx0;
+          const i10 = hRow0 + hx1;
+          const i01 = hRow1 + hx0;
+          const i11 = hRow1 + hx1;
+          const w00 = halfSkin[i00] ? (1 - tx) * (1 - ty) : 0;
+          const w10 = halfSkin[i10] ? tx * (1 - ty) : 0;
+          const w01 = halfSkin[i01] ? (1 - tx) * ty : 0;
+          const w11 = halfSkin[i11] ? tx * ty : 0;
+          const wTot = w00 + w10 + w01 + w11;
+          if (wTot <= 1e-4) continue;
+          const invWTot = 1 / wTot;
+          const fR = (halfOutR[i00] * w00 + halfOutR[i10] * w10 + halfOutR[i01] * w01 + halfOutR[i11] * w11) * invWTot;
+          const fG = (halfOutG[i00] * w00 + halfOutG[i10] * w10 + halfOutG[i01] * w01 + halfOutG[i11] * w11) * invWTot;
+          const fB = (halfOutB[i00] * w00 + halfOutB[i10] * w10 + halfOutB[i01] * w01 + halfOutB[i11] * w11) * invWTot;
+
+          const cp = (rowPxBase + xStart + rxIdx) * 4;
+          const oR = rgba[cp];
+          const oG = rgba[cp + 1];
+          const oB = rgba[cp + 2];
+          const dR = fR - oR;
+          const dG = fG - oG;
+          const dB = fB - oB;
+          const edgeDistSq = (dR * dR + dG * dG + dB * dB) * 0.333333;
+          const edgeKeep = colorLut[Math.min(COLOR_LUT_SIZE - 1, (edgeDistSq * colorLutScale) | 0)];
+          const mix = confScale * sw * edgeKeep;
+          out[cp] = Math.max(0, Math.min(255, Math.round(oR + dR * mix)));
+          out[cp + 1] = Math.max(0, Math.min(255, Math.round(oG + dG * mix)));
+          out[cp + 2] = Math.max(0, Math.min(255, Math.round(oB + dB * mix)));
+        }
+      }
+      continue;
+    }
+
+    // Standard full-resolution separable bilateral pass for smaller ROIs (360p / distant faces)
+    const tmpR = scratchTmpR;
+    const tmpG = scratchTmpG;
+    const tmpB = scratchTmpB;
+    const invTwoSigmaSpatialSq = 1 / (2 * Math.max(1, (radius * 0.65) * (radius * 0.65)));
+    const tapOffsets: number[] = [];
+    const tapSpatialWeights: number[] = [];
+    for (let k = 1; k <= radius; k += 1) {
+      if (k <= 2 || k % 2 === 0 || k === radius) {
+        const swK = Math.exp(-(k * k) * invTwoSigmaSpatialSq);
+        tapOffsets.push(-k, k);
+        tapSpatialWeights.push(swK, swK);
+      }
+    }
+    const tapCount = tapOffsets.length;
+
     for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
       const y = yStart + ryIdx;
       const rowOff = ryIdx * roiW;
@@ -264,7 +494,6 @@ export function applyAppearanceEnhancementRgba(params: {
       }
     }
 
-    const confScale = blendMax * Math.min(1, face.confidence);
     for (let ryIdx = 0; ryIdx < roiH; ryIdx += 1) {
       const y = yStart + ryIdx;
       const rowOff = ryIdx * roiW;

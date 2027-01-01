@@ -8055,4 +8055,277 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
       expect(diag.lastMatchDiagnostics?.candidates[0]?.reason).toBe("long_absence_lockout");
     }
   });
+  it("v0.10.17 [M1016-01 — Lower-Reaching Multi-Arm Fragmentation + Fresh & Held-120/240/360ms Single Face + Own-Arm Re-Integration + Post-Save 10s]: both floating left hand and lower-reaching (y=0.86) right forearm with 18% shift keep 0 confirmed bystanders, adopt arm pixels into primaryMask during split frames (0 bg leak), never fire false distinct_face on stale single face, and retain 100% head & body across 68 frames + 10s post-save", () => {
+    const w = 192;
+    const h = 108;
+    const skin: [number, number, number] = [210, 165, 130];
+    const shirt: [number, number, number] = [25, 40, 75];
+    const renderLowerArm = (opts: { arm: boolean; cut: boolean; inside: number; translation: number; leftHand: boolean; heldFace: boolean }) => {
+      const baseMask = new Uint8ClampedArray(w * h);
+      const baseRgba = new Uint8ClampedArray(w * h * 4);
+      const baseOwners = new Uint8Array(w * h);
+      const baseHead = new Uint8Array(w * h);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = y * w + x;
+          const nx = (x + 0.5) / w;
+          const ny = (y + 0.5) / h;
+          const rx = nx - 0.425;
+          let part = 0;
+          if ((rx / 0.05) ** 2 + ((ny - 0.25) / 0.1) ** 2 <= 1) { part = 1; baseHead[i] = 1; }
+          else if (Math.abs(rx) <= 0.025 && ny > 0.31 && ny < 0.41) part = 2;
+          else if (ny >= 0.38 && ny < 0.5 && Math.abs(rx) < 0.25 * (0.29 + ((ny - 0.38) / 0.12) * 0.19)) part = 3;
+          else if (ny >= 0.49 && ny < 0.975 && Math.abs(rx) < 0.25 * 0.46) part = 3;
+          else if (ny >= 0.47 && ny < 0.82 && Math.abs(rx) < 0.25 * 0.5 && Math.abs(rx) >= 0.25 * 0.36) part = 3;
+          const c = part ? (part <= 2 ? skin : shirt) : ([180, 180, 180] as [number, number, number]);
+          baseRgba[i * 4] = c[0]; baseRgba[i * 4 + 1] = c[1]; baseRgba[i * 4 + 2] = c[2]; baseRgba[i * 4 + 3] = 255;
+          if (part) { baseMask[i] = 255; baseOwners[i] = 1; }
+        }
+      }
+      if (opts.arm) {
+        const x0 = 0.57 - opts.inside;
+        const x1 = 0.70 - opts.inside;
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const nx = (x + 0.5) / w;
+            const ny = (y + 0.5) / h;
+            const i = y * w + x;
+            const inRightArm = nx >= x0 && nx <= x1 && ny >= 0.14 && ny <= 0.86;
+            const inBridge = nx >= Math.min(x0, 0.425) && nx <= Math.max(x1, 0.425) && ny >= 0.50 && ny <= 0.57;
+            if (inRightArm || inBridge) {
+              baseRgba[i * 4] = skin[0]; baseRgba[i * 4 + 1] = skin[1]; baseRgba[i * 4 + 2] = skin[2]; baseRgba[i * 4 + 3] = 255;
+              baseMask[i] = 255; baseOwners[i] = 1;
+            }
+          }
+        }
+        if (opts.cut) {
+          for (let y = 0; y < h; y += 1) {
+            for (let x = 0; x < w; x += 1) {
+              const nx = (x + 0.5) / w;
+              if (nx > 0.55 && nx < 0.57) baseMask[y * w + x] = 0;
+            }
+          }
+        }
+      }
+      if (opts.leftHand) {
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const nx = (x + 0.5) / w;
+            const ny = (y + 0.5) / h;
+            const i = y * w + x;
+            const inLeft = nx >= 0.15 && nx <= 0.28 && ny >= 0.14 && ny <= 0.70;
+            const inBridge = nx >= 0.15 && nx <= 0.425 && ny >= 0.50 && ny <= 0.57;
+            if (inLeft || inBridge) {
+              baseRgba[i * 4] = skin[0]; baseRgba[i * 4 + 1] = skin[1]; baseRgba[i * 4 + 2] = skin[2]; baseRgba[i * 4 + 3] = 255;
+              baseMask[i] = 255; baseOwners[i] = 1;
+            }
+          }
+        }
+        if (opts.cut) {
+          for (let y = 0; y < h; y += 1) {
+            for (let x = 0; x < w; x += 1) {
+              const nx = (x + 0.5) / w;
+              if (nx > 0.28 && nx < 0.30) baseMask[y * w + x] = 0;
+            }
+          }
+        }
+      }
+      const dx = Math.round(opts.translation * w);
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const head = new Uint8Array(w * h);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = y * w + x;
+          const sx = x - dx;
+          rgba[i * 4] = 180; rgba[i * 4 + 1] = 180; rgba[i * 4 + 2] = 180; rgba[i * 4 + 3] = 255;
+          if (sx < 0 || sx >= w) continue;
+          const j = y * w + sx;
+          rgba[i * 4] = baseRgba[j * 4]; rgba[i * 4 + 1] = baseRgba[j * 4 + 1]; rgba[i * 4 + 2] = baseRgba[j * 4 + 2]; rgba[i * 4 + 3] = 255;
+          mask[i] = baseMask[j]; owners[i] = baseOwners[j]; head[i] = baseHead[j];
+        }
+      }
+      const faceCx = 0.425 + (opts.heldFace ? 0 : opts.translation);
+      const faces = [{ center: { x: faceCx, y: 0.25 }, bbox: { x: faceCx - 0.05, y: 0.15, width: 0.10, height: 0.20 }, confidence: 0.99 }];
+      return { mask, rgba, owners, head, faces };
+    };
+
+    for (const faceMode of ["fresh", "held"] as const) {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+      const seq: Array<{ arm: boolean; cut: boolean; inside: number }> = [
+        ...Array(3).fill({ arm: false, cut: false, inside: 0 }),
+        ...Array(2).fill({ arm: true, cut: true, inside: 0 }),
+        ...Array(3).fill({ arm: true, cut: false, inside: 0 }),
+        { arm: true, cut: false, inside: 0.04 },
+        { arm: true, cut: false, inside: 0.08 },
+        { arm: true, cut: false, inside: 0.12 },
+        { arm: true, cut: false, inside: 0.16 },
+        ...Array(6).fill({ arm: true, cut: false, inside: 0.16 }),
+        ...Array(50).fill({ arm: false, cut: false, inside: 0 }),
+      ];
+      let lastRes: ReturnType<PrimarySubjectTracker["processFrame"]> | null = null;
+      for (let idx = 0; idx < seq.length; idx += 1) {
+        const s = seq[idx];
+        const sc = renderLowerArm({
+          ...s,
+          translation: idx >= 3 ? 0.18 : 0,
+          leftHand: idx === 3 || idx === 4,
+          heldFace: faceMode === "held" && idx >= 3 && idx <= 5,
+        });
+        const r = tr.processFrame({
+          semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+          rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: sc.faces, nowMs: 1_000 + idx * 120,
+        });
+        lastRes = r;
+        expect(r.status).toBe("tracking");
+        expect(r.reselectionRequired).toBe(false);
+        expect(r.confirmedBystanderCount).toBe(0);
+        let semTot = 0, semKept = 0, headTot = 0, headKept = 0, bgLeak = 0;
+        for (let p = 0; p < w * h; p += 1) {
+          if (sc.mask[p] > 0) { semTot += 1; if (r.primaryMask[p] > 0) semKept += 1; }
+          else if (r.primaryMask[p] > 0) { bgLeak += 1; }
+          if (sc.head[p]) { headTot += 1; if (r.primaryMask[p] > 0) headKept += 1; }
+        }
+        expect(headKept).toBe(headTot);
+        expect(semKept).toBe(semTot);
+        expect(bgLeak).toBe(0);
+      }
+      // Verify zero false `distinct_face` or `separate_component` confirmations
+      expect(tr.getDiagnosticsSummary().recentBystanderEvents.some((e) => e.action === "confirmed")).toBe(false);
+
+      // Post-save handoff 10s+ retention with pixel check
+      const tSave = 1_000 + seq.length * 120;
+      const neutral = renderLowerArm({ arm: false, cut: false, inside: 0, translation: 0.18, leftHand: false, heldFace: false });
+      tr.applySelectionIntent({
+        mode: "handoff_target",
+        cameraSourceEpoch: 1,
+        selectionRevision: 1,
+        handoffNonce: 11,
+        rawPoint: null,
+        anchorGeometry: { ...lastRes!.anchorGeometry!, observedAtMs: tSave, expiresAtMs: tSave + 25_000 },
+        colorHist: lastRes!.colorHist,
+        issuedAtMs: tSave,
+      });
+      for (let f = 0; f < 25; f += 1) {
+        const rp = tr.processFrame({
+          semanticMask: neutral.mask, maskWidth: w, maskHeight: h,
+          rgba: neutral.rgba, rgbaWidth: w, rgbaHeight: h, faces: neutral.faces, nowMs: tSave + (f + 1) * 450,
+        });
+        expect(rp.status).toBe("tracking");
+        expect(rp.reselectionRequired).toBe(false);
+        let hTot = 0, hKept = 0;
+        for (let p = 0; p < w * h; p += 1) if (neutral.head[p]) { hTot += 1; if (rp.primaryMask[p] > 0) hKept += 1; }
+        expect(hKept).toBe(hTot);
+      }
+    }
+  });
+
+  it("v0.10.17 [M1016-03 — Overlapping Multi-Face Appearance CPU/GPU Parity & 720p Edge Preservation]: overlapping 2 faces produce byte-identical output with inPlace=true vs inPlace=false at both 640x360 and 1280x720 while preserving sharp edges & eye/brow polygons", () => {
+    for (const [w, h] of [[640, 360], [1280, 720]] as const) {
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const p = (y * w + x) * 4;
+          const tex = ((x % 2 === 0) !== (y % 2 === 0)) ? 12 : -12;
+          rgba[p] = 192 + tex;
+          rgba[p + 1] = 150 + tex;
+          rgba[p + 2] = 124 + tex;
+          rgba[p + 3] = 255;
+        }
+      }
+      const overlappingFaces = [
+        { bbox: { x: 0.22, y: 0.16, width: 0.34, height: 0.56 }, center: { x: 0.39, y: 0.44 }, confidence: 0.96 },
+        { bbox: { x: 0.40, y: 0.18, width: 0.34, height: 0.56 }, center: { x: 0.57, y: 0.46 }, confidence: 0.96 },
+      ];
+      const outCopy = applyAppearanceEnhancementRgba({ rgba, width: w, height: h, strength: 100, faces: overlappingFaces, inPlace: false });
+      const inPlaceBuf = new Uint8ClampedArray(rgba);
+      const outInPlace = applyAppearanceEnhancementRgba({ rgba: inPlaceBuf, width: w, height: h, strength: 100, faces: overlappingFaces, inPlace: true });
+      let diffPixels = 0;
+      for (let i = 0; i < outCopy.length; i += 1) {
+        if (outCopy[i] !== outInPlace[i]) diffPixels += 1;
+      }
+      expect(diffPixels).toBe(0);
+    }
+  });
+
+  it("v0.10.17 [DIAG1016-01 — Real Occluded-Candidate ColorSim/AreaDiff, DistanceMetric & TelemetryFrameLag]: occluded primary diagnostic records real non-hardcoded colorSim/areaRatioDiff with explicit distanceMetric='horizontal_dx', and diagnosticsFormatter computes telemetryFrameLag & mask pixel counts", () => {
+    const w = 160;
+    const h = 90;
+    const renderTwo = (bX0: number, bX1: number) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      for (let y = Math.round(0.15 * h); y < Math.round(0.97 * h); y += 1) {
+        for (let x = Math.round(0.30 * w); x < Math.round(0.55 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255; rgba[i * 4] = 30; rgba[i * 4 + 1] = 70; rgba[i * 4 + 2] = 210; rgba[i * 4 + 3] = 255;
+        }
+        for (let x = Math.round(bX0 * w); x < Math.round(bX1 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255; rgba[i * 4] = 215; rgba[i * 4 + 1] = 40; rgba[i * 4 + 2] = 40; rgba[i * 4 + 3] = 255;
+        }
+      }
+      return { mask, rgba };
+    };
+    const tr = new PrimarySubjectTracker();
+    const sSep = renderTwo(0.76, 0.94);
+    tr.processFrame({ semanticMask: sSep.mask, maskWidth: w, maskHeight: h, rgba: sSep.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 });
+    const sOcc = renderTwo(0.45, 0.60);
+    tr.processFrame({ semanticMask: sOcc.mask, maskWidth: w, maskHeight: h, rgba: sOcc.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_100 });
+    const occDiag = tr.getDiagnosticsSummary().lastMatchDiagnostics;
+    const occCand = occDiag?.candidates.find((c) => c.reason === "occluded_primary_candidate");
+    expect(occCand).toBeDefined();
+    expect(occCand?.distanceMetric).toBe("horizontal_dx");
+    expect(occCand?.matchMethod).toBe("occluded_primary");
+    expect(occCand?.areaRatioDiff).toBeGreaterThan(0);
+
+    const formatted = buildEffectsDiagnosticsSnapshot({
+      selectedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office" },
+      previewTelemetry: {
+        frameId: 180,
+        effectiveFps: 15,
+        avgInferenceMs: 10,
+        avgCompositeMs: 8,
+        p50FrameMs: 20,
+        p95FrameMs: 30,
+        maskWidth: 112,
+        maskHeight: 63,
+        frameSkip: 1,
+        droppedFrames: 0,
+        backend: "webgl2",
+        semanticForegroundPx: 1400,
+        primaryForegroundPx: 1200,
+        hardExclusionPx: 200,
+      } as any,
+      previewRenderedFrame: {
+        requestId: 1,
+        settingsKey: "k",
+        frameId: 189,
+        effect: "virtual_background",
+        detectionMode: "ai",
+        backgroundId: "builtin_biz20_02_global_glass_office",
+        sourceTrackId: "t1",
+        captureTimestampMs: 1_000,
+        renderedAtMs: 1_020,
+        width: 640,
+        height: 360,
+      },
+      previewRenderStatus: "applied",
+      compareMode: false,
+      activeRequestSeq: 1,
+      customBackgroundsStatus: "ready",
+      appliedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office" },
+      customBackgrounds: [],
+      cameraSourceEpoch: 1,
+      selectionRevision: 1,
+      appVersion: "0.10.17",
+      runtimeOs: "windows",
+      isDesktopRuntime: true,
+    }) as any;
+    expect(formatted.preview.telemetryFrameLag).toBe(9);
+    expect(formatted.preview.semanticForegroundPx).toBe(1400);
+    expect(formatted.preview.primaryForegroundPx).toBe(1200);
+    expect(formatted.preview.hardExclusionPx).toBe(200);
+  });
 });

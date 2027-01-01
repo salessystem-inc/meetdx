@@ -162,6 +162,10 @@ function buildEnginePipelineSection(
     requestId: renderedFrame?.requestId ?? tm?.requestId ?? null,
     frameId: renderedFrame?.frameId ?? tm?.frameId ?? null,
     telemetryFrameId: tm?.frameId ?? null,
+    telemetryFrameLag:
+      (renderedFrame?.frameId ?? tm?.frameId) != null && tm?.frameId != null
+        ? Math.max(0, (renderedFrame?.frameId ?? tm.frameId)! - tm.frameId)
+        : null,
     telemetryCapturedAtMs: tm?.telemetryCapturedAtMs ?? null,
     targetAcceptedFrameId: tm?.targetAcceptedFrameId ?? null,
     cameraSourceEpoch: tm?.cameraSourceEpoch ?? fallbackEpoch,
@@ -218,6 +222,9 @@ function buildEnginePipelineSection(
     recentSubjectTransitions: tm?.recentSubjectTransitions ?? null,
     recentBystanderEvents: tm?.recentBystanderEvents ?? null,
     lastMatchDiagnostics: tm?.lastMatchDiagnostics ?? null,
+    semanticForegroundPx: tm?.semanticForegroundPx ?? null,
+    primaryForegroundPx: tm?.primaryForegroundPx ?? null,
+    hardExclusionPx: tm?.hardExclusionPx ?? null,
     pendingAnchorDiag: tm?.pendingAnchorDiag ?? null,
     lastConfigurePath: tm?.lastConfigurePath ?? null,
     maskOverlapRatio: tm?.maskOverlapRatio ?? null,

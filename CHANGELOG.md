@@ -4,6 +4,17 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.17 (2027-01-01)
+**v0.10.16 レビュー全件（M1016-01 P1・M1016-02 P2・M1016-03 P3・DIAG1016-01）対応：複数断片・下方腕・単一遅延顔の誤他人物確定＆本人腕再統合／720p 美肌 2x スムース層＋フル解像度エッジ保護高速化／重なる複数顔 CPU・GPU 美肌一致／実測診断強化**
+- **M1016-01（P1・複数本人断片の誤確定・単一遅延顔の誤 `distinct_face`・分断フレームでの腕欠け解消） (`PrimarySubjectTracker.ts`)**:
+  - 浮遊肢体に加えて、既存追跡本人の極近傍（`horizGap < 0.05`）で下方まで伸びる狭幅腕（`width <= 0.18`・`areaRatio <= 0.78 * refPrimaryArea`・`faces.length <= 1`）も `arm_fragment_suppressed`（`adjacent_lower_limb_split`）として抑制。
+  - `arm_fragment_suppressed` / `self_fragment_suppressed` / 同一顔共有断片の現在フレーム semantic 前景画素を `adoptedPrimaryLabelIds` 経由で `primaryMask` へ再統合（背景漏れ 0 のまま分断フレームでも腕・体を保持し、誤った `hardExclusionMask` 化も防止）。
+  - 単一顔（`faces.length === 1`）かつ本人側顔未一致時に、直前本人顔位置近傍（`<= 0.22`）または近接・浮遊断片へ残った遅延顔で `distinct_face` が誤発火する不具合を修正。
+  - 既存追跡本人に対する狭スリット（`horizGap < 0.05`）の新規無顔広幅断片は初回フレームでは `tentative` とし、240ms 以上独立持続した場合のみ `confirmed` へ昇格（通常離隔 `>= 0.05` の本物の他人物および初回フレーム他人物は即時確定を維持）。
+- **M1016-02（P2・フル 1280×720 RGB 維持のまま 720p 美肌 CPU 処理負荷を大幅削減） (`AppearanceEnhancer.ts`)**: 大顔 ROI（`roiW >= 200 && roiH >= 200`）で平滑肌レイヤーを 2x 縮小 ROI 上で計算（内側演算量約 1/8）し、フル 1280×720 解像度の目・眉・唇除外ポリゴンと色差エッジ保護ゲート（`colorLut`）経由で合成。
+- **M1016-03（P3・重なる複数顔での CPU/GPU 美肌重ね掛け差を解消） (`AppearanceEnhancer.ts`, `VideoEffectsEngine.ts`)**: `inPlace` を単一顔（`faces.length <= 1`）のみに厳密限定し、重なる複数顔でも CPU・GPU 前処理が 0 画素差で完全一致。
+- **DIAG1016-01（候補診断の実測化＆同フレームマスク画素数・遅延可視化） (`PrimarySubjectTracker.ts`, `VideoEffectsEngine.ts`, `types.ts`, `diagnosticsFormatter.ts`)**: `occluded_primary_candidate` の固定 `colorSim=1, areaRatioDiff=0` を実測値へ改め、`distanceMetric`（`horizontal_dx` / `euclidean_2d`）・`matchMethod`・`telemetryFrameLag`・`semanticForegroundPx`・`primaryForegroundPx`・`hardExclusionPx` を追加。回帰テスト +3 スイートを追加（Vitest 459 件 / 22 ファイル、代表非 Windows 計 611 件 / 代表 Windows 計 612 件 / 3 OS 延べ 720 件）。
+
 ## v0.10.16 (2027-01-01)
 **v0.10.15 レビュー P1 2 件（M1015-02・M1015-01）＆ 720p 美肌 CPU 最適化＆候補拒否診断一括対応：外へ伸びた腕の誤他人物確定・顔矩形欠け根絶／大移動後の単独再照合と 4 秒不在ロック整合／フル 720p RGB 維持のまま美肌処理高速化**
 - **M1015-02（P1・既存体枠外へ伸ばした腕・手の誤他人物確定＆顔・肩矩形欠け根絶） (`PrimarySubjectTracker.ts`)**:
