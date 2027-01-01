@@ -8281,7 +8281,17 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(occCand?.areaRatioDiff).toBeGreaterThan(0);
 
     const formatted = buildEffectsDiagnosticsSnapshot({
+      environment: {
+        appVersion: "0.10.18",
+        runtime: "desktop",
+        os: "windows",
+      },
       selectedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office" },
+      previewRenderStatus: "applied",
+      compareMode: false,
+      activeRequestSeq: 1,
+      appliedMatchesSelection: true,
+      customBackgroundsStatus: "ready",
       previewTelemetry: {
         frameId: 180,
         effectiveFps: 15,
@@ -8298,7 +8308,8 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         primaryForegroundPx: 1200,
         hardExclusionPx: 200,
       } as any,
-      previewRenderedFrame: {
+      appliedTelemetry: null,
+      renderedFrame: {
         requestId: 1,
         settingsKey: "k",
         frameId: 189,
@@ -8311,17 +8322,8 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
         width: 640,
         height: 360,
       },
-      previewRenderStatus: "applied",
-      compareMode: false,
-      activeRequestSeq: 1,
-      customBackgroundsStatus: "ready",
-      appliedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office" },
-      customBackgrounds: [],
-      cameraSourceEpoch: 1,
       selectionRevision: 1,
-      appVersion: "0.10.17",
-      runtimeOs: "windows",
-      isDesktopRuntime: true,
+      cameraSourceEpoch: 1,
     }) as any;
     expect(formatted.preview.telemetryFrameLag).toBe(9);
     expect(formatted.preview.semanticForegroundPx).toBe(1400);

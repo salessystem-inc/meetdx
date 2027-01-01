@@ -4,6 +4,9 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.18 (2027-01-01)
+- **TypeScript 厳格型検査（`tsc --noEmit`）エラー 1 件の修正 (`v080MediaQuality.test.ts`)**: `DIAG1016-01` テスト内の `buildEffectsDiagnosticsSnapshot(...)` 呼び出し引数を `EffectsDiagnosticsInput` 定義（`environment`, `appliedMatchesSelection`, `appliedTelemetry`, `renderedFrame` 等）へ完全整合（M1016-01〜03・DIAG1016-01 全修正および Vitest 459 件を維持）。
+
 ## v0.10.17 (2027-01-01)
 **v0.10.16 レビュー全件（M1016-01 P1・M1016-02 P2・M1016-03 P3・DIAG1016-01）対応：複数断片・下方腕・単一遅延顔の誤他人物確定＆本人腕再統合／720p 美肌 2x スムース層＋フル解像度エッジ保護高速化／重なる複数顔 CPU・GPU 美肌一致／実測診断強化**
 - **M1016-01（P1・複数本人断片の誤確定・単一遅延顔の誤 `distinct_face`・分断フレームでの腕欠け解消） (`PrimarySubjectTracker.ts`)**:

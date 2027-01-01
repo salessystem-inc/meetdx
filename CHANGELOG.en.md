@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.18 (2027-01-01)
+- **Fix strict `tsc --noEmit` typecheck error (`TS2353`) in `DIAG1016-01` test (`v080MediaQuality.test.ts`)**: Aligned `buildEffectsDiagnosticsSnapshot(...)` argument object keys strictly to `EffectsDiagnosticsInput` (`environment`, `appliedMatchesSelection`, `appliedTelemetry`, `renderedFrame`) while preserving all `M1016-01`..`M1016-03` & `DIAG1016-01` fixes and 459 Vitest test cases.
+
 ## v0.10.17 (2027-01-01)
 **Resolve all v0.10.16 review findings (`M1016-01` P1, `M1016-02` P2, `M1016-03` P3, `DIAG1016-01`)** — Suppressed lower-reaching adjacent slit-split limbs (`adjacent_lower_limb_split`) alongside floating appendages, re-integrated suppressed own-fragment semantic foreground pixels into `primaryMask` via `adoptedPrimaryLabelIds` (0 background leak), eliminated single-face stale/held `distinct_face` false positives, and required >=240ms tentative persistence before confirming wider narrow-slit (`horizGap < 0.05`) separate components on already-tracked primaries (`M1016-01`); accelerated 720p/1080p large-ROI CPU Appearance via a 2x-grid smooth skin layer blended through full-res scanline polygons + edge-preserving range gate while keeping full 1280x720 / 640x360 RGB (`M1016-02`); restricted `inPlace` strictly to `faces.length <= 1` for 0-pixel overlapping multi-face CPU/GPU parity (`M1016-03`); and replaced hardcoded `occluded_primary_candidate` values with real measured `colorSim`/`areaRatioDiff` plus explicit `distanceMetric`, `matchMethod`, `telemetryFrameLag`, and same-frame mask pixel counts (`DIAG1016-01`) (+3 Vitest test suites; 459 Vitest cases across 22 files, 611 rep non-Win / 612 rep Win / 720 all-3-OS total).
 
