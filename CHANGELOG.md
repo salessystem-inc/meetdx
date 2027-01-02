@@ -4,6 +4,16 @@
   <b>日本語</b> | <a href="./CHANGELOG.en.md">English</a>
 </p>
 
+## v0.10.21 (2027-01-02)
+**v0.10.20 レビュー P1 2 経路（M1020-01 色差袖・腕の Step 1 誤除外＆頭部直接 `-1` 削減／`deep_occlusion_expired` による有効本人破棄）根絶＋着座 720p 美肌 2x 適用拡大＆Section 6 診断強化**
+- **M1020-01 Part A（P1・色違い袖／照明差腕による Step 1 誤分離・頭部 `-1` 直接除外・`foreign_color_full_height` 誤確定を解消） (`PrimarySubjectTracker.ts`)**:
+  - 確認済み他人物が 0 件かつ単一顔（`faces.length === 1 && !hasAnyConfirmedBystander && !hasOtherFaceOnIsland`）の単独本人では、同一連結成分内の色差領域（袖・服・照明差の腕）を Step 1 の異色他人物島として切り出さず、異色胴体上の仮定頭部帯による `labelMap = -1` 直接除外および `foreign_color_full_height` 確定を抑止（独立観測済み他人物との接触・交差テスト `M092-02`・`M919-01`・`M921-01`・`M925-02`・`M936-02` は全維持）。
+- **M1020-01 Part B（P1・`deep_occlusion_expired` で有効なライブ本人まで破棄する再選択ロックを解消） (`PrimarySubjectTracker.ts`)**:
+  - 深い遮蔽期限切れ判定を現在フレーム候補抽出の後に移し、固定 `observedCount: 0` を実測 `observedSubjectCount` へ修正。
+  - `RecentBystanderMemory` に確定由来 `confirmReason` を保持し、失効記憶が非独立（`foreign_color_full_height` 等）または現在フレームで単独本人が顔・色一致（`>= 0.78`）・単独形状で明確に確認できる場合は `pruned_deep_expired_primary_verified` を記録して追跡を維持（実他人物との曖昧な深い重なり `M919-01` では従来通りフェイルクローズ）。
+- **M1020-03＆Section 6 診断強化 (`AppearanceEnhancer.ts`, `VideoCompositor.ts`, `VideoEffectsEngine.ts`, `types.ts`, `diagnosticsFormatter.ts`)**:
+  - 1280×720 フル RGB（`foregroundRgbScale = 1`）を維持したまま、`half_res_2x` 適用下限を `200×200` から `140×140` へ拡大して着座 720p 顔 ROI での美肌 CPU 負荷を軽減し、診断 JSON に `appearanceBranch`・`appearanceRoi`・`telemetryAgeMs`・`primaryForegroundGe110Px`（`>= 110` 統一閾値）を追加。回帰テスト +3 スイートを追加（Vitest 462 件 / 22 ファイル、代表非 Windows 計 614 件 / 代表 Windows 計 615 件 / 3 OS 延べ 723 件）。
+
 ## v0.10.20 (2027-01-01)
 - **腕展開時の速度予測オーバーシュートによる偽第 2 Voronoi シード注入（頭部切断）の解消 (`PrimarySubjectTracker.ts`)**: `partitionForegroundInstances` の `hasCloseSeed` 判定を予測位置 `px` のみから、実中心 `curCxPx` および直前本人顔位置（`lastPrimaryFaceCenter <= 0.14`）との照合へ拡張。移動直後に腕が体へ接続して `tr.cx + tr.vx` が腕側へ張り出した際にも、本人の顔シードに対して腕側へ偽の第 2 シードを注入せず頭部を保持（Vitest 459 件全整合）。
 

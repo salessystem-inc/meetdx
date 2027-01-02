@@ -1,4 +1,4 @@
-import { applyAppearanceEnhancementRgba } from "./AppearanceEnhancer";
+import { applyAppearanceEnhancementRgba, type AppearanceRunMetrics } from "./AppearanceEnhancer";
 import { cropMaskFloatBilinear, cropRgbaBilinear, isFullFrameCrop } from "./AutoFramer";
 import { applyMaskWeightedBoxBlur, applySeparableBoxBlur, blurRadiusForIntensity } from "./BackgroundBlur";
 import { computeChromaKeyMask } from "./ChromaKey";
@@ -391,6 +391,8 @@ export function compositeVideoFrameRgba(params: {
     lowLightMs?: number;
     cropMs?: number;
     appearanceExecuted?: boolean;
+    appearanceBranch?: AppearanceRunMetrics["branch"];
+    appearanceRoi?: { width: number; height: number } | null;
   };
 }): Uint8ClampedArray {
   const { foregroundRgba, width, height, settings } = params;
@@ -469,6 +471,7 @@ export function compositeVideoFrameRgba(params: {
   // 2. V-02: Apply natural landmark-protected appearance smoothing ONLY to foreground face skin
   let fgEnhanced: Uint8ClampedArray = fgWorking;
   const tApp0 = performance.now();
+  const appRunMetrics: AppearanceRunMetrics = { branch: "none", roiWidth: 0, roiHeight: 0 };
   const runAppearance = Boolean(
     needsAppearanceEnhancement(settings) &&
       params.applyAppearanceThisFrame !== false &&
@@ -482,11 +485,17 @@ export function compositeVideoFrameRgba(params: {
       height,
       strength: settings.appearance.strength,
       faces: params.faces,
+      metricsOut: appRunMetrics,
     });
   }
   if (params.metricsOut) {
     params.metricsOut.appearanceExecuted = runAppearance;
     params.metricsOut.appearanceMs = Math.round((performance.now() - tApp0) * 10) / 10;
+    params.metricsOut.appearanceBranch = appRunMetrics.branch;
+    params.metricsOut.appearanceRoi =
+      appRunMetrics.roiWidth > 0 && appRunMetrics.roiHeight > 0
+        ? { width: appRunMetrics.roiWidth, height: appRunMetrics.roiHeight }
+        : null;
   }
 
   // 3. V-03: Apply temporally stabilized low-light enhancement to foreground only (never virtual bg!)

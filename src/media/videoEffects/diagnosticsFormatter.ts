@@ -82,7 +82,8 @@ function buildEnginePipelineSection(
   tm: VideoEffectsTelemetry | null,
   renderedFrame: RenderedFrameInfo | null,
   fallbackSubjectMode: "primary" | "all" | null,
-  fallbackEpoch: number | null
+  fallbackEpoch: number | null,
+  capturedAtMs: number
 ): Record<string, unknown> {
   if (!tm && !renderedFrame) {
     return {
@@ -167,6 +168,8 @@ function buildEnginePipelineSection(
         ? Math.max(0, (renderedFrame?.frameId ?? tm.frameId)! - tm.frameId)
         : null,
     telemetryCapturedAtMs: tm?.telemetryCapturedAtMs ?? null,
+    telemetryAgeMs:
+      tm?.telemetryCapturedAtMs != null ? Math.max(0, capturedAtMs - tm.telemetryCapturedAtMs) : null,
     targetAcceptedFrameId: tm?.targetAcceptedFrameId ?? null,
     cameraSourceEpoch: tm?.cameraSourceEpoch ?? fallbackEpoch,
     selectionRevision: renderedFrame?.selectionRevision ?? tm?.selectionRevision ?? null,
@@ -201,6 +204,8 @@ function buildEnginePipelineSection(
     faceDetectedCount: tm?.faceDetectedCount ?? null,
     appearanceStatus: tm?.appearanceStatus ?? null,
     appearanceExecutedThisFrame: tm?.appearanceExecutedThisFrame ?? null,
+    appearanceBranch: tm?.appearanceBranch ?? null,
+    appearanceRoi: tm?.appearanceRoi ?? null,
     primarySubjectBackend: tm?.primarySubjectBackend ?? null,
     primarySubjectMs: tm?.primarySubjectMs ?? null,
     stageTimings: tm?.stageTimings ?? null,
@@ -224,6 +229,7 @@ function buildEnginePipelineSection(
     lastMatchDiagnostics: tm?.lastMatchDiagnostics ?? null,
     semanticForegroundPx: tm?.semanticForegroundPx ?? null,
     primaryForegroundPx: tm?.primaryForegroundPx ?? null,
+    primaryForegroundGe110Px: tm?.primaryForegroundGe110Px ?? null,
     hardExclusionPx: tm?.hardExclusionPx ?? null,
     pendingAnchorDiag: tm?.pendingAnchorDiag ?? null,
     lastConfigurePath: tm?.lastConfigurePath ?? null,
@@ -259,17 +265,20 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
 
   const subjectMode: "primary" | "all" = norm.recognizeOtherPeople ? "all" : "primary";
   const fallbackEpoch = input.cameraSourceEpoch ?? null;
+  const capturedAtMs = Date.now();
   const previewSection = buildEnginePipelineSection(
     input.previewTelemetry,
     input.renderedFrame,
     subjectMode,
-    fallbackEpoch
+    fallbackEpoch,
+    capturedAtMs
   );
   const productionSection = buildEnginePipelineSection(
     input.appliedTelemetry,
     null,
     null,
-    fallbackEpoch
+    fallbackEpoch,
+    capturedAtMs
   );
   const activeSection = telemetrySource === "preview" ? previewSection : productionSection;
 
@@ -297,7 +306,7 @@ export function buildEffectsDiagnosticsSnapshot(input: EffectsDiagnosticsInput):
 
   return {
     schemaVersion: 2,
-    capturedAtMs: Date.now(),
+    capturedAtMs,
     environment: {
       appVersion: input.environment.appVersion,
       runtime: input.environment.runtime,

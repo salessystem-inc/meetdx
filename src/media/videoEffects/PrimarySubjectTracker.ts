@@ -132,7 +132,9 @@ export interface BystanderDiagnosticEvent {
     | "arm_fragment_suppressed"
     | "pruned_sliver_expired"
     | "pruned_handoff_enclosed"
-    | "pruned_solo_exit";
+    | "pruned_solo_exit"
+    | "pruned_deep_expired_primary_verified"
+    | "deep_occlusion_expired";
   minX: number;
   maxX: number;
   reason: string;
@@ -242,6 +244,8 @@ interface RecentBystanderMemory {
   confirmedByFace?: boolean;
   /** M1016-01 (P1): First observation timestamp for narrow-gap tentative persistence promotion */
   firstSeenAtMs?: number;
+  /** M1020-01 (P1): Exact provenance reason that promoted this bystander to confirmed */
+  confirmReason?: "distinct_face" | "separate_component" | "foreign_color_full_height";
 }
 
 export interface PrimarySubjectTrackerSnapshot {
@@ -835,17 +839,28 @@ function partitionForegroundInstances(params: {
                 fiMaxY >= 0 && fiMaxY < comp.maxY - Math.round(height * 0.12);
               const hasPrimaryFaceContext =
                 faces.length > 0 || trackedPrimary.lastPrimaryFaceCenter !== null;
-              // v0.10.2: A wide bottom-grounded foreign-colored torso (`!floatsAboveBottom` &&
-              // `fiWidthNorm >= 0.11` && `fiHeightNorm >= 0.45 * primary.height`) is a real bystander
-              // (e.g. M925-02 deep overlap), whereas a raised hand/forearm/sleeve either is short
-              // (<45% height), floats above the component bottom (<68% height), or is narrow (<11%) in-torso.
-              const isSelfAppendageOrHand =
+              const hasAnyConfirmedBystander = recentBystanders.some(
+                (rb) => rb.evidence !== "tentative"
+              );
+              // M1020-01 (P1): When the scene is truly solo (0 confirmed bystanders ever observed
+              // and <= 1 detected face, with NO second face on this island), a connected foreign-colored
+              // sleeve, jacket, or lit forearm on the tracked user's OWN silhouette MUST NOT be split out
+              // as a bystander or feed the bystander-head `-1` slicer! (Real multi-person touching/overlap
+              // cases like M925-02, M919-01, M921-01, M092-02 have an independently confirmed bystander in
+              // `recentBystanders` or a 2nd detected face.)
+              const soloConnectedContrastSleeveOrArm =
                 hasPrimaryFaceContext &&
-                !matchesConfirmedBystander &&
-                !hasOtherFaceOnIsland &&
-                (fiHeightNorm < trackedPrimary.height * 0.45 ||
-                  (floatsAboveBottom && fiHeightNorm < trackedPrimary.height * 0.68) ||
-                  (fiWidthNorm < 0.11 && overlapsPrimaryEnv));
+                faces.length === 1 &&
+                !hasAnyConfirmedBystander &&
+                !hasOtherFaceOnIsland;
+              const isSelfAppendageOrHand =
+                soloConnectedContrastSleeveOrArm ||
+                (hasPrimaryFaceContext &&
+                  !matchesConfirmedBystander &&
+                  !hasOtherFaceOnIsland &&
+                  (fiHeightNorm < trackedPrimary.height * 0.45 ||
+                    (floatsAboveBottom && fiHeightNorm < trackedPrimary.height * 0.68) ||
+                    (fiWidthNorm < 0.11 && overlapsPrimaryEnv)));
               if (fPix.length < minCompPx) {
                 for (const pixIdx of fPix) labelMap[pixIdx] = -1;
               } else if (isSelfAppendageOrHand) {
@@ -2299,11 +2314,11 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
         }
       : null;
 
-    let deepOcclusionExpired = false;
+    const expiredDeepBystanders: RecentBystanderMemory[] = [];
     this.recentBystanders = this.recentBystanders.filter((b) => {
       if (b.deepOccludedSinceMs !== null && nowMs - b.deepOccludedSinceMs > DEEP_OCCLUSION_MAX_MS) {
         if (b.evidence !== "tentative") {
-          deepOcclusionExpired = true;
+          expiredDeepBystanders.push(b);
         }
         return false;
       }
@@ -2325,22 +2340,6 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
       const ttlMs = b.evidence === "tentative" ? TENTATIVE_BYSTANDER_TTL_MS : RECENT_BYSTANDER_TTL_MS;
       return nowMs - b.lastSeenAtMs <= ttlMs;
     });
-    if (deepOcclusionExpired && this.tracked) {
-      const fromSt = this.status;
-      const fromRs = this.reselectionRequired;
-      this.tracked = null;
-      this.reselectionRequired = true;
-      this.status = "lost";
-      this.recordTransition({
-        atMs: nowMs,
-        fromStatus: fromSt,
-        toStatus: "lost",
-        fromReselection: fromRs,
-        toReselection: true,
-        reason: "deep_occlusion_expired",
-        observedCount: 0,
-      });
-    }
 
     // M921-03 & M925-02 (P1): When returning from background-OFF `face_only` mode, recenter A's known
     // body geometry (`width`, `areaRatio`, `colorHist`) onto A's FRESH `trackedFaceOnly.cx`!
@@ -2408,6 +2407,96 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
     for (const inst of instances) {
       if (inst.areaRatio >= MIN_AUTO_ACQUIRE_AREA_RATIO || inst.matchedFaceIndices.length > 0) {
         significantObservedSubjectCount += 1;
+      }
+    }
+
+    // M1020-01 (P1): Evaluate expired deep-occlusion bystander memories WITH the live current-frame
+    // observations! Never destroy a valid tracked primary purely because a non-independent color-split
+    // memory expired OR when the live frame unambiguously confirms the solo primary (matching face,
+    // appearance, and solo geometry). Genuine ambiguous deep overlaps (e.g. M919-01 independent
+    // bystander with faces=[] or widened merged blob) still fail-closed with REAL observedCount!
+    if (
+      expiredDeepBystanders.length > 0 &&
+      this.tracked &&
+      !this.pendingAnchorGeometry &&
+      !this.pendingExplicitPoint
+    ) {
+      const anyIndependentExpired = expiredDeepBystanders.some(
+        (b) =>
+          b.confirmedByFace === true ||
+          b.confirmReason === "distinct_face" ||
+          b.confirmReason === "separate_component" ||
+          (b.confirmReason === undefined && b.origin !== "self_fragment")
+      );
+      const anyFaceBackedExpired = expiredDeepBystanders.some(
+        (b) => b.confirmedByFace === true || b.confirmReason === "distinct_face"
+      );
+      let liveSoloPrimaryVerified = false;
+      if (
+        !staleDeliveryGapBeforePartition &&
+        !anyFaceBackedExpired &&
+        instances.length === 1 &&
+        faces.length === 1 &&
+        this.tracked.lastPrimaryFaceCenter !== null
+      ) {
+        const solo = instances[0];
+        const f0 = faces[0];
+        const faceDist = Math.hypot(
+          f0.center.x - this.tracked.lastPrimaryFaceCenter.x,
+          f0.center.y - this.tracked.lastPrimaryFaceCenter.y
+        );
+        const bodyDist = Math.hypot(solo.cx - this.tracked.cx, solo.cy - this.tracked.cy);
+        const colorSim = computeHistogramSimilarity(this.tracked.colorHist, solo.colorHist);
+        const areaDiff =
+          Math.abs(solo.areaRatio - this.tracked.areaRatio) / Math.max(0.02, this.tracked.areaRatio);
+        if (
+          solo.matchedFaceIndices.includes(0) &&
+          faceDist <= 0.16 &&
+          bodyDist <= 0.16 &&
+          colorSim >= 0.78 &&
+          solo.bbox.width <= this.tracked.width * 1.15 &&
+          areaDiff <= 0.35
+        ) {
+          liveSoloPrimaryVerified = true;
+        }
+      }
+
+      if (!anyIndependentExpired || liveSoloPrimaryVerified) {
+        for (const b of expiredDeepBystanders) {
+          this.recordBystanderEvent({
+            atMs: nowMs,
+            action: "pruned_deep_expired_primary_verified",
+            minX: b.minX,
+            maxX: b.maxX,
+            reason: !anyIndependentExpired
+              ? `non_independent_${b.confirmReason ?? "color_split"}_expired`
+              : "solo_primary_verified_on_deep_expiry",
+          });
+        }
+      } else {
+        for (const b of expiredDeepBystanders) {
+          this.recordBystanderEvent({
+            atMs: nowMs,
+            action: "deep_occlusion_expired",
+            minX: b.minX,
+            maxX: b.maxX,
+            reason: b.confirmReason ?? "independent_bystander_deep_timeout",
+          });
+        }
+        const fromSt = this.status;
+        const fromRs = this.reselectionRequired;
+        this.tracked = null;
+        this.reselectionRequired = true;
+        this.status = "lost";
+        this.recordTransition({
+          atMs: nowMs,
+          fromStatus: fromSt,
+          toStatus: "lost",
+          fromReselection: fromRs,
+          toReselection: true,
+          reason: "deep_occlusion_expired",
+          observedCount: observedSubjectCount,
+        });
       }
     }
 
@@ -3326,6 +3415,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
               : (prev.lastIndependentAtMs ?? prev.fullObservedAtMs),
             origin: prev.origin ?? "independent",
             confirmedByFace: Boolean(prev.confirmedByFace || sliverHasDistinctFace),
+            confirmReason: prev.confirmReason,
           });
         } else {
           const instMinX = inst.bbox.x;
@@ -3519,6 +3609,7 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
           } else if (
             sameCompAsChosen &&
             !isUnbackedCut &&
+            (hasConfirmedBystandersBeforeUpdate || faces.length !== 1) &&
             colorSimToPrimary < 0.72 &&
             hasFullPersonHeight &&
             inst.bbox.width >= 0.07 &&
@@ -3591,6 +3682,16 @@ export class PrimarySubjectTracker implements PrimarySubjectTrackingAdapter {
             origin: "independent",
             confirmedByFace: Boolean(hasDistinctFace || prev?.confirmedByFace),
             firstSeenAtMs: prev?.firstSeenAtMs ?? nowMs,
+            confirmReason:
+              evidence === "confirmed"
+                ? (prev?.evidence !== "tentative" && prev?.confirmReason
+                    ? prev.confirmReason
+                    : hasDistinctFace
+                      ? "distinct_face"
+                      : !sameCompAsChosen
+                        ? "separate_component"
+                        : "foreign_color_full_height")
+                : prev?.confirmReason,
           });
         }
       }

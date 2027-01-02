@@ -225,7 +225,11 @@ export interface VideoEffectsTelemetry {
   lastMatchDiagnostics?: Record<string, unknown> | null;
   semanticForegroundPx?: number | null;
   primaryForegroundPx?: number | null;
+  /** v0.10.21 (Section 6): Primary foreground pixels meeting the same >=110 threshold as semanticForegroundPx */
+  primaryForegroundGe110Px?: number | null;
   hardExclusionPx?: number | null;
+  appearanceBranch?: "none" | "full_res" | "half_res_2x" | null;
+  appearanceRoi?: { width: number; height: number } | null;
   pendingAnchorDiag?: Record<string, unknown> | null;
   lastConfigurePath?: "fast_noop" | "fast_topology" | "full_configure" | null;
   gpuSkipReason?: string | null;

@@ -14,7 +14,7 @@ import {
   type PrimarySubjectSelectionIntent,
   type PrimarySubjectTrackerSnapshot,
 } from "./PrimarySubjectTracker";
-import { applyAppearanceEnhancementRgba } from "./AppearanceEnhancer";
+import { applyAppearanceEnhancementRgba, type AppearanceRunMetrics } from "./AppearanceEnhancer";
 import { LowLightEnhancer } from "./LowLightEnhancer";
 import { blurRadiusForIntensity } from "./BackgroundBlur";
 import { sharedSegmentationCache } from "./SharedSegmentationCache";
@@ -507,7 +507,10 @@ export class VideoEffectsEngine {
   private lastPrimaryMaskCoverage: number | null = null;
   private lastSemanticForegroundPx: number | null = null;
   private lastPrimaryForegroundPx: number | null = null;
+  private lastPrimaryForegroundGe110Px: number | null = null;
   private lastHardExclusionPx: number | null = null;
+  private lastAppearanceBranch: AppearanceRunMetrics["branch"] | null = null;
+  private lastAppearanceRoi: { width: number; height: number } | null = null;
   private lastTargetAcceptedFrameId: number | null = null;
   private lastPrimarySubjectAnchor: PrimarySubjectAnchorGeometry | null = null;
   private lastPrimarySubjectColorHist: Float32Array | null = null;
@@ -1279,7 +1282,10 @@ export class VideoEffectsEngine {
             this.lastPrimaryMaskCoverage = null;
     this.lastSemanticForegroundPx = null;
     this.lastPrimaryForegroundPx = null;
+    this.lastPrimaryForegroundGe110Px = null;
     this.lastHardExclusionPx = null;
+    this.lastAppearanceBranch = null;
+    this.lastAppearanceRoi = null;
             this.lastPrimarySubjectAnchor = null;
             this.lastPrimarySubjectColorHist = null;
           } else if (subjectModeChanged) {
@@ -1959,17 +1965,20 @@ export class VideoEffectsEngine {
     let hardExclusionMask: Uint8ClampedArray | null = null;
     let semFgPx: number | null = null;
     let priFgPx: number | null = null;
+    let priFgGe110Px: number | null = null;
     let exclPx: number | null = null;
     if (wantsPrimaryMask && aiMask && primarySubjectMask && aiMask.length === primarySubjectMask.length) {
       let hasExcluded = false;
       let sCnt = 0;
       let pCnt = 0;
+      let p110Cnt = 0;
       let eCnt = 0;
       const excl = new Uint8ClampedArray(aiMask.length);
       for (let i = 0; i < aiMask.length; i += 1) {
         const isSemFg = aiMask[i] >= 110;
         if (isSemFg) sCnt += 1;
         if (primarySubjectMask[i] > 0) pCnt += 1;
+        if (primarySubjectMask[i] >= 110) p110Cnt += 1;
         if (isSemFg && primarySubjectMask[i] === 0) {
           excl[i] = 255;
           hasExcluded = true;
@@ -1978,6 +1987,7 @@ export class VideoEffectsEngine {
       }
       semFgPx = sCnt;
       priFgPx = pCnt;
+      priFgGe110Px = p110Cnt;
       exclPx = eCnt;
       if (hasExcluded) {
         hardExclusionMask = excl;
@@ -1989,11 +1999,13 @@ export class VideoEffectsEngine {
       }
       semFgPx = sCnt;
       priFgPx = sCnt;
+      priFgGe110Px = sCnt;
       exclPx = 0;
     }
     if (!this.disposed && this.runEpoch === activeEpoch) {
       this.lastSemanticForegroundPx = semFgPx;
       this.lastPrimaryForegroundPx = priFgPx;
+      this.lastPrimaryForegroundGe110Px = priFgGe110Px;
       this.lastHardExclusionPx = exclPx;
     }
 
@@ -2007,6 +2019,8 @@ export class VideoEffectsEngine {
       lowLightMs?: number;
       cropMs?: number;
       appearanceExecuted?: boolean;
+      appearanceBranch?: AppearanceRunMetrics["branch"];
+      appearanceRoi?: { width: number; height: number } | null;
     } = {};
 
     const compareAttachedNow = Boolean(this.compareBeforeCanvas && this.compareAfterCanvas);
@@ -2038,6 +2052,7 @@ export class VideoEffectsEngine {
           needsAppearanceEnhancement(snapSettings) && effectiveFaces.length > 0
         );
         const tAppGpu0 = performance.now();
+        const gpuAppMetrics: AppearanceRunMetrics = { branch: "none", roiWidth: 0, roiHeight: 0 };
         if (runAppearanceOnGpuFg) {
           // M1016-03 (P3): Only mutate a single-copy buffer in-place for single-face frames;
           // multi-face scenes read unmodified `rgba` so overlapping face ROIs match CPU 100%!
@@ -2049,10 +2064,16 @@ export class VideoEffectsEngine {
             strength: snapSettings.appearance.strength,
             faces: effectiveFaces,
             inPlace: useSingleFaceInPlace,
+            metricsOut: gpuAppMetrics,
           });
         }
         compositeMetrics.appearanceExecuted = runAppearanceOnGpuFg;
         compositeMetrics.appearanceMs = Math.round((performance.now() - tAppGpu0) * 10) / 10;
+        compositeMetrics.appearanceBranch = gpuAppMetrics.branch;
+        compositeMetrics.appearanceRoi =
+          gpuAppMetrics.roiWidth > 0 && gpuAppMetrics.roiHeight > 0
+            ? { width: gpuAppMetrics.roiWidth, height: gpuAppMetrics.roiHeight }
+            : null;
 
         const tLowGpu0 = performance.now();
         if (needsLowLightEnhancement(snapSettings)) {
@@ -2188,6 +2209,8 @@ export class VideoEffectsEngine {
       this.lastProcessingW = width;
       this.lastProcessingH = height;
       this.lastAppearanceExecutedThisFrame = Boolean(compositeMetrics.appearanceExecuted);
+      this.lastAppearanceBranch = compositeMetrics.appearanceBranch ?? "none";
+      this.lastAppearanceRoi = compositeMetrics.appearanceRoi ?? null;
       if (compositeMetrics.appearanceExecuted && !this.faceTrackerUnavailableReason) {
         this.appearanceAppliedFrames += 1;
       }
@@ -2883,7 +2906,10 @@ export class VideoEffectsEngine {
               lastMatchDiagnostics: trDiag.lastMatchDiagnostics as unknown as Record<string, unknown> | null,
               semanticForegroundPx: this.lastSemanticForegroundPx,
               primaryForegroundPx: this.lastPrimaryForegroundPx,
+              primaryForegroundGe110Px: this.lastPrimaryForegroundGe110Px,
               hardExclusionPx: this.lastHardExclusionPx,
+              appearanceBranch: this.lastAppearanceBranch,
+              appearanceRoi: this.lastAppearanceRoi,
               pendingAnchorDiag: trDiag.pendingAnchorDiag as unknown as Record<string, unknown> | null,
               maskOverlapRatio: this.lastMaskOverlapRatio,
               confirmedBystanderCount: trDiag.confirmedBystanderCount,

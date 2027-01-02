@@ -8330,4 +8330,211 @@ describe("MeetDX v0.8.0 Video Quality Pipeline (V-01..V-04, PERF-01, Settings v2
     expect(formatted.preview.primaryForegroundPx).toBe(1200);
     expect(formatted.preview.hardExclusionPx).toBe(200);
   });
+  it("v0.10.21 [M1020-01 Part A — Contrasting Sleeve & Lit Forearm Connected Solo Mask]: 1 person + 1 fresh face + complete connected semantic mask with contrasting red sleeve & lit skin hand reaching y=0.96 keeps 100% head, 100% semantic foreground, 0 hard exclusions, 0 confirmed bystanders, and 0 background leaks across all 68 frames", () => {
+    const w = 192;
+    const h = 108;
+    const skin: [number, number, number] = [210, 165, 130];
+    const shirt: [number, number, number] = [25, 40, 75];
+    const renderSleeve = (mode: "red_sleeve" | "lit_skin", arm: boolean, inside: number) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      const owners = new Uint8Array(w * h);
+      const head = new Uint8Array(w * h);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = y * w + x;
+          const nx = (x + 0.5) / w;
+          const ny = (y + 0.5) / h;
+          const rx = nx - 0.425;
+          let part = 0;
+          if ((rx / 0.05) ** 2 + ((ny - 0.25) / 0.1) ** 2 <= 1) { part = 1; head[i] = 1; }
+          else if (Math.abs(rx) <= 0.025 && ny > 0.31 && ny < 0.41) part = 2;
+          else if (ny >= 0.38 && ny < 0.5 && Math.abs(rx) < 0.25 * (0.29 + ((ny - 0.38) / 0.12) * 0.19)) part = 3;
+          else if (ny >= 0.49 && ny < 0.975 && Math.abs(rx) < 0.25 * 0.46) part = 3;
+          else if (ny >= 0.47 && ny < 0.82 && Math.abs(rx) < 0.25 * 0.5 && Math.abs(rx) >= 0.25 * 0.36) part = 3;
+          const c = part ? (part <= 2 ? skin : shirt) : ([180, 180, 180] as [number, number, number]);
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+          if (part) { mask[i] = 255; owners[i] = 1; }
+        }
+      }
+      if (arm) {
+        const x0 = 0.57 - inside;
+        const x1 = 0.70 - inside;
+        const b0 = Math.min(x0, 0.425);
+        const b1 = Math.max(x1, 0.425);
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const nx = (x + 0.5) / w;
+            const ny = (y + 0.5) / h;
+            const i = y * w + x;
+            const inBridge = nx >= b0 && nx <= b1 && ny >= 0.50 && ny <= 0.57;
+            const inArm = nx >= x0 && nx <= x1 && ny >= 0.14 && ny <= 0.96;
+            if (inBridge) {
+              rgba[i * 4] = skin[0]; rgba[i * 4 + 1] = skin[1]; rgba[i * 4 + 2] = skin[2]; rgba[i * 4 + 3] = 255;
+              mask[i] = 255; owners[i] = 1;
+            }
+            if (inArm) {
+              const col: [number, number, number] =
+                mode === "red_sleeve" ? (ny < 0.34 ? skin : [210, 45, 45]) : [245, 205, 170];
+              rgba[i * 4] = col[0]; rgba[i * 4 + 1] = col[1]; rgba[i * 4 + 2] = col[2]; rgba[i * 4 + 3] = 255;
+              mask[i] = 255; owners[i] = 1;
+            }
+          }
+        }
+      }
+      const faces = [{ center: { x: 0.425, y: 0.25 }, bbox: { x: 0.375, y: 0.15, width: 0.10, height: 0.20 }, confidence: 0.99 }];
+      return { mask, rgba, owners, head, faces };
+    };
+
+    const seq: Array<{ arm: boolean; inside: number }> = [
+      ...Array(3).fill({ arm: false, inside: 0 }),
+      ...Array(5).fill({ arm: true, inside: 0 }),
+      { arm: true, inside: 0.04 }, { arm: true, inside: 0.08 }, { arm: true, inside: 0.12 }, { arm: true, inside: 0.16 },
+      ...Array(6).fill({ arm: true, inside: 0.16 }),
+      ...Array(50).fill({ arm: false, inside: 0 }),
+    ];
+
+    for (const mode of ["red_sleeve", "lit_skin"] as const) {
+      const tr = new PrimarySubjectTracker();
+      tr.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+      for (let idx = 0; idx < seq.length; idx += 1) {
+        const sc = renderSleeve(mode, seq[idx].arm, seq[idx].inside);
+        const r = tr.processFrame({
+          semanticMask: sc.mask, maskWidth: w, maskHeight: h,
+          rgba: sc.rgba, rgbaWidth: w, rgbaHeight: h, faces: sc.faces, nowMs: 1_000 + idx * 120,
+        });
+        expect(r.status).toBe("tracking");
+        expect(r.reselectionRequired).toBe(false);
+        expect(r.confirmedBystanderCount).toBe(0);
+        let headTot = 0, headKept = 0, ownerTot = 0, ownerKept = 0, hardExcl = 0, bgLeak = 0;
+        for (let p = 0; p < w * h; p += 1) {
+          if (sc.owners[p]) { ownerTot += 1; if (r.primaryMask[p] > 0) ownerKept += 1; }
+          else if (r.primaryMask[p] > 0) bgLeak += 1;
+          if (sc.mask[p] >= 110 && r.primaryMask[p] === 0) hardExcl += 1;
+          if (sc.head[p]) { headTot += 1; if (r.primaryMask[p] > 0) headKept += 1; }
+        }
+        expect(headKept).toBe(headTot);
+        expect(ownerKept).toBe(ownerTot);
+        expect(hardExcl).toBe(0);
+        expect(bgLeak).toBe(0);
+      }
+      expect(tr.getDiagnosticsSummary().recentBystanderEvents.some((e) => e.action === "confirmed")).toBe(false);
+    }
+  });
+
+  it("v0.10.21 [M1020-01 Part B — State-Machine Unit Test for Deep-Occlusion Memory Expiry]: expiring an unbacked or stale bystander memory when solo primary is cleanly verified (face + color + solo geometry) preserves tracking instead of locking preview, while real ambiguous faceless deep overlap still fails closed with real observedCount", () => {
+    const w = 160;
+    const h = 90;
+    const renderSoloA = (rgb: [number, number, number] = [30, 70, 210]) => {
+      const mask = new Uint8ClampedArray(w * h);
+      const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+      for (let y = Math.round(0.15 * h); y < Math.round(0.97 * h); y += 1) {
+        const ny = (y + 0.5) / h;
+        for (let x = Math.round(0.30 * w); x < Math.round(0.55 * w); x += 1) {
+          const i = y * w + x;
+          mask[i] = 255;
+          const c = ny < 0.34 ? [210, 165, 130] : rgb;
+          rgba[i * 4] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + 2] = c[2]; rgba[i * 4 + 3] = 255;
+        }
+      }
+      const faces = [{ center: { x: 0.425, y: 0.25 }, bbox: { x: 0.365, y: 0.15, width: 0.12, height: 0.20 }, confidence: 0.96 }];
+      return { mask, rgba, faces };
+    };
+
+    // 1. State-machine test: inject an expired deep-occluded memory (simulating Windows v0.10.20 preview
+    //    where solo primary A is cleanly visible with 1 matching face & colorSim~1.0) -> MUST stay tracking!
+    const trRecover = new PrimarySubjectTracker();
+    trRecover.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    const scA = renderSoloA();
+    expect(trRecover.processFrame({ semanticMask: scA.mask, maskWidth: w, maskHeight: h, rgba: scA.rgba, rgbaWidth: w, rgbaHeight: h, faces: scA.faces, nowMs: 1_000 }).status).toBe("tracking");
+    const snap = trRecover.captureStateSnapshot();
+    snap.recentBystanders.push({
+      cx: 0.44, cy: 0.56, vx: 0, minX: 0.35, maxX: 0.53, minY: 0.22, maxY: 0.95,
+      fullWidth: 0.18, fullHeight: 0.73, width: 0.18, height: 0.73, visibleWidth: 0.04,
+      occluded: true, deepOccludedSinceMs: 1_100, fullObservedAtMs: 1_000,
+      colorHist: new Float32Array(64), lastSeenAtMs: 3_400, evidence: "confirmed",
+      lastIndependentAtMs: 1_000, origin: "independent", confirmedByFace: false,
+      confirmReason: "foreign_color_full_height",
+    });
+    trRecover.restoreStateSnapshot(snap);
+    const rKept = trRecover.processFrame({ semanticMask: scA.mask, maskWidth: w, maskHeight: h, rgba: scA.rgba, rgbaWidth: w, rgbaHeight: h, faces: scA.faces, nowMs: 3_500 });
+    expect(rKept.status).toBe("tracking");
+    expect(rKept.reselectionRequired).toBe(false);
+    expect(rKept.retainedSubjectCount).toBe(1);
+    expect(trRecover.getDiagnosticsSummary().recentBystanderEvents.some((e) => e.action === "pruned_deep_expired_primary_verified")).toBe(true);
+
+    // 2. Real ambiguous independent bystander deep timeout with faces=[] -> MUST fail closed with REAL observedCount=1!
+    const trAmbig = new PrimarySubjectTracker();
+    trAmbig.applySelectionIntent({ mode: "auto", cameraSourceEpoch: 1, selectionRevision: 1, issuedAtMs: 1_000 });
+    expect(trAmbig.processFrame({ semanticMask: scA.mask, maskWidth: w, maskHeight: h, rgba: scA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 1_000 }).status).toBe("tracking");
+    const snap2 = trAmbig.captureStateSnapshot();
+    snap2.recentBystanders.push({
+      cx: 0.44, cy: 0.56, vx: 0, minX: 0.35, maxX: 0.53, minY: 0.22, maxY: 0.95,
+      fullWidth: 0.18, fullHeight: 0.73, width: 0.18, height: 0.73, visibleWidth: 0.04,
+      occluded: true, deepOccludedSinceMs: 1_100, fullObservedAtMs: 1_000,
+      colorHist: new Float32Array(64), lastSeenAtMs: 3_400, evidence: "confirmed",
+      lastIndependentAtMs: 1_000, origin: "independent", confirmedByFace: false,
+      confirmReason: "separate_component",
+    });
+    trAmbig.restoreStateSnapshot(snap2);
+    const rLocked = trAmbig.processFrame({ semanticMask: scA.mask, maskWidth: w, maskHeight: h, rgba: scA.rgba, rgbaWidth: w, rgbaHeight: h, faces: [], nowMs: 3_500 });
+    expect(rLocked.status).toBe("lost");
+    expect(rLocked.reselectionRequired).toBe(true);
+    expect(trAmbig.getDiagnosticsSummary().firstReselectionLockEvent?.observedCount).toBe(1);
+  });
+
+  it("v0.10.21 [M1020-03 & Section 6 Diagnostics — 140x140 Half-Res Seated 720p Beauty Branch, telemetryAgeMs & primaryForegroundGe110Px]: seated 720p face ROI (180x180) enters half_res_2x while keeping eye protection & metricsOut, and diagnosticsFormatter emits telemetryAgeMs, appearanceBranch, appearanceRoi & primaryForegroundGe110Px", () => {
+    const w = 1280;
+    const h = 720;
+    const rgba = new Uint8ClampedArray(w * h * 4).fill(180);
+    const face = {
+      bbox: { x: 0.40, y: 0.20, width: 0.15, height: 0.25 }, // 192 x 180 ROI (<200px, >=140px!)
+      center: { x: 0.475, y: 0.325 },
+      confidence: 0.95,
+    };
+    const metrics = { branch: "none" as "none" | "full_res" | "half_res_2x", roiWidth: 0, roiHeight: 0 };
+    applyAppearanceEnhancementRgba({ rgba, width: w, height: h, strength: 100, faces: [face], metricsOut: metrics });
+    expect(metrics.branch).toBe("half_res_2x");
+    expect(metrics.roiWidth).toBeGreaterThanOrEqual(190);
+    expect(metrics.roiHeight).toBeGreaterThanOrEqual(180);
+
+    const nowSnap = Date.now();
+    const formatted = buildEffectsDiagnosticsSnapshot({
+      environment: { appVersion: "0.10.21", runtime: "desktop", os: "windows" },
+      selectedSettings: { ...createDefaultVideoEffectsSettings(), effect: "virtual_background", backgroundId: "builtin_biz20_02_global_glass_office" },
+      previewRenderStatus: "applied",
+      compareMode: false,
+      activeRequestSeq: 1,
+      appliedMatchesSelection: true,
+      customBackgroundsStatus: "ready",
+      previewTelemetry: {
+        frameId: 300,
+        telemetryCapturedAtMs: nowSnap - 250,
+        effectiveFps: 15,
+        avgInferenceMs: 12,
+        avgCompositeMs: 8,
+        p50FrameMs: 22,
+        p95FrameMs: 35,
+        maskWidth: 112,
+        maskHeight: 63,
+        frameSkip: 1,
+        droppedFrames: 0,
+        backend: "webgl2",
+        semanticForegroundPx: 1398,
+        primaryForegroundPx: 1438,
+        primaryForegroundGe110Px: 1398,
+        hardExclusionPx: 0,
+        appearanceBranch: "half_res_2x",
+        appearanceRoi: { width: 192, height: 180 },
+      } as any,
+      appliedTelemetry: null,
+      renderedFrame: null,
+      selectionRevision: 1,
+      cameraSourceEpoch: 1,
+    }) as any;
+    expect(formatted.preview.telemetryAgeMs).toBeGreaterThanOrEqual(250);
+    expect(formatted.preview.primaryForegroundGe110Px).toBe(1398);
+    expect(formatted.preview.appearanceBranch).toBe("half_res_2x");
+    expect(formatted.preview.appearanceRoi).toEqual({ width: 192, height: 180 });
+  });
 });

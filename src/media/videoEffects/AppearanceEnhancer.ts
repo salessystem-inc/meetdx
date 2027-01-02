@@ -135,6 +135,12 @@ function ensureHalfAppearanceScratch(size: number): void {
  *   bilateral smoothed skin layer on a 2x ROI grid (~8x faster CPU) and blends back through
  *   full-resolution eye/eyebrow/lip exclusion polygons + full-resolution edge-preserving range gate.
  */
+export interface AppearanceRunMetrics {
+  branch: "none" | "full_res" | "half_res_2x";
+  roiWidth: number;
+  roiHeight: number;
+}
+
 export function applyAppearanceEnhancementRgba(params: {
   rgba: Uint8ClampedArray;
   width: number;
@@ -143,8 +149,15 @@ export function applyAppearanceEnhancementRgba(params: {
   faces: ReadonlyArray<TrackedFaceRegion>;
   /** v0.10.16/v0.10.17: Single-face-only in-place optimization (automatically disabled for multi-face scenes) */
   inPlace?: boolean;
+  /** v0.10.21 (Section 5.4 / 6): Optional diagnostic metrics recording branch & max face ROI dimensions */
+  metricsOut?: AppearanceRunMetrics;
 }): Uint8ClampedArray {
-  const { rgba, width, height, faces, inPlace = false } = params;
+  const { rgba, width, height, faces, inPlace = false, metricsOut } = params;
+  if (metricsOut) {
+    metricsOut.branch = "none";
+    metricsOut.roiWidth = 0;
+    metricsOut.roiHeight = 0;
+  }
   const clampedStrength = Math.max(0, Math.min(100, params.strength));
   if (clampedStrength <= 0 || faces.length === 0 || width <= 2 || height <= 2) {
     return rgba;
@@ -237,9 +250,18 @@ export function applyAppearanceEnhancementRgba(params: {
 
     const confScale = blendMax * Math.min(1, face.confidence);
 
-    // M1016-02 (P2): For large 720p/1080p face ROIs, build the smooth skin layer on a 2x ROI grid
-    // (~8x faster CPU) and blend at FULL resolution through `skinWeight` + edge-preserving `colorLut`!
-    if (roiW >= 200 && roiH >= 200) {
+    if (metricsOut && roiW * roiH >= metricsOut.roiWidth * metricsOut.roiHeight) {
+      metricsOut.roiWidth = roiW;
+      metricsOut.roiHeight = roiH;
+    }
+
+    // M1016-02 & M1020-03 (v0.10.21): For seated 720p/1080p face ROIs (`roiW >= 140 && roiH >= 140`),
+    // build the smooth skin layer on a 2x ROI grid and blend at FULL resolution through `skinWeight`
+    // + edge-preserving `colorLut` (preserving full 1280x720 RGB sharpness & eye/eyebrow/lip polygons)!
+    if (roiW >= 140 && roiH >= 140) {
+      if (metricsOut) {
+        metricsOut.branch = "half_res_2x";
+      }
       const halfW = (roiW + 1) >> 1;
       const halfH = (roiH + 1) >> 1;
       const halfPixels = halfW * halfH;
@@ -434,6 +456,9 @@ export function applyAppearanceEnhancementRgba(params: {
     }
 
     // Standard full-resolution separable bilateral pass for smaller ROIs (360p / distant faces)
+    if (metricsOut && metricsOut.branch === "none") {
+      metricsOut.branch = "full_res";
+    }
     const tmpR = scratchTmpR;
     const tmpG = scratchTmpG;
     const tmpB = scratchTmpB;

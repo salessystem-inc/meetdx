@@ -4,6 +4,9 @@
 
 # Changelog
 
+## v0.10.21 (2027-01-02)
+**Resolve `M1020-01` P1 (solo contrasting sleeve/arm Step 1 exclusion + direct `-1` head slicing & `deep_occlusion_expired` false reselection lock), expand seated 720p Beauty 2x coverage, and add Section 6 diagnostics** — Prevented Step 1 foreign-color splitting, direct bystander-head `labelMap = -1` slicing, and `foreign_color_full_height` confirmation on truly solo single-face tracked primaries (`faces.length === 1 && !hasAnyConfirmedBystander && !hasOtherFaceOnIsland`) while preserving all multi-person contact/crossing protections; tracked `confirmReason` provenance and moved `deep_occlusion_expired` evaluation after current-frame instance extraction so non-independent expired memories or unambiguously verified live solo primaries prune the expired memory (`pruned_deep_expired_primary_verified`) instead of destroying `this.tracked`, while genuine ambiguous deep overlaps fail closed with real `observedCount`; lowered `AppearanceEnhancer` `half_res_2x` threshold from `200x200` to `140x140` (`foregroundRgbScale = 1` preserved); and exposed `appearanceBranch`, `appearanceRoi`, `telemetryAgeMs`, and `primaryForegroundGe110Px` in diagnostics JSON (+3 Vitest test suites; 462 Vitest cases across 22 files, 614 rep non-Win / 615 rep Win / 723 all-3-OS total).
+
 ## v0.10.20 (2027-01-01)
 - **Prevent phantom 2nd Voronoi seed injection on extended arms when velocity extrapolation overshoots primary face (`PrimarySubjectTracker.ts`)**: Extended `hasCloseSeed` in `partitionForegroundInstances` to also check proximity to un-extrapolated `trackedPrimary.cx` (`curCxPx`) and `trackedPrimary.lastPrimaryFaceCenter` (`<= 0.14`), stopping `tr.cx + tr.vx` overshoot after arm reconnection from splitting the user's head off their extended arm (aligning all 459 Vitest cases).
 
